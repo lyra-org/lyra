@@ -130,6 +130,7 @@ unsafe fn call_native_function(state: *mut sys::lua_State) -> CallbackExit {
         unsafe { gateway::push_error(state.as_ptr(), "Harmony VM is no longer available") };
         return CallbackExit::Raise;
     };
+    let _call = NativeCall::enter(&vm, state);
     vm.drop_collected();
     // SAFETY: a live thread of `vm`, which runs the function until it returns.
     let args = unsafe { Stack::from_raw(&vm, state) };
@@ -145,6 +146,25 @@ unsafe fn call_native_function(state: *mut sys::lua_State) -> CallbackExit {
         stack.keep();
         CallbackExit::Raise
     })
+}
+
+/// Marks `state` as running a native function, which host calls into the VM then run on, until it
+/// drops.
+struct NativeCall<'a> {
+    vm: &'a Vm,
+}
+
+impl<'a> NativeCall<'a> {
+    fn enter(vm: &'a Vm, state: NonNull<sys::lua_State>) -> Self {
+        vm.inner.native_calls.borrow_mut().push(state);
+        Self { vm }
+    }
+}
+
+impl Drop for NativeCall<'_> {
+    fn drop(&mut self) {
+        self.vm.inner.native_calls.borrow_mut().pop();
+    }
 }
 
 /// Leaves what a native function returned on top of `results`, for Luau to return or yield.

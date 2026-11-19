@@ -21,6 +21,7 @@ use std::{
         AssertUnwindSafe,
         catch_unwind,
     },
+    ptr::NonNull,
     rc::{
         Rc,
         Weak as RcWeak,
@@ -385,6 +386,10 @@ struct VmInner {
     data: VmData,
     userdata_tags: RefCell<stack::UserDataTags>,
     stacks: stack::LiveStacks,
+    /// The threads running a native function, innermost last.
+    native_calls: RefCell<Vec<NonNull<sys::lua_State>>>,
+    /// How many host future polls are running, outside any Luau call.
+    host_polls: Cell<usize>,
     started_at: Instant,
 }
 
@@ -402,6 +407,8 @@ impl Vm {
                 data: VmData::default(),
                 userdata_tags: RefCell::default(),
                 stacks: stack::LiveStacks::default(),
+                native_calls: RefCell::default(),
+                host_polls: Cell::default(),
                 started_at: Instant::now(),
             }),
         };
@@ -426,6 +433,18 @@ impl Vm {
         self.inner.control().drop_collected();
     }
 
+    /// The thread host code calls into the VM on, and a resume starts from, whose C-call count
+    /// the call or resume carries on: the one running the innermost native function, or the main
+    /// thread outside any.
+    fn active_state(&self) -> NonNull<sys::lua_State> {
+        self.inner
+            .native_calls
+            .borrow()
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.inner.state.main())
+    }
+
     pub fn memory_used(&self) -> usize {
         self.inner.control().allocated.load(Ordering::Relaxed)
     }
@@ -433,6 +452,15 @@ impl Vm {
     pub fn memory_limit(&self) -> Option<usize> {
         let limit = self.inner.control().memory_limit.load(Ordering::Relaxed);
         (limit != 0).then_some(limit)
+    }
+
+    /// Marks host code polling a future outside any Luau call, such as a scheduler's poll of a
+    /// task's future, where nothing bounds what Luau would run: [`Function::call`] fails until
+    /// the guard drops.
+    pub fn enter_host_poll(&self) -> HostPollGuard {
+        let polls = &self.inner.host_polls;
+        polls.set(polls.get() + 1);
+        HostPollGuard { vm: self.clone() }
     }
 
     pub fn interrupt_after(&self, budget: Duration) -> InterruptBudgetGuard {
@@ -1075,6 +1103,18 @@ impl VmData {
     }
 }
 
+/// What [`Vm::enter_host_poll`] returns: the poll it marks ends when it drops.
+pub struct HostPollGuard {
+    vm: Vm,
+}
+
+impl Drop for HostPollGuard {
+    fn drop(&mut self) {
+        let polls = &self.vm.inner.host_polls;
+        polls.set(polls.get() - 1);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     reference: RegistryRef,
@@ -1091,8 +1131,17 @@ impl Function {
         self.reference.vm()
     }
 
+    /// Calls the function and returns what it returned. Inside a native function it runs on the
+    /// thread calling that function, which Luau then counts against that thread's C-call limit,
+    /// and it can't yield; outside any, on the VM's main thread. Fails while host code polls a
+    /// future outside any Luau call, as [`Vm::enter_host_poll`] marks, where nothing would bound
+    /// what it runs.
     pub fn call(&self, args: &[Value]) -> Result<Vec<Value>> {
-        let mut stack = Stack::main(self.reference.vm());
+        let vm = self.reference.vm();
+        if vm.inner.host_polls.get() > 0 {
+            return Err(Error::Runtime(HOST_POLL_CALL_ERROR.to_string()));
+        }
+        let mut stack = Stack::active(vm);
         stack.push_ref(&self.reference)?;
         for arg in args {
             stack.push_value(arg)?;
@@ -1108,14 +1157,15 @@ impl Function {
             .collect()
     }
 
-    /// Calls the function as [`Function::call`] does, with `context` as the
-    /// call context of the native functions it reaches and the coroutines it
-    /// creates.
+    /// Calls the function as [`Function::call`] does, with `context` as the call context, while
+    /// it runs, of the thread it runs on, which the native functions it reaches and the
+    /// coroutines it creates see.
     pub fn call_with_context(&self, args: &[Value], context: CallContext) -> Result<Vec<Value>> {
         let vm = self.reference.vm();
-        let previous = vm.replace_state_context(vm.state_id(), Some(context))?;
+        let state_id = vm.active_state().as_ptr() as usize;
+        let previous = vm.replace_state_context(state_id, Some(context))?;
         let result = self.call(args);
-        vm.replace_state_context(vm.state_id(), previous)?;
+        vm.replace_state_context(state_id, previous)?;
         result
     }
 }
@@ -3060,6 +3110,10 @@ fn current_unix_seconds() -> i64 {
 
 /// Error message raised in a thread that exceeds its `interrupt_after` budget.
 pub const INTERRUPTED_ERROR: &str = "Luau execution interrupted";
+
+/// The error of [`Function::call`] while host code polls a future outside any Luau call.
+pub const HOST_POLL_CALL_ERROR: &str =
+    "Luau can't be called while host code polls a future outside any Luau call";
 
 /// The error of an entry into Luau refused for want of native stack.
 pub const NATIVE_STACK_ERROR: &str = "native stack overflow";
@@ -6142,6 +6196,157 @@ mod tests {
         vm.set_global_function(name, &function)
     }
 
+    /// Installs `call` and `resume`, which run their argument from a large frame, by a call and
+    /// as a new thread.
+    fn reenter_by_call_and_resume(vm: &Vm) -> Result<()> {
+        reentering(vm, "call", |_, function| {
+            function
+                .call(&[Value::Function(function.clone())])
+                .map(drop)
+        })?;
+        reentering(vm, "resume", |frame, function| {
+            frame
+                .vm
+                .create_thread(&function)?
+                .resume(&[Value::Function(function.clone())])
+                .map(drop)
+        })
+    }
+
+    /// Calls and resumes from native functions count against the C-call limit of the thread
+    /// making them, so nesting them ends at Luau's own limit when the native stack holds more.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires Luau C VM")]
+    fn nested_entries_from_native_functions_count_against_luaus_limit() -> Result<()> {
+        with_stack_of(64 << 20, || {
+            let vm = Vm::new()?;
+            vm.open_standard_libraries(StandardLibraries::all_supported())?;
+            reenter_by_call_and_resume(&vm)?;
+            for entry in ["call", "resume"] {
+                let values = eval_str(
+                    &vm,
+                    &format!(
+                        "local function f(self) {entry}(self) end \
+                         return pcall({entry}, f)"
+                    ),
+                )?;
+                let [Value::Boolean(false), Value::String(message)] = values.as_slice() else {
+                    panic!("expected {entry} to fail, got {values:?}");
+                };
+                let message = String::from_utf8_lossy(message);
+                assert!(
+                    message.contains("C stack overflow") && !message.contains("native stack"),
+                    "{entry}: {message}"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// Inside a native function, `Function::call` runs on the thread calling it.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires Luau C VM")]
+    fn a_call_inside_a_native_function_runs_on_the_thread_calling_it() -> Result<()> {
+        let vm = Vm::new()?;
+        vm.open_standard_libraries(StandardLibraries::all_supported())?;
+        let call = vm.create_function(
+            ChunkOrigin::default(),
+            Arc::new(|mut frame| {
+                let function: Function = frame.args.read()?;
+                for value in function.call(&[])? {
+                    frame.returns.write(value)?;
+                }
+                Ok(())
+            }),
+        )?;
+        vm.set_global_function("call", &call)?;
+        assert_eq!(
+            eval_str(
+                &vm,
+                "local co = coroutine.create(function() \
+                     return call(function() return coroutine.running() end) == coroutine.running() \
+                 end) \
+                 return coroutine.resume(co)",
+            )?,
+            vec![Value::Boolean(true), Value::Boolean(true)]
+        );
+        Ok(())
+    }
+
+    /// While host code polls a future outside any Luau call, nothing would bound what Luau runs,
+    /// so a call fails.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires Luau C VM")]
+    fn a_call_fails_while_host_code_polls_a_future() -> Result<()> {
+        let vm = Vm::new()?;
+        let function = vm.load_chunk(&Chunk::new(
+            Arc::<[u8]>::from(&b"return 1"[..]),
+            ChunkOrigin::default(),
+        ))?;
+        {
+            let _poll = vm.enter_host_poll();
+            let refused = function.call(&[]);
+            assert!(
+                matches!(&refused, Err(Error::Runtime(message)) if message == HOST_POLL_CALL_ERROR),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(function.call(&[])?, vec![Value::Number(1.0)]);
+        Ok(())
+    }
+
+    /// A resume Luau refuses at its C-call limit leaves a thread that hadn't started to resume
+    /// later.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires Luau C VM")]
+    fn a_thread_refused_at_luaus_c_call_limit_resumes_later() -> Result<()> {
+        let vm = Vm::new()?;
+        vm.open_standard_libraries(StandardLibraries::all_supported())?;
+        let thread = vm.create_thread(&vm.load_chunk(&Chunk::new(
+            Arc::<[u8]>::from(&b"return 'ran'"[..]),
+            ChunkOrigin::default(),
+        ))?)?;
+        vm.data().insert(thread.clone())?;
+        let try_resume = vm.create_function(
+            ChunkOrigin::default(),
+            Arc::new(|mut frame| {
+                let refusal = frame
+                    .vm
+                    .data()
+                    .get::<Thread>()?
+                    .resume(&[])
+                    .expect_err("resumed past Luau's C-call limit");
+                frame.returns.write(refusal.to_string())
+            }),
+        )?;
+        vm.set_global_function("try_resume", &try_resume)?;
+        let values = eval_str(
+            &vm,
+            "local refusal \
+             local function nest() \
+                 if not pcall(nest) then \
+                     refusal = coroutine.wrap(try_resume)() \
+                 end \
+             end \
+             nest() \
+             return refusal",
+        )?;
+        let [Value::String(refusal)] = values.as_slice() else {
+            panic!("expected the refusal, got {values:?}");
+        };
+        assert!(
+            String::from_utf8_lossy(refusal).contains("C stack overflow"),
+            "{values:?}"
+        );
+        assert!(!thread.is_started());
+        assert_eq!(
+            thread.resume(&[])?,
+            ThreadStatus::Completed(vec![string("ran")])
+        );
+        vm.data().clear()?;
+        Ok(())
+    }
+
     /// Host calls into Luau from native functions, nested past what the thread's stack holds,
     /// fail with an error Luau code can catch instead of overflowing it.
     #[test]
@@ -6150,18 +6355,7 @@ mod tests {
         with_stack_of(1 << 20, || {
             let vm = Vm::new()?;
             vm.open_standard_libraries(StandardLibraries::all_supported())?;
-            reentering(&vm, "call", |_, function| {
-                function
-                    .call(&[Value::Function(function.clone())])
-                    .map(drop)
-            })?;
-            reentering(&vm, "resume", |frame, function| {
-                frame
-                    .vm
-                    .create_thread(&function)?
-                    .resume(&[Value::Function(function.clone())])
-                    .map(drop)
-            })?;
+            reenter_by_call_and_resume(&vm)?;
             for entry in ["call", "resume"] {
                 let values = eval_str(
                     &vm,

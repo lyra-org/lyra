@@ -20,6 +20,15 @@ shape of the modules plugins see, follow [the plugin API conventions](../plugin-
 - `Thread::resume` and `Thread::resume_error` resume only a suspended coroutine. They fail, and
   leave the thread alone, for the main thread, a dead one, and one that runs or has resumed
   another, such as the thread a native function's `CallFrame` names.
+- Host code calls into the VM on its active thread: inside a native function, the thread calling
+  that function, and outside any, the main thread. `Function::call`, and so `Vm::eval`, runs
+  there, and a `Thread::resume` starts from there. Luau counts C calls per thread and a resume
+  starts from its resumer's count, so its C-call limit covers the whole nesting; an entry on the
+  main thread from inside a native function would start again from nothing.
+- `Function::call` fails with `HOST_POLL_CALL_ERROR` while host code polls a future outside any
+  Luau call, which `Vm::enter_host_poll` marks: nothing would bound what it ran there. The
+  scheduler marks its polls of an async native function's future after the first, which runs
+  inside the native call.
 - `VmData` and `ThreadData` hold typed host state, one value per type.
 - Luau's compiler recurses as deep as the source nests, up to Luau's own limit, so a chunk is
   compiled on a stack of its own when the calling thread has too little left.

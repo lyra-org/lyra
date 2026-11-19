@@ -2041,3 +2041,46 @@ fn a_coroutine_whose_resume_is_refused_is_closed() {
         assert_closed(&vm, co);
     });
 }
+
+/// A future the scheduler polls after its native function returned runs outside any resume and
+/// its limit, so calling Luau from it fails, and the thread waiting on it gets the error.
+#[test]
+fn a_host_future_polled_later_cannot_call_luau() -> luau::runtime::Result<()> {
+    use crate::modules::{
+        FunctionSpec,
+        ModuleSpec,
+        install_luau_module,
+    };
+
+    let (vm, scheduler) = vm_with_waits()?;
+    let module = ModuleSpec::new("demo/later").function(
+        FunctionSpec::new("call_later").call_async(Arc::new(|mut frame| {
+            let function: luau::Function = frame.args.read()?;
+            Ok(luau::ScheduledFuture::after(Duration::ZERO, async move {
+                function.call(&[]).map(drop)
+            }))
+        })),
+    );
+    let table = install_luau_module(&vm, &luau::ChunkOrigin::default(), &module)?;
+    let luau::Value::Function(call_later) = table.get("call_later")? else {
+        panic!("the module has no call_later");
+    };
+    vm.set_global_function("call_later", &call_later)?;
+    spawn_chunk(
+        &vm,
+        &scheduler,
+        CallContext::default(),
+        "local ok, err = pcall(call_later, function() ran = true end) \
+         failed = tostring(err)",
+    )?;
+    for _ in 0..3 {
+        scheduler.poll_ready();
+    }
+    let values = eval(&vm, "return ran, failed")?;
+    let [luau::Value::Nil, luau::Value::String(failed)] = values.as_slice() else {
+        panic!("expected the call to fail, got {values:?}");
+    };
+    let failed = String::from_utf8_lossy(failed);
+    assert!(failed.contains(luau::HOST_POLL_CALL_ERROR), "{failed}");
+    Ok(())
+}

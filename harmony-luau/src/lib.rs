@@ -44,6 +44,8 @@ pub use runtime::{
     FromCallFrame,
     FromLuau,
     Function,
+    HOST_POLL_CALL_ERROR,
+    HostPollGuard,
     INTERRUPTED_ERROR,
     InterruptBudgetGuard,
     InterruptCause,

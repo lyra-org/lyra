@@ -141,7 +141,11 @@ pub(super) fn poll_work(
             poll_luau_resume(thread, result, previous)
         }
         TaskWork::LuauFuture { thread, future } => {
-            let output = match catch_host_panic(context, || Pin::new(&mut *future).poll(cx)) {
+            let polled = catch_host_panic(context, || {
+                let _poll = thread.vm().enter_host_poll();
+                Pin::new(&mut *future).poll(cx)
+            });
+            let output = match polled {
                 Ok(Poll::Ready(Ok(values))) => Ok(values),
                 // Raised where the thread waits, as the call would have raised it had it not
                 // waited, so a `pcall` around the call catches it.

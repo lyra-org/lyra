@@ -1111,8 +1111,9 @@ fn require_from(
 
 impl LuauRequireRuntime {
     /// Evaluates a source in its plugin's current run, with the requiring
-    /// call's caller data. A source outside any plugin is shared, so it runs
-    /// in the default group rather than its first requester's.
+    /// call's caller data, on the requiring thread, so Luau's C-call limit
+    /// covers a chain of requires. A source outside any plugin is shared, so
+    /// it runs in the default group rather than its first requester's.
     fn require_source(
         &self,
         vm: &luau::Vm,

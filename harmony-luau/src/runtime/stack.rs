@@ -123,6 +123,15 @@ impl<'a> Stack<'a> {
         unsafe { Self::from_raw(vm, vm.inner.state.main()) }
     }
 
+    /// The stack of the thread host code calls into the VM on: the one running the innermost
+    /// native function, or the main thread outside any.
+    pub(super) fn active(vm: &'a Vm) -> Self {
+        vm.drop_collected();
+        // SAFETY: a thread running a native function lives at least until that function returns,
+        // which no stack outlives, and the main thread lives as long as the VM.
+        unsafe { Self::from_raw(vm, vm.active_state()) }
+    }
+
     /// The stack of `thread`, whose registry reference keeps it alive.
     pub(super) fn of_thread(thread: &'a Thread) -> Self {
         let thread_ref = &thread.inner.thread;
@@ -750,8 +759,10 @@ impl<'a> Stack<'a> {
     pub(super) fn resume(&mut self, args: c_int) -> Result<bool> {
         self.check_resumable()?;
         self.own(args);
-        // SAFETY: a suspended coroutine of the VM, with `args` values on top.
-        unsafe { gateway::resume(self.vm.inner.state.main().as_ptr(), self.raw(), args) }
+        let from = self.vm.active_state();
+        // SAFETY: a suspended coroutine of the VM, with `args` values on top, resumed from a live
+        // thread of the VM.
+        unsafe { gateway::resume(from.as_ptr(), self.raw(), args) }
     }
 
     /// Resumes the thread by raising `error` where it yielded, and returns whether it yielded
@@ -761,8 +772,10 @@ impl<'a> Stack<'a> {
         // Failing to make the error leaves the out-of-memory error in its place, which is raised
         // instead.
         self.push_raised(error);
-        // SAFETY: a suspended coroutine of the VM, with the error on top.
-        unsafe { gateway::resume_error(self.vm.inner.state.main().as_ptr(), self.raw()) }
+        let from = self.vm.active_state();
+        // SAFETY: a suspended coroutine of the VM, with the error on top, resumed from a live
+        // thread of the VM.
+        unsafe { gateway::resume_error(from.as_ptr(), self.raw()) }
     }
 
     /// Closes a thread that isn't live, outside the memory limit, and returns whether it is
