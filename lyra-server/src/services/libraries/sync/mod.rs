@@ -4052,7 +4052,7 @@ FILE "../Two/two.flac" WAVE
         let audio = album_track(&root.join("Album"), "Album")?;
         let audio_named = root.join("Album/album.flac");
         std::fs::rename(&audio, &audio_named)?;
-        let first = root.join("Album/first.cue");
+        let first = root.join("Album/old.cue");
         std::fs::write(&first, CUE_SHEET)?;
         sync(&library).await?;
         let first_id = entry_for(&library, &first).await?.db_id.expect("entry");
@@ -4062,7 +4062,7 @@ FILE "../Two/two.flac" WAVE
         };
         assert!(had_segments);
 
-        let second = root.join("Album/second.cue");
+        let second = root.join("Album/new.cue");
         std::fs::write(&second, CUE_SHEET)?;
         std::fs::write(&first, CUE_SHEET.replace("Cue Track 2", "Cue Track Two"))?;
         shift_mtime(&first, 5)?;
@@ -4624,7 +4624,7 @@ FILE "album.flac" WAVE
         std::fs::rename(album_track(&album, "Album")?, &shared)?;
         std::fs::copy(&shared, &other)?;
         retag(&other, drop_album)?;
-        let first = album.join("first.cue");
+        let first = album.join("old.cue");
         std::fs::write(&first, TWO_FILES)?;
         sync(&library).await?;
         let shared_before = tracks_of(&library, &shared).await?;
@@ -4632,7 +4632,7 @@ FILE "album.flac" WAVE
         assert_eq!((shared_before.len(), other_before.len()), (1, 1));
 
         // A new sheet takes the shared audio from the unchanged one.
-        let second = album.join("second.cue");
+        let second = album.join("new.cue");
         std::fs::write(&second, FIRST_FILE)?;
         sync(&library).await?;
 
@@ -4748,7 +4748,7 @@ FILE "a.flac" WAVE
         );
         album_file(&a, "Album", 1)?;
         album_file(&b, "Other", 2)?;
-        let (first, second) = (album.join("first.cue"), album.join("second.cue"));
+        let (first, second) = (album.join("old.cue"), album.join("new.cue"));
         std::fs::write(&first, A_AND_B)?;
         sync(&library).await?;
         let b_segment = snapshot(&library).await?[&b].1.clone();
@@ -4800,7 +4800,7 @@ FILE "a.flac" WAVE
         if !valid_tags {
             retag(&b, drop_album)?;
         }
-        let (first, second) = (album.join("first.cue"), album.join("second.cue"));
+        let (first, second) = (album.join("old.cue"), album.join("new.cue"));
         std::fs::write(&first, A_AND_B)?;
         sync(&library).await?;
         let before = tracks_of(&library, &b).await?;
@@ -4933,7 +4933,7 @@ FILE "a.flac" WAVE
         album_file(&b, "Album", 2)?;
         retag(&b, drop_album)?;
         album_file(&c, "Album", 3)?;
-        let (first, second) = (album.join("first.cue"), album.join("second.cue"));
+        let (first, second) = (album.join("old.cue"), album.join("new.cue"));
         std::fs::write(&first, A_AND_B)?;
         sync(&library).await?;
         let b_segment = tracks_of(&library, &b).await?;
@@ -4982,7 +4982,7 @@ FILE "a.flac" WAVE
         album_file(&a, "Album", 1)?;
         album_file(&b, "Album", 2)?;
         retag(&b, drop_album)?;
-        let (first, second) = (album.join("first.cue"), album.join("second.cue"));
+        let (first, second) = (album.join("old.cue"), album.join("new.cue"));
         std::fs::write(&first, A_AND_B)?;
         sync(&library).await?;
         std::fs::write(&second, A_ONLY)?;
@@ -5877,6 +5877,24 @@ FILE "two.flac" WAVE
             segments,
             "the audio replaced its segments when its cue sheet failed to decode"
         );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sheets_over_one_file_compete_in_path_order() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("cue-path-order").await?;
+        let album = root.join("Album");
+        let audio = album.join("a.flac");
+        album_file(&audio, "Album", 1)?;
+        std::fs::create_dir_all(album.join("A-sub"))?;
+        let nested = album.join("A-sub/first.cue");
+        std::fs::write(&nested, A_ONLY.replace("\"a.flac\"", "\"../a.flac\""))?;
+        std::fs::write(album.join("z.cue"), A_ONLY.replace("Rival", "Later"))?;
+        sync(&library).await?;
+        assert_eq!(segment_owners(&library, &audio).await?, vec![nested]);
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }

@@ -380,6 +380,14 @@ pub(crate) async fn parse_metadata(
         }
     }
 
+    // Sheets naming the same audio compete in the byte order of their paths.
+    cue_entries.sort_by(|a, b| {
+        a.full_path
+            .as_os_str()
+            .as_encoded_bytes()
+            .cmp(b.full_path.as_os_str().as_encoded_bytes())
+    });
+
     let audio_lookup = build_audio_lookup(&audio_entries);
 
     let mut skipped: Vec<SkipRecord> = Vec::new();
@@ -1385,6 +1393,44 @@ mod tests {
         }
         assert_eq!(transient(&corrupt), Some(false));
         assert_eq!(transient(&cue), Some(false));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sheets_over_one_file_compete_in_the_byte_order_of_their_paths() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let audio = dir.path().join("album.flac");
+        fixture_with_comments(&audio, "integration_track.flac", &[], &[])?;
+        let sheet = |file: &str| {
+            format!(
+                "TITLE \"Cue Album\"\nPERFORMER \"Cue Artist\"\nFILE \"{file}\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n"
+            )
+        };
+        // By component `a/x.cue` comes first; by byte, `-` sorts before `/`.
+        let nested = dir.path().join("a/x.cue");
+        std::fs::create_dir_all(dir.path().join("a"))?;
+        std::fs::write(&nested, sheet("../album.flac"))?;
+        let beside = dir.path().join("a-x.cue");
+        std::fs::write(&beside, sheet("album.flac"))?;
+
+        let output = parse_beside(
+            &mapping::default_config(),
+            vec![
+                file_entry(1, &audio),
+                file_entry(2, &nested),
+                file_entry(3, &beside),
+            ],
+            &CueLinks::default(),
+        )
+        .await?;
+
+        let owners = output
+            .metadata
+            .iter()
+            .map(|track| track.cue_sheet_entry_id)
+            .collect::<Vec<_>>();
+        assert_eq!(owners, [Some(DbId(3))]);
+        assert_eq!(output.outbid.keys().collect::<Vec<_>>(), [&DbId(2)]);
         Ok(())
     }
 
