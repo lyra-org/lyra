@@ -443,16 +443,17 @@ async fn read_cue_text(cue_entry: &Entry, roots: &Arc<MediaRoots>) -> anyhow::Re
 }
 
 /// The audio entries `lookup` holds at the paths a cue sheet's tracks name; none when the sheet
-/// can't be read, as parsing it reports.
+/// can't be read, as parsing it reports, and `None` when that may change on a later read.
 pub(super) async fn cue_audio_entry_ids(
     cue_entry: &Entry,
     lookup: &AudioLookup,
     roots: &Arc<MediaRoots>,
-) -> Vec<DbId> {
-    let Ok(text) = read_cue_text(cue_entry, roots).await else {
-        return Vec::new();
+) -> Option<Vec<DbId>> {
+    let text = match read_cue_text(cue_entry, roots).await {
+        Ok(text) => text,
+        Err(err) => return (!super::ReadError::from(&err).transient).then(Vec::new),
     };
-    parse_cue_sheet(&text)
+    let ids = parse_cue_sheet(&text)
         .tracks
         .iter()
         .filter(|track| !track.file_ref.trim().is_empty())
@@ -465,7 +466,8 @@ pub(super) async fn cue_audio_entry_ids(
                 )))
         })
         .map(|audio| audio.entry_id)
-        .collect()
+        .collect();
+    Some(ids)
 }
 
 /// A cue sheet's tracks as read against a group's audio.

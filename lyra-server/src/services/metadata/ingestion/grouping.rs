@@ -114,6 +114,8 @@ pub(crate) struct MetadataGroup {
     pub(crate) entries: Vec<Entry>,
     /// Source directories nested in folders that hold nothing else, by the folder they stand for.
     album_roots: HashMap<PathBuf, PathBuf>,
+    /// The cue sheets that couldn't be read for now, whose audio the group may lack.
+    pub(crate) unread_sheets: Vec<DbId>,
 }
 
 impl MetadataGroup {
@@ -165,6 +167,7 @@ impl Unions {
                 Some(target) => {
                     target.entries.extend(group.entries);
                     target.album_roots.extend(group.album_roots);
+                    target.unread_sheets.extend(group.unread_sheets);
                 }
                 None => {
                     merged.insert(root, group);
@@ -270,6 +273,7 @@ pub(crate) fn album_groups(library_root: &Path, entries: Vec<Entry>) -> Vec<Meta
                 .collect(),
             source_dir: group.source_dir,
             entries: group.entries,
+            unread_sheets: Vec::new(),
         })
         .collect();
     unions.merge(groups)
@@ -315,7 +319,7 @@ pub(crate) async fn metadata_groups(
     cue_links: &CueLinks,
     roots: &Arc<MediaRoots>,
 ) -> Vec<MetadataGroup> {
-    let albums = album_groups(library_root, entries);
+    let mut albums = album_groups(library_root, entries);
     let mut unions = Unions::new(albums.len());
     let files = || {
         albums.iter().enumerate().flat_map(|(index, album)| {
@@ -340,21 +344,25 @@ pub(crate) async fn metadata_groups(
         .collect::<Vec<_>>();
     // A cue sheet groups with the audio its tracks name and with the audio its stored tracks
     // play, which a move of the audio alone leaves unnamed.
+    let mut unread = Vec::new();
     for (index, cue) in cues {
         let linked = cue
             .db_id
             .and_then(|id| cue_links.get(&id))
             .into_iter()
             .flat_map(|links| links.values().copied());
-        for audio_id in cue_audio_entry_ids(&cue, &lookup, roots)
-            .await
-            .into_iter()
-            .chain(linked)
-        {
+        let named = cue_audio_entry_ids(&cue, &lookup, roots).await;
+        if named.is_none() {
+            unread.extend(cue.db_id.map(|id| (index, id)));
+        }
+        for audio_id in named.into_iter().flatten().chain(linked) {
             if let Some(&audio_album) = album_of_entry.get(&audio_id) {
                 unions.join(index, audio_album);
             }
         }
+    }
+    for (index, sheet) in unread {
+        albums[index].unread_sheets.push(sheet);
     }
     unions.merge(albums)
 }

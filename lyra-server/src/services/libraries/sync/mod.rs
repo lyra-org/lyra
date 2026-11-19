@@ -797,10 +797,11 @@ fn is_unsynced_file(entry: &Entry) -> bool {
     entry.kind == EntryKind::File && entry.synced_at_ms.is_none() && !entry.is_missing()
 }
 
-/// Reads the metadata groups holding unsynced files and applies the batches those files are in,
-/// a few groups at a time, each visible in the catalog before the scan moves past it. Files with
-/// nothing left to do are marked synced as their group is read. A failed group, like a
-/// transiently unreadable file, is a failed unit, and its files stay unsynced for the next sync.
+/// Reads the metadata groups holding unsynced files, or cue sheets the grouping couldn't read for
+/// now, and applies the batches those files are in, a few groups at a time, each visible in the
+/// catalog before the scan moves past it. Files with nothing left to do are marked synced as their
+/// group is read. A failed group, like a transiently unreadable file, is a failed unit, and its
+/// files stay unsynced for the next sync.
 async fn process_pending_metadata(
     db: &DbAsync,
     library: &Library,
@@ -839,8 +840,26 @@ async fn process_pending_metadata(
     };
     let groups = groups
         .into_iter()
-        .filter(|group| group.entries.iter().any(is_unsynced_file))
+        .filter(|group| {
+            group.entries.iter().any(is_unsynced_file) || !group.unread_sheets.is_empty()
+        })
         .collect::<Vec<_>>();
+    // A sheet the grouping couldn't read for now may name audio its group lacks, so it's read again
+    // on the next sync whatever this one makes of it: its stamp goes before any group settles.
+    let unread_sheets = groups
+        .iter()
+        .flat_map(|group| group.unread_sheets.iter().copied())
+        .collect::<Vec<_>>();
+    if !unread_sheets.is_empty() {
+        db.write()
+            .await
+            .transaction_mut(|t| -> anyhow::Result<()> {
+                progress.check_cancelled()?;
+                #[cfg(test)]
+                tests::before_missed_unsync()?;
+                lyra_db::entries::mark_unsynced(t, &unread_sheets)
+            })?;
+    }
     progress
         .add_stage_total(
             SyncStageKey::MetadataParse,
@@ -1741,6 +1760,8 @@ FILE "album.flac" WAVE
         fail_set_commit: bool,
         /// Fails the write settling a group's unyielding files.
         fail_settlement: bool,
+        /// Fails the writes clearing the stamps of files a read missed for now.
+        fail_missed_unsync: bool,
         planned: std::sync::Mutex<Vec<(Vec<DbId>, Vec<DbId>)>>,
     }
 
@@ -1804,6 +1825,16 @@ FILE "album.flac" WAVE
             .unwrap_or(false)
         {
             anyhow::bail!("the settlement fails");
+        }
+        Ok(())
+    }
+
+    pub(super) fn before_missed_unsync() -> anyhow::Result<()> {
+        if HOOKS
+            .try_with(|hooks| hooks.fail_missed_unsync)
+            .unwrap_or(false)
+        {
+            anyhow::bail!("the unsync write fails");
         }
         Ok(())
     }
@@ -5320,6 +5351,263 @@ FILE "c.flac" WAVE
         let entry = entry_for(&library, &cue).await?;
         assert!(entry.synced_at_ms.is_some());
         assert_eq!(entry.rejected_at_ms, None, "the emptied sheet is held");
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A winner in `A/` and a rival in `B/`, which stored nothing, over `Audio/song.flac`: the
+    /// winner breaks for good while the rival can't be read. `None` when this user reads it
+    /// regardless.
+    struct RivalElsewhere {
+        root: PathBuf,
+        library: Library,
+        audio: PathBuf,
+        first: PathBuf,
+        rival: PathBuf,
+    }
+
+    impl RivalElsewhere {
+        async fn new(name: &str) -> anyhow::Result<Option<Self>> {
+            let (root, library) = empty_library(name).await?;
+            let audio = root.join("Audio/song.flac");
+            std::fs::create_dir_all(root.join("Audio"))?;
+            std::fs::copy(fixture_flac(), &audio)?;
+            let sheet = CUE_SHEET.replace("\"album.flac\"", "\"../Audio/song.flac\"");
+            let (first, rival) = (root.join("A/first.cue"), root.join("B/rival.cue"));
+            for path in [&first, &rival] {
+                std::fs::create_dir_all(path.parent().expect("folder"))?;
+            }
+            std::fs::write(&first, &sheet)?;
+            std::fs::write(&rival, sheet.replace("Cue Track", "Rival Track"))?;
+            sync(&library).await?;
+            assert_eq!(segment_owners(&library, &audio).await?, vec![first.clone()]);
+            assert!(synced(&library, &rival).await?);
+
+            let mut broken = latin1_cue_sheet();
+            let at = broken
+                .windows(b"\"album.flac\"".len())
+                .position(|window| window == b"\"album.flac\"")
+                .expect("file reference");
+            broken.splice(
+                at..at + b"\"album.flac\"".len(),
+                b"\"../Audio/song.flac\"".iter().copied(),
+            );
+            std::fs::write(&first, broken)?;
+            shift_mtime(&first, 5)?;
+            if !deny_reads(&rival)? {
+                let _ = std::fs::remove_dir_all(root);
+                return Ok(None);
+            }
+            Ok(Some(Self {
+                root,
+                library,
+                audio,
+                first,
+                rival,
+            }))
+        }
+
+        /// Syncs with `hooks`, then lets the rival be read and asserts that it wasn't settled and
+        /// that the next sync gives it the audio.
+        async fn takes_over_after(self, hooks: Hooks) -> anyhow::Result<()> {
+            let progress = super::super::orchestrator::begin_test_run(&self.library).await;
+            let result = sync_with(hooks.into(), &self.library, progress.clone()).await;
+            super::super::orchestrator::end_test_run(&progress).await;
+            allow_reads(&self.rival)?;
+            result?;
+            assert!(
+                !synced(&self.library, &self.rival).await?,
+                "the unread rival kept its stamp"
+            );
+            self.taken_over_by_next_sync().await
+        }
+
+        /// Syncs, the rival readable, and asserts that it takes the audio from the broken winner.
+        async fn taken_over_by_next_sync(self) -> anyhow::Result<()> {
+            sync(&self.library).await?;
+            assert_eq!(
+                segment_owners(&self.library, &self.audio).await?,
+                vec![self.rival.clone()]
+            );
+            let tracks = tracks_of(&self.library, &self.audio).await?;
+            assert_eq!(tracks.len(), 2);
+            assert!(tracks.iter().all(|(_, plays)| *plays));
+            assert_eq!(
+                entry_for(&self.library, &self.first).await?.rejected_at_ms,
+                None
+            );
+            let _ = std::fs::remove_dir_all(&self.root);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rival_unreadable_for_now_elsewhere_takes_over_once_it_reads() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let Some(rivals) = RivalElsewhere::new("cue-rival-elsewhere").await? else {
+            return Ok(());
+        };
+        rivals.takes_over_after(Hooks::default()).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rival_read_again_only_once_grouped_still_takes_over() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let Some(rivals) = RivalElsewhere::new("cue-rival-recovers").await? else {
+            return Ok(());
+        };
+        // Readable again once grouped without its audio, before its group is read.
+        let rival = rivals.rival.clone();
+        let gate: Gate<PathBuf> = std::sync::Arc::new(move |_| {
+            allow_reads(&rival).expect("allow reads");
+            Box::pin(async {})
+        });
+        let hooks = Hooks {
+            before_parse: Some(gate),
+            ..Hooks::default()
+        };
+        rivals.takes_over_after(hooks).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sheet_unread_when_grouped_is_not_read_against_its_partial_group()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("cue-unread-when-grouped").await?;
+        let song = root.join("Audio/song.flac");
+        std::fs::create_dir_all(root.join("Audio"))?;
+        std::fs::copy(fixture_flac(), &song)?;
+        let own = root.join("B/b.flac");
+        album_file(&own, "B Album", 1)?;
+        let unrelated = root.join("C/c.flac");
+        album_file(&unrelated, "C Album", 1)?;
+        let (first, rival) = (root.join("A/first.cue"), root.join("B/rival.cue"));
+        std::fs::create_dir_all(root.join("A"))?;
+        std::fs::write(
+            &first,
+            CUE_SHEET.replace("\"album.flac\"", "\"../Audio/song.flac\""),
+        )?;
+        // The rival names the audio the first sheet wins and a file of its own folder.
+        std::fs::write(
+            &rival,
+            format!(
+                "{}FILE \"b.flac\" WAVE\n  TRACK 03 AUDIO\n    TITLE \"Rival Track 3\"\n    INDEX 01 00:00:00\n",
+                CUE_SHEET
+                    .replace("\"album.flac\"", "\"../Audio/song.flac\"")
+                    .replace("Cue Track", "Rival Track")
+            ),
+        )?;
+        sync(&library).await?;
+        assert_eq!(segment_owners(&library, &song).await?, vec![first.clone()]);
+        let standalone = tracks_of(&library, &own).await?;
+        assert_eq!(standalone.len(), 1);
+        assert!(segment_owners(&library, &own).await?.is_empty());
+
+        // An unrelated change brings a sync, which groups the rival unread, without the audio it
+        // names elsewhere, though it reads again before its group is.
+        retag(&unrelated, |tag| {
+            use lofty::prelude::*;
+            tag.set_title("Changed".to_string())
+        })?;
+        if !deny_reads(&rival)? {
+            // Running with privileges that ignore permissions.
+            let _ = std::fs::remove_dir_all(root);
+            return Ok(());
+        }
+        let readable = rival.clone();
+        let gate: Gate<PathBuf> = std::sync::Arc::new(move |_| {
+            allow_reads(&readable).expect("allow reads");
+            Box::pin(async {})
+        });
+        let hooks = Hooks {
+            before_parse: Some(gate),
+            ..Hooks::default()
+        };
+        let result = sync_with(
+            hooks.into(),
+            &library,
+            SyncRunProgress::unreported_for_test(),
+        )
+        .await;
+        allow_reads(&rival)?;
+        result?;
+        assert_eq!(tracks_of(&library, &own).await?, standalone);
+        assert!(!synced(&library, &rival).await?);
+
+        sync(&library).await?;
+        assert_eq!(segment_owners(&library, &song).await?, vec![first.clone()]);
+        assert_eq!(tracks_of(&library, &own).await?, standalone);
+        assert!(synced(&library, &rival).await?);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_unsync_of_an_unread_rival_settles_nothing() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let Some(rivals) = RivalElsewhere::new("cue-rival-unsync-fails").await? else {
+            return Ok(());
+        };
+        let progress = super::super::orchestrator::begin_test_run(&rivals.library).await;
+        let hooks = Hooks {
+            fail_missed_unsync: true,
+            ..Hooks::default()
+        };
+        let result = sync_with(hooks.into(), &rivals.library, progress.clone()).await;
+        super::super::orchestrator::end_test_run(&progress).await;
+        allow_reads(&rivals.rival)?;
+        assert!(result.is_err(), "the run finished despite the failed write");
+        assert!(
+            !synced(&rivals.library, &rivals.first).await?,
+            "the broken winner settled"
+        );
+        rivals.taken_over_by_next_sync().await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_unsync_of_a_missed_file_settles_nothing_of_its_group() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("missed-unsync-fails").await?;
+        let (missed, changed) = (root.join("Album/01.flac"), root.join("Album/02.flac"));
+        album_file(&missed, "Album", 1)?;
+        album_file(&changed, "Album", 2)?;
+        sync(&library).await?;
+
+        retag(&changed, |tag| {
+            use lofty::prelude::*;
+            tag.set_title("Changed".to_string())
+        })?;
+        if !deny_reads(&missed)? {
+            // Running with privileges that ignore permissions.
+            let _ = std::fs::remove_dir_all(root);
+            return Ok(());
+        }
+        let progress = super::super::orchestrator::begin_test_run(&library).await;
+        let hooks = Hooks {
+            fail_missed_unsync: true,
+            ..Hooks::default()
+        };
+        let result = sync_with(hooks.into(), &library, progress.clone()).await;
+        let run = super::super::orchestrator::get_sync_run(progress.run_id())
+            .await?
+            .expect("run");
+        super::super::orchestrator::end_test_run(&progress).await;
+        allow_reads(&missed)?;
+        result?;
+        assert!(run.progress.failed_units > 0);
+        assert!(synced(&library, &missed).await?);
+        assert!(
+            !synced(&library, &changed).await?,
+            "the group settled past its failed unsync"
+        );
+
+        sync(&library).await?;
+        assert!(synced(&library, &changed).await?);
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }

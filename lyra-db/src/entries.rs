@@ -1057,15 +1057,20 @@ fn unsync(
     for entry_id in kept {
         unsynced.remove(entry_id);
     }
-    if !unsynced.is_empty() {
-        let unsynced = unsynced.into_iter().collect::<Vec<_>>();
-        t.exec_mut(
-            QueryBuilder::remove()
-                .values(["synced_at_ms"])
-                .ids(&unsynced)
-                .query(),
-        )?;
+    mark_unsynced(t, &unsynced.into_iter().collect::<Vec<_>>())
+}
+
+/// Clears the sync stamps of `entry_ids`, so the next sync reads them again.
+pub fn mark_unsynced(db: &mut impl super::DbAccess, entry_ids: &[DbId]) -> anyhow::Result<()> {
+    if entry_ids.is_empty() {
+        return Ok(());
     }
+    db.exec_mut(
+        QueryBuilder::remove()
+            .values(["synced_at_ms"])
+            .ids(entry_ids)
+            .query(),
+    )?;
     Ok(())
 }
 

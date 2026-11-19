@@ -26,7 +26,6 @@ use agdb::{
 };
 use lyra_db::{
     DbAsync,
-    Entry,
     entries::EntryKind,
     metadata::mapping_config::MetadataMappingConfig,
 };
@@ -80,11 +79,18 @@ pub(super) async fn process_album_group(
         .start_work(SyncStageKey::MetadataParse, details.clone())
         .await;
     let candidate_dirs = group.candidate_dirs();
-    let files = GroupFiles::of(&group.entries);
+    let files = GroupFiles::of(&group);
     let parse = async {
         #[cfg(test)]
         super::tests::before_parse(&source_dir).await;
-        parse_metadata(mapping_config, group.entries, cue_links, roots).await
+        parse_metadata(
+            mapping_config,
+            group.entries,
+            cue_links,
+            &files.unread_sheets,
+            roots,
+        )
+        .await
     };
     let parsed = tokio::select! {
         parsed = parse => parsed,
@@ -149,6 +155,16 @@ pub(super) async fn process_album_group(
                 )
                 .await;
         }
+    }
+
+    // The synced files the read missed lose their stamps before anything settles, so a failed
+    // write settles nothing and leaves the group to read again.
+    if let Err(err) = unsync_missed(db, &plan.missed, &progress).await {
+        if err.downcast_ref::<SyncRunControlError>().is_some() {
+            return Err(err);
+        }
+        report_failed_settlement(&progress, &source_dir, &err).await;
+        return Ok(Vec::new());
     }
 
     let batches = coalesce_group_tracks(&source_dir, &candidate_dirs, parsed.metadata)
@@ -299,18 +315,26 @@ struct GroupFiles {
     sheets: HashSet<DbId>,
     /// The files held when the sync read them.
     held: HashSet<DbId>,
+    /// The sheets the grouping couldn't read for now, which the sync stage unsynced already: the
+    /// group may lack the audio they name, so this read settles none of them.
+    unread_sheets: HashSet<DbId>,
 }
 
 impl GroupFiles {
-    fn of(entries: &[Entry]) -> Self {
+    fn of(group: &MetadataGroup) -> Self {
         let mut files = Self {
             by_path: HashMap::new(),
             unsynced: HashSet::new(),
             audio: HashSet::new(),
             sheets: HashSet::new(),
             held: HashSet::new(),
+            unread_sheets: group.unread_sheets.iter().copied().collect(),
         };
-        for entry in entries.iter().filter(|entry| entry.kind == EntryKind::File) {
+        for entry in group
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::File)
+        {
             let Some(entry_id) = entry.db_id else {
                 continue;
             };
@@ -385,6 +409,8 @@ struct GroupPlan {
     drops: Vec<StoredSegment>,
     /// The held files the read didn't miss, whose holds end once nothing of theirs remains.
     holding: Vec<DbId>,
+    /// The synced files whose own read failed for now, which the next sync reads again.
+    missed: Vec<DbId>,
 }
 
 impl GroupPlan {
@@ -393,12 +419,17 @@ impl GroupPlan {
         files: &GroupFiles,
         parsed: &ParseMetadataOutput,
     ) -> anyhow::Result<Self> {
-        let unread = parsed
+        let missed = parsed
             .skipped
             .iter()
             .filter(|record| record.reason.is_transient())
             .filter_map(|record| files.by_path.get(&record.path).copied())
-            .chain(parsed.deferred.iter().copied())
+            .collect::<HashSet<_>>();
+        let unread = missed
+            .iter()
+            .chain(&parsed.deferred)
+            .chain(&files.unread_sheets)
+            .copied()
             .collect::<HashSet<_>>();
         let read = metadata_entry_ids(&parsed.metadata).collect::<HashSet<_>>();
         let yields = SourceYields::of(&parsed.metadata);
@@ -411,7 +442,7 @@ impl GroupPlan {
         let outbid_synced = parsed
             .outbid
             .keys()
-            .filter(|sheet| !files.unsynced.contains(sheet))
+            .filter(|sheet| !files.unsynced.contains(sheet) && !unread.contains(sheet))
             .copied()
             .collect::<Vec<_>>();
         unyielding.extend(outbid_synced);
@@ -519,6 +550,12 @@ impl GroupPlan {
         }
 
         let holding = files.held.difference(&unread).copied().collect();
+        let missed = missed
+            .into_iter()
+            .filter(|entry_id| {
+                !files.unsynced.contains(entry_id) && !files.unread_sheets.contains(entry_id)
+            })
+            .collect();
         Ok(Self {
             unsynced: files.unsynced.clone(),
             unread,
@@ -529,6 +566,7 @@ impl GroupPlan {
             sheet_links,
             drops,
             holding,
+            missed,
         })
     }
 
@@ -682,6 +720,25 @@ impl Settlement<'_> {
         lyra_db::entries::reconcile_rejected(t, &emptied, &[])?;
         Ok(held)
     }
+}
+
+/// Clears the stamps of `missed`, so the next sync reads them again. A cancelled run commits none
+/// of it.
+async fn unsync_missed(
+    db: &DbAsync,
+    missed: &[DbId],
+    progress: &SyncRunProgress,
+) -> anyhow::Result<()> {
+    if missed.is_empty() {
+        return Ok(());
+    }
+    let mut db_write = db.write().await;
+    db_write.transaction_mut(|t| -> anyhow::Result<()> {
+        progress.check_cancelled()?;
+        #[cfg(test)]
+        super::tests::before_missed_unsync()?;
+        lyra_db::entries::mark_unsynced(t, missed)
+    })
 }
 
 /// Writes, in a write of its own, the settlement of what waits on no set. A cancelled run commits

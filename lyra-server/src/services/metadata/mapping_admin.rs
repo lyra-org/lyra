@@ -133,9 +133,15 @@ pub(crate) async fn dry_run_config(
             .filter(|entry| classify_entry_file_kind(entry).as_deref() == Some("audio"))
             .count();
 
-        for record in parse_metadata(candidate, entries, &Default::default(), &roots)
-            .await?
-            .skipped
+        for record in parse_metadata(
+            candidate,
+            entries,
+            &Default::default(),
+            &Default::default(),
+            &roots,
+        )
+        .await?
+        .skipped
         {
             let path = record.path.to_string_lossy().to_string();
             match record.reason {

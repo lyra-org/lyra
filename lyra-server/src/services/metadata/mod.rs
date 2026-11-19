@@ -368,11 +368,14 @@ pub(crate) type CueLinks = HashMap<DbId, HashMap<u32, DbId>>;
 
 /// Reads the metadata of `entries`. An audio file whose cue sheet, as `cue_links` remembers it,
 /// fails to read or parse, or yields nothing, is skipped as unreadable too, unless another sheet
-/// takes it, so its segments aren't replaced by the whole file.
+/// takes it, so its segments aren't replaced by the whole file. The sheets in `unread_sheets`,
+/// which the grouping couldn't read for now and grouped without the audio they name, read as
+/// sheets that can't be read for now.
 pub(crate) async fn parse_metadata(
     mapping_config: &MetadataMappingConfig,
     entries: Vec<Entry>,
     cue_links: &CueLinks,
+    unread_sheets: &HashSet<DbId>,
     roots: &Arc<MediaRoots>,
 ) -> anyhow::Result<ParseMetadataOutput> {
     let mut audio_entries = Vec::new();
@@ -403,6 +406,20 @@ pub(crate) async fn parse_metadata(
     let mut skipped: Vec<SkipRecord> = Vec::new();
     let mut sheets = Vec::new();
     for cue_entry in &cue_entries {
+        if cue_entry
+            .db_id
+            .is_some_and(|id| unread_sheets.contains(&id))
+        {
+            skipped.push(SkipRecord {
+                path: cue_entry.full_path.clone(),
+                reason: SkipReason::CueParseFailed(ReadError {
+                    message: "unreadable when grouped".to_string(),
+                    transient: true,
+                }),
+            });
+            sheets.push((cue_entry, SheetRead::Failed { transient: true }));
+            continue;
+        }
         let links = cue_entry.db_id.and_then(|id| cue_links.get(&id));
         let read = match parse_cue_metadata_for_entry(cue_entry, &audio_lookup, links, roots).await
         {
@@ -727,7 +744,7 @@ mod tests {
         let roots = Arc::new(MediaRoots::around(entries.iter().filter_map(|entry| {
             entry.full_path.parent().map(std::path::Path::to_path_buf)
         })));
-        parse_metadata(mapping_config, entries, cue_links, &roots).await
+        parse_metadata(mapping_config, entries, cue_links, &HashSet::new(), &roots).await
     }
 
     /// Copies `fixture` to `path`, dropping the vorbis comments in `removed` and adding `added`.

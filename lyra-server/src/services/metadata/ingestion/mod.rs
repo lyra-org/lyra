@@ -568,8 +568,14 @@ mod tests {
         for group in groups {
             let candidate_dirs = group.candidate_dirs();
             let (source_dir, entries) = (group.source_dir, group.entries);
-            let parse_output =
-                parse_metadata(&mapping_config, entries, &Default::default(), &roots).await?;
+            let parse_output = parse_metadata(
+                &mapping_config,
+                entries,
+                &Default::default(),
+                &Default::default(),
+                &roots,
+            )
+            .await?;
             if !parse_output.skipped.is_empty() {
                 crate::services::metadata::log_skip_summary(&parse_output.skipped);
             }
