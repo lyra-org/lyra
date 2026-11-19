@@ -6300,4 +6300,24 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Luau's compiler recurses as deep as the source nests, up to its own limit, which takes
+    /// more native stack than a thread may have.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires Luau C VM")]
+    fn compiling_deeply_nested_source_fits_any_thread() -> Result<()> {
+        with_stack_of(1 << 20, || {
+            let vm = Vm::new()?;
+            let nested = |depth| {
+                format!(
+                    "{}return 1",
+                    "local function f() ".repeat(depth) + &"end ".repeat(depth)
+                )
+            };
+            assert_eq!(eval_str(&vm, &nested(900))?, vec![Value::Number(1.0)]);
+            let too_deep = eval_str(&vm, &nested(5000));
+            assert!(matches!(too_deep, Err(Error::Load(_))), "{too_deep:?}");
+            Ok(())
+        })
+    }
 }

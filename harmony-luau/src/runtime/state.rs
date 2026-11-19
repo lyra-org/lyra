@@ -264,7 +264,19 @@ unsafe fn reallocate(ptr: *mut c_void, osize: usize, nsize: usize) -> *mut c_voi
     }
 }
 
+/// The native stack compiling may take: Luau's parser and compiler recurse as deep as the source
+/// nests, up to Luau's recursion limit.
+const COMPILE_STACK: usize = 4 * 1024 * 1024;
+
+/// Compiles `source`, on a stack of its own when less than [`COMPILE_STACK`] of the thread's is
+/// left.
 pub(super) fn compile(source: &[u8], options: CompileOptions) -> Result<CompiledBytecode> {
+    stacker::maybe_grow(COMPILE_STACK, COMPILE_STACK, || {
+        compile_here(source, options)
+    })
+}
+
+fn compile_here(source: &[u8], options: CompileOptions) -> Result<CompiledBytecode> {
     let mut compile_options = sys::lua_CompileOptions {
         optimizationLevel: options.optimization_level,
         debugLevel: options.debug_level,

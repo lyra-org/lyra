@@ -21,6 +21,8 @@ shape of the modules plugins see, follow [the plugin API conventions](../plugin-
   leave the thread alone, for the main thread, a dead one, and one that runs or has resumed
   another, such as the thread a native function's `CallFrame` names.
 - `VmData` and `ThreadData` hold typed host state, one value per type.
+- Luau's compiler recurses as deep as the source nests, up to Luau's own limit, so a chunk is
+  compiled on a stack of its own when the calling thread has too little left.
 - `harmony-luau` keeps a thread's cancelled mark in Luau's per-thread data pointer, and closes a
   marked thread from Luau's `postresume` callback, so a host must set neither itself.
 
