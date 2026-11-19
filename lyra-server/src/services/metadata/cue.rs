@@ -473,8 +473,8 @@ pub(super) struct SheetTracks {
     pub(super) tracks: Vec<TrackMetadata>,
     /// The audio its tracks play, which it claims.
     pub(super) claimed: HashSet<DbId>,
-    /// The audio any of its tracks names, playable or not.
-    pub(super) named: HashSet<DbId>,
+    /// The segment each of its tracks names, playable or not, as `(audio, source key)`.
+    pub(super) named: Vec<(DbId, String)>,
 }
 
 /// Reads a cue sheet's tracks against the audio entries of `lookup`. A track whose file
@@ -517,7 +517,7 @@ pub(super) async fn parse_cue_metadata_for_entry(
     let inferred_disc = infer_cue_disc_number(&cue_entry.full_path, parsed_sheet.disc_number);
 
     let mut resolved_tracks = Vec::new();
-    let mut named = HashSet::new();
+    let mut named = Vec::new();
     let mut missing_index01_tracks = Vec::new();
     let mut unresolved_audio_tracks = Vec::new();
     for track in parsed_sheet.tracks {
@@ -532,7 +532,10 @@ pub(super) async fn parse_cue_metadata_for_entry(
             audio_by_name,
             audio_by_stem,
         );
-        named.extend(audio_entry.as_ref().map(|audio| audio.entry_id));
+        named.extend(audio_entry.as_ref().map(|audio| {
+            let key = build_cue_source_key(&cue_entry.id, track.track_no);
+            (audio.entry_id, key)
+        }));
 
         let Some(index01_frames) = track.index01_frames else {
             missing_index01_tracks.push(track.track_no);
@@ -828,10 +831,10 @@ pub(super) enum SheetRead {
 
 /// Entries joined into connected components.
 #[derive(Default)]
-struct Components(HashMap<DbId, DbId>);
+pub(crate) struct Components(HashMap<DbId, DbId>);
 
 impl Components {
-    fn root(&mut self, entry: DbId) -> DbId {
+    pub(crate) fn root(&mut self, entry: DbId) -> DbId {
         let mut top = entry;
         while let Some(&parent) = self.0.get(&top).filter(|&&parent| parent != top) {
             top = parent;
@@ -840,20 +843,30 @@ impl Components {
         top
     }
 
-    fn join(&mut self, a: DbId, b: DbId) {
+    pub(crate) fn join(&mut self, a: DbId, b: DbId) {
         let (a, b) = (self.root(a), self.root(b));
         if a != b {
             self.0.insert(a, b);
         }
     }
+
+    pub(crate) fn contains(&self, entry: DbId) -> bool {
+        self.0.contains_key(&entry)
+    }
+
+    pub(crate) fn entries(&self) -> Vec<DbId> {
+        self.0.keys().copied().collect()
+    }
 }
 
 /// The sheets and audio whose claims wait on a full read: those linked, through the audio each
 /// sheet names or its stored tracks play, as `links` gives them, to audio in `unread` or to a sheet
-/// that couldn't be read for now.
+/// that couldn't be read for now. Such a sheet may name any audio beside it, so it links to all of
+/// that too.
 pub(super) fn deferred(
     sheets: &[(&Entry, SheetRead)],
     links: &super::CueLinks,
+    lookup: &AudioLookup,
     unread: &HashSet<DbId>,
 ) -> HashSet<DbId> {
     let mut components = Components::default();
@@ -865,12 +878,21 @@ pub(super) fn deferred(
         components.root(sheet);
         let stored = links.get(&sheet).into_iter().flat_map(HashMap::values);
         let named = match read {
-            SheetRead::Parsed(sheet) => sheet.named.iter().copied().collect::<Vec<_>>(),
-            SheetRead::Failed { transient } => {
-                if *transient {
-                    missed.push(sheet);
-                }
-                Vec::new()
+            SheetRead::Parsed(sheet) => sheet.named.iter().map(|(audio, _)| *audio).collect(),
+            SheetRead::Failed {
+                transient: false, ..
+            } => Vec::new(),
+            SheetRead::Failed {
+                transient: true, ..
+            } => {
+                missed.push(sheet);
+                let folder = cue_entry.full_path.parent();
+                lookup
+                    .by_id
+                    .values()
+                    .filter(|audio| audio.file_path.parent() == folder)
+                    .map(|audio| audio.entry_id)
+                    .collect()
             }
         };
         for audio in stored.copied().chain(named) {
@@ -881,14 +903,14 @@ pub(super) fn deferred(
         unread
             .iter()
             .copied()
-            .filter(|audio| components.0.contains_key(audio)),
+            .filter(|&audio| components.contains(audio)),
     );
     let roots = missed
         .into_iter()
         .map(|entry| components.root(entry))
         .collect::<HashSet<_>>();
-    let entries = components.0.keys().copied().collect::<Vec<_>>();
-    entries
+    components
+        .entries()
         .into_iter()
         .filter(|&entry| roots.contains(&components.root(entry)))
         .collect()
@@ -905,29 +927,41 @@ pub(super) struct Claims {
     /// The sheets an earlier one outbid, with the segments each would have yielded, as
     /// `(audio, source key)`.
     pub(super) outbid: HashMap<DbId, Vec<(DbId, String)>>,
+    /// The segments each sheet that claimed its audio names, as `(audio, source key)`, whether or
+    /// not they yield.
+    pub(super) references: HashMap<DbId, Vec<(DbId, String)>>,
     /// The sheets that yield nothing for want of an album.
     pub(super) untitled: HashSet<DbId>,
+    /// The files that sheets yielding nothing played, which no other sheet takes: they keep their
+    /// segments rather than be read whole.
+    pub(super) unreadable: HashSet<DbId>,
 }
 
 impl Claims {
     /// Settles the claims of `sheets`, none of which waits on a full read. A sheet that yields
-    /// nothing, or couldn't be read, claims nothing; one naming audio an earlier sheet claimed is
-    /// outbid.
+    /// nothing, as one that couldn't be read, as one in a legacy encoding can't, claims nothing,
+    /// though the audio its stored tracks play, as `links` gives them, keeps their segments unless
+    /// another sheet takes it; one naming audio an earlier sheet claimed is outbid.
     pub(super) fn settle<'a>(
         sheets: impl IntoIterator<Item = (&'a Entry, SheetRead)>,
+        links: &super::CueLinks,
         states: &AudioStates<'_>,
         skipped: &mut Vec<super::SkipRecord>,
     ) -> Self {
         let mut claims = Self::default();
+        let mut broken = Vec::new();
         for (cue_entry, read) in sheets {
-            let SheetRead::Parsed(sheet) = read else {
-                continue;
-            };
-            let (tracks, audio) = (sheet.tracks, sheet.claimed);
             let Some(sheet) = cue_entry.db_id else {
                 continue;
             };
+            let stored = links.get(&sheet).into_iter().flat_map(HashMap::values);
+            let SheetRead::Parsed(read) = read else {
+                broken.extend(stored);
+                continue;
+            };
+            let (tracks, audio) = (read.tracks, read.claimed);
             if !states.yields(&tracks) {
+                broken.extend(stored);
                 if tracks
                     .iter()
                     .any(|track| !states.unplayable.contains(&track.entry_db_id))
@@ -945,16 +979,17 @@ impl Claims {
                     path: cue_entry.full_path.clone(),
                     reason: super::SkipReason::CueAlreadyClaimed,
                 });
-                let segments = tracks
-                    .into_iter()
-                    .map(|track| (track.entry_db_id, track.source_key))
-                    .collect();
-                claims.outbid.insert(sheet, segments);
+                claims.outbid.insert(sheet, read.named);
                 continue;
             }
             claims.claimed.extend(audio);
             claims.tracks.extend(tracks);
+            claims.references.insert(sheet, read.named);
         }
+        claims.unreadable = broken
+            .into_iter()
+            .filter(|audio| !claims.claimed.contains(audio))
+            .collect();
         claims
     }
 }

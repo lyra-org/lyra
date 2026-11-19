@@ -62,7 +62,6 @@ use lofty::{
 };
 use lyra_metadata::normalize_unicode_nfc;
 
-pub(crate) use cue::sort_track_metadata;
 use cue::{
     AudioStates,
     Claims,
@@ -72,6 +71,10 @@ use cue::{
     has_album,
     merge_embedded_into_cue_metadata,
     parse_cue_metadata_for_entry,
+};
+pub(crate) use cue::{
+    Components,
+    sort_track_metadata,
 };
 use lyra_db::Entry;
 use lyra_db::metadata::mapping_config::MetadataMappingConfig;
@@ -241,10 +244,8 @@ pub(crate) enum SkipReason {
     CueAlreadyClaimed,
     CueParseFailed(ReadError),
     /// The audio's cue sheet couldn't be read or parsed, so its segments can't be told apart from
-    /// it; transient when the sheet's failure is.
-    CueUnreadable {
-        transient: bool,
-    },
+    /// it.
+    CueUnreadable,
 }
 
 impl SkipReason {
@@ -252,9 +253,8 @@ impl SkipReason {
     pub(crate) fn is_transient(&self) -> bool {
         match self {
             Self::ReadFailed(error) | Self::CueParseFailed(error) => error.transient,
-            Self::CueUnreadable { transient } => *transient,
             Self::TaskFailed(_) => true,
-            Self::RequiredFieldEmpty(_) | Self::CueAlreadyClaimed => false,
+            Self::RequiredFieldEmpty(_) | Self::CueAlreadyClaimed | Self::CueUnreadable => false,
         }
     }
 }
@@ -302,9 +302,12 @@ pub(crate) struct ParseMetadataOutput {
     pub(crate) skipped: Vec<SkipRecord>,
     /// The audio files that read as no audio at all, whose cue segments the read withholds.
     pub(crate) unplayable: HashSet<DbId>,
-    /// The cue sheets another one outbid for their audio, with the segments each would have
-    /// yielded, as `(audio, source key)`.
+    /// The cue sheets another one outbid for their audio, with the segments each names, as
+    /// `(audio, source key)`.
     pub(crate) outbid: HashMap<DbId, Vec<(DbId, String)>>,
+    /// The cue sheets that claimed their audio, with the segments each names, as
+    /// `(audio, source key)`, whether or not they yield.
+    pub(crate) references: HashMap<DbId, Vec<(DbId, String)>>,
     /// The cue sheets and audio whose claims wait on a full read, as something linked to them
     /// couldn't be read for now: the read yields nothing of them.
     pub(crate) deferred: HashSet<DbId>,
@@ -342,7 +345,7 @@ pub(crate) fn skip_reason_summary(reason: &SkipReason) -> String {
         }
         SkipReason::CueAlreadyClaimed => "cue_already_claimed".to_string(),
         SkipReason::CueParseFailed(error) => format!("cue_parse_failed: {error}"),
-        SkipReason::CueUnreadable { .. } => "cue_unreadable".to_string(),
+        SkipReason::CueUnreadable => "cue_unreadable".to_string(),
     }
 }
 
@@ -364,8 +367,8 @@ pub(crate) async fn load_mapping_config(
 pub(crate) type CueLinks = HashMap<DbId, HashMap<u32, DbId>>;
 
 /// Reads the metadata of `entries`. An audio file whose cue sheet, as `cue_links` remembers it,
-/// fails to read or parse is skipped as unreadable too, so its segments aren't replaced by the
-/// whole file.
+/// fails to read or parse, or yields nothing, is skipped as unreadable too, unless another sheet
+/// takes it, so its segments aren't replaced by the whole file.
 pub(crate) async fn parse_metadata(
     mapping_config: &MetadataMappingConfig,
     entries: Vec<Entry>,
@@ -399,7 +402,6 @@ pub(crate) async fn parse_metadata(
 
     let mut skipped: Vec<SkipRecord> = Vec::new();
     let mut sheets = Vec::new();
-    let mut held_audio_entries = HashMap::<DbId, bool>::new();
     for cue_entry in &cue_entries {
         let links = cue_entry.db_id.and_then(|id| cue_links.get(&id));
         let read = match parse_cue_metadata_for_entry(cue_entry, &audio_lookup, links, roots).await
@@ -411,12 +413,7 @@ pub(crate) async fn parse_metadata(
                     path = %cue_entry.full_path.display(),
                     "skipping cue metadata for file"
                 );
-                // Whether the sheet is gone for now or for good, as one in a legacy encoding is,
-                // the audio it was read with keeps its segments rather than being read whole.
                 let reason = ReadError::from(&err);
-                for &audio in links.into_iter().flat_map(HashMap::values) {
-                    *held_audio_entries.entry(audio).or_default() |= reason.transient;
-                }
                 let read = SheetRead::Failed {
                     transient: reason.transient,
                 };
@@ -431,6 +428,7 @@ pub(crate) async fn parse_metadata(
     }
 
     let mut reads = Vec::new();
+    let mut failed = Vec::new();
     let mut unplayable = HashSet::new();
     let mut unread = HashSet::new();
 
@@ -438,13 +436,6 @@ pub(crate) async fn parse_metadata(
         let Some(entry_db_id) = entry.db_id else {
             continue;
         };
-        if let Some(&transient) = held_audio_entries.get(&entry_db_id) {
-            skipped.push(SkipRecord {
-                path: entry.full_path.clone(),
-                reason: SkipReason::CueUnreadable { transient },
-            });
-            continue;
-        }
         let path = entry.full_path.clone();
         let (path_for_task, roots) = (path.clone(), Arc::clone(roots));
         let task_result =
@@ -464,10 +455,7 @@ pub(crate) async fn parse_metadata(
                 } else if err.downcast_ref::<NoTags>().is_none() {
                     unplayable.insert(entry_db_id);
                 }
-                skipped.push(SkipRecord {
-                    path,
-                    reason: SkipReason::ReadFailed(error),
-                });
+                failed.push((entry_db_id, path, SkipReason::ReadFailed(error)));
                 continue;
             }
             Err(err) => {
@@ -477,16 +465,13 @@ pub(crate) async fn parse_metadata(
                     "metadata task failed"
                 );
                 unread.insert(entry_db_id);
-                skipped.push(SkipRecord {
-                    path,
-                    reason: SkipReason::TaskFailed(err.to_string()),
-                });
+                failed.push((entry_db_id, path, SkipReason::TaskFailed(err.to_string())));
                 continue;
             }
         };
         let file_path = path.to_string_lossy().to_string();
         let raw = mapping::apply_mapping(&tag, &properties, &file_path, mapping_config);
-        reads.push((entry_db_id, entry.id, format, raw));
+        reads.push((entry_db_id, path, entry.id, format, raw));
     }
 
     // A claimed file's tags, once accepted, give its cue tracks their album.
@@ -499,20 +484,36 @@ pub(crate) async fn parse_metadata(
         tagged: &tagged,
         unplayable: &unplayable,
     };
-    let deferred = cue::deferred(&sheets, cue_links, &unread);
+    let deferred = cue::deferred(&sheets, cue_links, &audio_lookup, &unread);
     let claims = Claims::settle(
         sheets
             .into_iter()
             .filter(|(cue_entry, _)| !cue_entry.db_id.is_some_and(|id| deferred.contains(&id))),
+        cue_links,
         &states,
         &mut skipped,
     );
+    for (entry_db_id, path, reason) in failed {
+        let reason = if claims.unreadable.contains(&entry_db_id) {
+            SkipReason::CueUnreadable
+        } else {
+            reason
+        };
+        skipped.push(SkipRecord { path, reason });
+    }
 
     let mut entry_ids_by_path: HashMap<String, VecDeque<(DbId, String, SourceFormat)>> =
         HashMap::new();
     let mut raw_tags = Vec::with_capacity(reads.len());
-    for (entry_db_id, entry_public_id, format, mut raw) in reads {
+    for (entry_db_id, path, entry_public_id, format, mut raw) in reads {
         if deferred.contains(&entry_db_id) {
+            continue;
+        }
+        if claims.unreadable.contains(&entry_db_id) {
+            skipped.push(SkipRecord {
+                path,
+                reason: SkipReason::CueUnreadable,
+            });
             continue;
         }
         // Embedded tags override a cue's own, so an untitled cue-backed file's
@@ -563,6 +564,7 @@ pub(crate) async fn parse_metadata(
     let Claims {
         tracks: mut cue_metadata,
         outbid,
+        references,
         mut untitled,
         ..
     } = claims;
@@ -615,6 +617,7 @@ pub(crate) async fn parse_metadata(
         skipped,
         unplayable,
         outbid,
+        references,
         deferred,
     })
 }

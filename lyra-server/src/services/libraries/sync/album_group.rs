@@ -42,6 +42,7 @@ use super::super::{
     },
 };
 use crate::services::metadata::{
+    Components,
     CueLinks,
     ParseMetadataOutput,
     TrackMetadata,
@@ -166,25 +167,33 @@ pub(super) async fn process_album_group(
         .map(|batch| metadata_entry_ids(batch).collect::<Vec<_>>())
         .collect::<Vec<_>>();
     let linked = linked_sets(&batch_entries, &plan.sheet_links);
-    // Each set's write takes its sheets' drops and settles the unyielding files that wait on it;
-    // the last write settles those of no set.
+    // Each set's write takes its sheets' drops and settles the unyielding and held files that
+    // wait on it; the last write settles those of no set.
     let mut drops = linked.split(&plan.drops, |segment| segment.sheet);
     let mut unyielding = linked.split(&plan.unyielding, |&entry_id| entry_id);
+    let mut holding = linked.split(&plan.holding, |&entry_id| entry_id);
+    let mut settlement = |set: usize| Settlement {
+        drops: source_keys(std::mem::take(&mut drops[set])),
+        unyielding: std::mem::take(&mut unyielding[set])
+            .into_iter()
+            .copied()
+            .collect(),
+        holding: std::mem::take(&mut holding[set])
+            .into_iter()
+            .copied()
+            .collect(),
+        media: &plan.media,
+    };
     let mut batches = batches.into_iter().map(Some).collect::<Vec<_>>();
     let mut applied = Vec::new();
     let mut held = Vec::new();
     for (set, set_batches) in linked.sets.iter().enumerate() {
         let commit = SetCommit {
-            drops: source_keys(std::mem::take(&mut drops[set])),
+            settlement: settlement(set),
             settled: set_batches
                 .iter()
                 .map(|&batch| plan.settled(&batch_entries[batch]))
                 .collect(),
-            unyielding: std::mem::take(&mut unyielding[set])
-                .into_iter()
-                .copied()
-                .collect(),
-            media: &plan.media,
         };
         let set_batches = set_batches
             .iter()
@@ -212,13 +221,8 @@ pub(super) async fn process_album_group(
     }
 
     // A failed settlement leaves its files unsynced for the next sync.
-    let setless = linked.sets.len();
-    let unyielding = std::mem::take(&mut unyielding[setless])
-        .into_iter()
-        .copied()
-        .collect::<Vec<_>>();
-    let drops = source_keys(std::mem::take(&mut drops[setless]));
-    match settle_unyielding(db, &unyielding, &drops, &plan.media, &progress).await {
+    let setless = settlement(linked.sets.len());
+    match settle_unyielding(db, &setless, &progress).await {
         Ok(settled_held) => held.extend(settled_held),
         Err(err) if err.downcast_ref::<SyncRunControlError>().is_some() => return Err(err),
         Err(err) => report_failed_settlement(&progress, &source_dir, &err).await,
@@ -233,9 +237,9 @@ pub(super) async fn process_album_group(
     Ok(applied)
 }
 
-/// Reports a group whose changed files newly yield nothing in place of their tracks as a skipped
-/// unit, so the run counts them without failing: the tracks stay, unable to play, until the files
-/// change again.
+/// Reports a group whose files newly yield nothing in place of their tracks, as changed files and
+/// outbid sheets can, as a skipped unit, so the run counts them without failing: the tracks stay,
+/// unable to play, until the files change again.
 async fn report_held_files(progress: &SyncRunProgress, source_dir: &Path, count: usize) {
     progress
         .add_stage_total(SyncStageKey::MetadataParse, 1, SyncTotalState::Estimated)
@@ -251,7 +255,7 @@ async fn report_held_files(progress: &SyncRunProgress, source_dir: &Path, count:
         .skip_work(
             work_id,
             SyncStageKey::MetadataParse,
-            format!("{source_dir}: {count} changed files yield no track; their tracks can't play"),
+            format!("{source_dir}: {count} files newly yield no track; their tracks can't play"),
         )
         .await;
 }
@@ -379,6 +383,8 @@ struct GroupPlan {
     sheet_links: HashMap<DbId, HashSet<DbId>>,
     /// The stored segments a changed sheet no longer references, of audio yielding nothing else.
     drops: Vec<StoredSegment>,
+    /// The held files the read didn't miss, whose holds end once nothing of theirs remains.
+    holding: Vec<DbId>,
 }
 
 impl GroupPlan {
@@ -410,19 +416,16 @@ impl GroupPlan {
             .collect::<Vec<_>>();
         unyielding.extend(outbid_synced);
 
-        // What each sheet references now: what it yielded, or what it would have yielded had
-        // another not outbid it.
-        let mut references = HashMap::<DbId, Vec<(DbId, &str)>>::new();
-        for track in &parsed.metadata {
-            if let Some(sheet) = track.cue_sheet_entry_id {
-                let reference = (track.entry_db_id, track.source_key.as_str());
-                references.entry(sheet).or_default().push(reference);
-            }
-        }
-        for (&sheet, segments) in &parsed.outbid {
-            let segments = segments.iter().map(|(audio, key)| (*audio, key.as_str()));
-            references.entry(sheet).or_default().extend(segments);
-        }
+        // What each sheet that claimed its audio or was outbid names now, yielding or not.
+        let references = parsed
+            .references
+            .iter()
+            .chain(&parsed.outbid)
+            .map(|(&sheet, segments)| {
+                let segments = segments.iter().map(|(audio, key)| (*audio, key.as_str()));
+                (sheet, segments.collect::<Vec<_>>())
+            })
+            .collect::<HashMap<_, _>>();
         let changed = files
             .sheets
             .intersection(&files.unsynced)
@@ -515,6 +518,7 @@ impl GroupPlan {
                 .extend(referenced.map(|(audio, _)| *audio));
         }
 
+        let holding = files.held.difference(&unread).copied().collect();
         Ok(Self {
             unsynced: files.unsynced.clone(),
             unread,
@@ -524,6 +528,7 @@ impl GroupPlan {
             forced,
             sheet_links,
             drops,
+            holding,
         })
     }
 
@@ -564,32 +569,6 @@ impl LinkedSets {
     }
 }
 
-/// Entries joined into connected components.
-#[derive(Default)]
-struct Components(HashMap<DbId, DbId>);
-
-impl Components {
-    fn root(&mut self, entry: DbId) -> DbId {
-        let mut top = entry;
-        loop {
-            let parent = *self.0.entry(top).or_insert(top);
-            if parent == top {
-                break;
-            }
-            top = parent;
-        }
-        self.0.insert(entry, top);
-        top
-    }
-
-    fn join(&mut self, a: DbId, b: DbId) {
-        let (a, b) = (self.root(a), self.root(b));
-        if a != b {
-            self.0.insert(a, b);
-        }
-    }
-}
-
 /// Links a group's batches, given by their entries, into the sets that commit together: the
 /// connected components of their entries joined with each sheet and the files `sheet_links` lists
 /// for it, which it plays, played or references, batched or not. Batches sharing an entry link,
@@ -622,8 +601,8 @@ fn linked_sets(
         });
         sets[set].push(batch);
     }
-    let entries = components.0.keys().copied().collect::<Vec<_>>();
-    let set_of = entries
+    let set_of = components
+        .entries()
         .into_iter()
         .filter_map(|entry| Some((entry, *set_of_root.get(&components.root(entry))?)))
         .collect();
@@ -632,19 +611,15 @@ fn linked_sets(
 
 /// What a set's write settles once its batches applied.
 struct SetCommit<'a> {
-    /// The keys of the segments its sheets dropped.
-    drops: Vec<String>,
+    settlement: Settlement<'a>,
     /// Each batch's entries the write settles.
     settled: Vec<Vec<DbId>>,
-    /// The unyielding files that wait on the set.
-    unyielding: Vec<DbId>,
-    media: &'a HashSet<DbId>,
 }
 
 impl SetCommit<'_> {
-    /// Drops the segments the set's sheets no longer reference and settles its unyielding files,
-    /// then stamps the settled entries of the batches that applied to no release, which have no
-    /// artifacts to wait for, and ends the holds of the others. Returns the files it held.
+    /// Settles what waits on the set, then stamps the settled entries of the batches that applied
+    /// to no release, which have no artifacts to wait for, and ends the holds of the others.
+    /// Returns the files it held.
     fn write(
         &self,
         t: &mut DbAnyTransactionMut<'_>,
@@ -652,7 +627,7 @@ impl SetCommit<'_> {
     ) -> anyhow::Result<Vec<DbId>> {
         #[cfg(test)]
         super::tests::before_set_commit()?;
-        let held = settle(t, &self.drops, &self.unyielding, self.media)?;
+        let held = self.settlement.write(t)?;
         let (mut released, mut unreleased) = (Vec::new(), Vec::new());
         for (release, entries) in releases.iter().zip(&self.settled) {
             match release {
@@ -668,40 +643,55 @@ impl SetCommit<'_> {
     }
 }
 
-/// Drops the segments `drops` keys, then stamps `unyielding` synced with their holds: the audio
-/// files and cue sheets among them that still have sources from an earlier read keep their
-/// tracks, unable to play, rather than lose them to a read that offers nothing in their place.
-/// Returns those held.
-fn settle(
-    t: &mut DbAnyTransactionMut<'_>,
-    drops: &[String],
-    unyielding: &[DbId],
-    media: &HashSet<DbId>,
-) -> anyhow::Result<Vec<DbId>> {
-    prune_sources(t, drops)?;
-    let mut held = Vec::new();
-    for &entry_id in unyielding
-        .iter()
-        .filter(|entry_id| media.contains(entry_id))
-    {
-        if !lyra_db::track_sources::depending_on(t, entry_id)?.is_empty() {
-            held.push(entry_id);
-        }
-    }
-    lyra_db::entries::mark_synced(t, unyielding, &held)?;
-    Ok(held)
+/// What a write settles besides the batches it applies.
+struct Settlement<'a> {
+    /// The keys of the segments sheets dropped.
+    drops: Vec<String>,
+    /// The unyielding files.
+    unyielding: Vec<DbId>,
+    /// The files held before the write.
+    holding: Vec<DbId>,
+    media: &'a HashSet<DbId>,
 }
 
-/// Settles, as [`settle`] does, the unyielding files and drops that wait on no set, in a write of
-/// their own. A cancelled run commits none of it.
+impl Settlement<'_> {
+    /// Drops the segments `drops` keys, then stamps `unyielding` synced with their holds: the
+    /// audio files and cue sheets among them that still have sources from an earlier read keep
+    /// their tracks, unable to play, rather than lose them to a read that offers nothing in their
+    /// place. A held file left with no sources, as the write or the batches before it took its
+    /// last, is held no more. Returns the files it held.
+    fn write(&self, t: &mut DbAnyTransactionMut<'_>) -> anyhow::Result<Vec<DbId>> {
+        prune_sources(t, &self.drops)?;
+        let mut held = Vec::new();
+        for &entry_id in self
+            .unyielding
+            .iter()
+            .filter(|entry_id| self.media.contains(entry_id))
+        {
+            if !lyra_db::track_sources::depending_on(t, entry_id)?.is_empty() {
+                held.push(entry_id);
+            }
+        }
+        lyra_db::entries::mark_synced(t, &self.unyielding, &held)?;
+        let mut emptied = Vec::new();
+        for &entry_id in &self.holding {
+            if lyra_db::track_sources::depending_on(t, entry_id)?.is_empty() {
+                emptied.push(entry_id);
+            }
+        }
+        lyra_db::entries::reconcile_rejected(t, &emptied, &[])?;
+        Ok(held)
+    }
+}
+
+/// Writes, in a write of its own, the settlement of what waits on no set. A cancelled run commits
+/// none of it.
 async fn settle_unyielding(
     db: &DbAsync,
-    unyielding: &[DbId],
-    drops: &[String],
-    media: &HashSet<DbId>,
+    settlement: &Settlement<'_>,
     progress: &SyncRunProgress,
 ) -> anyhow::Result<Vec<DbId>> {
-    if unyielding.is_empty() && drops.is_empty() {
+    if settlement.unyielding.is_empty() && settlement.drops.is_empty() {
         return Ok(Vec::new());
     }
     let mut db_write = db.write().await;
@@ -709,7 +699,7 @@ async fn settle_unyielding(
         progress.check_cancelled()?;
         #[cfg(test)]
         super::tests::before_settlement_commit()?;
-        let held = settle(t, drops, unyielding, media)?;
+        let held = settlement.write(t)?;
         #[cfg(test)]
         super::tests::in_settlement();
         progress.check_cancelled()?;
