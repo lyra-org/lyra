@@ -10,7 +10,7 @@ local crypt = require("@harmony/crypt")
 
 local item_ids = require("./protocol/items/identifiers")
 
-type SettingsBuilder = plugins.SettingsBuilder
+type SettingsGroup = plugins.SettingsGroup
 type SettingsConfig = plugins.SettingsConfig
 
 local module = {
@@ -60,46 +60,75 @@ function module.is_playlists_folder_id(value: string?): boolean
 	return normalized ~= nil and normalized == module.PLAYLISTS_FOLDER_ID
 end
 
-function module.declare_settings(builder: SettingsBuilder)
-	builder:group("routes", "Routes")
-	builder:string("route_prefix", {
-		label = "Route prefix",
-		description = "URL path prefix for all Jellyfin-compatible endpoints.",
-		default = "/jellyfin",
-	})
-
-	builder:group("discovery", "Discovery")
-	builder:bool("discovery_enabled", {
-		label = "Enable auto-discovery",
-		description = "Listen for Jellyfin client discovery broadcasts on UDP port 7359.",
-		default = true,
-	})
-
-	builder:group("playback", "Playback")
-	builder:number("playback_completion_tolerance_ms", {
-		label = "Playback completion tolerance (ms)",
-		description = "How many milliseconds before the end of a track to consider playback complete.",
-		default = 3000,
-		min = 0,
-	})
-	builder:bool("resolve_merge_track_count", {
-		label = "Resolve merged track count",
-		description = "When counting listens, resolve across merged tracks.",
-		default = false,
-	})
-
-	builder:group("auth", "Authentication")
-	builder:bool("accept_legacy_auth_headers", {
-		label = "Accept legacy authorization",
-		description = "Accept the legacy credential forms Jellyfin gates behind EnableLegacyAuthorization: the X-Emby-Token and X-MediaBrowser-Token headers, the X-Emby-Authorization header, the api_key query parameter, and the Emby authorization scheme. The Authorization header with the MediaBrowser scheme and the ApiKey query parameter are always accepted.",
-		default = true,
-	})
-	builder:bool("quick_connect_enabled", {
-		label = "Quick Connect",
-		description = "Let a client sign in by showing a six-digit code that a signed-in device approves. These codes are easier to guess than the six-letter codes of Lyra's own device login: someone with an account who guesses one signs the waiting client in to their own account. Takes effect when the plugin restarts.",
-		default = false,
-	})
-end
+module.SETTINGS = {
+	{
+		id = "routes",
+		label = "Routes",
+		fields = {
+			{
+				kind = "string",
+				key = "route_prefix",
+				label = "Route prefix",
+				description = "URL path prefix for all Jellyfin-compatible endpoints.",
+				default = "/jellyfin",
+			},
+		},
+	},
+	{
+		id = "discovery",
+		label = "Discovery",
+		fields = {
+			{
+				kind = "bool",
+				key = "discovery_enabled",
+				label = "Enable auto-discovery",
+				description = "Listen for Jellyfin client discovery broadcasts on UDP port 7359.",
+				default = true,
+			},
+		},
+	},
+	{
+		id = "playback",
+		label = "Playback",
+		fields = {
+			{
+				kind = "number",
+				key = "playback_completion_tolerance_ms",
+				label = "Playback completion tolerance (ms)",
+				description = "How many milliseconds before the end of a track to consider playback complete.",
+				default = 3000,
+				min = 0,
+			},
+			{
+				kind = "bool",
+				key = "resolve_merge_track_count",
+				label = "Resolve merged track count",
+				description = "When counting listens, resolve across merged tracks.",
+				default = false,
+			},
+		},
+	},
+	{
+		id = "auth",
+		label = "Authentication",
+		fields = {
+			{
+				kind = "bool",
+				key = "accept_legacy_auth_headers",
+				label = "Accept legacy authorization",
+				description = "Accept the legacy credential forms Jellyfin gates behind EnableLegacyAuthorization: the X-Emby-Token and X-MediaBrowser-Token headers, the X-Emby-Authorization header, the api_key query parameter, and the Emby authorization scheme. The Authorization header with the MediaBrowser scheme and the ApiKey query parameter are always accepted.",
+				default = true,
+			},
+			{
+				kind = "bool",
+				key = "quick_connect_enabled",
+				label = "Quick Connect",
+				description = "Let a client sign in by showing a six-digit code that a signed-in device approves. These codes are easier to guess than the six-letter codes of Lyra's own device login: someone with an account who guesses one signs the waiting client in to their own account. Takes effect when the plugin restarts.",
+				default = false,
+			},
+		},
+	},
+} :: { SettingsGroup }
 
 function module.configure_server_id(server_id: string)
 	module.SERVER_ID = item_ids.encode(server_id) or server_id

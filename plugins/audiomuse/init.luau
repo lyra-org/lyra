@@ -14,33 +14,46 @@ local mixes = require("@self/mixes")
 local routes = require("@self/routes")
 local startup = require("@self/startup")
 
-local config = plugins.declare_settings(function(builder)
-	builder:group("connection", "Connection")
-	builder:string("base_url", {
-		label = "Base URL",
-		description = "AudioMuse server base URL.",
-		default = "",
-	})
-	builder:string("token", {
-		label = "Token",
-		description = "Authentication token for the AudioMuse API.",
-		default = "",
-	})
-	builder:choice("media_server", {
-		label = "Media server",
-		description = "The API the AudioMuse server indexes Lyra through.",
-		default = "jellyfin",
-		options = {
-			{ value = "jellyfin", label = "Jellyfin" },
-			{ value = "opensubsonic", label = "OpenSubsonic" },
+local config = plugins.declare_settings({
+	{
+		id = "connection",
+		label = "Connection",
+		fields = {
+			{
+				kind = "string",
+				key = "base_url",
+				label = "Base URL",
+				description = "AudioMuse server base URL.",
+				default = "",
+			},
+			{
+				kind = "string",
+				key = "token",
+				label = "Token",
+				description = "Authentication token for the AudioMuse API.",
+				default = "",
+			},
+			{
+				kind = "choice",
+				key = "media_server",
+				label = "Media server",
+				description = "The API the AudioMuse server indexes Lyra through.",
+				default = "jellyfin",
+				options = {
+					{ value = "jellyfin", label = "Jellyfin" },
+					{ value = "opensubsonic", label = "OpenSubsonic" },
+				},
+			},
+			{
+				kind = "string",
+				key = "server",
+				label = "AudioMuse server",
+				description = "The name or ID Lyra is registered under in AudioMuse. Empty uses AudioMuse's default server.",
+				default = "",
+			},
 		},
-	})
-	builder:string("server", {
-		label = "AudioMuse server",
-		description = "The name or ID Lyra is registered under in AudioMuse. Empty uses AudioMuse's default server.",
-		default = "",
-	})
-end)
+	},
+})
 
 local BASE_URL = config.base_url :: string
 local MEDIA_SERVER = config.media_server :: string

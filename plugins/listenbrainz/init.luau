@@ -13,13 +13,20 @@ local json = serde.json
 local playbacks = require("@lyra/playback_sessions")
 local plugins = require("@lyra/plugins")
 
-local user_config = plugins.declare_user_settings(function(builder)
-	builder:group("authentication", "Authentication")
-	builder:string("token", {
-		label = "API Token",
-		description = "Your personal ListenBrainz user token.",
-	})
-end)
+local user_config = plugins.declare_user_settings({
+	{
+		id = "authentication",
+		label = "Authentication",
+		fields = {
+			{
+				kind = "string",
+				key = "token",
+				label = "API Token",
+				description = "Your personal ListenBrainz user token.",
+			},
+		},
+	},
+})
 
 local LISTENBRAINZ_SUBMIT_URL = "https://api.listenbrainz.org/1/submit-listens"
 

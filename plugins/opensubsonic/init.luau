@@ -10,14 +10,21 @@ local plugins = require("@lyra/plugins")
 local dispatch = require("@self/dispatch")
 local sonic = require("@self/endpoints/sonic")
 
-local config = plugins.declare_settings(function(builder)
-	builder:group("sonic", "Sonic similarity")
-	builder:string("sonic_mixer", {
-		label = "Mixer",
-		description = "The ID of the mixer that finds sonically similar songs and paths between songs. Empty turns sonic similarity off.",
-		default = "",
-	})
-end)
+local config = plugins.declare_settings({
+	{
+		id = "sonic",
+		label = "Sonic similarity",
+		fields = {
+			{
+				kind = "string",
+				key = "sonic_mixer",
+				label = "Mixer",
+				description = "The ID of the mixer that finds sonically similar songs and paths between songs. Empty turns sonic similarity off.",
+				default = "",
+			},
+		},
+	},
+})
 sonic.configure(config.sonic_mixer :: string?)
 
 api.get("/rest/{method}", dispatch.dispatch, { auth = "public" })

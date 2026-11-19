@@ -4,15 +4,9 @@
 // www.meshiplaw.com/lyra.
 
 use crate::services::plugin_scope::PluginId;
-use std::{
-    collections::{
-        HashMap,
-        HashSet,
-    },
-    sync::{
-        Arc,
-        Mutex,
-    },
+use std::collections::{
+    HashMap,
+    HashSet,
 };
 
 use harmony_core::UserDataBinding;
@@ -25,129 +19,10 @@ use super::{
     FieldProps,
     Schema,
     SettingsScope,
-    descriptors::{
-        SettingsBoolProps,
-        SettingsChoiceProps,
-        SettingsConfig,
-        SettingsNumberProps,
-        SettingsStringProps,
-    },
+    descriptors::SettingsConfig,
 };
 use crate::services::settings::plugins as plugin_settings_service;
 use lyra_db::DbAsync;
-
-#[harmony_macros::userdata(
-    name = "SettingsBuilder",
-    description = "Builder for declaring plugin settings."
-)]
-#[derive(Clone)]
-pub(crate) struct SettingsBuilder {
-    groups: Arc<Mutex<Vec<FieldGroupDefinition>>>,
-    stored_values: Arc<HashMap<String, serde_json::Value>>,
-}
-
-#[harmony_macros::userdata_methods]
-impl SettingsBuilder {
-    #[harmony(description = "Starts a settings group.")]
-    fn group(&self, id: String, label: String) -> luau::runtime::Result<()> {
-        push_group(self, id, label)
-    }
-
-    #[harmony(
-        description = "Declares a string setting.",
-        args(key: String, props: SettingsStringProps),
-        returns(Option<String>)
-    )]
-    fn string(&self, key: String, props: luau::Table) -> luau::runtime::Result<luau::Value> {
-        let key = register_key(self, key)?;
-        let field = FieldDefinition::String {
-            key,
-            props: build_field_props(&props, parse_string_default(&props)?)?,
-        };
-        let value = primitive_value_for_field(&field, self.stored_values.get(field.key()))?;
-        push_field(self, field)?;
-        Ok(value)
-    }
-
-    #[harmony(
-        description = "Declares a number setting.",
-        args(key: String, props: SettingsNumberProps),
-        returns(Option<f64>)
-    )]
-    fn number(&self, key: String, props: luau::Table) -> luau::runtime::Result<luau::Value> {
-        let key = register_key(self, key)?;
-        let min = optional_number(&props, "min")?;
-        let max = optional_number(&props, "max")?;
-        if let (Some(min), Some(max)) = (min, max)
-            && min > max
-        {
-            return Err(luau::Error::Runtime(
-                "min must be less than or equal to max".to_string(),
-            ));
-        }
-        let default_value = parse_number_default(&props)?;
-        if let Some(default) = default_value.as_ref().and_then(|value| value.as_f64()) {
-            if let Some(min) = min
-                && default < min
-            {
-                return Err(luau::Error::Runtime(
-                    "default value must be greater than or equal to min".to_string(),
-                ));
-            }
-            if let Some(max) = max
-                && default > max
-            {
-                return Err(luau::Error::Runtime(
-                    "default value must be less than or equal to max".to_string(),
-                ));
-            }
-        }
-        let field = FieldDefinition::Number {
-            key,
-            props: build_field_props(&props, default_value)?,
-            min,
-            max,
-        };
-        let value = primitive_value_for_field(&field, self.stored_values.get(field.key()))?;
-        push_field(self, field)?;
-        Ok(value)
-    }
-
-    #[harmony(
-        description = "Declares a boolean setting.",
-        args(key: String, props: SettingsBoolProps),
-        returns(Option<bool>)
-    )]
-    fn bool(&self, key: String, props: luau::Table) -> luau::runtime::Result<luau::Value> {
-        let key = register_key(self, key)?;
-        let field = FieldDefinition::Bool {
-            key,
-            props: build_field_props(&props, parse_bool_default(&props)?)?,
-        };
-        let value = primitive_value_for_field(&field, self.stored_values.get(field.key()))?;
-        push_field(self, field)?;
-        Ok(value)
-    }
-
-    #[harmony(
-        description = "Declares a single-choice setting.",
-        args(key: String, props: SettingsChoiceProps),
-        returns(Option<String>)
-    )]
-    fn choice(&self, key: String, props: luau::Table) -> luau::runtime::Result<luau::Value> {
-        let key = register_key(self, key)?;
-        let options = parse_choice_options(&props)?;
-        let default_value = parse_choice_default(&props, &options)?;
-        let field = FieldDefinition::Choice {
-            key,
-            props: build_field_props(&props, default_value)?,
-            options,
-        };
-        let value = primitive_value_for_field(&field, self.stored_values.get(field.key()))?;
-        push_field(self, field)?;
-        Ok(value)
-    }
-}
 
 #[harmony_macros::userdata(name = "UserSettingsAccessor")]
 #[derive(Clone)]
@@ -184,8 +59,7 @@ impl UserSettingsAccessor {
                 &accessor.schema,
             )
             .await?;
-            let builder = settings_builder(stored);
-            build_config_table(&accessor.schema.groups, &builder)
+            build_config_table(&accessor.schema.groups, &stored)
         }))
     }
 }
@@ -232,26 +106,17 @@ fn declaring_plugin(
 }
 
 pub(crate) async fn declare_settings(
-    callback: luau::Function,
+    groups: luau::Table,
     vm: luau::Vm,
     context: luau::CallContext,
 ) -> luau::runtime::Result<luau::OwnedTable> {
     let (plugin_id, db) = declaring_plugin(&vm, &context)?;
+    let schema = Schema {
+        groups: parse_groups(&groups)?,
+    };
     let stored_values = load_stored_values(db.as_ref(), &plugin_id).await?;
-    let builder = settings_builder(stored_values);
-    let builder_value =
-        SettingsBuilder::class().create_value(&vm, &context.origin, builder.clone())?;
-
-    callback.call_with_context(&[builder_value], context)?;
-
-    let groups = take_groups(&builder)?;
-    let schema = Schema { groups };
-    plugin_settings_service::validate_stored_values(
-        plugin_id.as_str(),
-        &schema,
-        &builder.stored_values,
-    )?;
-    let config = build_config_table(&schema.groups, &builder)?;
+    plugin_settings_service::validate_stored_values(plugin_id.as_str(), &schema, &stored_values)?;
+    let config = build_config_table(&schema.groups, &stored_values)?;
 
     crate::plugins::state::VmScope::of(&vm)?
         .write_settings(&plugin_id)
@@ -262,19 +127,14 @@ pub(crate) async fn declare_settings(
 }
 
 pub(crate) async fn declare_user_settings(
-    callback: luau::Function,
+    groups: luau::Table,
     vm: luau::Vm,
     context: luau::CallContext,
 ) -> luau::runtime::Result<luau::UserData> {
     let (plugin_id, db) = declaring_plugin(&vm, &context)?;
-    let builder = settings_builder(HashMap::new());
-    let builder_value =
-        SettingsBuilder::class().create_value(&vm, &context.origin, builder.clone())?;
-
-    callback.call_with_context(&[builder_value], context.clone())?;
-
-    let groups = take_groups(&builder)?;
-    let schema = Schema { groups };
+    let schema = Schema {
+        groups: parse_groups(&groups)?,
+    };
 
     crate::plugins::state::VmScope::of(&vm)?
         .write_settings(&plugin_id)
@@ -292,13 +152,6 @@ pub(crate) async fn declare_user_settings(
     )
 }
 
-fn settings_builder(stored_values: HashMap<String, serde_json::Value>) -> SettingsBuilder {
-    SettingsBuilder {
-        groups: Arc::new(Mutex::new(Vec::new())),
-        stored_values: Arc::new(stored_values),
-    }
-}
-
 fn current_plugin_id(context: &luau::CallContext) -> luau::runtime::Result<PluginId> {
     let Some(plugin_id) = context.origin.plugin.as_ref() else {
         return Err(luau::Error::Runtime(
@@ -308,70 +161,128 @@ fn current_plugin_id(context: &luau::CallContext) -> luau::runtime::Result<Plugi
     PluginId::new(plugin_id.clone()).map_err(crate::plugins::runtime_error)
 }
 
-fn register_key(builder: &SettingsBuilder, key: String) -> luau::runtime::Result<String> {
-    let key = require_non_empty_string(key, "key")?;
-    if builder
-        .groups
-        .lock()
-        .unwrap()
-        .iter()
-        .flat_map(|group| group.fields.iter())
-        .any(|field| field.key() == key.as_str())
-    {
-        return Err(luau::Error::Runtime(format!(
-            "setting key '{key}' is already declared"
-        )));
+/// The settings groups a plugin declares, in order, each with at least one setting, and no group
+/// id or setting key declared twice.
+fn parse_groups(groups: &luau::Table) -> luau::runtime::Result<Vec<FieldGroupDefinition>> {
+    let mut parsed: Vec<FieldGroupDefinition> = Vec::new();
+    let mut keys = HashSet::new();
+    for group in groups.array_values()? {
+        let luau::Value::Table(group) = group else {
+            return Err(luau::Error::Runtime(
+                "settings groups must be tables".to_string(),
+            ));
+        };
+        let id = require_non_empty_string(required_string(&group, "id")?, "id")?;
+        let label = require_non_empty_string(required_string(&group, "label")?, "label")?;
+        if parsed.iter().any(|parsed| parsed.id == id) {
+            return Err(luau::Error::Runtime(format!(
+                "settings group '{id}' is already declared"
+            )));
+        }
+        let luau::Value::Table(fields) = group.get("fields")? else {
+            return Err(luau::Error::Runtime(format!(
+                "settings group '{id}' requires a fields array"
+            )));
+        };
+        let fields = fields
+            .array_values()?
+            .into_iter()
+            .map(|field| {
+                let luau::Value::Table(field) = field else {
+                    return Err(luau::Error::Runtime(format!(
+                        "settings group '{id}' fields must be tables"
+                    )));
+                };
+                let field = parse_field(&field)?;
+                if !keys.insert(field.key().to_string()) {
+                    return Err(luau::Error::Runtime(format!(
+                        "setting key '{}' is already declared",
+                        field.key()
+                    )));
+                }
+                Ok(field)
+            })
+            .collect::<luau::runtime::Result<Vec<_>>>()?;
+        if fields.is_empty() {
+            return Err(luau::Error::Runtime(format!(
+                "settings group '{id}' must declare at least one setting"
+            )));
+        }
+        parsed.push(FieldGroupDefinition { id, label, fields });
     }
-    Ok(key)
+    Ok(parsed)
 }
 
-fn push_group(builder: &SettingsBuilder, id: String, label: String) -> luau::runtime::Result<()> {
-    let id = require_non_empty_string(id, "id")?;
-    let label = require_non_empty_string(label, "label")?;
-    let mut groups = builder.groups.lock().unwrap();
-    if let Some(previous) = groups.last()
-        && previous.fields.is_empty()
-    {
-        return Err(luau::Error::Runtime(format!(
-            "settings group '{}' must declare at least one setting",
-            previous.id
-        )));
-    }
-    if groups.iter().any(|group| group.id == id) {
-        return Err(luau::Error::Runtime(format!(
-            "settings group '{id}' is already declared"
-        )));
-    }
-    groups.push(FieldGroupDefinition {
-        id,
-        label,
-        fields: Vec::new(),
-    });
-    Ok(())
+/// One setting, of the kind its `kind` names.
+fn parse_field(field: &luau::Table) -> luau::runtime::Result<FieldDefinition> {
+    let key = require_non_empty_string(required_string(field, "key")?, "key")?;
+    parse_field_of_kind(key.clone(), field).map_err(|error| match error {
+        luau::Error::Runtime(message) => {
+            luau::Error::Runtime(format!("setting '{key}': {message}"))
+        }
+        error => error,
+    })
 }
 
-fn push_field(builder: &SettingsBuilder, field: FieldDefinition) -> luau::runtime::Result<()> {
-    let mut groups = builder.groups.lock().unwrap();
-    let Some(group) = groups.last_mut() else {
+fn parse_field_of_kind(key: String, field: &luau::Table) -> luau::runtime::Result<FieldDefinition> {
+    match required_string(field, "kind")?.as_str() {
+        "string" => Ok(FieldDefinition::String {
+            props: build_field_props(field, parse_string_default(field)?)?,
+            key,
+        }),
+        "number" => parse_number_field(key, field),
+        "bool" => Ok(FieldDefinition::Bool {
+            props: build_field_props(field, parse_bool_default(field)?)?,
+            key,
+        }),
+        "choice" => {
+            let options = parse_choice_options(field)?;
+            let default_value = parse_choice_default(field, &options)?;
+            Ok(FieldDefinition::Choice {
+                props: build_field_props(field, default_value)?,
+                key,
+                options,
+            })
+        }
+        other => Err(luau::Error::Runtime(format!(
+            "kind must be one of \"string\", \"number\", \"bool\", \"choice\", got {other:?}"
+        ))),
+    }
+}
+
+fn parse_number_field(key: String, field: &luau::Table) -> luau::runtime::Result<FieldDefinition> {
+    let min = optional_number(field, "min")?;
+    let max = optional_number(field, "max")?;
+    if let (Some(min), Some(max)) = (min, max)
+        && min > max
+    {
         return Err(luau::Error::Runtime(
-            "declare a group before adding settings".to_string(),
+            "min must be less than or equal to max".to_string(),
         ));
-    };
-    group.fields.push(field);
-    Ok(())
-}
-
-fn take_groups(builder: &SettingsBuilder) -> luau::runtime::Result<Vec<FieldGroupDefinition>> {
-    let mut groups = builder.groups.lock().unwrap();
-    if let Some(last) = groups.last()
-        && last.fields.is_empty()
-    {
-        return Err(luau::Error::Runtime(format!(
-            "settings group '{}' must declare at least one setting",
-            last.id
-        )));
     }
-    Ok(std::mem::take(&mut *groups))
+    let default_value = parse_number_default(field)?;
+    if let Some(default) = default_value.as_ref().and_then(|value| value.as_f64()) {
+        if let Some(min) = min
+            && default < min
+        {
+            return Err(luau::Error::Runtime(
+                "default value must be greater than or equal to min".to_string(),
+            ));
+        }
+        if let Some(max) = max
+            && default > max
+        {
+            return Err(luau::Error::Runtime(
+                "default value must be less than or equal to max".to_string(),
+            ));
+        }
+    }
+    Ok(FieldDefinition::Number {
+        key,
+        props: build_field_props(field, default_value)?,
+        min,
+        max,
+    })
 }
 
 fn require_non_empty_string(value: String, field_name: &str) -> luau::runtime::Result<String> {
@@ -578,12 +489,12 @@ fn resolve_settings_value(
 
 fn build_config_table(
     groups: &[FieldGroupDefinition],
-    builder: &SettingsBuilder,
+    stored_values: &HashMap<String, serde_json::Value>,
 ) -> luau::runtime::Result<luau::OwnedTable> {
     let mut config = luau::OwnedTable::new();
     for group in groups {
         for field in &group.fields {
-            let value = primitive_value_for_field(field, builder.stored_values.get(field.key()))?;
+            let value = primitive_value_for_field(field, stored_values.get(field.key()))?;
             config.set_field(field.key(), value);
         }
     }

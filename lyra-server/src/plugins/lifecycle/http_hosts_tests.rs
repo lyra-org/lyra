@@ -226,10 +226,15 @@ async fn a_host_named_by_a_setting_is_the_stored_values_read_when_the_plugin_sta
         &[],
         true,
         r#"
-            require("@lyra/plugins").declare_settings(function(builder)
-                builder:group("connection", "Connection")
-                builder:string("base_url", { label = "Base URL", default = "https://declared.example" })
-            end)
+            require("@lyra/plugins").declare_settings({
+                {
+                    id = "connection",
+                    label = "Connection",
+                    fields = {
+                        { kind = "string", key = "base_url", label = "Base URL", default = "https://declared.example" },
+                    },
+                },
+            })
         "#,
     )?;
     start(plugins_dir.path()).await?;

@@ -15,7 +15,7 @@ local users = require("@lyra/users")
 
 local constants = require("@self/constants")
 local item_ids = require("@self/protocol/items/identifiers")
-local config = plugins.declare_settings(constants.declare_settings)
+local config = plugins.declare_settings(constants.SETTINGS)
 local server_info = server.info()
 constants.configure_settings(config)
 constants.configure_server_id(server_info.id)

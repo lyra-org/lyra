@@ -18,16 +18,23 @@ local provider = metadata.Provider.new("wikidata", { display_name = "Wikidata" }
 local GENRE_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000 -- 30 days for genre details
 local MAX_GENRES_PER_RELEASE = 20
 
-local config = plugins.declare_settings(function(builder)
-	builder:group("hierarchy", "Genre Hierarchy")
-	builder:number("hierarchy_depth", {
-		label = "Hierarchy depth",
-		description = "How many levels of parent genres to resolve from WikiData P279 (subclass of) claims. 0 disables hierarchy. Higher values produce more abstract ancestor genres.",
-		default = 0,
-		min = 0,
-		max = 5,
-	})
-end)
+local config = plugins.declare_settings({
+	{
+		id = "hierarchy",
+		label = "Genre Hierarchy",
+		fields = {
+			{
+				kind = "number",
+				key = "hierarchy_depth",
+				label = "Hierarchy depth",
+				description = "How many levels of parent genres to resolve from WikiData P279 (subclass of) claims. 0 disables hierarchy. Higher values produce more abstract ancestor genres.",
+				default = 0,
+				min = 0,
+				max = 5,
+			},
+		},
+	},
+})
 
 local HIERARCHY_DEPTH = (config.hierarchy_depth or 2) :: number
 

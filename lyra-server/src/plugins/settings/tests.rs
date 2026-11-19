@@ -59,33 +59,36 @@ fn declare_settings_registers_global_and_user_schemas() -> Result<()> {
             r#"
                 local plugins = require("@lyra/plugins")
 
-                executor_config = plugins.declare_settings(function(builder)
-                    builder:group("connection", "Connection")
-                    builder:string("token", {{
-                        label = "Token",
-                        default = "global-token",
-                    }})
-                    builder:bool("enabled", {{
-                        label = "Enabled",
-                        default = true,
-                    }})
-                    builder:choice("mode", {{
-                        label = "Mode",
-                        default = "fast",
-                        options = {{
-                            {{ value = "fast", label = "Fast" }},
-                            {{ value = "safe", label = "Safe" }},
+                executor_config = plugins.declare_settings({{
+                    {{
+                        id = "connection",
+                        label = "Connection",
+                        fields = {{
+                            {{ kind = "string", key = "token", label = "Token", default = "global-token" }},
+                            {{ kind = "bool", key = "enabled", label = "Enabled", default = true }},
+                            {{
+                                kind = "choice",
+                                key = "mode",
+                                label = "Mode",
+                                default = "fast",
+                                options = {{
+                                    {{ value = "fast", label = "Fast" }},
+                                    {{ value = "safe", label = "Safe" }},
+                                }},
+                            }},
                         }},
-                    }})
-                end)
+                    }},
+                }})
 
-                local user_settings = plugins.declare_user_settings(function(builder)
-                    builder:group("authentication", "Authentication")
-                    builder:string("token", {{
-                        label = "API Token",
-                        default = "user-token",
-                    }})
-                end)
+                local user_settings = plugins.declare_user_settings({{
+                    {{
+                        id = "authentication",
+                        label = "Authentication",
+                        fields = {{
+                            {{ kind = "string", key = "token", label = "API Token", default = "user-token" }},
+                        }},
+                    }},
+                }})
                 executor_user_config = user_settings:get({user_public_id:?})
             "#,
         )

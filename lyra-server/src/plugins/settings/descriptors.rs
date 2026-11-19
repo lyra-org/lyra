@@ -4,27 +4,22 @@
 // www.meshiplaw.com/lyra.
 
 #[cfg(feature = "docgen")]
-use harmony_luau::FunctionParameter;
-#[cfg(feature = "docgen")]
 use harmony_luau::{
     ClassDescriptor,
-    DescribeUserData,
-};
-use harmony_luau::{
     DescribeInterface,
-    DescribeTypeAlias,
+    DescribeUserData,
     FieldDescriptor,
     InterfaceDescriptor,
+};
+use harmony_luau::{
+    DescribeTypeAlias,
     LuauType,
     LuauTypeInfo,
     TypeAliasDescriptor,
 };
 
 #[cfg(feature = "docgen")]
-use super::luau::{
-    SettingsBuilder,
-    UserSettingsAccessor,
-};
+use super::luau::UserSettingsAccessor;
 
 pub(crate) struct SettingsConfig;
 
@@ -46,55 +41,109 @@ impl DescribeTypeAlias for SettingsConfig {
         TypeAliasDescriptor::new(
             "SettingsConfig",
             Self::luau_type(),
-            Some("Settings configuration table returned by declare_settings."),
+            Some("Each declared setting's value by key: its stored value, else its default."),
         )
     }
 }
 
 #[cfg(feature = "docgen")]
-pub(crate) struct SettingsCallback;
+/// The settings groups a plugin declares, in the order they show.
+pub(crate) struct SettingsGroups;
 
 #[cfg(feature = "docgen")]
-impl LuauTypeInfo for SettingsCallback {
+impl LuauTypeInfo for SettingsGroups {
     fn luau_type() -> LuauType {
-        LuauType::function(
-            vec![FunctionParameter {
-                name: Some("ui"),
-                ty: LuauType::literal("SettingsBuilder"),
-                variadic: false,
-            }],
-            vec![],
-        )
+        Vec::<SettingsGroup>::luau_type()
     }
 }
 
 #[cfg(feature = "docgen")]
-impl DescribeTypeAlias for SettingsCallback {
-    fn type_alias_descriptor() -> TypeAliasDescriptor {
-        TypeAliasDescriptor::new(
-            "SettingsCallback",
-            Self::luau_type(),
-            Some("Callback function that receives a SettingsBuilder to declare plugin settings."),
-        )
-    }
-}
+pub(super) struct SettingsGroup;
 
+#[cfg(feature = "docgen")]
+/// A setting of any kind, as its `kind` tells.
+pub(super) struct SettingsField;
+
+#[cfg(feature = "docgen")]
 pub(super) struct SettingsChoiceOption;
 
-pub(super) struct SettingsStringProps;
+#[cfg(feature = "docgen")]
+pub(super) struct SettingsStringField;
 
-pub(super) struct SettingsNumberProps;
+#[cfg(feature = "docgen")]
+pub(super) struct SettingsNumberField;
 
-pub(super) struct SettingsBoolProps;
+#[cfg(feature = "docgen")]
+pub(super) struct SettingsBoolField;
 
-pub(super) struct SettingsChoiceProps;
+#[cfg(feature = "docgen")]
+pub(super) struct SettingsChoiceField;
 
+#[cfg(feature = "docgen")]
+impl LuauTypeInfo for SettingsGroup {
+    fn luau_type() -> LuauType {
+        LuauType::literal("SettingsGroup")
+    }
+}
+
+#[cfg(feature = "docgen")]
+impl DescribeInterface for SettingsGroup {
+    fn interface_descriptor() -> InterfaceDescriptor {
+        let mut descriptor = InterfaceDescriptor::new(
+            "SettingsGroup",
+            Some("A group of settings, shown together under its label."),
+        );
+        descriptor.fields.extend([
+            FieldDescriptor {
+                name: "id",
+                ty: String::luau_type(),
+                description: Some("Unique among the plugin's groups."),
+            },
+            FieldDescriptor {
+                name: "label",
+                ty: String::luau_type(),
+                description: None,
+            },
+            FieldDescriptor {
+                name: "fields",
+                ty: Vec::<SettingsField>::luau_type(),
+                description: Some("At least one, in the order they show."),
+            },
+        ]);
+        descriptor
+    }
+}
+
+#[cfg(feature = "docgen")]
+impl LuauTypeInfo for SettingsField {
+    fn luau_type() -> LuauType {
+        LuauType::literal("SettingsField")
+    }
+}
+
+#[cfg(feature = "docgen")]
+impl DescribeTypeAlias for SettingsField {
+    fn type_alias_descriptor() -> TypeAliasDescriptor {
+        TypeAliasDescriptor::new(
+            "SettingsField",
+            LuauType::union(vec![
+                SettingsStringField::luau_type(),
+                SettingsNumberField::luau_type(),
+                SettingsBoolField::luau_type(),
+                SettingsChoiceField::luau_type(),
+            ]),
+            Some("A setting, of the kind its `kind` names."),
+        )
+    }
+}
+#[cfg(feature = "docgen")]
 impl LuauTypeInfo for SettingsChoiceOption {
     fn luau_type() -> LuauType {
         LuauType::literal("SettingsChoiceOption")
     }
 }
 
+#[cfg(feature = "docgen")]
 impl DescribeInterface for SettingsChoiceOption {
     fn interface_descriptor() -> InterfaceDescriptor {
         let mut descriptor = InterfaceDescriptor::new("SettingsChoiceOption", None);
@@ -119,8 +168,22 @@ impl DescribeInterface for SettingsChoiceOption {
     }
 }
 
-fn settings_common_fields() -> Vec<FieldDescriptor> {
+#[cfg(feature = "docgen")]
+/// The fields every setting has, before those of its kind.
+fn settings_common_fields(kind: &'static str) -> Vec<FieldDescriptor> {
     vec![
+        FieldDescriptor {
+            name: "kind",
+            ty: LuauType::string_literal(kind),
+            description: None,
+        },
+        FieldDescriptor {
+            name: "key",
+            ty: String::luau_type(),
+            description: Some(
+                "The setting's key in the config table, unique among the plugin's settings.",
+            ),
+        },
         FieldDescriptor {
             name: "label",
             ty: String::luau_type(),
@@ -134,16 +197,18 @@ fn settings_common_fields() -> Vec<FieldDescriptor> {
     ]
 }
 
-impl LuauTypeInfo for SettingsStringProps {
+#[cfg(feature = "docgen")]
+impl LuauTypeInfo for SettingsStringField {
     fn luau_type() -> LuauType {
-        LuauType::literal("SettingsStringProps")
+        LuauType::literal("SettingsStringField")
     }
 }
 
-impl DescribeInterface for SettingsStringProps {
+#[cfg(feature = "docgen")]
+impl DescribeInterface for SettingsStringField {
     fn interface_descriptor() -> InterfaceDescriptor {
-        let mut descriptor = InterfaceDescriptor::new("SettingsStringProps", None);
-        descriptor.fields.extend(settings_common_fields());
+        let mut descriptor = InterfaceDescriptor::new("SettingsStringField", None);
+        descriptor.fields.extend(settings_common_fields("string"));
         descriptor.fields.extend([
             FieldDescriptor {
                 name: "default",
@@ -160,16 +225,18 @@ impl DescribeInterface for SettingsStringProps {
     }
 }
 
-impl LuauTypeInfo for SettingsNumberProps {
+#[cfg(feature = "docgen")]
+impl LuauTypeInfo for SettingsNumberField {
     fn luau_type() -> LuauType {
-        LuauType::literal("SettingsNumberProps")
+        LuauType::literal("SettingsNumberField")
     }
 }
 
-impl DescribeInterface for SettingsNumberProps {
+#[cfg(feature = "docgen")]
+impl DescribeInterface for SettingsNumberField {
     fn interface_descriptor() -> InterfaceDescriptor {
-        let mut descriptor = InterfaceDescriptor::new("SettingsNumberProps", None);
-        descriptor.fields.extend(settings_common_fields());
+        let mut descriptor = InterfaceDescriptor::new("SettingsNumberField", None);
+        descriptor.fields.extend(settings_common_fields("number"));
         descriptor.fields.extend([
             FieldDescriptor {
                 name: "default",
@@ -196,16 +263,18 @@ impl DescribeInterface for SettingsNumberProps {
     }
 }
 
-impl LuauTypeInfo for SettingsBoolProps {
+#[cfg(feature = "docgen")]
+impl LuauTypeInfo for SettingsBoolField {
     fn luau_type() -> LuauType {
-        LuauType::literal("SettingsBoolProps")
+        LuauType::literal("SettingsBoolField")
     }
 }
 
-impl DescribeInterface for SettingsBoolProps {
+#[cfg(feature = "docgen")]
+impl DescribeInterface for SettingsBoolField {
     fn interface_descriptor() -> InterfaceDescriptor {
-        let mut descriptor = InterfaceDescriptor::new("SettingsBoolProps", None);
-        descriptor.fields.extend(settings_common_fields());
+        let mut descriptor = InterfaceDescriptor::new("SettingsBoolField", None);
+        descriptor.fields.extend(settings_common_fields("bool"));
         descriptor.fields.extend([
             FieldDescriptor {
                 name: "default",
@@ -222,16 +291,18 @@ impl DescribeInterface for SettingsBoolProps {
     }
 }
 
-impl LuauTypeInfo for SettingsChoiceProps {
+#[cfg(feature = "docgen")]
+impl LuauTypeInfo for SettingsChoiceField {
     fn luau_type() -> LuauType {
-        LuauType::literal("SettingsChoiceProps")
+        LuauType::literal("SettingsChoiceField")
     }
 }
 
-impl DescribeInterface for SettingsChoiceProps {
+#[cfg(feature = "docgen")]
+impl DescribeInterface for SettingsChoiceField {
     fn interface_descriptor() -> InterfaceDescriptor {
-        let mut descriptor = InterfaceDescriptor::new("SettingsChoiceProps", None);
-        descriptor.fields.extend(settings_common_fields());
+        let mut descriptor = InterfaceDescriptor::new("SettingsChoiceField", None);
+        descriptor.fields.extend(settings_common_fields("choice"));
         descriptor.fields.extend([
             FieldDescriptor {
                 name: "default",
@@ -257,25 +328,23 @@ impl DescribeInterface for SettingsChoiceProps {
 pub(crate) fn type_alias_descriptors() -> [TypeAliasDescriptor; 2] {
     [
         SettingsConfig::type_alias_descriptor(),
-        SettingsCallback::type_alias_descriptor(),
+        SettingsField::type_alias_descriptor(),
     ]
 }
 
 #[cfg(feature = "docgen")]
-pub(crate) fn interface_descriptors() -> [InterfaceDescriptor; 5] {
+pub(crate) fn interface_descriptors() -> [InterfaceDescriptor; 6] {
     [
+        SettingsGroup::interface_descriptor(),
         SettingsChoiceOption::interface_descriptor(),
-        SettingsStringProps::interface_descriptor(),
-        SettingsNumberProps::interface_descriptor(),
-        SettingsBoolProps::interface_descriptor(),
-        SettingsChoiceProps::interface_descriptor(),
+        SettingsStringField::interface_descriptor(),
+        SettingsNumberField::interface_descriptor(),
+        SettingsBoolField::interface_descriptor(),
+        SettingsChoiceField::interface_descriptor(),
     ]
 }
 
 #[cfg(feature = "docgen")]
-pub(crate) fn class_descriptors() -> [ClassDescriptor; 2] {
-    [
-        SettingsBuilder::class_descriptor(),
-        UserSettingsAccessor::class_descriptor(),
-    ]
+pub(crate) fn class_descriptors() -> [ClassDescriptor; 1] {
+    [UserSettingsAccessor::class_descriptor()]
 }

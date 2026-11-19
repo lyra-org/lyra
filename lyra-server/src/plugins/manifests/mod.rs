@@ -14,12 +14,11 @@ mod descriptors;
 use self::descriptors::PluginManifest;
 #[cfg(feature = "docgen")]
 use crate::plugins::settings::descriptors::{
-    SettingsCallback,
     SettingsConfig,
+    SettingsGroups,
 };
 use crate::plugins::settings::{
     self,
-    SettingsBuilder,
     UserSettingsAccessor,
 };
 
@@ -53,25 +52,35 @@ pub(crate) struct PluginsModule;
 #[harmony_macros::module(
     id = "lyra/plugins",
     docs_feature = "docgen",
-    userdata(SettingsBuilder, UserSettingsAccessor)
+    userdata(UserSettingsAccessor)
 )]
 impl PluginsModule {
-    #[harmony(args(callback: SettingsCallback), returns(SettingsConfig))]
+    #[harmony(
+        description = "Declares the plugin's settings, which an admin sets for the whole plugin, \
+                       and returns their values: each one stored, else its default.",
+        args(groups: SettingsGroups),
+        returns(SettingsConfig)
+    )]
     async fn declare_settings(
-        callback: luau::Function,
+        groups: luau::Table,
         #[context] vm: luau::Vm,
         #[context] context: luau::CallContext,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        settings::declare_settings(callback, vm, context).await
+        settings::declare_settings(groups, vm, context).await
     }
 
-    #[harmony(args(callback: SettingsCallback), returns(UserSettingsAccessor))]
+    #[harmony(
+        description = "Declares the settings each user sets for themselves, and returns the \
+                       accessor that reads a user's.",
+        args(groups: SettingsGroups),
+        returns(UserSettingsAccessor)
+    )]
     async fn declare_user_settings(
-        callback: luau::Function,
+        groups: luau::Table,
         #[context] vm: luau::Vm,
         #[context] context: luau::CallContext,
     ) -> luau::runtime::Result<luau::UserData> {
-        settings::declare_user_settings(callback, vm, context).await
+        settings::declare_user_settings(groups, vm, context).await
     }
 
     fn id(origin: &ChunkOrigin) -> luau::runtime::Result<String> {
