@@ -146,7 +146,7 @@ pub(crate) async fn dry_run_config(
                 }
                 SkipReason::CueAlreadyClaimed
                 | SkipReason::CueParseFailed(_)
-                | SkipReason::CueUnreadable => {}
+                | SkipReason::CueUnreadable { .. } => {}
             }
         }
     }

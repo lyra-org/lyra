@@ -237,8 +237,10 @@ pub(crate) enum SkipReason {
     CueAlreadyClaimed,
     CueParseFailed(ReadError),
     /// The audio's cue sheet couldn't be read or parsed, so its segments can't be told apart from
-    /// it.
-    CueUnreadable,
+    /// it; transient when the sheet's failure is.
+    CueUnreadable {
+        transient: bool,
+    },
 }
 
 impl SkipReason {
@@ -246,7 +248,8 @@ impl SkipReason {
     pub(crate) fn is_transient(&self) -> bool {
         match self {
             Self::ReadFailed(error) | Self::CueParseFailed(error) => error.transient,
-            Self::TaskFailed(_) | Self::CueUnreadable => true,
+            Self::CueUnreadable { transient } => *transient,
+            Self::TaskFailed(_) => true,
             Self::RequiredFieldEmpty(_) | Self::CueAlreadyClaimed => false,
         }
     }
@@ -335,7 +338,7 @@ pub(crate) fn skip_reason_summary(reason: &SkipReason) -> String {
         }
         SkipReason::CueAlreadyClaimed => "cue_already_claimed".to_string(),
         SkipReason::CueParseFailed(error) => format!("cue_parse_failed: {error}"),
-        SkipReason::CueUnreadable => "cue_unreadable".to_string(),
+        SkipReason::CueUnreadable { .. } => "cue_unreadable".to_string(),
     }
 }
 
@@ -394,7 +397,7 @@ pub(crate) async fn parse_metadata(
     let mut cue_metadata = Vec::new();
     let mut outbid = HashMap::new();
     let mut cue_claimed_audio_entries = HashSet::new();
-    let mut held_audio_entries = HashSet::new();
+    let mut held_audio_entries = HashMap::<DbId, bool>::new();
     for cue_entry in &cue_entries {
         let links = cue_entry.db_id.and_then(|id| cue_links.get(&id));
         match parse_cue_metadata_for_entry(cue_entry, &audio_lookup, links, roots).await {
@@ -431,10 +434,10 @@ pub(crate) async fn parse_metadata(
                 );
                 // Whether the sheet is gone for now or for good, as one in a legacy encoding is,
                 // the audio it was read with keeps its segments rather than being read whole.
-                if let Some(links) = links {
-                    held_audio_entries.extend(links.values().copied());
-                }
                 let reason = ReadError::from(&err);
+                for &audio in links.into_iter().flat_map(HashMap::values) {
+                    *held_audio_entries.entry(audio).or_default() |= reason.transient;
+                }
                 skipped.push(SkipRecord {
                     path: cue_entry.full_path.clone(),
                     reason: SkipReason::CueParseFailed(reason),
@@ -453,10 +456,10 @@ pub(crate) async fn parse_metadata(
         let Some(entry_db_id) = entry.db_id else {
             continue;
         };
-        if held_audio_entries.contains(&entry_db_id) {
+        if let Some(&transient) = held_audio_entries.get(&entry_db_id) {
             skipped.push(SkipRecord {
                 path: entry.full_path.clone(),
-                reason: SkipReason::CueUnreadable,
+                reason: SkipReason::CueUnreadable { transient },
             });
             continue;
         }

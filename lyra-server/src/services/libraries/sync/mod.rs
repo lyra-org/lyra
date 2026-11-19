@@ -5095,6 +5095,29 @@ FILE "a.flac" WAVE
         Ok(progress.skipped_units)
     }
 
+    /// Syncs `library` and returns the source folders of the groups it read.
+    async fn parsed_groups_of_sync(library: &Library) -> anyhow::Result<Vec<PathBuf>> {
+        let parsed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gate: Gate<PathBuf> = {
+            let parsed = parsed.clone();
+            std::sync::Arc::new(move |source_dir| {
+                parsed.lock().expect("parsed").push(source_dir);
+                Box::pin(async {})
+            })
+        };
+        let hooks = Hooks {
+            before_parse: Some(gate),
+            ..Hooks::default()
+        };
+        sync_with(
+            hooks.into(),
+            library,
+            SyncRunProgress::unreported_for_test(),
+        )
+        .await?;
+        Ok(std::mem::take(&mut *parsed.lock().expect("parsed")))
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_run_counts_a_group_newly_holding_files_as_one_skipped_unit() -> anyhow::Result<()> {
         use lofty::prelude::*;
@@ -5862,14 +5885,7 @@ FILE "two.flac" WAVE
         let segments = snapshot(&library).await?[&audio_named].1.clone();
         assert_eq!(segments.len(), 2);
 
-        // Rewritten by a tool that saves Latin-1: no longer valid UTF-8.
-        let mut latin1 = CUE_SHEET.replace("Cue Track 1", "Caf\u{e9}").into_bytes();
-        let accent = latin1
-            .windows(2)
-            .position(|pair| pair == [0xc3, 0xa9])
-            .expect("accent");
-        latin1.splice(accent..accent + 2, [0xe9]);
-        std::fs::write(&cue, latin1)?;
+        std::fs::write(&cue, latin1_cue_sheet())?;
         shift_mtime(&audio_named, 5)?;
         sync(&library).await?;
         assert_eq!(
@@ -5877,6 +5893,70 @@ FILE "two.flac" WAVE
             segments,
             "the audio replaced its segments when its cue sheet failed to decode"
         );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// [`CUE_SHEET`] as a tool saving Latin-1 rewrites it: no longer valid UTF-8.
+    fn latin1_cue_sheet() -> Vec<u8> {
+        let mut latin1 = CUE_SHEET.replace("Cue Track 1", "Caf\u{e9}").into_bytes();
+        let accent = latin1
+            .windows(2)
+            .position(|pair| pair == [0xc3, 0xa9])
+            .expect("accent");
+        latin1.splice(accent..accent + 2, [0xe9]);
+        latin1
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unparseable_cue_sheet_settles_its_changed_audio_held() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("cue-unparseable").await?;
+        let audio = album_track(&root.join("Album"), "Album")?;
+        let audio_named = root.join("Album/album.flac");
+        std::fs::rename(&audio, &audio_named)?;
+        let cue = root.join("Album/album.cue");
+        std::fs::write(&cue, CUE_SHEET)?;
+        sync(&library).await?;
+        let segments = tracks_of(&library, &audio_named).await?;
+        assert_eq!(segments.len(), 2);
+
+        std::fs::write(&cue, latin1_cue_sheet())?;
+        shift_mtime(&cue, 5)?;
+        shift_mtime(&audio_named, 5)?;
+        skipped_units_of_sync(&library).await?;
+        let held = segments
+            .iter()
+            .map(|(id, _)| (id.clone(), false))
+            .collect::<Vec<_>>();
+        assert_eq!(tracks_of(&library, &audio_named).await?, held);
+        for path in [&cue, &audio_named] {
+            let entry = entry_for(&library, path).await?;
+            assert!(
+                entry.synced_at_ms.is_some(),
+                "{} is read again",
+                path.display()
+            );
+            assert!(
+                entry.rejected_at_ms.is_some(),
+                "{} isn't held",
+                path.display()
+            );
+        }
+        assert_eq!(skipped_units_of_sync(&library).await?, 0);
+        assert!(
+            parsed_groups_of_sync(&library).await?.is_empty(),
+            "an unchanged library is read again"
+        );
+
+        std::fs::write(&cue, CUE_SHEET)?;
+        shift_mtime(&cue, 10)?;
+        sync(&library).await?;
+        assert_eq!(tracks_of(&library, &audio_named).await?, segments);
+        for path in [&cue, &audio_named] {
+            assert_eq!(entry_for(&library, path).await?.rejected_at_ms, None);
+        }
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
