@@ -55,6 +55,10 @@ use crate::services::plugin_dispatch::{
 };
 
 const EXECUTOR_QUEUE_CAPACITY: usize = 256;
+
+/// The executor thread's stack, on which every plugin's Luau code runs: well above Harmony's
+/// native stack reserve, and at least what Luau's compiler may need, so compiling runs in place.
+const EXECUTOR_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// Slots for lifecycle commands, apart from the ones dispatched handlers hold
 /// for their whole run, so a saturated runtime can still be stopped.
 const EXECUTOR_CONTROL_CAPACITY: usize = 16;
@@ -269,6 +273,7 @@ impl PluginExecutorHandle {
 
         thread::Builder::new()
             .name("lyra-plugin-executor".to_string())
+            .stack_size(EXECUTOR_STACK_SIZE)
             .spawn(move || {
                 match build().and_then(|(runtime, errors)| {
                     let streams = super::stream::stream_stops(&runtime.vm)?;
