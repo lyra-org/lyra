@@ -1994,3 +1994,50 @@ fn a_group_cancelled_from_a_task_runs_no_further() -> luau::runtime::Result<()> 
     assert!(!scheduler.has_pending());
     Ok(())
 }
+
+/// Runs `run` on a thread of its own with a little more native stack than an entry into Luau
+/// leaves, so that [`descend`] can take it below the reserve.
+fn on_a_small_stack(run: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(luau::NATIVE_STACK_RESERVE + 128 * 1024)
+        .spawn(run)
+        .expect("spawn a test thread")
+        .join()
+        .expect("the test thread returns");
+}
+
+/// Runs `run` beneath `depth` frames of 4 KiB each.
+fn descend(depth: usize, run: &mut dyn FnMut()) {
+    let padding = std::hint::black_box([0u8; 4096]);
+    if depth == 0 {
+        run();
+    } else {
+        descend(depth - 1, run);
+    }
+    std::hint::black_box(&padding);
+}
+
+/// A coroutine whose host call has completed, and whose resume the scheduler is then refused, is
+/// closed with its task: nothing would resume it otherwise, and Luau code still holds it.
+#[test]
+fn a_coroutine_whose_resume_is_refused_is_closed() {
+    on_a_small_stack(|| {
+        let (vm, scheduler) = vm_with_waits().expect("a VM");
+        let values = eval(
+            &vm,
+            "local co = coroutine.create(function() pause() return 'resumed' end) \
+             coroutine.resume(co) \
+             return co",
+        )
+        .expect("the coroutine starts");
+        let [luau::Value::Thread(co)] = values.as_slice() else {
+            panic!("expected the coroutine, got {values:?}");
+        };
+        descend(64, &mut || {
+            for _ in 0..3 {
+                scheduler.poll_ready();
+            }
+        });
+        assert_closed(&vm, co);
+    });
+}

@@ -173,6 +173,10 @@ status. `clippy.toml` disallows those functions everywhere else.
   or yielded back to the Luau code that resumed it, isn't the scheduler's to close. Cancelling
   reaches the thread's own task only: a coroutine it started that waits on a call of its own
   goes on, until its group is cancelled.
+- A resume the scheduler makes that fails, including one refused before it ran, fails the task
+  and closes its thread, so Luau code holding the thread can't resume it as though the call it
+  waited in had returned. A host's own `Thread::resume` that is refused leaves the thread to try
+  again.
 - A cancelled thread never suspends again. One that is suspended, or hasn't started, is closed
   on the spot, as above. One that runs, or has resumed another, whether the scheduler or Luau
   code resumed it, goes on to where it next yields and is closed there, as `Thread::cancel` has

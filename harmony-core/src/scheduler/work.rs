@@ -223,7 +223,12 @@ fn poll_luau_resume(
         },
         Ok(luau::ThreadStatus::Closed) => WorkPoll::Cancelled,
         Ok(luau::ThreadStatus::Yielded(_)) => WorkPoll::Yielded,
-        Err(error) => WorkPoll::Failed((&error).into()),
+        Err(error) => {
+            // A resume refused before it ran leaves the thread suspended, for Luau code holding it
+            // to resume as though the call it waits in had returned.
+            close_cancelled_thread(thread);
+            WorkPoll::Failed((&error).into())
+        }
     }
 }
 
