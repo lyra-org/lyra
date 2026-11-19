@@ -468,6 +468,15 @@ pub(super) async fn cue_audio_entry_ids(
         .collect()
 }
 
+/// A cue sheet's tracks as read against a group's audio.
+pub(super) struct SheetTracks {
+    pub(super) tracks: Vec<TrackMetadata>,
+    /// The audio its tracks play, which it claims.
+    pub(super) claimed: HashSet<DbId>,
+    /// The audio any of its tracks names, playable or not.
+    pub(super) named: HashSet<DbId>,
+}
+
 /// Reads a cue sheet's tracks against the audio entries of `lookup`. A track whose file
 /// reference names none of them plays the audio entry its stored cue track did, per `links`, when
 /// that entry is among them, as when the audio was moved or renamed on its own.
@@ -476,7 +485,7 @@ pub(super) async fn parse_cue_metadata_for_entry(
     lookup: &AudioLookup,
     links: Option<&HashMap<u32, DbId>>,
     roots: &Arc<MediaRoots>,
-) -> anyhow::Result<(Vec<TrackMetadata>, HashSet<DbId>)> {
+) -> anyhow::Result<SheetTracks> {
     let audio_by_path = &lookup.by_path;
     let audio_by_name = &lookup.by_name;
     let audio_by_stem = &lookup.by_stem;
@@ -508,9 +517,23 @@ pub(super) async fn parse_cue_metadata_for_entry(
     let inferred_disc = infer_cue_disc_number(&cue_entry.full_path, parsed_sheet.disc_number);
 
     let mut resolved_tracks = Vec::new();
+    let mut named = HashSet::new();
     let mut missing_index01_tracks = Vec::new();
     let mut unresolved_audio_tracks = Vec::new();
     for track in parsed_sheet.tracks {
+        let linked = links
+            .and_then(|links| links.get(&track.track_no))
+            .and_then(|audio_id| lookup.by_id.get(audio_id));
+        let audio_entry = resolve_audio_entry_for_cue_track(
+            &cue_entry.full_path,
+            &track.file_ref,
+            linked,
+            audio_by_path,
+            audio_by_name,
+            audio_by_stem,
+        );
+        named.extend(audio_entry.as_ref().map(|audio| audio.entry_id));
+
         let Some(index01_frames) = track.index01_frames else {
             missing_index01_tracks.push(track.track_no);
             tracing::debug!(
@@ -520,18 +543,7 @@ pub(super) async fn parse_cue_metadata_for_entry(
             );
             continue;
         };
-
-        let linked = links
-            .and_then(|links| links.get(&track.track_no))
-            .and_then(|audio_id| lookup.by_id.get(audio_id));
-        let Some(audio_entry) = resolve_audio_entry_for_cue_track(
-            &cue_entry.full_path,
-            &track.file_ref,
-            linked,
-            audio_by_path,
-            audio_by_name,
-            audio_by_stem,
-        ) else {
+        let Some(audio_entry) = audio_entry else {
             unresolved_audio_tracks.push((track.track_no, track.file_ref.clone()));
             tracing::debug!(
                 path = %cue_entry.full_path.display(),
@@ -569,7 +581,11 @@ pub(super) async fn parse_cue_metadata_for_entry(
     }
 
     if resolved_tracks.is_empty() {
-        return Ok((Vec::new(), HashSet::new()));
+        return Ok(SheetTracks {
+            tracks: Vec::new(),
+            claimed: HashSet::new(),
+            named,
+        });
     }
 
     let track_total = resolved_tracks.len() as u32;
@@ -669,7 +685,11 @@ pub(super) async fn parse_cue_metadata_for_entry(
         });
     }
 
-    Ok((metadata, claimed_audio_entries))
+    Ok(SheetTracks {
+        tracks: metadata,
+        claimed: claimed_audio_entries,
+        named,
+    })
 }
 
 fn probe_audio_file(path: &Path) -> Option<(u64, SourceFormat)> {
@@ -771,6 +791,172 @@ pub(super) fn build_embedded_source_key(entry_public_id: &str) -> String {
 
 pub(super) fn build_cue_source_key(cue_entry_public_id: &str, track_no: u32) -> String {
     format!("cue:{cue_entry_public_id}:track:{track_no}")
+}
+
+pub(super) fn has_album(track: &TrackMetadata) -> bool {
+    track
+        .album
+        .as_deref()
+        .is_some_and(|album| !album.trim().is_empty())
+}
+
+/// What the read of a group's audio says of the cue tracks on it.
+pub(super) struct AudioStates<'a> {
+    /// The files whose tags a scan accepts, which give the cue tracks on them their album.
+    pub(super) tagged: &'a HashSet<DbId>,
+    pub(super) unplayable: &'a HashSet<DbId>,
+}
+
+impl AudioStates<'_> {
+    /// Whether a sheet with `tracks` yields: whether a track of playable audio has an album.
+    fn yields(&self, tracks: &[TrackMetadata]) -> bool {
+        tracks.iter().any(|track| {
+            let audio = track.entry_db_id;
+            !self.unplayable.contains(&audio) && (has_album(track) || self.tagged.contains(&audio))
+        })
+    }
+}
+
+/// A cue sheet as the read found it.
+pub(super) enum SheetRead {
+    Parsed(SheetTracks),
+    /// It couldn't be read or parsed.
+    Failed {
+        transient: bool,
+    },
+}
+
+/// Entries joined into connected components.
+#[derive(Default)]
+struct Components(HashMap<DbId, DbId>);
+
+impl Components {
+    fn root(&mut self, entry: DbId) -> DbId {
+        let mut top = entry;
+        while let Some(&parent) = self.0.get(&top).filter(|&&parent| parent != top) {
+            top = parent;
+        }
+        self.0.insert(entry, top);
+        top
+    }
+
+    fn join(&mut self, a: DbId, b: DbId) {
+        let (a, b) = (self.root(a), self.root(b));
+        if a != b {
+            self.0.insert(a, b);
+        }
+    }
+}
+
+/// The sheets and audio whose claims wait on a full read: those linked, through the audio each
+/// sheet names or its stored tracks play, as `links` gives them, to audio in `unread` or to a sheet
+/// that couldn't be read for now.
+pub(super) fn deferred(
+    sheets: &[(&Entry, SheetRead)],
+    links: &super::CueLinks,
+    unread: &HashSet<DbId>,
+) -> HashSet<DbId> {
+    let mut components = Components::default();
+    let mut missed = Vec::new();
+    for (cue_entry, read) in sheets {
+        let Some(sheet) = cue_entry.db_id else {
+            continue;
+        };
+        components.root(sheet);
+        let stored = links.get(&sheet).into_iter().flat_map(HashMap::values);
+        let named = match read {
+            SheetRead::Parsed(sheet) => sheet.named.iter().copied().collect::<Vec<_>>(),
+            SheetRead::Failed { transient } => {
+                if *transient {
+                    missed.push(sheet);
+                }
+                Vec::new()
+            }
+        };
+        for audio in stored.copied().chain(named) {
+            components.join(sheet, audio);
+        }
+    }
+    missed.extend(
+        unread
+            .iter()
+            .copied()
+            .filter(|audio| components.0.contains_key(audio)),
+    );
+    let roots = missed
+        .into_iter()
+        .map(|entry| components.root(entry))
+        .collect::<HashSet<_>>();
+    let entries = components.0.keys().copied().collect::<Vec<_>>();
+    entries
+        .into_iter()
+        .filter(|&entry| roots.contains(&components.root(entry)))
+        .collect()
+}
+
+/// The audio a group's cue sheets claim, each file going to the first sheet that yields and
+/// claims none of the files an earlier one did.
+#[derive(Default)]
+pub(super) struct Claims {
+    /// The tracks of the sheets that claimed their audio.
+    pub(super) tracks: Vec<TrackMetadata>,
+    /// The files a sheet claimed, read for their sheet rather than whole.
+    pub(super) claimed: HashSet<DbId>,
+    /// The sheets an earlier one outbid, with the segments each would have yielded, as
+    /// `(audio, source key)`.
+    pub(super) outbid: HashMap<DbId, Vec<(DbId, String)>>,
+    /// The sheets that yield nothing for want of an album.
+    pub(super) untitled: HashSet<DbId>,
+}
+
+impl Claims {
+    /// Settles the claims of `sheets`, none of which waits on a full read. A sheet that yields
+    /// nothing, or couldn't be read, claims nothing; one naming audio an earlier sheet claimed is
+    /// outbid.
+    pub(super) fn settle<'a>(
+        sheets: impl IntoIterator<Item = (&'a Entry, SheetRead)>,
+        states: &AudioStates<'_>,
+        skipped: &mut Vec<super::SkipRecord>,
+    ) -> Self {
+        let mut claims = Self::default();
+        for (cue_entry, read) in sheets {
+            let SheetRead::Parsed(sheet) = read else {
+                continue;
+            };
+            let (tracks, audio) = (sheet.tracks, sheet.claimed);
+            let Some(sheet) = cue_entry.db_id else {
+                continue;
+            };
+            if !states.yields(&tracks) {
+                if tracks
+                    .iter()
+                    .any(|track| !states.unplayable.contains(&track.entry_db_id))
+                {
+                    claims.untitled.insert(sheet);
+                }
+                continue;
+            }
+            if audio.iter().any(|audio| claims.claimed.contains(audio)) {
+                tracing::warn!(
+                    path = %cue_entry.full_path.display(),
+                    "skipping cue file because its audio entries are already claimed by another cue"
+                );
+                skipped.push(super::SkipRecord {
+                    path: cue_entry.full_path.clone(),
+                    reason: super::SkipReason::CueAlreadyClaimed,
+                });
+                let segments = tracks
+                    .into_iter()
+                    .map(|track| (track.entry_db_id, track.source_key))
+                    .collect();
+                claims.outbid.insert(sheet, segments);
+                continue;
+            }
+            claims.claimed.extend(audio);
+            claims.tracks.extend(tracks);
+        }
+        claims
+    }
 }
 
 pub(super) fn merge_embedded_into_cue_metadata(
@@ -1261,13 +1447,14 @@ FILE "02 second.wav" WAVE
         )?;
 
         let lookup = build_audio_lookup(&[file_entry(1, &audio_path)]);
-        let (metadata, _) = parse_cue_metadata_for_entry(
+        let metadata = parse_cue_metadata_for_entry(
             &file_entry(2, &cue_path),
             &lookup,
             None,
             &around(dir.path()),
         )
-        .await?;
+        .await?
+        .tracks;
 
         let wav = SourceFormat {
             container: Some(lyra_db::track_sources::SourceContainer::Wav),
@@ -1290,13 +1477,14 @@ FILE "02 second.wav" WAVE
         std::fs::write(&cue_path, cue)?;
 
         let lookup = build_audio_lookup(&[file_entry(1, &audio_path)]);
-        let (metadata, _) = parse_cue_metadata_for_entry(
+        let metadata = parse_cue_metadata_for_entry(
             &file_entry(2, &cue_path),
             &lookup,
             None,
             &around(dir.path()),
         )
-        .await?;
+        .await?
+        .tracks;
         Ok(metadata)
     }
 
@@ -1372,9 +1560,10 @@ FILE "02 second.wav" WAVE
         std::fs::write(&cue_path, sheet)?;
 
         let lookup = build_audio_lookup(&[file_entry(1, &audio_path)]);
-        let (metadata, _) =
+        let metadata =
             parse_cue_metadata_for_entry(&file_entry(2, &cue_path), &lookup, None, &around(dir))
-                .await?;
+                .await?
+                .tracks;
         Ok(metadata)
     }
 
@@ -1424,13 +1613,14 @@ FILE "02 second.wav" WAVE
         assert!(super::super::read_audio_tags(audio_path.clone()).is_err());
 
         let lookup = build_audio_lookup(&[file_entry(1, &audio_path)]);
-        let (metadata, _) = parse_cue_metadata_for_entry(
+        let metadata = parse_cue_metadata_for_entry(
             &file_entry(2, &cue_path),
             &lookup,
             None,
             &around(dir.path()),
         )
-        .await?;
+        .await?
+        .tracks;
 
         assert_eq!(metadata.len(), 2);
         assert_eq!(metadata[1].segment_end_ms, Some(2_000));

@@ -64,8 +64,12 @@ use lyra_metadata::normalize_unicode_nfc;
 
 pub(crate) use cue::sort_track_metadata;
 use cue::{
+    AudioStates,
+    Claims,
+    SheetRead,
     build_audio_lookup,
     build_embedded_source_key,
+    has_album,
     merge_embedded_into_cue_metadata,
     parse_cue_metadata_for_entry,
 };
@@ -301,9 +305,9 @@ pub(crate) struct ParseMetadataOutput {
     /// The cue sheets another one outbid for their audio, with the segments each would have
     /// yielded, as `(audio, source key)`.
     pub(crate) outbid: HashMap<DbId, Vec<(DbId, String)>>,
-    /// The cue sheets read in part, with the segments withheld as their audio couldn't be read for
-    /// now, as `(audio, source key)`.
-    pub(crate) partial: HashMap<DbId, Vec<(DbId, String)>>,
+    /// The cue sheets and audio whose claims wait on a full read, as something linked to them
+    /// couldn't be read for now: the read yields nothing of them.
+    pub(crate) deferred: HashSet<DbId>,
 }
 
 pub(crate) fn log_skip_summary(skipped: &[SkipRecord]) {
@@ -394,38 +398,13 @@ pub(crate) async fn parse_metadata(
     let audio_lookup = build_audio_lookup(&audio_entries);
 
     let mut skipped: Vec<SkipRecord> = Vec::new();
-    let mut cue_metadata = Vec::new();
-    let mut outbid = HashMap::new();
-    let mut cue_claimed_audio_entries = HashSet::new();
+    let mut sheets = Vec::new();
     let mut held_audio_entries = HashMap::<DbId, bool>::new();
     for cue_entry in &cue_entries {
         let links = cue_entry.db_id.and_then(|id| cue_links.get(&id));
-        match parse_cue_metadata_for_entry(cue_entry, &audio_lookup, links, roots).await {
-            Ok((metadata, claimed_entries)) => {
-                if claimed_entries
-                    .iter()
-                    .any(|id| cue_claimed_audio_entries.contains(id))
-                {
-                    tracing::warn!(
-                        path = %cue_entry.full_path.display(),
-                        "skipping cue file because its audio entries are already claimed by another cue"
-                    );
-                    skipped.push(SkipRecord {
-                        path: cue_entry.full_path.clone(),
-                        reason: SkipReason::CueAlreadyClaimed,
-                    });
-                    if let Some(sheet) = cue_entry.db_id {
-                        let segments = metadata
-                            .into_iter()
-                            .map(|track| (track.entry_db_id, track.source_key))
-                            .collect::<Vec<_>>();
-                        outbid.insert(sheet, segments);
-                    }
-                    continue;
-                }
-                cue_metadata.extend(metadata);
-                cue_claimed_audio_entries.extend(claimed_entries);
-            }
+        let read = match parse_cue_metadata_for_entry(cue_entry, &audio_lookup, links, roots).await
+        {
+            Ok(sheet) => SheetRead::Parsed(sheet),
             Err(err) => {
                 tracing::warn!(
                     error = %err,
@@ -438,17 +417,20 @@ pub(crate) async fn parse_metadata(
                 for &audio in links.into_iter().flat_map(HashMap::values) {
                     *held_audio_entries.entry(audio).or_default() |= reason.transient;
                 }
+                let read = SheetRead::Failed {
+                    transient: reason.transient,
+                };
                 skipped.push(SkipRecord {
                     path: cue_entry.full_path.clone(),
                     reason: SkipReason::CueParseFailed(reason),
                 });
+                read
             }
-        }
+        };
+        sheets.push((cue_entry, read));
     }
 
-    let mut entry_ids_by_path: HashMap<String, VecDeque<(DbId, String, SourceFormat)>> =
-        HashMap::new();
-    let mut raw_tags = Vec::new();
+    let mut reads = Vec::new();
     let mut unplayable = HashSet::new();
     let mut unread = HashSet::new();
 
@@ -463,7 +445,6 @@ pub(crate) async fn parse_metadata(
             });
             continue;
         }
-
         let path = entry.full_path.clone();
         let (path_for_task, roots) = (path.clone(), Arc::clone(roots));
         let task_result =
@@ -484,7 +465,7 @@ pub(crate) async fn parse_metadata(
                     unplayable.insert(entry_db_id);
                 }
                 skipped.push(SkipRecord {
-                    path: path.clone(),
+                    path,
                     reason: SkipReason::ReadFailed(error),
                 });
                 continue;
@@ -497,25 +478,54 @@ pub(crate) async fn parse_metadata(
                 );
                 unread.insert(entry_db_id);
                 skipped.push(SkipRecord {
-                    path: path.clone(),
+                    path,
                     reason: SkipReason::TaskFailed(err.to_string()),
                 });
                 continue;
             }
         };
         let file_path = path.to_string_lossy().to_string();
-        let mut raw = mapping::apply_mapping(&tag, &properties, &file_path, mapping_config);
+        let raw = mapping::apply_mapping(&tag, &properties, &file_path, mapping_config);
+        reads.push((entry_db_id, entry.id, format, raw));
+    }
+
+    // A claimed file's tags, once accepted, give its cue tracks their album.
+    let tagged = reads
+        .iter()
+        .filter(|(.., raw)| mapping::missing_required_tags(raw).is_empty())
+        .map(|(entry_db_id, ..)| *entry_db_id)
+        .collect::<HashSet<_>>();
+    let states = AudioStates {
+        tagged: &tagged,
+        unplayable: &unplayable,
+    };
+    let deferred = cue::deferred(&sheets, cue_links, &unread);
+    let claims = Claims::settle(
+        sheets
+            .into_iter()
+            .filter(|(cue_entry, _)| !cue_entry.db_id.is_some_and(|id| deferred.contains(&id))),
+        &states,
+        &mut skipped,
+    );
+
+    let mut entry_ids_by_path: HashMap<String, VecDeque<(DbId, String, SourceFormat)>> =
+        HashMap::new();
+    let mut raw_tags = Vec::with_capacity(reads.len());
+    for (entry_db_id, entry_public_id, format, mut raw) in reads {
+        if deferred.contains(&entry_db_id) {
+            continue;
+        }
         // Embedded tags override a cue's own, so an untitled cue-backed file's
         // name must not supply the title or the artists derived from it, nor
         // its path a year over the cue's.
-        let cue_claimed = cue_claimed_audio_entries.contains(&entry_db_id);
+        let cue_claimed = claims.claimed.contains(&entry_db_id);
         raw.title_from_tags_only =
             cue_claimed && mapping::missing_title(raw.title.as_deref()).is_some();
         raw.year_from_tags_only = cue_claimed;
         entry_ids_by_path
             .entry(raw.file_path.clone())
             .or_default()
-            .push_back((entry_db_id, entry.id.clone(), format));
+            .push_back((entry_db_id, entry_public_id, format));
         raw_tags.push(raw);
     }
 
@@ -527,7 +537,7 @@ pub(crate) async fn parse_metadata(
             rejected.missing,
         );
     }
-    let mut metadata = Vec::with_capacity(processed.tracks.len() + cue_metadata.len());
+    let mut metadata = Vec::with_capacity(processed.tracks.len() + claims.tracks.len());
     let mut embedded_by_entry_id: HashMap<DbId, TrackMetadata> = HashMap::new();
 
     for track in processed.tracks {
@@ -542,27 +552,21 @@ pub(crate) async fn parse_metadata(
 
         let embedded = embedded_track_metadata(entry_db_id, &entry_public_id, format, track);
 
-        if cue_claimed_audio_entries.contains(&entry_db_id) {
+        if claims.claimed.contains(&entry_db_id) {
             embedded_by_entry_id.entry(entry_db_id).or_insert(embedded);
         } else {
             metadata.push(embedded);
         }
     }
 
-    // A file that reads as no audio at all, while it stays so, plays no segment of its sheet. A
-    // segment of audio the read couldn't read for now waits for a read that gives the duration
-    // and format only the audio has, rather than applying without them.
-    let mut partial = HashMap::<DbId, Vec<(DbId, String)>>::new();
-    cue_metadata.retain(|track| {
-        if unread.contains(&track.entry_db_id) {
-            if let Some(sheet) = track.cue_sheet_entry_id {
-                let segment = (track.entry_db_id, track.source_key.clone());
-                partial.entry(sheet).or_default().push(segment);
-            }
-            return false;
-        }
-        !unplayable.contains(&track.entry_db_id)
-    });
+    // A file that reads as no audio at all, while it stays so, plays no segment of its sheet.
+    let Claims {
+        tracks: mut cue_metadata,
+        outbid,
+        mut untitled,
+        ..
+    } = claims;
+    cue_metadata.retain(|track| !unplayable.contains(&track.entry_db_id));
 
     // A single embedded tag set on one audio container should not replace
     // per-track cue titles/artists when that container is split into many tracks.
@@ -584,20 +588,17 @@ pub(crate) async fn parse_metadata(
         }
     }
 
-    let (cue_metadata, untitled): (Vec<_>, Vec<_>) = cue_metadata.into_iter().partition(|track| {
-        track
-            .album
-            .as_deref()
-            .is_some_and(|album| !album.trim().is_empty())
-    });
-    let untitled_sheets = untitled
-        .iter()
-        .filter_map(|track| track.cue_sheet_entry_id)
-        .collect::<HashSet<_>>();
+    let (cue_metadata, untitled_tracks): (Vec<_>, Vec<_>) =
+        cue_metadata.into_iter().partition(has_album);
+    untitled.extend(
+        untitled_tracks
+            .iter()
+            .filter_map(|track| track.cue_sheet_entry_id),
+    );
     for cue_entry in &cue_entries {
         if cue_entry
             .db_id
-            .is_some_and(|entry_id| untitled_sheets.contains(&entry_id))
+            .is_some_and(|entry_id| untitled.contains(&entry_id))
         {
             skip_required_field_empty(
                 &mut skipped,
@@ -614,7 +615,7 @@ pub(crate) async fn parse_metadata(
         skipped,
         unplayable,
         outbid,
-        partial,
+        deferred,
     })
 }
 
@@ -1356,6 +1357,100 @@ mod tests {
                 (cue, vec![mapping::MissingRequiredField::Album]),
             ],
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cue_sheet_left_without_an_album_claims_none_of_its_audio() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let audio = dir.path().join("album.flac");
+        fixture_with_comments(&audio, "integration_track.flac", &["ALBUM"], &[])?;
+        let untitled = dir.path().join(" .cue");
+        std::fs::write(
+            &untitled,
+            "FILE \"album.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n",
+        )?;
+        let titled = dir.path().join("titled.cue");
+        std::fs::write(
+            &titled,
+            "TITLE \"Cue Album\"\nPERFORMER \"Cue Artist\"\nFILE \"album.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n",
+        )?;
+
+        let entries = [
+            file_entry(1, &audio),
+            file_entry(2, &untitled),
+            file_entry(3, &titled),
+        ];
+        for order in [[0, 1, 2], [0, 2, 1]] {
+            let output = parse_beside(
+                &mapping::default_config(),
+                order.map(|index| entries[index].clone()).to_vec(),
+                &CueLinks::default(),
+            )
+            .await?;
+
+            assert!(output.outbid.is_empty(), "{order:?}: a sheet was outbid");
+            let tracks = output
+                .metadata
+                .iter()
+                .map(|track| (track.entry_db_id, track.cue_sheet_entry_id))
+                .collect::<Vec<_>>();
+            assert_eq!(tracks, [(DbId(1), Some(DbId(3)))], "{order:?}");
+            let mut skipped = skipped_for(&output);
+            skipped.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(
+                skipped,
+                [
+                    (untitled.clone(), vec![mapping::MissingRequiredField::Album]),
+                    (audio.clone(), vec![mapping::MissingRequiredField::Album]),
+                ],
+                "{order:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cue_sheet_over_unplayable_audio_alone_claims_none_of_its_audio() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let (a, b) = (dir.path().join("a.flac"), dir.path().join("b.flac"));
+        fixture_with_comments(&a, "integration_track.flac", &[], &[])?;
+        std::fs::write(&b, b"fLaC not really")?;
+        let sheet = |files: &[&str]| {
+            let mut text = "TITLE \"Cue Album\"\nPERFORMER \"Cue Artist\"\n".to_string();
+            for (track, file) in (1..).zip(files) {
+                text.push_str(&format!(
+                    "FILE \"{file}\" WAVE\n  TRACK {track:02} AUDIO\n    TITLE \"Track {track}\"\n    INDEX 01 00:00:00\n"
+                ));
+            }
+            text
+        };
+        // Titled, the earlier sheet yields nothing only as its one file can't play.
+        let earlier = dir.path().join("0.cue");
+        std::fs::write(&earlier, sheet(&["b.flac"]))?;
+        let later = dir.path().join("1.cue");
+        std::fs::write(&later, sheet(&["b.flac", "a.flac"]))?;
+
+        let output = parse_beside(
+            &mapping::default_config(),
+            vec![
+                file_entry(1, &a),
+                file_entry(2, &b),
+                file_entry(3, &earlier),
+                file_entry(4, &later),
+            ],
+            &CueLinks::default(),
+        )
+        .await?;
+
+        assert!(output.outbid.is_empty(), "a sheet was outbid");
+        let tracks = output
+            .metadata
+            .iter()
+            .map(|track| (track.entry_db_id, track.cue_sheet_entry_id))
+            .collect::<Vec<_>>();
+        assert_eq!(tracks, [(DbId(1), Some(DbId(4)))]);
         Ok(())
     }
 

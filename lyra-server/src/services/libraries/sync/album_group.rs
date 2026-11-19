@@ -8,6 +8,7 @@
 use std::{
     collections::{
         BTreeMap,
+        BTreeSet,
         HashMap,
         HashSet,
     },
@@ -361,8 +362,8 @@ fn stored_cue_segments(
 struct GroupPlan {
     /// The files changed since a sync last settled them.
     unsynced: HashSet<DbId>,
-    /// The files the read missed for now, whole or, for a sheet, in part: no write settles them
-    /// or changes their hold.
+    /// The files the read missed for now, and the sheets and audio whose claims wait on them: no
+    /// write settles them or changes their hold.
     unread: HashSet<DbId>,
     /// The source keys the read yielded.
     yields: SourceYields,
@@ -370,7 +371,8 @@ struct GroupPlan {
     unyielding: Vec<DbId>,
     /// The audio files and cue sheets among the group's files, which can hold tracks.
     media: HashSet<DbId>,
-    /// The audio applied in this pass whatever its sync, as a sheet's claim on it moved.
+    /// The files applied in this pass whatever their sync: audio a sheet's claim on moved or whose
+    /// sheet changed, and held files the read yields again.
     forced: HashSet<DbId>,
     /// The files each changed or outbid sheet plays, played or references, whose batches commit
     /// together.
@@ -390,7 +392,7 @@ impl GroupPlan {
             .iter()
             .filter(|record| record.reason.is_transient())
             .filter_map(|record| files.by_path.get(&record.path).copied())
-            .chain(parsed.partial.keys().copied())
+            .chain(parsed.deferred.iter().copied())
             .collect::<HashSet<_>>();
         let read = metadata_entry_ids(&parsed.metadata).collect::<HashSet<_>>();
         let yields = SourceYields::of(&parsed.metadata);
@@ -408,8 +410,8 @@ impl GroupPlan {
             .collect::<Vec<_>>();
         unyielding.extend(outbid_synced);
 
-        // What each sheet references now: what it yielded, what it withheld of audio the read
-        // couldn't read for now, or what it would have yielded had another not outbid it.
+        // What each sheet references now: what it yielded, or what it would have yielded had
+        // another not outbid it.
         let mut references = HashMap::<DbId, Vec<(DbId, &str)>>::new();
         for track in &parsed.metadata {
             if let Some(sheet) = track.cue_sheet_entry_id {
@@ -417,7 +419,7 @@ impl GroupPlan {
                 references.entry(sheet).or_default().push(reference);
             }
         }
-        for (&sheet, segments) in parsed.outbid.iter().chain(&parsed.partial) {
+        for (&sheet, segments) in &parsed.outbid {
             let segments = segments.iter().map(|(audio, key)| (*audio, key.as_str()));
             references.entry(sheet).or_default().extend(segments);
         }
@@ -431,14 +433,8 @@ impl GroupPlan {
             .chain(parsed.outbid.keys())
             .copied()
             .collect::<HashSet<_>>();
-        let stored = stored_cue_segments(&*db.read().await, &claiming)?;
+        let stored = stored_cue_segments(&*db.read().await, &files.sheets)?;
 
-        let claimed = parsed
-            .metadata
-            .iter()
-            .filter(|track| track.cue_sheet_entry_id.is_some())
-            .map(|track| track.entry_db_id)
-            .collect::<HashSet<_>>();
         // A changed sheet that references anything was reread: a segment it no longer references
         // for its audio moved, and the audio it left is applied; one it no longer references at
         // all goes, unless another file now yields it or its audio can't be read as audio, which
@@ -461,24 +457,43 @@ impl GroupPlan {
             })
             .map(|(segment, _)| *segment)
             .collect::<Vec<_>>();
-        // An outbid sheet claims none of its audio this read, so a file it stored a segment on that
-        // the winner doesn't take reads on its own, as a fresh scan reads it: the pair moved too.
+        // Audio the read gives to other sheets than those whose segments it stores is applied
+        // whatever its sync, as a fresh scan reads it: which sheet wins a file can turn on another
+        // file's tags or on a rival sheet. So is audio an outbid sheet stored segments on that no
+        // sheet takes, read on its own, while a sheet yielding nothing keeps its segments held.
+        let mut stored_owners = HashMap::<DbId, BTreeSet<DbId>>::new();
+        for segment in &stored {
+            stored_owners
+                .entry(segment.audio)
+                .or_default()
+                .insert(segment.sheet);
+        }
+        let mut read_owners = HashMap::<DbId, BTreeSet<DbId>>::new();
+        for track in &parsed.metadata {
+            if let Some(sheet) = track.cue_sheet_entry_id {
+                read_owners
+                    .entry(track.entry_db_id)
+                    .or_default()
+                    .insert(sheet);
+            }
+        }
+        let reowned = read_owners
+            .iter()
+            .filter(|(audio, owners)| stored_owners.get(audio) != Some(owners))
+            .map(|(audio, _)| *audio);
         let freed = stored
             .iter()
             .filter(|segment| parsed.outbid.contains_key(&segment.sheet))
-            .filter(|segment| !claimed.contains(&segment.audio));
+            .map(|segment| segment.audio)
+            .filter(|audio| !read_owners.contains_key(audio));
+        // A held file the read yields again is applied, so its hold ends.
+        let yielding_held = files.held.intersection(&read).copied();
         let forced = moved
             .iter()
-            .map(|(segment, _)| segment)
-            .copied()
+            .map(|(segment, _)| segment.audio)
+            .chain(reowned)
             .chain(freed)
-            .map(|segment| segment.audio)
-            .chain(
-                stored
-                    .iter()
-                    .map(|segment| segment.audio)
-                    .filter(|audio| claimed.contains(audio)),
-            )
+            .chain(yielding_held)
             .collect();
         let drops = stale
             .iter()
@@ -512,8 +527,7 @@ impl GroupPlan {
         })
     }
 
-    /// Whether this pass applies `batch`: whether any of its files changed or had a sheet's
-    /// claim on it move.
+    /// Whether this pass applies `batch`: whether any of its files changed or is forced.
     fn selects(&self, batch: &[TrackMetadata]) -> bool {
         metadata_entry_ids(batch)
             .any(|entry_id| self.unsynced.contains(&entry_id) || self.forced.contains(&entry_id))

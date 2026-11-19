@@ -4463,18 +4463,28 @@ FILE "album.flac" WAVE
             vec![split.dropped_segment.clone()],
             "an unreadable file lost its segment"
         );
-        let kept =
-            lyra_db::lookup::find_node_id_by_id(&*STATE.db.read().await, &split.kept_segment)?
-                .expect("kept segment");
-        let sources = lyra_db::track_sources::get_by_track(&*STATE.db.read().await, kept)?;
+        let kept_starts = || async {
+            let db = STATE.db.read().await;
+            let kept =
+                lyra_db::lookup::find_node_id_by_id(&*db, &split.kept_segment)?.expect("kept");
+            anyhow::Ok(
+                lyra_db::track_sources::get_by_track(&db, kept)?
+                    .iter()
+                    .map(|source| source.start_ms)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // The sheet waits for a full read of its files.
+        assert_eq!(kept_starts().await?, vec![Some(0)]);
+        assert!(!synced(&split.library, &split.cue).await?);
+
+        sync(&split.library).await?;
         assert_eq!(
-            sources
-                .iter()
-                .map(|source| source.start_ms)
-                .collect::<Vec<_>>(),
+            kept_starts().await?,
             vec![Some(200)],
             "the edited sheet didn't apply"
         );
+        assert!(synced(&split.library, &split.cue).await?);
         let _ = std::fs::remove_dir_all(&split.root);
         Ok(())
     }
@@ -4698,6 +4708,391 @@ FILE "album.flac" WAVE
             winner_entry.rejected_at_ms, None,
             "the emptied sheet is held"
         );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rival_sheet_takes_the_audio_its_winner_is_left_without_an_album_for()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("cue-rival-untitled-winner").await?;
+        let album = root.join("Album");
+        let audio = album.join("album.flac");
+        std::fs::rename(album_track(&album, "Album")?, &audio)?;
+        // Untitled and named by no stem, the winner's album comes from its audio's tags alone.
+        let winner = album.join(" .cue");
+        let rival = album.join("rival.cue");
+        let untitled = CUE_SHEET
+            .lines()
+            .filter(|line| !line.starts_with("TITLE"))
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        std::fs::write(&winner, untitled)?;
+        std::fs::write(&rival, CUE_SHEET.replace("Cue Track", "Rival Track"))?;
+        sync(&library).await?;
+        assert_eq!(
+            segment_owners(&library, &audio).await?,
+            vec![winner.clone()],
+            "the sheets are read in path order"
+        );
+
+        retag(&audio, drop_album)?;
+        sync(&library).await?;
+
+        assert_eq!(segment_owners(&library, &audio).await?, vec![rival.clone()]);
+        let tracks = tracks_of(&library, &audio).await?;
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks.iter().all(|(_, plays)| *plays));
+        for path in [&winner, &rival, &audio] {
+            let entry = entry_for(&library, path).await?;
+            assert!(
+                entry.synced_at_ms.is_some(),
+                "{} is read again",
+                path.display()
+            );
+            assert_eq!(entry.rejected_at_ms, None, "{} is held", path.display());
+        }
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// `sheet` without its album title.
+    fn untitled(sheet: &str) -> String {
+        sheet
+            .lines()
+            .filter(|line| !line.starts_with("TITLE"))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rival_takes_the_audio_a_sheet_s_other_file_stops_giving_an_album_for()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("cue-other-file-untitles").await?;
+        let album = root.join("Album");
+        let (a, b) = (album.join("a.flac"), album.join("b.flac"));
+        album_file(&a, "Album", 1)?;
+        retag(&a, drop_album)?;
+        album_file(&b, "Album", 2)?;
+        // Untitled and named by no stem, the sheet's album comes from b.flac's tags alone.
+        let (sheet, rival) = (album.join(" .cue"), album.join("rival.cue"));
+        std::fs::write(&sheet, untitled(A_AND_B))?;
+        std::fs::write(&rival, A_ONLY)?;
+        sync(&library).await?;
+        assert!(tracks_of(&library, &a).await?.is_empty());
+        assert_eq!(segment_owners(&library, &b).await?, vec![sheet.clone()]);
+
+        retag(&b, drop_album)?;
+        sync(&library).await?;
+
+        assert_eq!(segment_owners(&library, &a).await?, vec![rival.clone()]);
+        let tracks = tracks_of(&library, &a).await?;
+        assert_eq!(tracks.len(), 1);
+        assert!(tracks[0].1, "the rival's segment can't play");
+        for path in [&sheet, &rival, &a, &b] {
+            assert!(
+                synced(&library, path).await?,
+                "{} is read again",
+                path.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_untitled_sheet_s_unreadable_file_keeps_a_rival_waiting() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("cue-undecided-rival").await?;
+        let album = root.join("Album");
+        let (a, b) = (album.join("a.flac"), album.join("b.flac"));
+        for (track, file) in (1..).zip([&a, &b]) {
+            album_file(file, "Album", track)?;
+            retag(file, drop_album)?;
+        }
+        let (sheet, rival) = (album.join(" .cue"), album.join("rival.cue"));
+        std::fs::write(&sheet, untitled(A_AND_B))?;
+        std::fs::write(&rival, A_ONLY)?;
+        sync(&library).await?;
+        let before = tracks_of(&library, &a).await?;
+        assert_eq!(before.len(), 1);
+        assert!(before[0].1);
+        assert_eq!(segment_owners(&library, &a).await?, vec![rival.clone()]);
+
+        // Whether the untitled sheet would yield, and so take a.flac, waits on b.flac.
+        std::fs::write(&rival, A_ONLY.replace("Rival Track 1", "Rival Track One"))?;
+        shift_mtime(&rival, 5)?;
+        if !deny_reads(&b)? {
+            // Running with privileges that ignore permissions.
+            let _ = std::fs::remove_dir_all(root);
+            return Ok(());
+        }
+        let result = sync(&library).await;
+        allow_reads(&b)?;
+        result?;
+        assert!(!synced(&library, &rival).await?, "the rival was settled");
+        assert_eq!(tracks_of(&library, &a).await?, before);
+
+        sync(&library).await?;
+        assert!(synced(&library, &rival).await?);
+        assert_eq!(segment_owners(&library, &a).await?, vec![rival.clone()]);
+        let track = track_of_file(&library, &a).await?;
+        let title = {
+            let db = STATE.db.read().await;
+            lyra_db::tracks::get_by_id(&*db, track)?
+                .expect("track")
+                .track_title
+        };
+        assert_eq!(title, "Rival Track One");
+        assert!(track_plays(track).await?);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A titled sheet over `a.flac` alone.
+    const TITLED_A: &str = r#"PERFORMER "Cue Artist"
+TITLE "Cue Album"
+FILE "a.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "Cue Track 1"
+    INDEX 01 00:00:00
+"#;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_takeover_waiting_on_an_unreadable_file_happens_once_it_reads() -> anyhow::Result<()>
+    {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("cue-deferred-takeover").await?;
+        let album = root.join("Album");
+        let (a, b) = (album.join("a.flac"), album.join("b.flac"));
+        for (track, file) in (1..).zip([&a, &b]) {
+            album_file(file, "Album", track)?;
+            retag(file, drop_album)?;
+        }
+        // Untitled and named by no stem, the second sheet yields nothing while its files read.
+        let sheets = ["0.cue", " .cue", "2.cue"].map(|name| album.join(name));
+        std::fs::write(&sheets[0], TITLED_A)?;
+        std::fs::write(&sheets[1], untitled(A_AND_B))?;
+        std::fs::write(&sheets[2], TITLED_A.replace("Cue Track", "Rival Track"))?;
+        sync(&library).await?;
+        assert_eq!(segment_owners(&library, &a).await?, vec![sheets[0].clone()]);
+        let segment = tracks_of(&library, &a).await?;
+
+        // The winner breaks for good while whether the untitled sheet yields waits on b.flac.
+        std::fs::write(&sheets[0], TITLED_A.replace("Cue Track 1", "Caf\u{e9}"))?;
+        let mut latin1 = std::fs::read(&sheets[0])?;
+        let accent = latin1
+            .windows(2)
+            .position(|pair| pair == [0xc3, 0xa9])
+            .expect("accent");
+        latin1.splice(accent..accent + 2, [0xe9]);
+        std::fs::write(&sheets[0], latin1)?;
+        shift_mtime(&sheets[0], 5)?;
+        if !deny_reads(&b)? {
+            // Running with privileges that ignore permissions.
+            let _ = std::fs::remove_dir_all(root);
+            return Ok(());
+        }
+        let result = sync(&library).await;
+        allow_reads(&b)?;
+        result?;
+        assert_eq!(tracks_of(&library, &a).await?, segment);
+        assert!(
+            !synced(&library, &sheets[0]).await?,
+            "the broken sheet settled"
+        );
+
+        sync(&library).await?;
+        assert_eq!(segment_owners(&library, &a).await?, vec![sheets[2].clone()]);
+        let tracks = tracks_of(&library, &a).await?;
+        assert_eq!(tracks.len(), 1);
+        assert!(tracks[0].1, "the rival's segment can't play");
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sheet_edit_waiting_on_an_unreadable_file_drops_nothing() -> anyhow::Result<()> {
+        const B_AND_C: &str = r#"PERFORMER "Cue Artist"
+FILE "b.flac" WAVE
+  TRACK 01 AUDIO
+    INDEX 01 00:00:00
+FILE "c.flac" WAVE
+  TRACK 02 AUDIO
+    INDEX 01 00:00:00
+"#;
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("cue-deferred-edit").await?;
+        let album = root.join("Album");
+        let (a, b, c) = (
+            album.join("a.flac"),
+            album.join("b.flac"),
+            album.join("c.flac"),
+        );
+        for (track, file) in (1..).zip([&a, &b, &c]) {
+            album_file(file, "Album", track)?;
+            retag(file, drop_album)?;
+        }
+        // Untitled and named by no stem, the earlier sheet yields nothing while its files read.
+        std::fs::write(album.join(" .cue"), B_AND_C)?;
+        let titled = album.join("titled.cue");
+        std::fs::write(&titled, A_AND_B)?;
+        sync(&library).await?;
+        let a_segment = tracks_of(&library, &a).await?;
+        assert_eq!(segment_owners(&library, &a).await?, vec![titled.clone()]);
+
+        // The titled sheet drops a.flac while whether the untitled one takes b.flac waits on
+        // c.flac; the edit is undone before c.flac reads again.
+        let b_alone = format!(
+            "PERFORMER \"Cue Artist\"\nTITLE \"Cue Album\"\nFILE \"b.flac\"{}",
+            A_AND_B
+                .split_once("FILE \"b.flac\"")
+                .expect("b.flac's section")
+                .1
+        );
+        std::fs::write(&titled, b_alone)?;
+        shift_mtime(&titled, 5)?;
+        if !deny_reads(&c)? {
+            // Running with privileges that ignore permissions.
+            let _ = std::fs::remove_dir_all(root);
+            return Ok(());
+        }
+        let result = sync(&library).await;
+        allow_reads(&c)?;
+        result?;
+        assert_eq!(tracks_of(&library, &a).await?, a_segment);
+        assert!(!synced(&library, &titled).await?);
+
+        std::fs::write(&titled, A_AND_B)?;
+        shift_mtime(&titled, 10)?;
+        sync(&library).await?;
+        assert_eq!(tracks_of(&library, &a).await?, a_segment);
+        assert!(synced(&library, &titled).await?);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_segment_its_sheet_yields_again_plays() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("cue-held-yields-again").await?;
+        let album = root.join("Album");
+        let (a, b) = (album.join("a.flac"), album.join("b.flac"));
+        album_file(&a, "Album", 1)?;
+        album_file(&b, "Album", 2)?;
+        strip_tags(&b)?;
+        let (first, second) = (album.join("old.cue"), album.join("new.cue"));
+        std::fs::write(&first, A_AND_B)?;
+        sync(&library).await?;
+        std::fs::write(&second, A_ONLY)?;
+        sync(&library).await?;
+        assert_eq!(segment_owners(&library, &a).await?, vec![second.clone()]);
+        let b_segment = tracks_of(&library, &b).await?;
+        assert_eq!(b_segment.len(), 1);
+        assert!(
+            !b_segment[0].1,
+            "the outbid sheet's other segment isn't held"
+        );
+
+        // The winner's only file stops reading as audio, so the outbid sheet yields again.
+        std::fs::write(&a, b"fLaC not really")?;
+        shift_mtime(&a, 5)?;
+        sync(&library).await?;
+        assert_eq!(
+            tracks_of(&library, &b).await?,
+            vec![(b_segment[0].0.clone(), true)]
+        );
+        assert_eq!(entry_for(&library, &first).await?.rejected_at_ms, None);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rival_waits_while_the_sheet_holding_its_audio_can_t_be_read_for_now()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("cue-held-rival").await?;
+        let album = root.join("Album");
+        let audio = album.join("album.flac");
+        std::fs::rename(album_track(&album, "Album")?, &audio)?;
+        let rival = album.join("rival.cue");
+        std::fs::write(&rival, CUE_SHEET.replace("Cue Track", "Rival Track"))?;
+        sync(&library).await?;
+        // The later sheet, first by path too, outbids the rival.
+        let cue = album.join("album.cue");
+        std::fs::write(&cue, CUE_SHEET)?;
+        sync(&library).await?;
+        assert_eq!(segment_owners(&library, &audio).await?, vec![cue.clone()]);
+        let segments = tracks_of(&library, &audio).await?;
+
+        std::fs::write(&rival, CUE_SHEET.replace("Cue Track", "Rival Track Two"))?;
+        shift_mtime(&rival, 5)?;
+        if !deny_reads(&cue)? {
+            // Running with privileges that ignore permissions.
+            let _ = std::fs::remove_dir_all(root);
+            return Ok(());
+        }
+        let result = sync(&library).await;
+        allow_reads(&cue)?;
+        result?;
+        assert_eq!(tracks_of(&library, &audio).await?, segments);
+        assert!(!synced(&library, &rival).await?, "the rival was settled");
+
+        sync(&library).await?;
+        assert_eq!(segment_owners(&library, &audio).await?, vec![cue.clone()]);
+        assert_eq!(tracks_of(&library, &audio).await?, segments);
+        assert!(synced(&library, &rival).await?);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sheet_naming_an_unreadable_file_by_an_unplayable_track_waits() -> anyhow::Result<()>
+    {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("cue-deferred-unindexed").await?;
+        let album = root.join("Album");
+        let audio = album.join("album.flac");
+        std::fs::rename(album_track(&album, "Album")?, &audio)?;
+        let other = album.join("b.flac");
+        album_file(&other, "Other", 1)?;
+        let cue = album.join("album.cue");
+        std::fs::write(&cue, CUE_SHEET)?;
+        sync(&library).await?;
+        let segments = tracks_of(&library, &audio).await?;
+
+        // The edit names b.flac by a track without INDEX 01, so it can't yield, while b.flac
+        // can't be read for now.
+        let edited = format!(
+            "{}FILE \"b.flac\" WAVE\n  TRACK 03 AUDIO\n    TITLE \"No Index\"\n",
+            CUE_SHEET.replace("Cue Track 2", "Cue Track Two")
+        );
+        std::fs::write(&cue, &edited)?;
+        shift_mtime(&cue, 5)?;
+        if !deny_reads(&other)? {
+            // Running with privileges that ignore permissions.
+            let _ = std::fs::remove_dir_all(root);
+            return Ok(());
+        }
+        let result = sync(&library).await;
+        allow_reads(&other)?;
+        result?;
+        assert!(!synced(&library, &cue).await?, "the edit settled");
+        assert_eq!(tracks_of(&library, &audio).await?, segments);
+
+        sync(&library).await?;
+        assert!(synced(&library, &cue).await?);
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
