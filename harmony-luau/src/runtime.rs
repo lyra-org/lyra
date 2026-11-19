@@ -1289,6 +1289,10 @@ impl Thread {
     }
 
     fn finish_resume(&self, mut stack: Stack<'_>, resumed: Result<bool>) -> Result<ThreadStatus> {
+        // Refused before it started: dropping the stack leaves its function for a later resume.
+        if resumed.is_err() && stack.is_unstarted() {
+            return resumed.map(|_| unreachable!("checked above"));
+        }
         let result = resumed.and_then(|yielded| {
             // Cancelled as it ran, and closed as it yielded.
             if yielded && stack.status() != sys::LUA_YIELD {
@@ -3056,6 +3060,14 @@ fn current_unix_seconds() -> i64 {
 
 /// Error message raised in a thread that exceeds its `interrupt_after` budget.
 pub const INTERRUPTED_ERROR: &str = "Luau execution interrupted";
+
+/// The error of an entry into Luau refused for want of native stack.
+pub const NATIVE_STACK_ERROR: &str = "native stack overflow";
+
+/// How much of the calling OS thread's native stack an entry into Luau, or into a native function,
+/// leaves for what may run before the next one checks: as deep a C recursion as Luau's own C-call
+/// limit allows, and a native function's frames.
+pub const NATIVE_STACK_RESERVE: usize = 512 * 1024;
 
 fn current_unix_millis() -> u64 {
     SystemTime::now()
@@ -6094,6 +6106,198 @@ mod tests {
         }
 
         assert_eq!(*locations.lock().unwrap(), [at_line(&origin, 2), None]);
+        Ok(())
+    }
+
+    /// Runs `test` on a thread of its own with `size` bytes of stack.
+    fn with_stack_of<T: Send + 'static>(
+        size: usize,
+        test: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        std::thread::Builder::new()
+            .stack_size(size)
+            .spawn(test)
+            .expect("spawn a test thread")
+            .join()
+            .expect("the test thread returns")
+    }
+
+    /// A native function, `name`, that holds a large frame and then has `enter` run its
+    /// argument, a function, which calls back into it.
+    fn reentering(
+        vm: &Vm,
+        name: &'static str,
+        enter: fn(&mut CallFrame<'_>, Function) -> Result<()>,
+    ) -> Result<()> {
+        let function = vm.create_function_with_options(
+            NativeFunctionOptions::new(ChunkOrigin::default()).function_name(name),
+            Arc::new(move |mut frame| {
+                let function: Function = frame.args.read()?;
+                let frame_padding = std::hint::black_box([0u8; 16 * 1024]);
+                enter(&mut frame, function)?;
+                std::hint::black_box(&frame_padding);
+                Ok(())
+            }),
+        )?;
+        vm.set_global_function(name, &function)
+    }
+
+    /// Host calls into Luau from native functions, nested past what the thread's stack holds,
+    /// fail with an error Luau code can catch instead of overflowing it.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires Luau C VM")]
+    fn reentry_past_the_native_stack_fails_with_a_catchable_error() -> Result<()> {
+        with_stack_of(1 << 20, || {
+            let vm = Vm::new()?;
+            vm.open_standard_libraries(StandardLibraries::all_supported())?;
+            reentering(&vm, "call", |_, function| {
+                function
+                    .call(&[Value::Function(function.clone())])
+                    .map(drop)
+            })?;
+            reentering(&vm, "resume", |frame, function| {
+                frame
+                    .vm
+                    .create_thread(&function)?
+                    .resume(&[Value::Function(function.clone())])
+                    .map(drop)
+            })?;
+            for entry in ["call", "resume"] {
+                let values = eval_str(
+                    &vm,
+                    &format!(
+                        "local function f(self) {entry}(self) end \
+                         return pcall({entry}, f)"
+                    ),
+                )?;
+                let [Value::Boolean(false), Value::String(message)] = values.as_slice() else {
+                    panic!("expected {entry} to fail, got {values:?}");
+                };
+                let message = String::from_utf8_lossy(message);
+                assert!(
+                    message.contains("native stack overflow"),
+                    "{entry}: {message}"
+                );
+                assert_eq!(stack_top(&vm), 0);
+            }
+            Ok(())
+        })
+    }
+
+    /// Runs `run` with less of the thread's native stack left than an entry into Luau needs.
+    fn short_of_native_stack<T>(run: impl FnOnce() -> T) -> T {
+        let padding = std::hint::black_box([0u8; 4096]);
+        let remaining =
+            stacker::remaining_stack().expect("the test thread's stack bounds can be read");
+        let result = if remaining < NATIVE_STACK_RESERVE {
+            run()
+        } else {
+            short_of_native_stack(run)
+        };
+        std::hint::black_box(&padding);
+        result
+    }
+
+    #[track_caller]
+    fn assert_native_stack_error<T: fmt::Debug>(result: Result<T>) {
+        assert!(
+            matches!(&result, Err(Error::Runtime(message)) if message == NATIVE_STACK_ERROR),
+            "{result:?}"
+        );
+    }
+
+    /// An entry refused for want of native stack runs nothing and leaves what it was given as it
+    /// was, so the same entry works with more stack.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires Luau C VM")]
+    fn a_refused_entry_leaves_its_function_and_thread_as_they_were() -> Result<()> {
+        let vm = Vm::new()?;
+        vm.open_standard_libraries(StandardLibraries::all_supported())?;
+        let function = vm.load_chunk(&Chunk::new(
+            Arc::<[u8]>::from(&b"local value = ... local ok, raised = pcall(coroutine.yield, value) return value, raised"[..]),
+            ChunkOrigin::default(),
+        ))?;
+        let unstarted = vm.create_thread(&function)?;
+        let yielded = vm.create_thread(&function)?;
+        assert_eq!(
+            yielded.resume(&[Value::Number(1.0)])?,
+            ThreadStatus::Yielded(vec![Value::Number(1.0)])
+        );
+
+        short_of_native_stack(|| {
+            assert_native_stack_error(function.call(&[Value::Number(2.0)]));
+            assert_native_stack_error(unstarted.resume(&[Value::Number(2.0)]));
+            assert_native_stack_error(yielded.resume_error(&RaisedError::from("stop")));
+        });
+        assert_eq!(stack_top(&vm), 0);
+        assert!(!unstarted.is_started());
+
+        assert_eq!(
+            unstarted.resume(&[Value::Number(3.0)])?,
+            ThreadStatus::Yielded(vec![Value::Number(3.0)])
+        );
+        assert_eq!(
+            yielded.resume_error(&RaisedError::from("stop"))?,
+            ThreadStatus::Completed(vec![Value::Number(1.0), string("stop")])
+        );
+        Ok(())
+    }
+
+    /// Luau recurses in C on its own, within its C-call limit and with no entry to check, and a
+    /// native function it then calls is refused rather than run short of native stack.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires Luau C VM")]
+    fn a_native_function_called_short_of_native_stack_is_refused() -> Result<()> {
+        static RAN: AtomicBool = AtomicBool::new(false);
+        with_stack_of(NATIVE_STACK_RESERVE + 256 * 1024, || {
+            let vm = Vm::new()?;
+            vm.open_standard_libraries(StandardLibraries::all_supported())?;
+            let probe = vm.create_function(
+                ChunkOrigin::default(),
+                Arc::new(|_| {
+                    RAN.store(true, Ordering::Relaxed);
+                    Ok(())
+                }),
+            )?;
+            vm.set_global_function("probe", &probe)?;
+            let values = eval_str(
+                &vm,
+                "local function nest(depth) \
+                     if depth == 0 then return probe() end \
+                     string.gsub('a', 'a', function() nest(depth - 1) end) \
+                 end \
+                 return pcall(nest, 190)",
+            )?;
+            let [Value::Boolean(false), Value::String(message)] = values.as_slice() else {
+                panic!("expected the probe to be refused, got {values:?}");
+            };
+            let message = String::from_utf8_lossy(message);
+            assert!(message.contains(NATIVE_STACK_ERROR), "{message}");
+            assert!(!RAN.load(Ordering::Relaxed));
+            Ok(())
+        })
+    }
+
+    /// Installing a global sets it raw: a metamethod on the globals table, which is Luau code,
+    /// doesn't run.
+    #[test]
+    #[cfg_attr(miri, ignore = "requires Luau C VM")]
+    fn setting_a_global_runs_no_metamethod() -> Result<()> {
+        let vm = Vm::new()?;
+        vm.open_standard_libraries(StandardLibraries::all_supported())?;
+        eval_str(
+            &vm,
+            "setmetatable(_G, { __newindex = function(t, k, v) rawset(t, 'intercepted', k) end })",
+        )?;
+        let function = vm.load_chunk(&Chunk::new(
+            Arc::<[u8]>::from(&b"return 1"[..]),
+            ChunkOrigin::default(),
+        ))?;
+        vm.set_global_function("installed", &function)?;
+        assert_eq!(
+            eval_str(&vm, "return intercepted, installed()")?,
+            vec![Value::Nil, Value::Number(1.0)]
+        );
         Ok(())
     }
 }

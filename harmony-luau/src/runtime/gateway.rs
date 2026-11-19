@@ -39,6 +39,8 @@ use harmony_luau_sys::{
 
 use super::{
     Error,
+    NATIVE_STACK_ERROR,
+    NATIVE_STACK_RESERVE,
     Result,
 };
 
@@ -100,12 +102,6 @@ unsafe extern "C-unwind" {
     ) -> c_int;
     fn harmony_luau_gateway_rawseti(L: *mut lua_State, idx: c_int, n: c_int) -> c_int;
     fn harmony_luau_gateway_rawset(L: *mut lua_State, idx: c_int) -> c_int;
-    fn harmony_luau_gateway_setfield(
-        L: *mut lua_State,
-        idx: c_int,
-        k: *const c_char,
-        len: usize,
-    ) -> c_int;
     fn harmony_luau_gateway_setmetatable(L: *mut lua_State, idx: c_int) -> c_int;
     fn harmony_luau_gateway_setreadonly(L: *mut lua_State, idx: c_int, enabled: c_int) -> c_int;
     fn harmony_luau_gateway_next(L: *mut lua_State, idx: c_int, more: *mut c_int) -> c_int;
@@ -157,6 +153,21 @@ unsafe extern "C-unwind" {
 
 /// Luau's error value for running out of memory, `LUA_MEMERRMSG` in its internal `ldebug.h`.
 pub(super) const MEMORY_ERROR: &str = "not enough memory";
+
+/// Whether the calling thread has less than [`NATIVE_STACK_RESERVE`] of its stack left. This
+/// measures the stack itself, so it holds where Luau's own C-call count doesn't see a native frame
+/// or undercounts how large one is. A thread whose stack bounds can't be read is never short.
+pub(super) fn is_short_of_native_stack() -> bool {
+    stacker::remaining_stack().is_some_and(|remaining| remaining < NATIVE_STACK_RESERVE)
+}
+
+/// Fails with [`NATIVE_STACK_ERROR`] when [`is_short_of_native_stack`].
+fn ensure_native_stack() -> Result<()> {
+    if is_short_of_native_stack() {
+        return Err(Error::Runtime(NATIVE_STACK_ERROR.to_string()));
+    }
+    Ok(())
+}
 
 const UNKNOWN_ERROR: &str = "unknown Luau error";
 
@@ -371,8 +382,9 @@ pub(super) unsafe fn raw_set(state: *mut lua_State, index: c_int) -> Result<()> 
     protected!(harmony_luau_gateway_rawset(state, index))
 }
 
+/// Sets a global raw, so no metamethod of the globals table runs.
 pub(super) unsafe fn set_global(state: *mut lua_State, name: &[u8]) -> Result<()> {
-    protected!(harmony_luau_gateway_setfield(
+    protected!(harmony_luau_gateway_rawsetfield(
         state,
         sys::LUA_GLOBALSINDEX,
         name.as_ptr().cast(),
@@ -471,8 +483,10 @@ pub(super) unsafe fn load(state: *mut lua_State, chunk_name: &CStr, bytecode: &[
 }
 
 /// Calls the function below the top `args` values, leaving all its results. Asking for every
-/// result keeps `lua_pcall` from growing the stack, so it cannot raise.
+/// result keeps `lua_pcall` from growing the stack, so it cannot raise. Refused with too little
+/// native stack left, leaving the function and its arguments where they are.
 pub(super) unsafe fn pcall(state: *mut lua_State, args: c_int) -> Result<()> {
+    ensure_native_stack()?;
     // SAFETY: the function and its arguments are on top, and `lua_pcall` is a protected call of
     // its own.
     let status = unsafe { sys::lua_pcall(state, args, sys::LUA_MULTRET, 0) };
@@ -480,12 +494,14 @@ pub(super) unsafe fn pcall(state: *mut lua_State, args: c_int) -> Result<()> {
     unsafe { check(state, status) }
 }
 
-/// Resumes `thread` from `from` and returns whether it yielded rather than finished.
+/// Resumes `thread` from `from` and returns whether it yielded rather than finished. Refused with
+/// too little native stack left, leaving the thread and its arguments as they are.
 pub(super) unsafe fn resume(
     from: *mut lua_State,
     thread: *mut lua_State,
     args: c_int,
 ) -> Result<bool> {
+    ensure_native_stack()?;
     let mut status = 0;
     protected!(harmony_luau_gateway_resume(from, thread, args, &mut status))?;
     // SAFETY: the status of the resume, which leaves its error on top of `thread`.
@@ -494,8 +510,10 @@ pub(super) unsafe fn resume(
 
 /// Resumes `thread` from `from` by raising the error value on top of `thread` where it yielded,
 /// so the nearest `pcall` in that thread catches it; with none, the thread finishes with the error.
-/// Returns whether it yielded again rather than finished.
+/// Returns whether it yielded again rather than finished. Refused with too little native stack
+/// left, leaving the thread and the error as they are.
 pub(super) unsafe fn resume_error(from: *mut lua_State, thread: *mut lua_State) -> Result<bool> {
+    ensure_native_stack()?;
     let mut status = 0;
     protected!(harmony_luau_gateway_resumeerror(from, thread, &mut status))?;
     // SAFETY: the status of the resume, which leaves its error on top of `thread`.

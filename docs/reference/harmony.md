@@ -40,6 +40,14 @@ functions that can raise: each runs under a protected call in `csrc/gateway.cpp`
 status. `clippy.toml` disallows those functions everywhere else.
 
 - A newly used raising function needs a shim, a gateway wrapper and a `clippy.toml` entry.
+- The gateway's entries into Luau, a call and a resume, fail with a runtime error of
+  `NATIVE_STACK_ERROR` rather than run once less than `NATIVE_STACK_RESERVE`, 512 KiB, of the
+  calling OS thread's stack is left, and leave the function or thread as it was; a thread that
+  hadn't started can be resumed later. Luau's call into a native function is refused the same
+  way. The reserve covers what Luau may recurse in C within its own C-call limit, and a native
+  function's frames, so a host thread that runs Luau needs well over 512 KiB of stack: the
+  reserve, and what its own code and plugin code use above it. A thread whose stack bounds
+  `stacker` can't read is never refused, and is left to Luau's own C-call limit.
 - When upgrading Luau, check for functions that have started to raise.
 - `Vm::with_options` asserts that Luau still defines the `LuauTableRobustOom` flag.
 - `harmony-luau` denies `unsafe` code outside four modules of `harmony-luau/src/runtime/`, and the

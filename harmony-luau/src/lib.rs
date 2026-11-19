@@ -50,6 +50,8 @@ pub use runtime::{
     InterruptSignal,
     IntoLuauReturn,
     ModuleId,
+    NATIVE_STACK_ERROR,
+    NATIVE_STACK_RESERVE,
     NativeAsyncFn,
     NativeFn,
     NativeFunctionOptions,

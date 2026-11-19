@@ -20,6 +20,7 @@ use harmony_luau_sys as sys;
 
 use super::{
     CallbackSlot,
+    NATIVE_STACK_ERROR,
     RaisedError,
     ReturnState,
     Vm,
@@ -103,11 +104,17 @@ pub(super) unsafe extern "C-unwind" fn native_callback(state: *mut sys::lua_Stat
 }
 
 /// Runs a native function and leaves its results on top of the stack, or the error to raise.
+/// One called with too little native stack left is refused, as an entry into Luau is.
 ///
 /// # Safety
 ///
 /// `state` is a live thread running a closure `Stack::push_native_function` made.
 unsafe fn call_native_function(state: *mut sys::lua_State) -> CallbackExit {
+    if gateway::is_short_of_native_stack() {
+        // SAFETY: a live state.
+        unsafe { gateway::push_error(state, NATIVE_STACK_ERROR) };
+        return CallbackExit::Raise;
+    }
     let state = NonNull::new(state).expect("Luau calls a native function on a thread");
     // SAFETY: a thread running such a closure, as the caller guarantees.
     let slot = unsafe { stack::callback_slot(state) };

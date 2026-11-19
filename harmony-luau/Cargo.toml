@@ -13,6 +13,7 @@ serde = ["dep:serde"]
 anyhow = { workspace = true, optional = true }
 harmony-luau-sys = { workspace = true }
 serde = { workspace = true, optional = true }
+stacker = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 
