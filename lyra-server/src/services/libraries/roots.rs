@@ -136,59 +136,75 @@ impl MediaRoots {
             .context("path resolution task panicked")?
     }
 
-    /// The deepest visible library holding `lexical` by name. It alone speaks for the path, so a
-    /// library nested in another keeps its own setting.
-    fn owner(&self, lexical: &Path) -> Option<&LibraryRoot> {
-        self.libraries
-            .iter()
-            .filter(|library| library.visible && lexical.starts_with(&library.lexical))
-            .max_by_key(|library| library.lexical.components().count())
+    /// Where every library's root leads now.
+    pub(crate) fn real_roots(&self) -> RealRoots {
+        RealRoots(
+            self.libraries
+                .iter()
+                .map(|library| canonical_root(&library.path))
+                .collect(),
+        )
     }
 
-    /// Whether the library speaking for `path` follows links.
+    /// The deepest library holding `lexical` by name, of libraries at one root the earliest
+    /// created. Its setting decides whether a link there is followed.
+    fn owner(&self, lexical: &Path) -> Option<&LibraryRoot> {
+        let mut owner: Option<&LibraryRoot> = None;
+        for library in &self.libraries {
+            if lexical.starts_with(&library.lexical)
+                && owner.is_none_or(|owner| {
+                    library.lexical.components().count() > owner.lexical.components().count()
+                })
+            {
+                owner = Some(library);
+            }
+        }
+        owner
+    }
+
+    /// The library speaking for `lexical`, if the viewer sees it.
+    fn visible_owner(&self, lexical: &Path) -> Option<&LibraryRoot> {
+        self.owner(lexical).filter(|owner| owner.visible)
+    }
+
+    /// Whether the library speaking for `path` is visible and follows links.
     pub(crate) fn follows_links_at(&self, path: &Path) -> bool {
-        self.owner(&lexical_normalize_path(path))
+        self.visible_owner(&lexical_normalize_path(path))
             .is_some_and(|owner| owner.follows_links)
     }
 
-    /// Whether any library root holds `target`, a canonical path.
+    /// Whether any library holds `target`, a canonical path.
     pub(crate) fn in_library(&self, target: &Path) -> bool {
-        self.target_visible(target).is_some()
+        self.real_roots().holder(target).is_some()
     }
 
-    /// Whether the deepest library root holding `target` is visible, if any holds it. A visible
-    /// library doesn't open what a hidden one nested in it holds to links; the two compare by
-    /// depth, a tie going to the visible one.
-    fn target_visible(&self, target: &Path) -> Option<bool> {
-        self.libraries
-            .iter()
-            .filter_map(|library| {
-                let root = canonical_root(&library.path)?;
-                target
-                    .starts_with(&root)
-                    .then(|| (root.components().count(), library.visible))
-            })
-            .max()
-            .map(|(_, visible)| visible)
+    fn sees_every_library(&self) -> bool {
+        self.libraries.iter().all(|library| library.visible)
     }
 
+    /// Whether the viewer may be served `target` through `path`: the library holding `target` is
+    /// one it sees, or none does and the library speaking for `path` follows links to it.
     fn admits(&self, path: &Path, target: &Path) -> bool {
         let lexical = lexical_normalize_path(path);
-        let owner = self.owner(&lexical);
+        let owner = self.visible_owner(&lexical);
         // `..` can climb out of a link and land back on the file's own name.
         let climbs = path
             .components()
             .any(|component| component == Component::ParentDir);
-        // An ordinary file of a visible library, which needs no other root to be read.
-        if !climbs && owner.is_some_and(|owner| owner.names(&lexical, target)) {
+        // Whichever library holds an ordinary file of one, a viewer seeing them all sees it, with
+        // no root to read but a linked one of its own.
+        if !climbs
+            && self.sees_every_library()
+            && owner.is_some_and(|owner| owner.names(&lexical, target))
+        {
             return true;
         }
         let covers = self.covers.as_deref().and_then(canonical_root);
         if covers.is_some_and(|covers| target.starts_with(covers)) {
             return true;
         }
-        match self.target_visible(target) {
-            Some(visible) => visible,
+        match self.real_roots().holder(target) {
+            Some(holder) => self.libraries[holder].visible,
             None => {
                 owner.is_some_and(|owner| owner.follows_links)
                     && (self.outside_rule)(target)
@@ -196,6 +212,28 @@ impl MediaRoots {
                     && std::fs::canonicalize(&lexical).is_ok_and(|named| named == target)
             }
         }
+    }
+}
+
+/// Where each library's root led at one moment, in the order the libraries were created. A root
+/// that led nowhere holds nothing.
+pub(crate) struct RealRoots(Vec<Option<PathBuf>>);
+
+impl RealRoots {
+    /// The library holding `target`, a real path, by its place in the order: the one whose root
+    /// holds it most deeply, and of libraries at one root the earliest created.
+    pub(crate) fn holder(&self, target: &Path) -> Option<usize> {
+        let mut holder: Option<(usize, usize)> = None;
+        for (index, root) in self.0.iter().enumerate() {
+            let Some(root) = root.as_deref().filter(|root| target.starts_with(root)) else {
+                continue;
+            };
+            let depth = root.components().count();
+            if holder.is_none_or(|(_, deepest)| depth > deepest) {
+                holder = Some((index, depth));
+            }
+        }
+        holder.map(|(index, _)| index)
     }
 }
 
@@ -441,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn a_link_into_a_hidden_library_nested_in_a_visible_one_is_refused() -> anyhow::Result<()> {
+    fn a_hidden_library_nested_in_a_visible_one_keeps_its_files() -> anyhow::Result<()> {
         let mut layout = layout(false)?;
         let hidden = layout.library.join("private");
         fs::create_dir_all(&hidden)?;
@@ -456,7 +494,11 @@ mod tests {
         let roots = layout.listener();
         assert!(refused(&roots, &link));
         assert!(refused(&roots, &folder.join("song.flac")));
-        assert_eq!(roots.resolve(&secret)?, secret, "the parent holds the file");
+        assert!(
+            refused(&roots, &secret),
+            "the nested library holds the file"
+        );
+        assert_eq!(layout.system().resolve(&secret)?, secret);
         Ok(())
     }
 
@@ -601,6 +643,86 @@ mod tests {
     }
 
     #[test]
+    fn a_visible_root_retargeted_over_a_hidden_one_doesnt_serve_its_files() -> anyhow::Result<()> {
+        let mut layout = layout(false)?;
+        let base = layout.library.parent().expect("library has a parent");
+        let (old, parent, alias) = (base.join("old"), base.join("parent"), base.join("alias"));
+        let hidden = parent.join("private");
+        fs::create_dir_all(&old)?;
+        fs::create_dir_all(&hidden)?;
+        fs::write(parent.join("song.flac"), "audio")?;
+        fs::write(hidden.join("secret.flac"), "audio")?;
+        symlink(&old, &alias)?;
+        layout.library_id = insert_library(&mut layout.db, "Alias", &alias, false);
+        insert_library(&mut layout.db, "Private", &hidden, false);
+
+        fs::remove_file(&alias)?;
+        symlink(&parent, &alias)?;
+        let roots = layout.listener();
+        assert_eq!(
+            roots.resolve(&alias.join("song.flac"))?,
+            parent.join("song.flac")
+        );
+        assert!(refused(&roots, &alias.join("private/secret.flac")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_hidden_root_turned_into_a_link_keeps_what_it_leads_to() -> anyhow::Result<()> {
+        let mut layout = layout(false)?;
+        let private = layout.library.join("private");
+        fs::create_dir_all(&private)?;
+        let secret = private.join("secret.flac");
+        fs::write(&secret, "audio")?;
+        let song = layout.library.join("song.flac");
+        fs::write(&song, "audio")?;
+        let hidden = layout.outside.join("hidden");
+        fs::create_dir_all(&hidden)?;
+        insert_library(&mut layout.db, "Hidden", &hidden, false);
+
+        let roots = layout.listener();
+        assert_eq!(roots.resolve(&secret)?, secret);
+        fs::remove_dir(&hidden)?;
+        symlink(&private, &hidden)?;
+        assert_eq!(roots.resolve(&song)?, song);
+        assert!(refused(&roots, &secret));
+        assert!(refused(&roots, &hidden.join("secret.flac")));
+        Ok(())
+    }
+
+    #[test]
+    fn of_libraries_at_one_root_the_earliest_holds_it_for_every_viewer() -> anyhow::Result<()> {
+        for hidden_first in [true, false] {
+            let mut layout = layout(false)?;
+            let shared = layout.outside.join("shared");
+            fs::create_dir_all(&shared)?;
+            let song = shared.join("song.flac");
+            fs::write(&song, "audio")?;
+            let alias = layout.other.join("alias");
+            symlink(&shared, &alias)?;
+            let (first, second) = if hidden_first {
+                (&shared, &alias)
+            } else {
+                (&alias, &shared)
+            };
+            let first_id = insert_library(&mut layout.db, "First", first, false);
+            let second_id = insert_library(&mut layout.db, "Second", second, false);
+            layout.library_id = if hidden_first { second_id } else { first_id };
+
+            let roots = layout.listener();
+            for path in [song.clone(), alias.join("song.flac")] {
+                assert_eq!(
+                    roots.resolve(&path).is_ok(),
+                    !hidden_first,
+                    "{} with the hidden library created first: {hidden_first}",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dot_dot_after_a_link_doesnt_name_a_file_in_a_hidden_nested_root() -> anyhow::Result<()> {
         let mut layout = layout(false)?;
         let (hidden, other) = (layout.library.join("private"), layout.library.join("other"));
@@ -614,7 +736,10 @@ mod tests {
 
         let roots = layout.listener();
         assert!(refused(&roots, &link.join("../private/song.flac")));
-        assert_eq!(roots.resolve(&secret)?, secret, "the parent holds the file");
+        assert!(
+            refused(&roots, &secret),
+            "the nested library holds the file"
+        );
         Ok(())
     }
 
