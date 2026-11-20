@@ -30,6 +30,7 @@ use axum::{
 use crate::services::{
     auth::{
         AuthError,
+        Recheck,
         access::AccessError,
         accounts::AccountError,
         api_keys::ApiKeyServiceError,
@@ -223,6 +224,12 @@ impl From<AuthError> for AppError {
             AuthError::RateLimited(retry_after) => Self::too_many_requests(retry_after),
             AuthError::Internal(err) => err.into(),
         }
+    }
+}
+
+impl From<Recheck> for AppError {
+    fn from(err: Recheck) -> Self {
+        AuthError::from(err).into()
     }
 }
 

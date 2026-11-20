@@ -313,6 +313,8 @@ async fn create_library(
 
     let library = {
         let mut db_write = STATE.db.write().await;
+        // The caller may have lost Admin while the directory was checked.
+        let principal = principal.current_with(&db_write, Permission::Admin)?;
         let user_db_id = principal.require(&db_write)?;
         let outcome = db_write.transaction_mut(
             |t| -> Result<Library, lyra_db::libraries::LibraryCreateError> {
@@ -365,7 +367,7 @@ async fn update_library(
     Path(id): Path<String>,
     Json(update): Json<LibraryUpdateRequest>,
 ) -> Result<Json<LibraryResponse>, AppError> {
-    let _principal = require_manage_libraries_on(bearer_credential(&headers), &id).await?;
+    let principal = require_manage_libraries_on(bearer_credential(&headers), &id).await?;
 
     if update.name.is_none()
         && update.language.is_none()
@@ -388,6 +390,12 @@ async fn update_library(
         .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
     let library =
         lyra_db::libraries::get_by_id(&db, library_db_id)?.ok_or_else(|| library_not_found(&id))?;
+    if update
+        .follow_links
+        .is_some_and(|follow| follow != library.follows_links())
+    {
+        principal.current_with(&db, Permission::Admin)?;
+    }
 
     let mut updated_name = library.name;
     let mut updated_language = library.language;
@@ -502,7 +510,7 @@ fn delete_library_docs(op: TransformOperation) -> TransformOperation {
 fn create_library_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Create library")
         .description(
-            "Creates a new library entry and starts background ingestion. Returns 201 when created. `directory` must be an existing directory; a name another library has, or a directory that is, holds or lies inside another library's directory, answers 409.",
+            "Creates a new library entry and starts background ingestion. Returns 201 when created. Requires Admin. `directory` must be an existing directory; a name another library has, or a directory that is, holds or lies inside another library's directory, answers 409.",
         )
         .response::<201, Json<LibraryResponse>>()
 }
@@ -510,7 +518,7 @@ fn create_library_docs(op: TransformOperation) -> TransformOperation {
 #[cfg(feature = "docgen")]
 fn update_library_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Update library").description(
-        "Updates library name, language, and country. Set language or country to null to clear.",
+        "Updates library name, language, country, purge window and link following. Set language, country or `purge_missing_after_days` to null to clear. Requires ManageLibraries and library access, and changing `follow_links` requires Admin.",
     )
 }
 
@@ -1298,11 +1306,8 @@ mod tests {
         setup_route_test().await?;
         let (manager, library) = {
             let mut db = STATE.db.write().await;
-            let manager = create_user_with_permissions(
-                &mut db,
-                "follow-links",
-                vec![Permission::ManageLibraries],
-            )?;
+            let manager =
+                create_user_with_permissions(&mut db, "follow-links", vec![Permission::Admin])?;
             let library = db.transaction_mut(|t| -> anyhow::Result<lyra_db::Library> {
                 Ok(lyra_db::libraries::create_with_creator(
                     t,
@@ -1343,6 +1348,137 @@ mod tests {
             .await
             .map_err(|err| anyhow::anyhow!("{err:?}"))?;
         assert!(!disabled.follow_links);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_an_admin_changes_follow_links() -> anyhow::Result<()> {
+        use axum::response::IntoResponse;
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        setup_route_test().await?;
+        let (manager, library) = {
+            let mut db = STATE.db.write().await;
+            let manager = create_user_with_permissions(
+                &mut db,
+                "link-manager",
+                vec![Permission::ManageLibraries],
+            )?;
+            let library = db.transaction_mut(|t| -> anyhow::Result<lyra_db::Library> {
+                Ok(lyra_db::libraries::create_with_creator(
+                    t,
+                    library_insert("Managed links", "managed-links"),
+                    manager,
+                )?)
+            })?;
+            (manager, library)
+        };
+        let session = crate::services::testing::create_session(manager, Default::default()).await?;
+        let update = |follow_links| {
+            update_library(
+                bearer_headers(&session.token),
+                Path(library.id.clone()),
+                Json(LibraryUpdateRequest {
+                    name: Some("Renamed links".into()),
+                    language: None,
+                    country: None,
+                    purge_missing_after_days: None,
+                    follow_links: Some(follow_links),
+                }),
+            )
+        };
+
+        let refused = update(true)
+            .await
+            .map(|_| ())
+            .expect_err("follow_links needs Admin");
+        assert_eq!(refused.into_response().status(), StatusCode::FORBIDDEN);
+        let stored = lyra_db::libraries::get_by_id(
+            &*STATE.db.read().await,
+            library.db_id.expect("created library has a db_id"),
+        )?
+        .expect("library stored");
+        assert!(!stored.follows_links());
+        assert_eq!(stored.name, "Managed links");
+
+        let Json(renamed) = update(false)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(renamed.name, "Renamed links");
+        assert!(!renamed.follow_links);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_an_admin_creates_a_library_and_never_over_another() -> anyhow::Result<()> {
+        use axum::response::IntoResponse;
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        setup_route_test().await?;
+        let root = tempfile::tempdir()?;
+        let music = root.path().join("music");
+        std::fs::create_dir_all(music.join("rock"))?;
+        let (manager, admin) = {
+            let mut db = STATE.db.write().await;
+            let manager = create_user_with_permissions(
+                &mut db,
+                "creator",
+                vec![Permission::ManageLibraries],
+            )?;
+            let admin = create_user_with_permissions(&mut db, "admin", vec![Permission::Admin])?;
+            let path_key = lyra_db::libraries::path_key_for(&music);
+            db.transaction_mut(|t| -> anyhow::Result<lyra_db::Library> {
+                Ok(lyra_db::libraries::create_system(
+                    t,
+                    lyra_db::libraries::LibraryInsert {
+                        id: nanoid(),
+                        name: "Music".into(),
+                        path: music.clone(),
+                        path_key,
+                        language: None,
+                        country: None,
+                        follow_links: false,
+                    },
+                )?)
+            })?;
+            (manager, admin)
+        };
+        let create = |token: String, name: &str, directory: &std::path::Path| {
+            create_library(
+                bearer_headers(&token),
+                Json(LibraryRequest {
+                    name: name.to_string(),
+                    directory: directory.to_string_lossy().into_owned(),
+                    language: None,
+                    country: None,
+                    follow_links: false,
+                }),
+            )
+        };
+        let manager_token = crate::services::testing::create_session(manager, Default::default())
+            .await?
+            .token;
+        let admin_token = crate::services::testing::create_session(admin, Default::default())
+            .await?
+            .token;
+
+        let refused = create(manager_token, "Elsewhere", root.path())
+            .await
+            .map(|_| ())
+            .expect_err("creating a library needs Admin");
+        assert_eq!(refused.into_response().status(), StatusCode::FORBIDDEN);
+
+        for directory in [root.path().to_path_buf(), music.clone(), music.join("rock")] {
+            let refused = create(admin_token.clone(), "Overlap", &directory)
+                .await
+                .map(|_| ())
+                .expect_err("libraries never overlap");
+            assert_eq!(
+                refused.into_response().status(),
+                StatusCode::CONFLICT,
+                "{}",
+                directory.display()
+            );
+        }
+        assert_eq!(lyra_db::libraries::get(&*STATE.db.read().await)?.len(), 1);
         Ok(())
     }
 

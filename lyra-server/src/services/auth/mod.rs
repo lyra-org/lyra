@@ -227,6 +227,15 @@ pub(crate) enum Recheck {
     Internal(anyhow::Error),
 }
 
+impl From<Recheck> for AuthError {
+    fn from(error: Recheck) -> Self {
+        match error {
+            Recheck::Internal(error) => Self::Internal(error),
+            other => Self::Forbidden(other.to_string()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum AuthCredential {
     Session { public_id: String },
@@ -397,8 +406,9 @@ define_permission_guard!(require_manage_server, Permission::ManageServer);
 define_permission_guard!(require_manage_users, Permission::ManageUsers);
 define_permission_guard!(require_sync_metadata, Permission::SyncMetadata);
 
+/// A library's directory names what on the host the server reads, so only an admin chooses one.
 pub(crate) async fn require_can_create_library(bearer: Option<&str>) -> AuthResult<Principal> {
-    require_permission_principal(bearer, Permission::ManageLibraries).await
+    require_permission_principal(bearer, Permission::Admin).await
 }
 
 #[derive(Clone)]
