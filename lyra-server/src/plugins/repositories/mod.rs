@@ -23,7 +23,10 @@ use std::{
 
 use agdb::DbAny;
 use harmony_core::{
-    plugin::PluginManifest,
+    plugin::{
+        PLUGIN_CONFIG_FILENAME,
+        PluginManifest,
+    },
     scopes::{
         EffectiveScopes,
         ScopedPlugin,
@@ -33,7 +36,9 @@ use harmony_repository::{
     FetchError,
     InstallError,
     InstalledBy,
+    ListedPlugin,
     PluginCandidate,
+    PluginSource,
     RateLimited,
     RejectedPlugin,
     RepoSpec,
@@ -50,6 +55,7 @@ use harmony_repository::{
     uninstall_plugin,
 };
 use lyra_db::nanoid;
+use semver::Version;
 use tokio::sync::{
     Mutex,
     MutexGuard,
@@ -299,8 +305,8 @@ pub(crate) struct PluginPreview {
     /// What installing the release would let plugins do; `None` without a
     /// release.
     pub(crate) access: Option<PluginAccess>,
-    /// The commit of the release an install would choose.
-    pub(crate) commit: Option<String>,
+    /// The release an install would choose, as an install names it.
+    pub(crate) release: Option<ShownRelease>,
     pub(crate) status: CatalogStatus,
     /// Origin of the plugin when a multi-plugin index points at another
     /// repository; `None` when it lives in the resolved repository itself.
@@ -514,14 +520,14 @@ fn listing_entries(listing: &RepositoryListing) -> Vec<repo_db::PluginRepository
                 db_id: None,
                 plugin_id: plugin.id.clone(),
                 subpath: source.subpath.clone(),
-                source_origin: source
-                    .via_repository
-                    .is_some()
-                    .then(|| source.origin.clone()),
+                source_origin: held_elsewhere(source).map(str::to_string),
                 version: offered.as_ref().map(|offered| offered.version.to_string()),
                 name: manifest.map(|manifest| manifest.name.clone()),
                 description: manifest.map(|manifest| manifest.description.clone()),
                 commit: offered.as_ref().map(|offered| offered.commit.clone()),
+                manifest_digest: offered
+                    .as_ref()
+                    .map(|offered| offered.manifest_digest.clone()),
                 dependencies: offered.as_ref().map(stored_dependencies),
                 scope_reasons: offered.as_ref().map(stored_scope_reasons),
                 scope_grants: offered.as_ref().map(stored_scope_grants),
@@ -534,6 +540,15 @@ fn listing_entries(listing: &RepositoryListing) -> Vec<repo_db::PluginRepository
         .collect()
 }
 
+/// The repository holding a listed plugin, when the index that lists it
+/// references it there rather than holding it itself.
+fn held_elsewhere(source: &PluginSource) -> Option<&str> {
+    source
+        .via_repository
+        .is_some()
+        .then_some(source.origin.as_str())
+}
+
 /// The subscription plugins installed from `origin` at `git_ref` belong
 /// to: the same source as [`RepoSpec::is_same_source`] sees it, so owner
 /// and name compare case-insensitively, and the same ref.
@@ -542,15 +557,19 @@ fn find_subscription<'a>(
     origin: &str,
     git_ref: Option<&str>,
 ) -> Option<&'a Subscription> {
-    let spec = RepoSpec::parse(origin, None).ok();
     subscriptions.iter().find(|subscription| {
         let repository = &subscription.repository;
-        repository.git_ref.as_deref() == git_ref
-            && match (&spec, RepoSpec::parse(&repository.origin, None)) {
-                (Some(spec), Ok(subscribed)) => spec.is_same_source(&subscribed),
-                _ => repository.origin == origin,
-            }
+        repository.git_ref.as_deref() == git_ref && is_same_origin(&repository.origin, origin)
     })
+}
+
+/// Whether two origins are the same source, as [`RepoSpec::is_same_source`]
+/// sees it; origins that don't parse must be equal.
+fn is_same_origin(left: &str, right: &str) -> bool {
+    match (RepoSpec::parse(left, None), RepoSpec::parse(right, None)) {
+        (Ok(left), Ok(right)) => left.is_same_source(&right),
+        _ => left == right,
+    }
 }
 
 /// Stores a fresh listing on the matching subscription, so update status
@@ -637,7 +656,7 @@ fn catalog_plugins(
                 description: String::new(),
                 scopes: Vec::new(),
                 access: None,
-                commit: None,
+                release: None,
                 status: catalog_status(&plugins_dir.join(&entry.plugin_id), offer),
                 source_origin: entry.source_origin.clone(),
                 official: official_repository && entry.source_origin.is_none(),
@@ -649,7 +668,10 @@ fn catalog_plugins(
                     preview.version = release.version.to_string();
                     preview.description = entry.description.clone().unwrap_or_default();
                     preview.scopes = release.scopes.clone();
-                    preview.commit = Some(release.commit.clone());
+                    preview.release = Some(ShownRelease {
+                        commit: release.commit.clone(),
+                        manifest_digest: release.manifest_digest.clone(),
+                    });
                     preview.access = Some(plugin_access(
                         &Reach::Release(&entry.plugin_id, release),
                         &installed,
@@ -722,12 +744,58 @@ pub(crate) struct InstallReport {
     pub(crate) failed: Vec<FailedInstall>,
 }
 
-/// A plugin chosen from a preview, with the commit of the release it
-/// showed.
+/// A release as an admin was shown it: its commit and the digest of its
+/// `plugin.json`, whose scopes they approve.
+#[derive(Debug, Clone)]
+pub(crate) struct ShownRelease {
+    pub(crate) commit: String,
+    pub(crate) manifest_digest: String,
+}
+
+impl ShownRelease {
+    /// Why the release of `version` offered now at `commit`, with the
+    /// `plugin.json` of `manifest_digest`, is not the one shown to the
+    /// admin in `shown_in`, such as "the preview"; `None` when it is.
+    fn changed(
+        &self,
+        id: &str,
+        version: &Version,
+        commit: &str,
+        manifest_digest: &str,
+        shown_in: &str,
+    ) -> Option<String> {
+        if self.commit != commit {
+            return Some(format!(
+                "plugin '{id}' changed since {shown_in}: it showed the release at commit {}, but \
+                 {version} at commit {commit} is offered now",
+                self.commit
+            ));
+        }
+        (self.manifest_digest != manifest_digest).then(|| {
+            format!(
+                "plugin '{id}' changed since {shown_in}: the release at commit {commit} is \
+                 offered with another {PLUGIN_CONFIG_FILENAME} now"
+            )
+        })
+    }
+}
+
+/// A plugin chosen from a preview, bound to where the preview showed it and
+/// the release it showed.
 #[derive(Debug, Clone)]
 pub(crate) struct PreviewedPlugin {
     pub(crate) id: String,
-    pub(crate) commit: String,
+    /// The repository holding the plugin, when the previewed index
+    /// references it there.
+    pub(crate) source_origin: Option<String>,
+    pub(crate) release: ShownRelease,
+}
+
+/// An update an admin approved, bound to the release its status showed.
+#[derive(Debug, Clone)]
+pub(crate) struct ApprovedUpdate {
+    pub(crate) id: String,
+    pub(crate) release: ShownRelease,
 }
 
 /// Which plugins an install takes from a repository.
@@ -799,16 +867,12 @@ async fn resolve_selection(
                     });
                     continue;
                 };
-                match &listed.offer {
-                    Ok(offer) if offer.commit != previewed.commit => changed.push(FailedInstall {
+                match preview_changed(previewed, listed) {
+                    Some(error) => changed.push(FailedInstall {
                         id: previewed.id.clone(),
-                        error: format!(
-                            "plugin '{}' changed since the preview: it showed the release at \
-                             commit {}, but {} at commit {} is offered now",
-                            previewed.id, previewed.commit, offer.manifest.version, offer.commit
-                        ),
+                        error,
                     }),
-                    _ => ids.push(previewed.id.clone()),
+                    None => ids.push(previewed.id.clone()),
                 }
             }
             Some(ids)
@@ -856,6 +920,37 @@ async fn resolve_selection(
         changed,
         held,
     })
+}
+
+/// Why the plugin `listed` offers now is not the one `previewed` showed:
+/// held in another repository, or offered at another release. One without
+/// an offer now is left to fail with the reason.
+fn preview_changed(previewed: &PreviewedPlugin, listed: &ListedPlugin) -> Option<String> {
+    let id = &previewed.id;
+    let source = held_elsewhere(&listed.source);
+    let same_source = match (previewed.source_origin.as_deref(), source) {
+        (Some(previewed), Some(listed)) => is_same_origin(previewed, listed),
+        (previewed, listed) => previewed == listed,
+    };
+    if !same_source {
+        let held = |origin: Option<&str>| match origin {
+            Some(origin) => format!("held in {origin}"),
+            None => "held in this repository".to_string(),
+        };
+        return Some(format!(
+            "plugin '{id}' changed since the preview: it showed the plugin {}, but it is {} now",
+            held(previewed.source_origin.as_deref()),
+            held(source)
+        ));
+    }
+    let offer = listed.offer.as_ref().ok()?;
+    previewed.release.changed(
+        id,
+        &offer.manifest.version,
+        &offer.commit,
+        &offer.manifest_digest,
+        "the preview",
+    )
 }
 
 /// The selected plugins, `ids` or every listed one, that are installed
@@ -1048,6 +1143,7 @@ fn candidate_release(candidate: &PluginCandidate) -> OfferedRelease {
     OfferedRelease {
         version: manifest.version.clone(),
         commit: candidate.source.commit.clone(),
+        manifest_digest: candidate.manifest_digest.clone(),
         scopes: manifest.scopes.clone(),
         scope_reasons: manifest.scope_reasons.clone(),
         scope_grants: manifest.scope_grants.clone(),
@@ -1175,7 +1271,7 @@ pub(crate) enum UpdateSelection<'a> {
     All,
     /// The named plugins, each only to the release its status showed,
     /// granting the scopes that release lets plugins reach.
-    Approved(&'a [PreviewedPlugin]),
+    Approved(&'a [ApprovedUpdate]),
 }
 
 /// Loads the source record of an installed, repository-managed plugin.
@@ -1280,13 +1376,30 @@ struct UpdateSource {
 }
 
 /// What updating the plugin `id`, installed at `record`, comes to when its
-/// repository offers `offered`, under `selection`, before holds.
+/// repository offers `offered`, under `selection`, before holds. A plugin
+/// `selection` approved at a release other than the one offered fails, even
+/// when the offer is not newer.
 fn update_outcome(
     id: &str,
     record: &SourceRecord,
     offered: Offered,
     selection: UpdateSelection<'_>,
 ) -> UpdateOutcome {
+    let approved = match selection {
+        UpdateSelection::All => None,
+        UpdateSelection::Approved(plugins) => plugins.iter().find(|plugin| plugin.id == id),
+    };
+    if let (Some(approved), Ok(release)) = (approved, &offered)
+        && let Some(error) = approved.release.changed(
+            id,
+            &release.version,
+            &release.commit,
+            &release.manifest_digest,
+            "its status",
+        )
+    {
+        return UpdateOutcome::Failed(error);
+    }
     let release = match (UpdateStatus::compare(&record.version, &offered), offered) {
         (UpdateStatus::UpToDate, _) => return UpdateOutcome::UpToDate,
         (UpdateStatus::Incompatible { requires }, _) => {
@@ -1295,19 +1408,6 @@ fn update_outcome(
         (UpdateStatus::UpdateAvailable, Ok(release)) => release,
         _ => return UpdateOutcome::Unknown,
     };
-    let approved = match selection {
-        UpdateSelection::All => None,
-        UpdateSelection::Approved(plugins) => plugins.iter().find(|plugin| plugin.id == id),
-    };
-    if let Some(approved) = approved
-        && approved.commit != release.commit
-    {
-        return UpdateOutcome::Failed(format!(
-            "plugin '{id}' changed since its status: it showed the release at commit {}, but {} \
-             at commit {} is offered now",
-            approved.commit, release.version, release.commit
-        ));
-    }
     UpdateOutcome::Newer {
         release,
         approved: approved.is_some(),
@@ -2303,7 +2403,7 @@ mod tests {
             Some(r2.clone())
         );
 
-        let stale = [previewed("changed", "1")];
+        let stale = [approved("changed", "1", &scoped.to_string())];
         let report =
             update_plugins_in(plugins_dir.path(), UpdateSelection::Approved(&stale)).await?;
         let [failed] = &report.failed[..] else {
@@ -2314,12 +2414,71 @@ mod tests {
             "{failed:?}"
         );
 
-        let approved = [previewed("changed", "2")];
+        let edited = [approved("changed", "2", &changed_at(HOST_REQUIREMENT))];
+        let report =
+            update_plugins_in(plugins_dir.path(), UpdateSelection::Approved(&edited)).await?;
+        let [failed] = &report.failed[..] else {
+            panic!("expected one failure: {report:?}");
+        };
+        assert_eq!(
+            failed.error,
+            format!(
+                "plugin 'changed' changed since its status: the release at commit {r2} is \
+                 offered with another plugin.json now"
+            )
+        );
+        assert!(report.updated.is_empty() && forge.downloads().is_empty());
+
+        let approved = [approved("changed", "2", &scoped.to_string())];
         let report =
             update_plugins_in(plugins_dir.path(), UpdateSelection::Approved(&approved)).await?;
         assert!(report.failed.is_empty(), "{report:?}");
         let updated: Vec<_> = report.updated.iter().map(|u| u.version.as_str()).collect();
         assert_eq!(updated, ["2.0.0"]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approved_updates_fail_when_the_offer_is_no_longer_the_approved_release()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::plugins::testing::init_default_test_state()?;
+        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        let forge = catalog_forge(
+            HOST_REQUIREMENT,
+            HOST_REQUIREMENT,
+            changed_at(HOST_REQUIREMENT),
+        )
+        .await?;
+        let plugins_dir = tempfile::TempDir::new()?;
+        install_records(plugins_dir.path(), &forge.origin, &[("changed", "2.0.0")])?;
+        let r2 = "2".repeat(40);
+
+        let approved = [approved(
+            "changed",
+            "4",
+            &manifest_json("changed", "3.0.0", HOST_REQUIREMENT),
+        )];
+        let report =
+            update_plugins_in(plugins_dir.path(), UpdateSelection::Approved(&approved)).await?;
+        let failed: Vec<_> = report
+            .failed
+            .iter()
+            .map(|failed| (failed.id.as_str(), failed.error.clone()))
+            .collect();
+        assert_eq!(
+            failed,
+            [(
+                "changed",
+                format!(
+                    "plugin 'changed' changed since its status: it showed the release at commit \
+                     {}, but 2.0.0 at commit {r2} is offered now",
+                    "4".repeat(40)
+                )
+            )]
+        );
+        assert!(report.up_to_date.is_empty(), "{report:?}");
+        assert!(forge.downloads().is_empty(), "{:?}", forge.downloads());
         Ok(())
     }
 
@@ -2345,7 +2504,7 @@ mod tests {
             }],
         };
 
-        let approved = [previewed("changed", "2")];
+        let approved = [approved("changed", "2", &changed_at(HOST_REQUIREMENT))];
         for selection in [UpdateSelection::All, UpdateSelection::Approved(&approved)] {
             let report = update_plugins_in(plugins_dir.path(), selection).await?;
             let held: Vec<_> = report
@@ -2517,7 +2676,10 @@ mod tests {
         let report = install_to_disk(
             &forge.origin,
             None,
-            Selection::Previewed(&[previewed("changed", "2"), previewed("same", "2")]),
+            Selection::Previewed(&[
+                previewed("changed", "2", &changed_at(HOST_REQUIREMENT)),
+                previewed("same", "2", &same_manifest()),
+            ]),
             &server_build(),
             plugins_dir.path(),
         )
@@ -2842,6 +3004,7 @@ mod tests {
                 description: None,
                 version: Some(version.to_string()),
                 commit: Some("1".repeat(40)),
+                manifest_digest: Some("d".repeat(64)),
                 scopes: Some(Vec::new()),
                 scope_reasons: None,
                 scope_grants: None,
@@ -3215,7 +3378,10 @@ mod tests {
         let report = install_to_disk(
             &forge.origin,
             None,
-            Selection::Previewed(&[previewed("same", "2"), previewed("changed", "2")]),
+            Selection::Previewed(&[
+                previewed("same", "2", &same_manifest()),
+                previewed("changed", "2", &changed_at("0.1")),
+            ]),
             &BuildInfo::default(),
             plugins_dir.path(),
         )
@@ -3257,7 +3423,7 @@ mod tests {
             .iter()
             .find(|plugin| plugin.id == "update")
             .expect("listed under its id");
-        assert!(reserved.commit.is_none(), "{reserved:?}");
+        assert!(reserved.release.is_none(), "{reserved:?}");
         assert!(
             reserved
                 .error
@@ -3440,7 +3606,10 @@ mod tests {
         };
         assert_eq!(plugin.error, None);
         assert_eq!(plugin.version, "1.0.0");
-        assert_eq!(plugin.commit.as_deref(), Some(release.as_str()));
+        assert_eq!(
+            plugin.release.as_ref().map(|shown| shown.commit.as_str()),
+            Some(release.as_str())
+        );
         assert_eq!(plugin.description, "the release");
         assert!(
             plugin.scopes.is_empty(),
@@ -3480,7 +3649,7 @@ mod tests {
             panic!("expected one plugin: {:?}", preview.plugins);
         };
         assert_eq!(plugin.id, "foo");
-        assert!(plugin.name.is_empty() && plugin.version.is_empty() && plugin.commit.is_none());
+        assert!(plugin.name.is_empty() && plugin.version.is_empty() && plugin.release.is_none());
         assert_eq!(
             plugin.error.as_deref(),
             Some("no releases: the repository has no versions.json")
@@ -3632,11 +3801,35 @@ mod tests {
         Ok(())
     }
 
-    fn previewed(id: &str, commit: &str) -> PreviewedPlugin {
+    /// The release at the commit `commit` repeats, with the `plugin.json`
+    /// `manifest`.
+    fn shown_release(commit: &str, manifest: &str) -> ShownRelease {
+        ShownRelease {
+            commit: commit.repeat(40),
+            manifest_digest: blake3::hash(manifest.as_bytes()).to_hex().to_string(),
+        }
+    }
+
+    /// `id` previewed in the repository itself, at [`shown_release`].
+    fn previewed(id: &str, commit: &str, manifest: &str) -> PreviewedPlugin {
         PreviewedPlugin {
             id: id.to_string(),
-            commit: commit.repeat(40),
+            source_origin: None,
+            release: shown_release(commit, manifest),
         }
+    }
+
+    /// An update of `id` approved at [`shown_release`].
+    fn approved(id: &str, commit: &str, manifest: &str) -> ApprovedUpdate {
+        ApprovedUpdate {
+            id: id.to_string(),
+            release: shown_release(commit, manifest),
+        }
+    }
+
+    /// The `plugin.json` of `same` in [`catalog_forge`].
+    fn same_manifest() -> String {
+        manifest_json("same", "1.0.0", HOST_REQUIREMENT)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3671,9 +3864,9 @@ mod tests {
         };
 
         let stale = [
-            previewed("same", "2"),
-            previewed("changed", "1"),
-            previewed("gone", "2"),
+            previewed("same", "2", &same_manifest()),
+            previewed("changed", "1", &changed_at(HOST_REQUIREMENT)),
+            previewed("gone", "2", &same_manifest()),
         ];
         let report = install(Selection::Previewed(&stale)).await?;
         assert_eq!(installed(&report), [("same".into(), "1.0.0".into())]);
@@ -3692,7 +3885,7 @@ mod tests {
             "{failed:?}"
         );
 
-        let unlisted = [previewed("gone", "2")];
+        let unlisted = [previewed("gone", "2", &same_manifest())];
         let error = install(Selection::Previewed(&unlisted)).await.unwrap_err();
         assert!(
             matches!(
@@ -3711,6 +3904,157 @@ mod tests {
                 ("changed".into(), "2.0.0".into())
             ]
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn installs_fail_plugins_previewed_with_another_manifest_or_source() -> anyhow::Result<()>
+    {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::plugins::testing::init_default_test_state()?;
+        let forge = catalog_forge(
+            HOST_REQUIREMENT,
+            HOST_REQUIREMENT,
+            changed_at(HOST_REQUIREMENT),
+        )
+        .await?;
+        let plugins_dir = tempfile::TempDir::new()?;
+        let install = async |plugins: &[PreviewedPlugin]| {
+            install_to_disk(
+                &forge.origin,
+                None,
+                Selection::Previewed(plugins),
+                &BuildInfo::default(),
+                plugins_dir.path(),
+            )
+            .await
+        };
+        let r2 = "2".repeat(40);
+
+        let elsewhere = PreviewedPlugin {
+            source_origin: Some("https://example.org/o/elsewhere".into()),
+            ..previewed("same", "2", &same_manifest())
+        };
+        let edited = previewed("changed", "2", &manifest_json("changed", "2.0.0", "*"));
+        let report = install(&[elsewhere, edited]).await?;
+        assert!(report.installed.is_empty(), "{report:?}");
+        let failed: Vec<_> = report
+            .failed
+            .iter()
+            .map(|failed| (failed.id.as_str(), failed.error.clone()))
+            .collect();
+        assert_eq!(
+            failed,
+            [
+                (
+                    "same",
+                    "plugin 'same' changed since the preview: it showed the plugin held in \
+                     https://example.org/o/elsewhere, but it is held in this repository now"
+                        .to_string()
+                ),
+                (
+                    "changed",
+                    format!(
+                        "plugin 'changed' changed since the preview: the release at commit {r2} \
+                         is offered with another plugin.json now"
+                    )
+                ),
+            ]
+        );
+        assert!(forge.downloads().is_empty(), "{:?}", forge.downloads());
+
+        let report = install(&[
+            previewed("same", "2", &same_manifest()),
+            previewed("changed", "2", &changed_at(HOST_REQUIREMENT)),
+        ])
+        .await?;
+        assert!(report.failed.is_empty(), "{report:?}");
+        let installed: Vec<_> = report
+            .installed
+            .iter()
+            .map(|plugin| (plugin.id.as_str(), plugin.version.as_str()))
+            .collect();
+        assert_eq!(installed, [("same", "1.0.0"), ("changed", "2.0.0")]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn installs_fail_plugins_an_index_now_references_elsewhere() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::plugins::testing::init_default_test_state()?;
+        let manifest = manifest_json("remote", "1.0.0", HOST_REQUIREMENT);
+        let (r2, r3) = ("2".repeat(40), "3".repeat(40));
+        let holder = TestForge::start(
+            vec![(
+                "versions.json".into(),
+                versions_json(&[(&r3, HOST_REQUIREMENT)]),
+            )],
+            vec![(
+                r3,
+                vec![
+                    ("plugin.json".into(), manifest.clone()),
+                    ("init.luau".into(), "return {}".into()),
+                ],
+            )],
+        )
+        .await?;
+        let index = serde_json::json!({
+            "schema_version": 1,
+            "name": "Index",
+            "plugins": [{ "url": holder.origin }],
+        })
+        .to_string();
+        let forge = TestForge::start(
+            vec![(
+                "versions.json".into(),
+                versions_json(&[(&r2, HOST_REQUIREMENT)]),
+            )],
+            vec![(r2, vec![("repository.json".into(), index)])],
+        )
+        .await?;
+        let plugins_dir = tempfile::TempDir::new()?;
+        let install = async |plugins: &[PreviewedPlugin]| {
+            install_to_disk(
+                &forge.origin,
+                None,
+                Selection::Previewed(plugins),
+                &BuildInfo::default(),
+                plugins_dir.path(),
+            )
+            .await
+        };
+        let held_in = RepoSpec::parse(&holder.origin, None)?.canonical_url();
+
+        let report = install(&[previewed("remote", "3", &manifest)]).await?;
+        assert!(report.installed.is_empty(), "{report:?}");
+        let failed: Vec<_> = report
+            .failed
+            .iter()
+            .map(|failed| (failed.id.as_str(), failed.error.clone()))
+            .collect();
+        assert_eq!(
+            failed,
+            [(
+                "remote",
+                format!(
+                    "plugin 'remote' changed since the preview: it showed the plugin held in this \
+                     repository, but it is held in {held_in} now"
+                )
+            )]
+        );
+
+        let report = install(&[PreviewedPlugin {
+            source_origin: Some(holder.origin.replace("/o/r", "/O/R")),
+            ..previewed("remote", "3", &manifest)
+        }])
+        .await?;
+        assert!(report.failed.is_empty(), "{report:?}");
+        let installed: Vec<_> = report
+            .installed
+            .iter()
+            .map(|plugin| plugin.id.as_str())
+            .collect();
+        assert_eq!(installed, ["remote"]);
         Ok(())
     }
 
@@ -3747,6 +4091,7 @@ mod tests {
             Ok(OfferedRelease {
                 version: Version::parse(version).unwrap(),
                 commit: "1".repeat(40),
+                manifest_digest: "d".repeat(64),
                 scopes: Vec::new(),
                 scope_reasons: BTreeMap::new(),
                 scope_grants: BTreeMap::new(),
@@ -3811,6 +4156,7 @@ mod tests {
             description: None,
             version: version.map(str::to_string),
             commit: version.map(|_| "1".repeat(40)),
+            manifest_digest: version.map(|_| "d".repeat(64)),
             scopes: version.map(|_| Vec::new()),
             scope_reasons: None,
             scope_grants: None,
@@ -3928,6 +4274,7 @@ mod tests {
             description: None,
             version: Some(version.to_string()),
             commit: Some("1".repeat(40)),
+            manifest_digest: Some("d".repeat(64)),
             scopes: Some(Vec::new()),
             scope_reasons: None,
             scope_grants: None,
@@ -4004,7 +4351,7 @@ mod tests {
                     plugin.id,
                     plugin.name,
                     plugin.version,
-                    plugin.commit,
+                    plugin.release.as_ref().map(|shown| &shown.commit),
                     plugin.status,
                     plugin.error,
                     plugin.access.as_ref().map(|access| &access.effects)
@@ -4162,6 +4509,7 @@ mod tests {
             description: None,
             version: Some("1.0.0".into()),
             commit: Some("1".repeat(40)),
+            manifest_digest: Some("d".repeat(64)),
             scopes: Some(Vec::new()),
             scope_reasons: None,
             scope_grants: None,
@@ -4478,6 +4826,7 @@ mod tests {
                     name: None,
                     description: None,
                     commit: None,
+                    manifest_digest: None,
                     scopes: None,
                     requires: None,
                     error: None,

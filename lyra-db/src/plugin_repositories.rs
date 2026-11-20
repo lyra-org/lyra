@@ -54,6 +54,9 @@ pub struct PluginRepositoryEntry {
     pub description: Option<String>,
     /// That release's commit.
     pub commit: Option<String>,
+    /// The BLAKE3 digest, in lowercase hex, of that release's `plugin.json`
+    /// as the listing read it.
+    pub manifest_digest: Option<String>,
     /// The scopes the plugin declares at that release.
     pub scopes: Option<Vec<String>>,
     /// The server requirement that excludes the server, when no release
@@ -496,6 +499,7 @@ mod tests {
             name: None,
             description: None,
             commit: None,
+            manifest_digest: None,
             scopes: None,
             scope_reasons: None,
             scope_grants: None,

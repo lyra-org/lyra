@@ -245,6 +245,7 @@ pub(crate) mod tests {
                     description: None,
                     version: Some("2.0.0".into()),
                     commit: Some("b".repeat(40)),
+                    manifest_digest: Some("d".repeat(64)),
                     scopes: Some(Vec::new()),
                     scope_reasons: None,
                     scope_grants: None,

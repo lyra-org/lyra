@@ -86,6 +86,8 @@ pub(crate) struct OfferedRelease {
     /// The plugin's version at the release.
     pub(crate) version: Version,
     pub(crate) commit: String,
+    /// The digest of the release's `plugin.json` the offer was read from.
+    pub(crate) manifest_digest: String,
     /// The scopes the plugin declares at the release.
     pub(crate) scopes: Vec<String>,
     /// What its author says some of them are for at the release, by scope.
@@ -125,6 +127,7 @@ pub(super) fn listed_offer(plugin: &ListedPlugin) -> Offered {
         Ok(offer) => Ok(OfferedRelease {
             version: offer.manifest.version.clone(),
             commit: offer.commit.clone(),
+            manifest_digest: offer.manifest_digest.clone(),
             scopes: offer.manifest.scopes.clone(),
             scope_reasons: offer.manifest.scope_reasons.clone(),
             scope_grants: offer.manifest.scope_grants.clone(),
@@ -142,7 +145,9 @@ pub(super) fn listed_offer(plugin: &ListedPlugin) -> Offered {
 }
 
 pub(super) fn stored_offer(entry: &repo_db::PluginRepositoryEntry) -> Offered {
-    let (Some(version), Some(commit)) = (&entry.version, &entry.commit) else {
+    let (Some(version), Some(commit), Some(manifest_digest)) =
+        (&entry.version, &entry.commit, &entry.manifest_digest)
+    else {
         return Err(match &entry.requires {
             Some(requires) => Unoffered::Incompatible {
                 requires: requires.clone(),
@@ -195,6 +200,7 @@ pub(super) fn stored_offer(entry: &repo_db::PluginRepositoryEntry) -> Offered {
     Ok(OfferedRelease {
         version: Version::parse(version).map_err(unreadable)?,
         commit: commit.clone(),
+        manifest_digest: manifest_digest.clone(),
         scopes,
         scope_grants,
         scope_reasons: entry
@@ -744,6 +750,7 @@ mod tests {
         OfferedRelease {
             version: Version::parse(version).expect("version"),
             commit: "2".repeat(40),
+            manifest_digest: "d".repeat(64),
             scopes: Vec::new(),
             scope_reasons: BTreeMap::new(),
             scope_grants: BTreeMap::new(),
@@ -1724,6 +1731,7 @@ mod tests {
             name: Some("A".into()),
             description: None,
             commit: Some("2".repeat(40)),
+            manifest_digest: Some("d".repeat(64)),
             scopes: Some(scopes.iter().map(ToString::to_string).collect()),
             requires: None,
             error: None,

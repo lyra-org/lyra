@@ -210,6 +210,10 @@ struct OfferedReleaseResponse {
     version: String,
     /// The release commit an update request names to approve it.
     commit: String,
+    /// The BLAKE3 digest, in lowercase hex, of the release's `plugin.json`
+    /// as the offer was read from the forge's raw file; an update request
+    /// names it with `commit` to approve the release.
+    manifest_digest: String,
     /// The scopes the plugin declares at the release.
     scopes: Vec<String>,
 }
@@ -432,21 +436,68 @@ struct RepositoryUrlRequest {
     git_ref: Option<String>,
 }
 
-/// A plugin to install, bound to the release its preview showed.
+/// A plugin to install, bound to where its preview showed it and the
+/// release it showed.
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Deserialize)]
 struct PreviewedPluginRequest {
     id: String,
+    /// The `source` the preview showed for the plugin, omitted when it
+    /// showed none. When another repository holds the plugin now, it fails
+    /// to install.
+    #[serde(default)]
+    source: Option<PluginPreviewSourceRequest>,
     /// The `commit` the preview showed for the plugin. When the repository
     /// offers another release now, the plugin fails to install.
     commit: String,
+    /// The `manifest_digest` the preview showed for the plugin. When the
+    /// release at `commit` is offered with another `plugin.json` now, the
+    /// plugin fails to install.
+    manifest_digest: String,
+}
+
+/// The repository holding a plugin a previewed index references.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Deserialize)]
+struct PluginPreviewSourceRequest {
+    origin: String,
 }
 
 impl PreviewedPluginRequest {
     fn into_previewed(self) -> repositories_service::PreviewedPlugin {
         repositories_service::PreviewedPlugin {
             id: self.id,
-            commit: self.commit,
+            source_origin: self.source.map(|source| source.origin),
+            release: repositories_service::ShownRelease {
+                commit: self.commit,
+                manifest_digest: self.manifest_digest,
+            },
+        }
+    }
+}
+
+/// An update to approve, bound to the release its status offered.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Deserialize)]
+struct ApprovedUpdateRequest {
+    id: String,
+    /// The `commit` of the release the plugin's status offered. When the
+    /// repository offers another release now, the plugin fails to update.
+    commit: String,
+    /// The `manifest_digest` of the release the plugin's status offered.
+    /// When the release at `commit` is offered with another `plugin.json`
+    /// now, the plugin fails to update.
+    manifest_digest: String,
+}
+
+impl ApprovedUpdateRequest {
+    fn into_approved(self) -> repositories_service::ApprovedUpdate {
+        repositories_service::ApprovedUpdate {
+            id: self.id,
+            release: repositories_service::ShownRelease {
+                commit: self.commit,
+                manifest_digest: self.manifest_digest,
+            },
         }
     }
 }
@@ -471,12 +522,13 @@ struct RepositoryInstallRequest {
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Deserialize)]
 struct UpdatePluginsRequest {
-    /// Plugins to update, each to the release `commit` its status offered,
-    /// granting the scopes and HTTP hosts that release lets plugins reach. Omitted updates
-    /// every repository-managed plugin whose update is not held. An empty
-    /// list is rejected.
+    /// Plugins to update, each to the release its status offered, named by
+    /// its `commit` and `manifest_digest`, granting the scopes and HTTP
+    /// hosts that release lets plugins reach. Omitted updates every
+    /// repository-managed plugin whose update is not held. An empty list is
+    /// rejected.
     #[serde(default)]
-    plugins: Option<Vec<PreviewedPluginRequest>>,
+    plugins: Option<Vec<ApprovedUpdateRequest>>,
 }
 
 /// Where an installed plugin stands against its subscribed repository.
@@ -538,6 +590,11 @@ struct PluginPreviewResponse {
     /// The commit of the release an install would choose.
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
+    /// The BLAKE3 digest, in lowercase hex, of that release's `plugin.json`
+    /// as the forge's raw file served it. An install names it with `commit`
+    /// and `source`; the downloaded `plugin.json` must have the same bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest_digest: Option<String>,
     #[serde(flatten)]
     status: CatalogStatusResponse,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1013,20 +1070,27 @@ fn plugin_preview_responses(
 ) -> Vec<PluginPreviewResponse> {
     plugins
         .into_iter()
-        .map(|plugin| PluginPreviewResponse {
-            id: plugin.id,
-            name: plugin.name,
-            version: plugin.version,
-            description: plugin.description,
-            scopes: plugin.scopes,
-            access: plugin.access.map(plugin_access_response),
-            commit: plugin.commit,
-            status: catalog_status_response(plugin.status),
-            source: plugin
-                .source_origin
-                .map(|origin| PluginPreviewSourceResponse { origin }),
-            official: plugin.official,
-            error: plugin.error,
+        .map(|plugin| {
+            let (commit, manifest_digest) = plugin
+                .release
+                .map(|release| (release.commit, release.manifest_digest))
+                .unzip();
+            PluginPreviewResponse {
+                id: plugin.id,
+                name: plugin.name,
+                version: plugin.version,
+                description: plugin.description,
+                scopes: plugin.scopes,
+                access: plugin.access.map(plugin_access_response),
+                commit,
+                manifest_digest,
+                status: catalog_status_response(plugin.status),
+                source: plugin
+                    .source_origin
+                    .map(|origin| PluginPreviewSourceResponse { origin }),
+                official: plugin.official,
+                error: plugin.error,
+            }
         })
         .collect()
 }
@@ -1068,6 +1132,7 @@ fn offered_release_response(
     OfferedReleaseResponse {
         version: release.version.to_string(),
         commit: release.commit,
+        manifest_digest: release.manifest_digest,
         scopes: release.scopes,
     }
 }
@@ -1524,7 +1589,7 @@ async fn update_installed_plugins(
     let approved: Option<Vec<_>> = request.plugins.map(|plugins| {
         plugins
             .into_iter()
-            .map(PreviewedPluginRequest::into_previewed)
+            .map(ApprovedUpdateRequest::into_approved)
             .collect()
     });
     let selection = match &approved {
@@ -1776,7 +1841,7 @@ fn get_settings_docs(op: TransformOperation) -> TransformOperation {
 #[cfg(feature = "docgen")]
 fn list_plugins_docs(op: TransformOperation) -> TransformOperation {
     op.summary("List plugins").description(
-        "Returns every installed plugin, sorted by id: the plugins the runtime loaded, the plugin directories it left out when it last loaded them, and plugins added since. `load` tells them apart: a `state` of `loaded`, or `not_loaded` with the `reason`, such as a manifest that requires another server version. A plugin that did not load is described by its manifest on disk when that can be read, and by its id and installed release otherwise, and can still be updated or uninstalled. Each plugin carries where it was installed from: a `source` of kind `repository` (origin, ref, version, commit, pinned, official, status, offered, hold, installed_at, installed_automatically), `local`, or `invalid` (error) when the source record could not be read and the plugin should be uninstalled or reinstalled. `pinned` is true for tag and commit installs, which updates never move. `status` compares the installed version with the release that the subscribed repository of the same origin and ref last offered this server (`up_to_date`, `update_available`, `incompatible` with the `requires` that excludes this server, or `unknown` with the `reason` when it offered nothing for another reason, such as a missing `versions.json`, or no such subscription lists the plugin), without contacting the forge; refreshing the repository or updating plugins stores the offered releases. `offered` is the release on offer (version, commit, scopes) and `hold` why an available update to it waits for an admin: `adds_reach` with the `gains` of each plugin it would let reach new scopes or HTTP hosts, through its own scopes or its dependencies', with what the scopes let it do and its risk before and after, `breaks_dependents` with each dependent's id and requirement, `unmet_dependencies` with each dependency the release requires that would be missing or at another version, or `dependency_cycle` with the `plugins` it would leave depending on each other in a cycle. Dependencies are judged as if every available update were installed together. `installed_automatically` is true when the daily update check, not a request, installed the release at `installed_at`.",
+        "Returns every installed plugin, sorted by id: the plugins the runtime loaded, the plugin directories it left out when it last loaded them, and plugins added since. `load` tells them apart: a `state` of `loaded`, or `not_loaded` with the `reason`, such as a manifest that requires another server version. A plugin that did not load is described by its manifest on disk when that can be read, and by its id and installed release otherwise, and can still be updated or uninstalled. Each plugin carries where it was installed from: a `source` of kind `repository` (origin, ref, version, commit, pinned, official, status, offered, hold, installed_at, installed_automatically), `local`, or `invalid` (error) when the source record could not be read and the plugin should be uninstalled or reinstalled. `pinned` is true for tag and commit installs, which updates never move. `status` compares the installed version with the release that the subscribed repository of the same origin and ref last offered this server (`up_to_date`, `update_available`, `incompatible` with the `requires` that excludes this server, or `unknown` with the `reason` when it offered nothing for another reason, such as a missing `versions.json`, or no such subscription lists the plugin), without contacting the forge; refreshing the repository or updating plugins stores the offered releases. `offered` is the release on offer (version, commit, manifest_digest, scopes) and `hold` why an available update to it waits for an admin: `adds_reach` with the `gains` of each plugin it would let reach new scopes or HTTP hosts, through its own scopes or its dependencies', with what the scopes let it do and its risk before and after, `breaks_dependents` with each dependent's id and requirement, `unmet_dependencies` with each dependency the release requires that would be missing or at another version, or `dependency_cycle` with the `plugins` it would leave depending on each other in a cycle. Dependencies are judged as if every available update were installed together. `installed_automatically` is true when the daily update check, not a request, installed the release at `installed_at`.",
     )
 }
 
@@ -1797,28 +1862,28 @@ fn list_all_user_settings_docs(op: TransformOperation) -> TransformOperation {
 #[cfg(feature = "docgen")]
 fn resolve_repository_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Resolve plugin repository").description(
-        "Fetches a Git repository URL and previews it before subscribing: name, description, resolved ref, commit, and the plugins it provides, as a subscribed repository lists them, with the release an install would choose, the capability scopes each requests, and a `status` against the plugins directory (`available`, `up_to_date`, `update_available`, `incompatible` with `requires`, `unknown` with `reason`, `local`). Nothing is installed.",
+        "Fetches a Git repository URL and previews it before subscribing: name, description, resolved ref, commit, and the plugins it provides, as a subscribed repository lists them, with the release an install would choose, its `commit` and the `manifest_digest` of its `plugin.json`, the capability scopes each requests, and a `status` against the plugins directory (`available`, `up_to_date`, `update_available`, `incompatible` with `requires`, `unknown` with `reason`, `local`). Nothing is installed.",
     )
 }
 
 #[cfg(feature = "docgen")]
 fn install_plugins_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Install plugins from URL").description(
-        "Resolves a Git repository URL, installs the selected plugins at the release its `versions.json` offers this server, and reloads the plugin runtime. Each plugin carries the `commit` its preview showed; one whose offered release has changed since, or that is no longer offered, fails on its own; the request is rejected when the repository offers none of them. A plugin that is installed already is `held`, with the same `breaks_dependents`, `unmet_dependencies` and `dependency_cycle` reasons as updates, when its reinstall would leave a plugin unable to load, judged again after downloading against the plugins that downloaded. The plugins are written to disk together: when one cannot be, none is. An empty `plugins` list is rejected. Returns per-plugin results.",
+        "Resolves a Git repository URL, installs the selected plugins at the release its `versions.json` offers this server, and reloads the plugin runtime. Each plugin carries the `source`, `commit` and `manifest_digest` its preview showed; one that another repository holds now, whose offered release is at another commit now or is offered with another `plugin.json` at the same commit, or that is no longer offered, fails on its own, as does one whose downloaded `plugin.json` differs from the offered one; the request is rejected when the repository offers none of them. A plugin that is installed already is `held`, with the same `breaks_dependents`, `unmet_dependencies` and `dependency_cycle` reasons as updates, when its reinstall would leave a plugin unable to load, judged again after downloading against the plugins that downloaded. The plugins are written to disk together: when one cannot be, none is. An empty `plugins` list is rejected. Returns per-plugin results.",
     )
 }
 
 #[cfg(feature = "docgen")]
 fn install_repository_plugins_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Install plugins from subscribed repository").description(
-        "Resolves a subscribed repository's origin and ref, installs the selected plugins at the release its `versions.json` offers this server, and reloads the plugin runtime. Each plugin carries the `commit` its preview showed; one whose offered release has changed since, or that is no longer offered, fails on its own; the request is rejected when the repository offers none of them. A plugin that is installed already is `held`, with the same `breaks_dependents`, `unmet_dependencies` and `dependency_cycle` reasons as updates, when its reinstall would leave a plugin unable to load, judged again after downloading against the plugins that downloaded. The plugins are written to disk together: when one cannot be, none is. An empty `plugins` list is rejected. Returns per-plugin results.",
+        "Resolves a subscribed repository's origin and ref, installs the selected plugins at the release its `versions.json` offers this server, and reloads the plugin runtime. Each plugin carries the `source`, `commit` and `manifest_digest` its preview showed; one that another repository holds now, whose offered release is at another commit now or is offered with another `plugin.json` at the same commit, or that is no longer offered, fails on its own, as does one whose downloaded `plugin.json` differs from the offered one; the request is rejected when the repository offers none of them. A plugin that is installed already is `held`, with the same `breaks_dependents`, `unmet_dependencies` and `dependency_cycle` reasons as updates, when its reinstall would leave a plugin unable to load, judged again after downloading against the plugins that downloaded. The plugins are written to disk together: when one cannot be, none is. An empty `plugins` list is rejected. Returns per-plugin results.",
     )
 }
 
 #[cfg(feature = "docgen")]
 fn update_installed_plugins_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Update installed plugins").description(
-        "Re-lists the recorded origin and ref of the selected plugins (or every repository-managed plugin when `plugins` is omitted) and reinstalls those it offers a newer release of that runs on this server. Each selected plugin names the release `commit` its status offered; one offered at another commit now fails on its own. A newer release that would let the plugin, or an installed plugin depending on it, reach scopes, HTTP hosts or unknown dependencies it could not before is `held` (`adds_reach`, with those `gains`) unless the request names it, which grants them; one outside a dependent's requirement is always `held` (`breaks_dependents`), as is one requiring a plugin that would be missing or at another version (`unmet_dependencies`) or one that would leave plugins depending on each other in a cycle (`dependency_cycle`). Holds are judged against the plugins as they would be after the update, and again after downloading, against the releases that downloaded: one needing a release that failed is `held` then. The updates are written to disk together: when one cannot be, none is. Pinned plugins are reported `up_to_date` without a forge call. Plugins no release of their repository runs on this server are reported `incompatible`, with the `requires` that excludes it, and nothing is downloaded for them. Each origin is listed once, only newer releases are downloaded, and the plugin runtime reloads once. Returns per-plugin results.",
+        "Re-lists the recorded origin and ref of the selected plugins (or every repository-managed plugin when `plugins` is omitted) and reinstalls those it offers a newer release of that runs on this server. Each selected plugin names the `commit` and `manifest_digest` of the release its status offered; one offered at another commit now, or with another `plugin.json` at the same commit, fails on its own. A downloaded release whose `plugin.json` differs from the offered one fails on its own. A newer release that would let the plugin, or an installed plugin depending on it, reach scopes, HTTP hosts or unknown dependencies it could not before is `held` (`adds_reach`, with those `gains`) unless the request names it, which grants them; one outside a dependent's requirement is always `held` (`breaks_dependents`), as is one requiring a plugin that would be missing or at another version (`unmet_dependencies`) or one that would leave plugins depending on each other in a cycle (`dependency_cycle`). Holds are judged against the plugins as they would be after the update, and again after downloading, against the releases that downloaded: one needing a release that failed is `held` then. The updates are written to disk together: when one cannot be, none is. Pinned plugins are reported `up_to_date` without a forge call. Plugins no release of their repository runs on this server are reported `incompatible`, with the `requires` that excludes it, and nothing is downloaded for them. Each origin is listed once, only newer releases are downloaded, and the plugin runtime reloads once. Returns per-plugin results.",
     )
 }
 
@@ -2437,6 +2502,7 @@ mod tests {
                 description: None,
                 version: None,
                 commit: None,
+                manifest_digest: None,
                 scopes: None,
                 scope_reasons: None,
                 scope_grants: None,
@@ -2518,6 +2584,7 @@ mod tests {
                 description: None,
                 version: Some("2.0.0".into()),
                 commit: Some("b".repeat(40)),
+                manifest_digest: Some("d".repeat(64)),
                 scopes: Some(scopes.iter().map(ToString::to_string).collect()),
                 scope_reasons: Some(
                     scopes
@@ -2560,7 +2627,12 @@ mod tests {
         assert_eq!(held["status"], "update_available");
         assert_eq!(
             held["offered"],
-            serde_json::json!({ "version": "2.0.0", "commit": "b".repeat(40), "scopes": [] })
+            serde_json::json!({
+                "version": "2.0.0",
+                "commit": "b".repeat(40),
+                "manifest_digest": "d".repeat(64),
+                "scopes": [],
+            })
         );
         assert_eq!(
             held["hold"],
@@ -2766,7 +2838,10 @@ mod tests {
                     description: String::new(),
                     scopes: vec!["metadata".into()],
                     access: None,
-                    commit: Some("a".repeat(40)),
+                    release: Some(repositories_service::ShownRelease {
+                        commit: "a".repeat(40),
+                        manifest_digest: "d".repeat(64),
+                    }),
                     status: CatalogStatus::Installed(UpdateStatus::UpdateAvailable),
                     source_origin: None,
                     official: true,
@@ -2779,7 +2854,7 @@ mod tests {
                     description: String::new(),
                     scopes: Vec::new(),
                     access: None,
-                    commit: None,
+                    release: None,
                     status: CatalogStatus::Available,
                     source_origin: Some("https://github.com/o/other".into()),
                     official: false,
@@ -2792,7 +2867,7 @@ mod tests {
                     description: String::new(),
                     scopes: Vec::new(),
                     access: None,
-                    commit: None,
+                    release: None,
                     status: CatalogStatus::Installed(UpdateStatus::Incompatible {
                         requires: "^0.0.7".into(),
                     }),
@@ -2807,7 +2882,7 @@ mod tests {
                     description: String::new(),
                     scopes: Vec::new(),
                     access: None,
-                    commit: None,
+                    release: None,
                     status: CatalogStatus::Installed(UpdateStatus::Unknown {
                         reason: "no releases".into(),
                     }),
@@ -2839,6 +2914,10 @@ mod tests {
         assert!(json["plugins"][0].get("requires").is_none());
         assert_eq!(json["plugins"][2]["status"], "incompatible");
         assert_eq!(json["plugins"][2]["requires"], "^0.0.7");
+        assert_eq!(json["plugins"][0]["commit"], "a".repeat(40));
+        assert_eq!(json["plugins"][0]["manifest_digest"], "d".repeat(64));
+        assert!(json["plugins"][1].get("commit").is_none());
+        assert!(json["plugins"][1].get("manifest_digest").is_none());
         assert!(json["plugins"][0].get("source").is_none());
         assert!(json["plugins"][0].get("error").is_none());
         assert_eq!(json["plugins"][0]["official"], true);
@@ -3058,9 +3137,10 @@ mod tests {
         let Json(response) = update_installed_plugins(
             headers,
             Json(UpdatePluginsRequest {
-                plugins: Some(vec![PreviewedPluginRequest {
+                plugins: Some(vec![ApprovedUpdateRequest {
                     id: "bad id".to_string(),
                     commit: "a".repeat(40),
+                    manifest_digest: "d".repeat(64),
                 }]),
             }),
         )
@@ -3088,7 +3168,9 @@ mod tests {
             Json(RepositoryInstallRequest {
                 plugins: vec![PreviewedPluginRequest {
                     id: "demo".to_string(),
+                    source: None,
                     commit: "a".repeat(40),
+                    manifest_digest: "d".repeat(64),
                 }],
             }),
         )
@@ -3130,6 +3212,7 @@ mod tests {
                 name: Some("Foo".into()),
                 description: Some("Does foo".into()),
                 commit: Some("b".repeat(40)),
+                manifest_digest: Some("d".repeat(64)),
                 scopes: Some(vec!["lyra.metadata".into()]),
                 scope_reasons: Some(vec![lyra_db::plugin_repositories::PluginScopeReason {
                     scope: "lyra.metadata".into(),
