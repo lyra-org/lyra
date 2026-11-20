@@ -155,6 +155,12 @@ own `lyra` included, and previews show its name, description, and scopes.
 An entry can narrow the servers a release is offered to, but never widen
 them. To withdraw a release, remove its entry.
 
+Offers read each `plugin.json` as the forge's raw file, and installs
+download the release as an archive; a plugin whose archived `plugin.json`
+has other bytes than the raw file fails to install. Keep `.gitattributes`
+rules that rewrite files on export, such as `export-subst` or line-ending
+conversion, off `plugin.json`.
+
 To make a release:
 
 1. Bump `version`, and `lyra` when the supported servers change, in every
@@ -305,10 +311,10 @@ installed plugin's dependency on it excludes the new version, or when the
 release needs a plugin that would be missing or at another version. Holds
 are judged against the plugins as they would be with the other available
 updates installed. An update request names each plugin with the release
-commit its status offered; naming a release grants the scopes and hosts it
-lets plugins reach, while one with a dependency problem is not applied until
-the plugins involved change. Approving one release grants nothing another
-release would reach through it.
+commit and `plugin.json` digest its status offered; naming a release grants
+the scopes and hosts it lets plugins reach, while one with a dependency
+problem is not applied until the plugins involved change. Approving one
+release grants nothing another release would reach through it.
 
 ### Automatic Updates
 
@@ -367,9 +373,12 @@ refreshed in one request, one at a time as the daily check does, which
 stores what each offers and installs nothing. A release of a plugin
 declaring `harmony.http` that was stored before releases listed hosts
 cannot be read, and shows as unknown until its repository is refreshed. An
-install names each plugin with the release commit its preview showed, so
-the scopes approved are the scopes granted: a plugin whose offered release
-has changed since fails to install.
+install names each plugin with the repository holding it, the release
+commit and the `plugin.json` digest its preview showed, so the scopes
+approved are the scopes granted: a plugin held elsewhere, or whose offered
+release or its `plugin.json` has changed since, fails to install. The
+digest covers `plugin.json` alone: a forge that serves other code for the
+same commit and `plugin.json` still runs it, with the scopes approved.
 
 Offered plugins, in previews and subscription listings, and installed
 plugins with a repository source carry `official`: true when the plugin's
