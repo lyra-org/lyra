@@ -730,8 +730,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn nested_libraries_keep_one_release_with_a_track_of_each_file_each() -> anyhow::Result<()>
-    {
+    async fn a_nested_library_keeps_its_files_and_the_release_merged_with_its_parent()
+    -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
         let root = tempfile::tempdir()?;
@@ -739,7 +739,17 @@ mod tests {
         let second = root.path().join("Artist/Album/02.flac");
         tagged_file(&first, "Album", 1)?;
         let outer = synced_library("Outer", root.path()).await?;
-        let inner = synced_library("Inner", &root.path().join("Artist")).await?;
+        // Libraries overlapping one another are refused now, but databases may still hold them.
+        let inner = {
+            let mut db = STATE.db.write().await;
+            let inner = lyra_db::test_db::insert_library(
+                &mut db,
+                "Inner",
+                &root.path().join("Artist").to_string_lossy(),
+            )?;
+            lyra_db::libraries::get_by_id(&*db, inner)?.expect("inner library")
+        };
+        sync(&inner).await?;
         let release = merge_releases_of(
             &file_of(&outer, &first).await?,
             &file_of(&inner, &first).await?,
@@ -749,22 +759,28 @@ mod tests {
         tagged_file(&second, "Album", 2)?;
         let state = || async {
             let db = STATE.db.read().await;
+            let releases = lyra_db::releases::get(&db, inner.db_id.expect("library"))?;
+            assert_eq!(releases.len(), 1, "the merge came undone");
+            assert_eq!(DbId::from(releases[0].db_id.clone().expect("id")), release);
             let mut tracks = Vec::new();
-            for library in [&outer, &inner] {
-                let library = library.db_id.expect("library");
-                let releases = lyra_db::releases::get(&db, library)?;
-                assert_eq!(releases.len(), 1, "the merge came undone");
-                assert_eq!(DbId::from(releases[0].db_id.clone().expect("id")), release);
-                let entries = lyra_db::entries::load_existing(&*db, library)?;
-                for entry in entries.iter().filter(|entry| entry.kind == EntryKind::File) {
-                    assert!(!entry.is_missing());
-                    let held = lyra_db::tracks::get_by_entry(&db, entry.db_id.expect("entry"))?;
-                    assert_eq!(held.len(), 1, "{} tracks", held.len());
-                    let track = held[0].db_id.clone().expect("track").into();
-                    assert!(lyra_db::track_sources::track_available(&*db, track)?);
-                    tracks.push(track);
-                }
+            let entries = lyra_db::entries::load_existing(&*db, inner.db_id.expect("library"))?;
+            for entry in entries.iter().filter(|entry| entry.kind == EntryKind::File) {
+                assert!(!entry.is_missing());
+                let held = lyra_db::tracks::get_by_entry(&db, entry.db_id.expect("entry"))?;
+                assert_eq!(held.len(), 1, "{} tracks", held.len());
+                let track = held[0].db_id.clone().expect("track").into();
+                assert!(lyra_db::track_sources::track_available(&*db, track)?);
+                tracks.push(track);
             }
+            let outer_entries =
+                lyra_db::entries::load_existing(&*db, outer.db_id.expect("library"))?;
+            assert!(
+                outer_entries
+                    .iter()
+                    .filter(|entry| entry.full_path.starts_with(root.path().join("Artist")))
+                    .all(Entry::is_missing),
+                "the outer library leaves the inner one's files to it"
+            );
             tracks.sort_unstable();
             anyhow::Ok(tracks)
         };
@@ -774,12 +790,8 @@ mod tests {
         let settled = state().await?;
         assert_eq!(
             settled.len(),
-            4,
-            "a track for each library's copy of each file"
-        );
-        assert_eq!(
-            lyra_db::tracks::get_direct(&*STATE.db.read().await, release)?.len(),
-            4
+            2,
+            "a track for each of the inner library's files"
         );
 
         sync(&inner).await?;

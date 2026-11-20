@@ -8,6 +8,7 @@ use std::{
         HashMap,
         HashSet,
     },
+    ffi::OsString,
     fs::File,
     io::Read,
     path::{
@@ -29,6 +30,7 @@ use crate::services::{
     file_work,
     libraries::{
         MediaRoots,
+        RealRoots,
         is_media_file,
     },
     metadata::ingestion::{
@@ -69,9 +71,20 @@ pub(crate) struct ScanGaps {
     pub(crate) unlistable: Vec<(PathBuf, String)>,
     /// The links the scan left out, with why. Unlike unlistable paths, they protect nothing.
     pub(crate) skipped_links: Vec<(PathBuf, String)>,
+    /// The folders the scan left to the other libraries rooted at them. They protect nothing
+    /// either.
+    pub(crate) other_libraries: Vec<PathBuf>,
 }
 
 impl ScanGaps {
+    /// The paths the scan left out on purpose: other libraries' roots and the links it skipped.
+    fn left_out(&self) -> impl Iterator<Item = &Path> {
+        self.other_libraries
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(self.skipped_links.iter().map(|(path, _)| path.as_path()))
+    }
+
     pub(crate) fn protected_paths(&self) -> Vec<PathBuf> {
         self.unlistable
             .iter()
@@ -93,41 +106,100 @@ pub(crate) struct ScanResult {
     pub(crate) gaps: ScanGaps,
 }
 
-/// What a scan following links has to remember, to read no folder twice.
-pub(crate) struct FollowedLinks {
+/// The libraries a scan runs among, and whether it follows links.
+pub(crate) struct ScanScope {
     roots: MediaRoots,
-    /// The folders followed links led to so far.
-    followed: Vec<PathBuf>,
+    /// The scanned library's place among the roots, if it is among them.
+    own: Option<usize>,
+    follow_links: bool,
 }
 
-impl FollowedLinks {
-    /// A scan following links in a library of `roots`, which should show every library.
-    pub(crate) fn new(roots: MediaRoots) -> Self {
+impl ScanScope {
+    /// A scan of `library` among the libraries of `roots`, which should show every library.
+    pub(crate) fn new(roots: MediaRoots, library: &Library) -> Self {
         Self {
+            own: library.db_id.and_then(|id| roots.position(id)),
             roots,
-            followed: Vec::new(),
+            follow_links: library.follows_links(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl ScanScope {
+    /// A scan among no other library, skipping links.
+    pub(crate) fn alone() -> Self {
+        Self {
+            roots: MediaRoots::around([]),
+            own: None,
+            follow_links: false,
         }
     }
 
+    /// A scan of the library at `root` among the libraries of `roots`.
+    pub(crate) fn at(roots: MediaRoots, root: &Path, follow_links: bool) -> Self {
+        Self {
+            own: roots.position_at(root),
+            roots,
+            follow_links,
+        }
+    }
+}
+
+/// What a scan leaves to other libraries and how it follows links, judged against where the
+/// libraries' roots led when it began.
+struct ScanBounds {
+    real: RealRoots,
+    own: Option<usize>,
+    /// The names of the roots, as only a folder named as one can be one.
+    root_names: HashSet<OsString>,
+    /// The folders followed links led to so far, while the scan follows links.
+    followed: Option<Vec<PathBuf>>,
+}
+
+impl ScanBounds {
+    fn new(scope: ScanScope) -> Self {
+        let real = scope.roots.real_roots();
+        let root_names = real
+            .paths()
+            .filter_map(|path| path.file_name().map(OsString::from))
+            .collect();
+        Self {
+            real,
+            own: scope.own,
+            root_names,
+            followed: scope.follow_links.then(Vec::new),
+        }
+    }
+
+    /// Whether another library holds `real`.
+    fn held_by_another(&self, real: &Path) -> bool {
+        self.real
+            .holder(real)
+            .is_some_and(|holder| Some(holder) != self.own)
+    }
+
+    /// Whether the scan leaves the folder `entry` to another library: the root itself when another
+    /// library holds it, or a folder below that is another library's root.
+    fn left_to_another(&self, entry: &DirEntry) -> bool {
+        (entry.depth() == 0 || self.root_names.contains(entry.file_name()))
+            && std::fs::canonicalize(entry.path()).is_ok_and(|real| self.held_by_another(&real))
+    }
+
     /// Why the scan leaves out the link `entry`, if it does. A folder it keeps counts as followed.
-    fn refusal(&mut self, entry: &DirEntry) -> std::io::Result<Option<&'static str>> {
+    fn link_refusal(&mut self, entry: &DirEntry) -> std::io::Result<Option<&'static str>> {
+        let Some(followed) = self.followed.as_mut() else {
+            return Ok(Some("symbolic links are not followed in this library"));
+        };
         let target = std::fs::canonicalize(entry.path())?;
-        // Under a library nested in this one, that library's setting decides, as it does at serve.
-        if !self.roots.follows_links_at(entry.path()) {
-            return Ok(Some("the library holding the link doesn't follow links"));
+        if self.real.holder(&target).is_some() {
+            return Ok(Some("the link leads into a library"));
         }
         if entry.file_type().is_dir() {
-            if self.roots.in_library(&target) {
-                return Ok(Some("the link leads into a library"));
-            }
-            if self
-                .followed
-                .iter()
-                .any(|folder| target.starts_with(folder))
-            {
+            if followed.iter().any(|folder| target.starts_with(folder)) {
                 return Ok(Some("the link leads into a folder already followed"));
             }
-            self.followed.push(target);
+            followed.push(target);
             return Ok(None);
         }
         if !entry.file_type().is_file() {
@@ -142,17 +214,17 @@ impl FollowedLinks {
     }
 }
 
-/// Scans `root`, following its links with `followed`, or skipping them without.
-pub(crate) fn scan_fs(
-    root: &Path,
-    mut followed: Option<FollowedLinks>,
-) -> anyhow::Result<ScanResult> {
+/// Scans `root`, the root of the library `scope` scans, leaving to other libraries what they hold
+/// and following links as the library does.
+pub(crate) fn scan_fs(root: &Path, scope: ScanScope) -> anyhow::Result<ScanResult> {
     let mut entries = Vec::new();
     let mut gaps = ScanGaps::default();
+    let mut bounds = ScanBounds::new(scope);
 
-    let walker = WalkDir::new(root).follow_links(followed.is_some());
+    let following = bounds.followed.is_some();
+    let walker = WalkDir::new(root).follow_links(following);
     // Which of two links to one folder is followed shouldn't change between syncs.
-    let mut walker = if followed.is_some() {
+    let mut walker = if following {
         walker.sort_by_file_name()
     } else {
         walker
@@ -186,11 +258,7 @@ pub(crate) fn scan_fs(
         }
 
         if de.depth() > 0 && de.path_is_symlink() {
-            let refusal = match &mut followed {
-                Some(followed) => followed.refusal(&de),
-                None => Ok(Some("symbolic links are not followed in this library")),
-            };
-            let left_out = match refusal {
+            let left_out = match bounds.link_refusal(&de) {
                 Ok(None) => false,
                 Ok(Some(reason)) => {
                     gaps.skipped_links
@@ -209,6 +277,15 @@ pub(crate) fn scan_fs(
                 }
                 continue;
             }
+        }
+
+        if (de.depth() == 0 || de.file_type().is_dir()) && bounds.left_to_another(&de) {
+            gaps.other_libraries.push(de.path().to_path_buf());
+            if de.depth() == 0 {
+                break;
+            }
+            walker.skip_current_dir();
+            continue;
         }
 
         let md = match de.metadata() {
@@ -298,6 +375,13 @@ pub(crate) fn scan_fs(
             reason,
             count = gaps.skipped_links.len(),
             "filesystem scan skipped symbolic links"
+        );
+    }
+    if let Some(path) = gaps.other_libraries.first() {
+        tracing::warn!(
+            path = %path.display(),
+            count = gaps.other_libraries.len(),
+            "filesystem scan left folders to the other libraries rooted at them"
         );
     }
 
@@ -483,22 +567,29 @@ fn hash_file(path: PathBuf) -> Option<(String, String)> {
     Some((file_path, hasher.finalize().to_hex().to_string()))
 }
 
-/// Scans the library, following links with `followed` or skipping them without, and plans what
-/// changed. Fails closed when the scan finds no supported file while the library has entries, as
-/// on an unmounted share: nothing then counts as gone.
+/// Scans the library as [`scan_fs`] does with `scope`, and plans what changed. Fails closed when
+/// the scan finds no supported file while the library has a present file outside what the scan
+/// left out on purpose, as on an unmounted share: nothing then counts as gone.
 pub(crate) async fn prepare_entry_scan_plan(
     library: &Library,
     existing: Vec<Entry>,
-    followed: Option<FollowedLinks>,
+    scope: ScanScope,
 ) -> anyhow::Result<EntryScanPlan> {
     let scanned_library = library.clone();
     let (moves, stored, gaps) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let ScanResult {
             entries: scanned,
             gaps,
-        } = scan_fs(&scanned_library.path, followed)?;
+        } = scan_fs(&scanned_library.path, scope)?;
         let stored = StoredEntries::new(&scanned_library, existing)?;
-        if !stored.is_empty() && !scanned.iter().any(|entry| entry.kind == EntryKind::File) {
+        let unexplained = stored.entries().any(|entry| {
+            entry.kind == EntryKind::File
+                && !entry.is_missing()
+                && !gaps
+                    .left_out()
+                    .any(|path| entry.full_path.starts_with(path))
+        });
+        if unexplained && !scanned.iter().any(|entry| entry.kind == EntryKind::File) {
             return Err(ScanError::EmptyRoot { gaps }.into());
         }
         let moves = MoveMatch::new(scanned, &stored, &gaps.protected_paths());
@@ -728,7 +819,7 @@ mod tests {
 
         let db = new_db()?;
         let library = new_library(&db, &root).await?;
-        let plan = prepare_entry_scan_plan(&library, Vec::new(), None).await?;
+        let plan = prepare_entry_scan_plan(&library, Vec::new(), ScanScope::alone()).await?;
         assert_eq!(plan.groups.len(), 1);
         full_sync(&db, &library).await?;
 
@@ -836,7 +927,7 @@ mod tests {
 
         let db = new_db()?;
         let library = new_library(&db, &root).await?;
-        let plan = prepare_entry_scan_plan(&library, Vec::new(), None).await?;
+        let plan = prepare_entry_scan_plan(&library, Vec::new(), ScanScope::alone()).await?;
         assert_eq!(plan.groups.len(), 2);
         assert!(
             plan.groups
@@ -889,7 +980,7 @@ mod tests {
         let library = new_library(&db, &root).await?;
         let EntryScanPlan {
             dirs, mut stored, ..
-        } = prepare_entry_scan_plan(&library, Vec::new(), None).await?;
+        } = prepare_entry_scan_plan(&library, Vec::new(), ScanScope::alone()).await?;
         sync_entry_dirs(&db, &mut stored, dirs).await?;
         assert_eq!(load_existing(&db, &library).await?.len(), 2);
 
@@ -941,8 +1032,12 @@ mod tests {
         let late = old.join("nested/late.mp3");
         fs::write(&late, b"late")?;
 
-        let plan =
-            prepare_entry_scan_plan(&library, load_existing(&db, &library).await?, None).await?;
+        let plan = prepare_entry_scan_plan(
+            &library,
+            load_existing(&db, &library).await?,
+            ScanScope::alone(),
+        )
+        .await?;
         assert_eq!(plan.gaps.protected_paths(), vec![old.clone()]);
         full_sync(&db, &library).await?;
 
@@ -1002,7 +1097,7 @@ mod tests {
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0].full_path, plain);
         }
-        let plan = prepare_entry_scan_plan(&library, Vec::new(), None).await?;
+        let plan = prepare_entry_scan_plan(&library, Vec::new(), ScanScope::alone()).await?;
         let unlistable = plan
             .gaps
             .protected_paths()
@@ -1055,7 +1150,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("config.json"), &linked_file)?;
         std::os::unix::fs::symlink(root.join("nothing"), &broken)?;
 
-        let ScanResult { entries, gaps } = scan_fs(&root, None)?;
+        let ScanResult { entries, gaps } = scan_fs(&root, ScanScope::alone())?;
 
         let paths = entries
             .iter()
@@ -1112,7 +1207,7 @@ mod tests {
         let root = temp_path("link-root");
         std::os::unix::fs::symlink(&real, &root)?;
 
-        let ScanResult { entries, gaps } = scan_fs(&root, None)?;
+        let ScanResult { entries, gaps } = scan_fs(&root, ScanScope::alone())?;
 
         assert!(gaps.skipped_links.is_empty());
         assert!(
@@ -1143,7 +1238,7 @@ mod tests {
     fn scan_following(root: &Path, others: &[PathBuf]) -> anyhow::Result<ScanResult> {
         let roots =
             MediaRoots::around(others.iter().cloned().chain([root.to_path_buf()])).following(root);
-        scan_fs(root, Some(FollowedLinks::new(roots)))
+        scan_fs(root, ScanScope::at(roots, root, true))
     }
 
     fn scanned(result: &ScanResult) -> HashSet<PathBuf> {
@@ -1210,45 +1305,101 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_link_into_a_library_is_skipped_and_a_file_link_is_not() -> anyhow::Result<()> {
+    fn a_link_into_a_library_is_skipped() -> anyhow::Result<()> {
         let (_dir, root, outside) = following_layout("follow-library")?;
         let other = outside.join("album");
-        let (folder, own, file) = (root.join("other"), root.join("own"), root.join("song.mp3"));
+        let (folder, own, file, own_file) = (
+            root.join("other"),
+            root.join("own"),
+            root.join("song.mp3"),
+            root.join("again.mp3"),
+        );
         fs::create_dir_all(root.join("real"))?;
         fs::write(root.join("real/kept.mp3"), b"kept")?;
         std::os::unix::fs::symlink(&other, &folder)?;
         std::os::unix::fs::symlink(root.join("real"), &own)?;
         std::os::unix::fs::symlink(other.join("song.mp3"), &file)?;
+        std::os::unix::fs::symlink(root.join("real/kept.mp3"), &own_file)?;
 
         let result = scan_following(&root, std::slice::from_ref(&other))?;
 
-        assert_eq!(skipped(&result), HashSet::from([folder, own]));
+        assert_eq!(
+            skipped(&result),
+            HashSet::from([folder, own, file, own_file])
+        );
         assert_eq!(
             scanned(&result),
-            HashSet::from([
-                root.clone(),
-                root.join("real"),
-                root.join("real/kept.mp3"),
-                file,
-            ])
+            HashSet::from([root.clone(), root.join("real"), root.join("real/kept.mp3"),])
         );
         Ok(())
     }
 
     #[test]
-    fn a_link_in_a_nested_library_goes_by_that_librarys_setting() -> anyhow::Result<()> {
-        let (_dir, root, outside) = following_layout("follow-nested")?;
-        let nested = root.join("nested");
-        fs::create_dir_all(&nested)?;
-        fs::write(nested.join("own.mp3"), b"own")?;
-        let (kept, left_out) = (root.join("a.mp3"), nested.join("b.mp3"));
-        std::os::unix::fs::symlink(outside.join("album/song.mp3"), &kept)?;
-        std::os::unix::fs::symlink(outside.join("album/song.mp3"), &left_out)?;
+    fn another_librarys_root_is_left_to_it() -> anyhow::Result<()> {
+        for follow_links in [false, true] {
+            let (_dir, root, outside) = following_layout("nested-root")?;
+            fs::write(root.join("own.mp3"), b"own")?;
+            let nested = root.join("nested");
+            fs::create_dir_all(nested.join("disc"))?;
+            fs::write(nested.join("disc/inner.mp3"), b"inner")?;
+            // Named as the nested root without being it.
+            let namesake = root.join("album/nested");
+            fs::create_dir_all(&namesake)?;
+            fs::write(namesake.join("kept.mp3"), b"kept")?;
+            let link = outside.join("link");
+            std::os::unix::fs::symlink(&root, &link)?;
+            let roots = MediaRoots::around([link.clone(), nested.clone()]).following(&link);
 
-        let result = scan_following(&root, std::slice::from_ref(&nested))?;
+            let result = scan_fs(&link, ScanScope::at(roots, &link, follow_links))?;
 
-        assert_eq!(skipped(&result), HashSet::from([left_out]));
-        assert!(scanned(&result).contains(&kept));
+            assert_eq!(result.gaps.other_libraries, vec![link.join("nested")]);
+            assert_eq!(
+                scanned(&result),
+                HashSet::from([
+                    link.clone(),
+                    link.join("own.mp3"),
+                    link.join("album"),
+                    link.join("album/nested"),
+                    link.join("album/nested/kept.mp3"),
+                ]),
+                "follow_links {follow_links}"
+            );
+            assert!(result.gaps.protected_paths().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn of_libraries_at_one_root_only_the_earliest_scans_it() -> anyhow::Result<()> {
+        let (_dir, first, outside) = following_layout("one-root")?;
+        fs::write(first.join("song.mp3"), b"song")?;
+        let second = outside.join("alias");
+        std::os::unix::fs::symlink(&first, &second)?;
+
+        let roots = || MediaRoots::around([first.clone(), second.clone()]);
+        let earliest = scan_fs(&first, ScanScope::at(roots(), &first, false))?;
+        assert!(scanned(&earliest).contains(&first.join("song.mp3")));
+        assert!(earliest.gaps.other_libraries.is_empty());
+
+        let later = scan_fs(&second, ScanScope::at(roots(), &second, false))?;
+        assert!(later.entries.is_empty());
+        assert_eq!(later.gaps.other_libraries, vec![second.clone()]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_library_root_in_a_followed_folder_is_left_to_it() -> anyhow::Result<()> {
+        let (_dir, root, outside) = following_layout("follow-into-root")?;
+        let linked = root.join("linked");
+        std::os::unix::fs::symlink(outside.join("album"), &linked)?;
+
+        let result = scan_following(&root, &[outside.join("album/disc")])?;
+
+        assert_eq!(result.gaps.other_libraries, vec![linked.join("disc")]);
+        assert_eq!(
+            scanned(&result),
+            HashSet::from([root.clone(), linked.clone(), linked.join("song.mp3")])
+        );
         Ok(())
     }
 
@@ -1337,6 +1488,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sync_leaves_a_nested_librarys_files_to_it() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = fs::canonicalize(dir.path())?;
+        let (album, nested) = (root.join("album"), root.join("nested"));
+        fs::create_dir_all(&album)?;
+        fs::create_dir_all(&nested)?;
+        fs::write(album.join("a.mp3"), b"a")?;
+        fs::write(nested.join("b.mp3"), b"b")?;
+
+        let db = new_db()?;
+        let library = new_library(&db, &root).await?;
+        full_sync(&db, &library).await?;
+        assert!(
+            load_existing(&db, &library)
+                .await?
+                .iter()
+                .any(|entry| entry.full_path == nested.join("b.mp3") && !entry.is_missing())
+        );
+
+        lyra_db::test_db::insert_library(
+            &mut *db.write().await,
+            "Nested",
+            &nested.to_string_lossy(),
+        )?;
+        full_sync(&db, &library).await?;
+
+        let missing = load_existing(&db, &library)
+            .await?
+            .into_iter()
+            .map(|entry| (entry.full_path.clone(), entry.is_missing()))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(missing.get(&album.join("a.mp3")), Some(&false));
+        assert_eq!(missing.get(&nested), Some(&true));
+        assert_eq!(missing.get(&nested.join("b.mp3")), Some(&true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_root_left_holding_only_another_librarys_root_still_fails_closed()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = fs::canonicalize(dir.path())?;
+        let nested = root.join("nested");
+        fs::create_dir_all(&nested)?;
+        fs::write(root.join("own.mp3"), b"own")?;
+        fs::write(nested.join("inner.mp3"), b"inner")?;
+        let db = new_db()?;
+        let library = new_library(&db, &root).await?;
+        lyra_db::test_db::insert_library(
+            &mut *db.write().await,
+            "Nested",
+            &nested.to_string_lossy(),
+        )?;
+        full_sync(&db, &library).await?;
+
+        fs::remove_file(root.join("own.mp3"))?;
+        let err = full_sync(&db, &library)
+            .await
+            .expect_err("a root that lost its own files syncs nothing");
+        assert!(matches!(
+            err.downcast_ref::<ScanError>(),
+            Some(ScanError::EmptyRoot { .. })
+        ));
+        let entries = load_existing(&db, &library).await?;
+        let own = entries
+            .iter()
+            .find(|entry| entry.full_path == root.join("own.mp3"))
+            .expect("the entry stays");
+        assert!(!own.is_missing());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_links_no_longer_followed_go_missing() -> anyhow::Result<()> {
+        let (_dir, root, outside) = following_layout("links-turned-off")?;
+        let link = root.join("song.mp3");
+        std::os::unix::fs::symlink(outside.join("album/song.mp3"), &link)?;
+        let db = new_db()?;
+        let mut library = new_library(&db, &root).await?;
+        library.follow_links = Some(true);
+        full_sync(&db, &library).await?;
+        assert!(
+            load_existing(&db, &library)
+                .await?
+                .iter()
+                .any(|entry| entry.full_path == link && !entry.is_missing())
+        );
+
+        library.follow_links = None;
+        full_sync(&db, &library).await?;
+        let entries = load_existing(&db, &library).await?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.full_path == link)
+            .expect("the entry stays");
+        assert!(entry.is_missing());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_file_already_missing_doesnt_hold_back_links_no_longer_followed() -> anyhow::Result<()>
+    {
+        let (_dir, root, outside) = following_layout("missing-and-links")?;
+        let own = root.join("own.mp3");
+        fs::write(&own, b"own")?;
+        let link = root.join("song.mp3");
+        std::os::unix::fs::symlink(outside.join("album/song.mp3"), &link)?;
+        let db = new_db()?;
+        let mut library = new_library(&db, &root).await?;
+        library.follow_links = Some(true);
+        full_sync(&db, &library).await?;
+        fs::remove_file(&own)?;
+        full_sync(&db, &library).await?;
+
+        library.follow_links = None;
+        full_sync(&db, &library).await?;
+        let entries = load_existing(&db, &library).await?;
+        for path in [&own, &link] {
+            let entry = entries
+                .iter()
+                .find(|entry| &entry.full_path == path)
+                .expect("the entry stays");
+            assert!(entry.is_missing(), "{}", path.display());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn an_empty_new_library_scans() -> anyhow::Result<()> {
         let root = temp_path("empty-new");
         fs::create_dir_all(&root)?;
@@ -1373,8 +1652,12 @@ mod tests {
             return Ok(());
         }
         fs::remove_file(open.join("c.mp3"))?;
-        let plan =
-            prepare_entry_scan_plan(&library, load_existing(&db, &library).await?, None).await?;
+        let plan = prepare_entry_scan_plan(
+            &library,
+            load_existing(&db, &library).await?,
+            ScanScope::alone(),
+        )
+        .await?;
         assert_eq!(plan.gaps.protected_paths(), vec![locked.clone()]);
         let result = full_sync(&db, &library).await;
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;

@@ -33,6 +33,7 @@ fn canonical_root(root: &Path) -> Option<PathBuf> {
 }
 
 struct LibraryRoot {
+    db_id: Option<agdb::DbId>,
     path: PathBuf,
     /// The root's path normalized without touching the disk, since a root may itself be a link.
     lexical: PathBuf,
@@ -68,6 +69,7 @@ impl MediaRoots {
         let libraries = lyra_db::libraries::get(db)?
             .into_iter()
             .map(|library| LibraryRoot {
+                db_id: library.db_id,
                 lexical: lexical_normalize_path(&library.path),
                 visible: visible
                     .as_ref()
@@ -136,6 +138,13 @@ impl MediaRoots {
             .context("path resolution task panicked")?
     }
 
+    /// The place of the library `db_id` among the roots, as [`RealRoots::holder`] gives it.
+    pub(crate) fn position(&self, db_id: agdb::DbId) -> Option<usize> {
+        self.libraries
+            .iter()
+            .position(|library| library.db_id == Some(db_id))
+    }
+
     /// Where every library's root leads now.
     pub(crate) fn real_roots(&self) -> RealRoots {
         RealRoots(
@@ -165,17 +174,6 @@ impl MediaRoots {
     /// The library speaking for `lexical`, if the viewer sees it.
     fn visible_owner(&self, lexical: &Path) -> Option<&LibraryRoot> {
         self.owner(lexical).filter(|owner| owner.visible)
-    }
-
-    /// Whether the library speaking for `path` is visible and follows links.
-    pub(crate) fn follows_links_at(&self, path: &Path) -> bool {
-        self.visible_owner(&lexical_normalize_path(path))
-            .is_some_and(|owner| owner.follows_links)
-    }
-
-    /// Whether any library holds `target`, a canonical path.
-    pub(crate) fn in_library(&self, target: &Path) -> bool {
-        self.real_roots().holder(target).is_some()
     }
 
     fn sees_every_library(&self) -> bool {
@@ -220,6 +218,10 @@ impl MediaRoots {
 pub(crate) struct RealRoots(Vec<Option<PathBuf>>);
 
 impl RealRoots {
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.0.iter().flatten().map(PathBuf::as_path)
+    }
+
     /// The library holding `target`, a real path, by its place in the order: the one whose root
     /// holds it most deeply, and of libraries at one root the earliest created.
     pub(crate) fn holder(&self, target: &Path) -> Option<usize> {
@@ -245,6 +247,7 @@ impl MediaRoots {
             libraries: roots
                 .into_iter()
                 .map(|path| LibraryRoot {
+                    db_id: None,
                     lexical: lexical_normalize_path(&path),
                     visible: true,
                     follows_links: false,
@@ -254,6 +257,13 @@ impl MediaRoots {
             covers: None,
             outside_rule: is_media_file,
         }
+    }
+
+    /// The place of the library at `root` among the roots.
+    pub(crate) fn position_at(&self, root: &Path) -> Option<usize> {
+        self.libraries
+            .iter()
+            .position(|library| library.path == root)
     }
 
     /// Has the library at `root` follow links.

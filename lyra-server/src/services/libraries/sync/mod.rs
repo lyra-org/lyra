@@ -27,9 +27,9 @@ use super::{
     },
     scanning::{
         EntryScanPlan,
-        FollowedLinks,
         ScanError,
         ScanGaps,
+        ScanScope,
         hash_entry_group,
         prepare_entry_scan_plan,
     },
@@ -128,21 +128,14 @@ pub(crate) async fn sync_entries_incremental(
         .db_id
         .ok_or_else(|| anyhow::anyhow!("library missing db_id"))?;
 
-    let (existing, followed) = {
+    let (existing, scope) = {
         let db_read = db.read().await;
-        let followed = if library.follows_links() {
-            Some(FollowedLinks::new(MediaRoots::for_principal(
-                &*db_read, None,
-            )?))
-        } else {
-            None
-        };
         (
             lyra_db::entries::load_existing(&*db_read, library_db_id)?,
-            followed,
+            ScanScope::new(MediaRoots::for_principal(&*db_read, None)?, library),
         )
     };
-    let scan = prepare_entry_scan_plan(library, existing, followed);
+    let scan = prepare_entry_scan_plan(library, existing, scope);
     // A cancelled run leaves a walk under way to finish on its own; it only reads.
     let scan_plan = tokio::select! {
         plan = scan => plan,
@@ -341,7 +334,7 @@ pub(super) async fn sync_entry_dirs(
 /// Reports each path the scan couldn't read as a failed unit and each link it left out as a
 /// skipped one, so the run shows them.
 async fn report_scan_gaps(gaps: &ScanGaps, progress: &SyncRunProgress) {
-    let count = gaps.unlistable.len() + gaps.skipped_links.len();
+    let count = gaps.unlistable.len() + gaps.skipped_links.len() + gaps.other_libraries.len();
     if count == 0 {
         return;
     }
@@ -368,6 +361,22 @@ async fn report_scan_gaps(gaps: &ScanGaps, progress: &SyncRunProgress) {
             .await;
         progress
             .skip_work(work_id, SyncStageKey::Discover, format!("{path}: {reason}"))
+            .await;
+    }
+    for path in &gaps.other_libraries {
+        let path = path.to_string_lossy().into_owned();
+        let work_id = progress
+            .start_work(
+                SyncStageKey::Discover,
+                SyncWorkDetails::new("scan_folder").source_dir(Some(path.clone())),
+            )
+            .await;
+        progress
+            .skip_work(
+                work_id,
+                SyncStageKey::Discover,
+                format!("{path}: another library's root"),
+            )
             .await;
     }
 }

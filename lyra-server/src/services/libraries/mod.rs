@@ -50,6 +50,7 @@ pub(crate) use orchestrator::{
 };
 pub(crate) use roots::{
     MediaRoots,
+    RealRoots,
     is_media_file,
 };
 pub(crate) use sync::system_context;
