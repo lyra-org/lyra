@@ -22,6 +22,12 @@ const SERVER: SettingGroup = SettingGroup {
     label: "Server",
     permission: Permission::ManageServer,
 };
+/// Where on the host the server writes, which only an admin chooses.
+const STORAGE: SettingGroup = SettingGroup {
+    id: "storage",
+    label: "Storage",
+    permission: Permission::Admin,
+};
 const AUTH: SettingGroup = SettingGroup {
     id: "auth",
     label: "Authentication",
@@ -96,20 +102,20 @@ pub(super) static ALL: &[SettingDefinition] = &[
         Kind::NullableOrigin,
     ),
     setting(
-        "covers_path",
-        SERVER,
-        "Covers path",
-        "Directory cover images are stored in; relative paths resolve under the data directory.",
-        Live,
-        Kind::Path { default: "covers" },
-    ),
-    setting(
         "instance_stats",
         SERVER,
         "Instance statistics",
         "Show users averages computed across all users, such as average ratings.",
         Live,
         Kind::Bool { default: true },
+    ),
+    setting(
+        "covers_path",
+        STORAGE,
+        "Covers path",
+        "Directory cover images are stored in; relative paths resolve under the data directory.",
+        Live,
+        Kind::Path { default: "covers" },
     ),
     setting(
         "cors.allowed_origins",

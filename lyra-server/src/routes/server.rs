@@ -408,6 +408,8 @@ async fn update_server_settings(
     let principal = require_manage_server_session(&headers).await?;
     {
         let mut db = STATE.db.write().await;
+        // The caller may have lost a permission since the request was authorized.
+        let principal = principal.current_with(&db, Permission::ManageServer)?;
         // Read under the write lock so lock flags reflect the latest republish.
         let current = STATE.settings.get();
         let changes = server_settings::validate_updates(&current, &request.values)
@@ -431,6 +433,7 @@ async fn delete_server_settings(
     let principal = require_manage_server_session(&headers).await?;
     {
         let mut db = STATE.db.write().await;
+        let principal = principal.current_with(&db, Permission::ManageServer)?;
         require_permissions(&principal, server_settings::stored_permissions(&mut db)?)?;
         server_settings::reset_stored(&mut db)?;
         server_settings::republish(&mut db)?;
@@ -763,6 +766,7 @@ mod tests {
             group_ids,
             vec![
                 "server",
+                "storage",
                 "cors",
                 "rate_limit",
                 "auth",
@@ -774,7 +778,7 @@ mod tests {
                 "discovery"
             ]
         );
-        assert_eq!(body["groups"][3]["label"], json!("Authentication"));
+        assert_eq!(body["groups"][4]["label"], json!("Authentication"));
 
         let auth_enabled = field(&body, "auth.enabled");
         assert_eq!(auth_enabled["type"], json!("bool"));
@@ -945,7 +949,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         initialize_test_state(&[]).await?;
-        let headers = manage_server_headers().await?;
+        let headers = headers_with(vec![Permission::Admin]).await?;
 
         let body = body(
             update_server_settings(headers, request(&[("covers_path", json!("./art/covers"))]))
@@ -1126,6 +1130,47 @@ mod tests {
         body(delete_server_settings(admin).await);
         assert!(stored_keys().await?.is_empty());
         body(update_server_settings(manager, request(&[("sync.interval_secs", json!(5))])).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_covers_path_requires_admin() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        initialize_test_state(&[]).await?;
+        let manager = manage_server_headers().await?;
+
+        let settings = body(get_server_settings(manager.clone()).await);
+        let permissions: HashMap<&str, &Value> = settings["groups"]
+            .as_array()
+            .expect("groups")
+            .iter()
+            .map(|group| (group["id"].as_str().expect("id"), &group["permission"]))
+            .collect();
+        assert_eq!(permissions["storage"], &json!("admin"));
+        assert_eq!(permissions["server"], &json!("manage_server"));
+
+        let (status, message) = error(
+            update_server_settings(manager.clone(), request(&[("covers_path", json!("/"))])).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(message.contains("Admin"), "{message}");
+        assert!(stored_keys().await?.is_empty());
+
+        body(
+            update_server_settings(
+                manager,
+                request(&[
+                    ("published_url", json!("https://music.example")),
+                    ("instance_stats", json!(false)),
+                ]),
+            )
+            .await,
+        );
+        assert_eq!(
+            stored_keys().await?,
+            vec!["instance_stats", "published_url"]
+        );
         Ok(())
     }
 
