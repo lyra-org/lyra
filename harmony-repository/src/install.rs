@@ -9,11 +9,16 @@ use std::path::{
     PathBuf,
 };
 
+use harmony_core::plugin::PLUGIN_CONFIG_FILENAME;
+
 use crate::manifest::{
     SOURCE_RECORD_FILENAME,
     SourceRecord,
 };
-use crate::resolve::PluginCandidate;
+use crate::resolve::{
+    PluginCandidate,
+    digest,
+};
 
 /// Hidden staging area inside `plugins_dir`; plugin discovery skips
 /// dot-directories. Staying on the same filesystem keeps the final
@@ -40,6 +45,8 @@ pub enum InstallError {
         "plugin id '{id}' collides with installed directory '{existing}' on case-insensitive filesystems"
     )]
     CaseCollision { id: String, existing: String },
+    #[error("the staged {PLUGIN_CONFIG_FILENAME} of plugin '{id}' differs from the offered one")]
+    ManifestChanged { id: String },
     #[error(
         "plugin '{id}' is not installed, but its previous installation remains at `{previous}`"
     )]
@@ -117,7 +124,8 @@ impl Drop for StagedInstall {
 }
 
 /// Stages `candidate` for installing into `plugins_dir`, as
-/// [`install_candidate`] does before it promotes it.
+/// [`install_candidate`] does before it promotes it. The staged
+/// `plugin.json` must have the bytes of the offered one.
 ///
 /// Staging and promotion use fixed paths inside `plugins_dir`, so only one
 /// caller at a time may stage, promote, or uninstall there. Locking each
@@ -209,21 +217,34 @@ pub fn stage_candidate(
         })?;
     }
 
-    copy_dir(candidate.source_dir(), &staged)?;
-    record.store(&staged).map_err(|source| InstallError::Io {
-        context: format!(
-            "Could not write source record `{}`",
-            staged.join(SOURCE_RECORD_FILENAME).display()
-        ),
-        source,
-    })?;
-
-    Ok(StagedInstall {
+    let install = StagedInstall {
         id: id.to_string(),
         plugins_dir: plugins_dir.to_path_buf(),
         staged,
         record,
-    })
+    };
+    copy_dir(candidate.source_dir(), &install.staged)?;
+    // The copy can differ from the verified download where the plugins
+    // directory's filesystem folds names the extraction directory kept apart.
+    let config = install.staged.join(PLUGIN_CONFIG_FILENAME);
+    let staged_config = std::fs::read(&config).map_err(|source| InstallError::Io {
+        context: format!("Could not read `{}`", config.display()),
+        source,
+    })?;
+    if digest(&staged_config) != candidate.manifest_digest {
+        return Err(InstallError::ManifestChanged { id: id.to_string() });
+    }
+    install
+        .record
+        .store(&install.staged)
+        .map_err(|source| InstallError::Io {
+            context: format!(
+                "Could not write source record `{}`",
+                install.staged.join(SOURCE_RECORD_FILENAME).display()
+            ),
+            source,
+        })?;
+    Ok(install)
 }
 
 /// Where the install a promotion replaces waits until the promotion
@@ -590,6 +611,29 @@ mod tests {
         assert!(installed.join(SOURCE_RECORD_FILENAME).is_file());
         assert_eq!(record.installed_at.as_deref(), Some("2026-06-09T12:00:00Z"));
         assert_eq!(SourceRecord::load(&installed).unwrap(), Some(record));
+        assert!(!plugins_dir.path().join(STAGING_DIRNAME).exists());
+    }
+
+    #[tokio::test]
+    async fn refuses_a_staged_manifest_other_than_the_offered_one() {
+        let (_server, resolved) = resolved_foo().await;
+        let candidate = &resolved.candidates[0];
+        std::fs::write(
+            candidate.source_dir().join("plugin.json"),
+            plugin_json("foo").replace("test plugin", "another plugin"),
+        )
+        .unwrap();
+        let plugins_dir = TempDir::new().unwrap();
+
+        let error = stage_candidate(candidate, plugins_dir.path(), None, InstalledBy::Request)
+            .err()
+            .expect("the staged manifest is refused");
+
+        assert!(
+            matches!(&error, InstallError::ManifestChanged { id } if id == "foo"),
+            "{error}"
+        );
+        assert!(!plugins_dir.path().join("foo").exists());
         assert!(!plugins_dir.path().join(STAGING_DIRNAME).exists());
     }
 

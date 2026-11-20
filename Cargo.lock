@@ -1037,6 +1037,7 @@ dependencies = [
 name = "harmony-repository"
 version = "0.0.1-dev"
 dependencies = [
+ "blake3",
  "flate2",
  "futures-util",
  "harmony-core",

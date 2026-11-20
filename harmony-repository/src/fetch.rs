@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs::File;
 use std::io::{
     Cursor,
@@ -630,6 +632,7 @@ fn extract_archive(
     let invalid = |reason: String| FetchError::InvalidArchive { reason };
 
     let mut archive = Archive::new(GzDecoder::new(Cursor::new(bytes)));
+    let mut folded = CaseFoldedPaths::default();
 
     for entry in archive.entries().map_err(|e| invalid(e.to_string()))? {
         let mut entry = entry.map_err(|e| invalid(e.to_string()))?;
@@ -665,6 +668,12 @@ fn extract_archive(
                 reason: "path escapes the extraction directory".into(),
             });
         };
+        if let Err(other) = folded.insert(&relative) {
+            return Err(FetchError::UnsafeArchiveEntry {
+                path,
+                reason: format!("its path differs only in case from '{}'", other.display()),
+            });
+        }
         let target = dest.join(relative);
         let written = if entry.header().entry_type() == EntryType::Directory {
             std::fs::create_dir_all(&target)
@@ -680,6 +689,32 @@ fn extract_archive(
     }
 
     Ok(())
+}
+
+/// The paths an archive names, each directory above them included, by
+/// their lowercase form. Two that differ only in case are one path on a
+/// case-insensitive filesystem, so an archive naming both would extract to
+/// another tree there.
+#[derive(Default)]
+struct CaseFoldedPaths(HashMap<String, PathBuf>);
+
+impl CaseFoldedPaths {
+    /// Records `path`. When `path`, or a directory above it, differs only
+    /// in case from a path recorded before, returns that path instead.
+    fn insert(&mut self, path: &Path) -> Result<(), PathBuf> {
+        let mut prefix = PathBuf::new();
+        for component in path.components() {
+            prefix.push(component);
+            match self.0.entry(prefix.to_string_lossy().to_lowercase()) {
+                Entry::Occupied(seen) if *seen.get() != prefix => return Err(seen.get().clone()),
+                Entry::Occupied(_) => {}
+                Entry::Vacant(slot) => {
+                    slot.insert(prefix.clone());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The path `path` names below the extraction directory, or `None` when it
@@ -882,6 +917,40 @@ mod tests {
     #[test]
     fn rejects_drive_relative_components() {
         assert_eq!(relative_entry_path(Path::new("repo/C:sentinel.txt")), None);
+    }
+
+    #[test]
+    fn rejects_entries_whose_paths_differ_only_in_case() {
+        for (first, second) in [
+            ("repo/plugin.json", "repo/PLUGIN.JSON"),
+            ("repo/lib/a.luau", "repo/Lib/b.luau"),
+        ] {
+            let archive = targz(&[(first, "{}"), (second, "{}")]);
+            let err = extract_within(
+                &archive,
+                TempDir::new().unwrap().path(),
+                &UnpackBudget::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    FetchError::UnsafeArchiveEntry { path, .. } if path == second
+                ),
+                "{err}"
+            );
+        }
+
+        let mut repeated = targz_entries();
+        repeated.directory_with_mode("repo/lib", 0o755);
+        repeated.file("repo/lib/a.luau", "1");
+        repeated.file("repo/lib/b.luau", "2");
+        extract_within(
+            &repeated.finish(),
+            TempDir::new().unwrap().path(),
+            &UnpackBudget::new(),
+        )
+        .unwrap();
     }
 
     #[test]

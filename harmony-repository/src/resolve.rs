@@ -117,6 +117,11 @@ pub enum PluginError {
     Release(#[from] ReleaseError),
     #[error("the plugin at {other} has the same id")]
     DuplicateId { other: String },
+    #[error(
+        "the archive's {PLUGIN_CONFIG_FILENAME} at commit {commit} differs from the raw file \
+         the offer was read from"
+    )]
+    ManifestMismatch { commit: String },
 }
 
 impl PluginError {
@@ -184,6 +189,10 @@ pub struct Offer {
     /// version is the release's.
     pub manifest: PluginManifest,
     pub commit: String,
+    /// The BLAKE3 digest of the `plugin.json` bytes `manifest` was read
+    /// from, in lowercase hex. An install requires the downloaded
+    /// `plugin.json` to have the same bytes.
+    pub manifest_digest: String,
 }
 
 /// A plugin offered by a repository, known from the repository's
@@ -222,6 +231,8 @@ pub struct PluginCandidate {
     /// `installed_automatically`
     /// are unset.
     pub source: SourceRecord,
+    /// The digest of the release's `plugin.json`, as [`Offer::manifest_digest`].
+    pub manifest_digest: String,
     source_dir: PathBuf,
 }
 
@@ -307,7 +318,8 @@ pub async fn list_plugins(
 /// repositories' release commits, within `budget`, and validates them as
 /// plugin directories. A plugin failing that, or without a release, is
 /// returned as rejected instead of failing the repository. A release whose
-/// commit or directory the forge does not have is rejected the same way.
+/// commit or directory the forge does not have is rejected the same way, as
+/// is one whose downloaded `plugin.json` differs from the offered one.
 pub async fn resolve_listed(
     client: &Client,
     listing: RepositoryListing,
@@ -340,7 +352,12 @@ pub async fn resolve_listed(
 
     let mut downloads = Downloads::new(offered.iter().map(|(_, _, source, _)| source.tree));
     let mut candidates = Vec::new();
-    for (id, location, source, Offer { manifest, commit }) in offered {
+    for (id, location, source, offer) in offered {
+        let Offer {
+            manifest,
+            commit,
+            manifest_digest,
+        } = offer;
         let version = manifest.version;
         let reject = |error: PluginError| RejectedPlugin {
             id: id.clone(),
@@ -355,6 +372,27 @@ pub async fn resolve_listed(
             rejected.push(reject(ReleaseError::Unavailable { commit }.into()));
             continue;
         };
+        let config_path = source_dir.join(PLUGIN_CONFIG_FILENAME);
+        let read_error = match std::fs::read(&config_path) {
+            Ok(config) if digest(&config) == manifest_digest => None,
+            Ok(_) => Some(PluginError::ManifestMismatch {
+                commit: commit.clone(),
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Some(PluginLoadError::ConfigNotFound(config_path).into())
+            }
+            Err(error) => Some(
+                PluginLoadError::ConfigParseError {
+                    path: config_path,
+                    error: error.to_string(),
+                }
+                .into(),
+            ),
+        };
+        if let Some(error) = read_error {
+            rejected.push(reject(error));
+            continue;
+        }
         let loaded = match PluginManager::load_plugin_dir(&source_dir, host) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -365,6 +403,7 @@ pub async fn resolve_listed(
         candidates.push(PluginCandidate {
             plugin: loaded,
             source: source.record(&version, &commit),
+            manifest_digest,
             source_dir,
         });
     }
@@ -479,10 +518,16 @@ fn describe(
             .map(|loaded| Offer {
                 manifest: loaded.manifest,
                 commit: commit.clone(),
+                manifest_digest: digest(config),
             })
             .map_err(PluginError::from),
     };
     Ok((id, offer))
+}
+
+/// The BLAKE3 digest of `bytes` in lowercase hex, as offers carry it.
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
 }
 
 /// The id a `plugin.json` names, when it reads as a valid one, even if the
@@ -1032,7 +1077,59 @@ mod tests {
         assert_eq!(candidate.source.subpath, None);
         assert_eq!(candidate.source.via_repository, None);
         assert!(!candidate.source.pinned);
+        assert_eq!(
+            candidate.manifest_digest,
+            blake3::hash(plugin_json("foo").as_bytes())
+                .to_hex()
+                .as_str()
+        );
         assert!(candidate.source_dir().join("init.luau").is_file());
+    }
+
+    #[tokio::test]
+    async fn a_release_whose_archive_plugin_json_differs_from_the_raw_file_is_rejected() {
+        // Line endings converted on export leave the manifest parsing the
+        // same; an expanded placeholder can leave it unparseable.
+        for archived in [
+            plugin_json("foo").replace('\n', "\r\n"),
+            plugin_json("foo").replace("test plugin", "\"\""),
+        ] {
+            let mut routes: HashMap<_, _> = single_plugin_routes("owner/repo", "foo")
+                .into_iter()
+                .collect();
+            routes.insert(
+                format!("/owner/repo/archive/{}.tar.gz", release_commit()),
+                CannedResponse::targz(targz(&[
+                    ("repo/plugin.json", &archived),
+                    ("repo/init.luau", "return {}"),
+                ])),
+            );
+            let server = TestServer::start(routes).await;
+
+            let listing = list(&server, "/owner/repo").await.unwrap();
+            let offer = listing.plugins[0].offer.as_ref().unwrap();
+            assert_eq!(
+                offer.manifest_digest,
+                blake3::hash(plugin_json("foo").as_bytes())
+                    .to_hex()
+                    .as_str()
+            );
+
+            let resolved = resolve(&server, "/owner/repo").await.unwrap();
+            assert!(resolved.candidates.is_empty());
+            let [rejected] = &resolved.rejected[..] else {
+                panic!("expected one rejected plugin");
+            };
+            assert_eq!(rejected.id, "foo");
+            assert!(
+                matches!(
+                    &rejected.error,
+                    PluginError::ManifestMismatch { commit } if *commit == release_commit()
+                ),
+                "{}",
+                rejected.error
+            );
+        }
     }
 
     #[tokio::test]

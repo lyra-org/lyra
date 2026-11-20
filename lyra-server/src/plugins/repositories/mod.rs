@@ -258,6 +258,7 @@ fn map_install_error(error: InstallError) -> PluginRepoError {
         InstallError::NotManaged { .. }
         | InstallError::OriginMismatch { .. }
         | InstallError::CaseCollision { .. }
+        | InstallError::ManifestChanged { .. }
         | InstallError::PreviousOnly { .. } => PluginRepoError::Conflict(error.to_string()),
         InstallError::Io { .. } => PluginRepoError::Internal(anyhow::Error::new(error)),
     }

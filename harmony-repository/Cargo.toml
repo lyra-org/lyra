@@ -6,6 +6,7 @@ license-file = "../LICENSE"
 
 [dependencies]
 harmony-core = { path = "../harmony-core" }
+blake3 = { workspace = true }
 flate2 = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["async-await-macro", "std"] }
 percent-encoding = { workspace = true }
