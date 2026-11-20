@@ -34,6 +34,7 @@ use super::bootstrap::{
 };
 
 mod listen_totals;
+mod overlapping_libraries;
 mod reported_session_key;
 mod repository_entry_digest;
 mod track_source_key;
@@ -54,6 +55,7 @@ pub(crate) const STEPS: &[Step] = &[
     track_source_key::run,
     track_sources_root::run,
     repository_entry_digest::run,
+    overlapping_libraries::run,
 ];
 
 const STAMP_ALIAS: &str = "server";
