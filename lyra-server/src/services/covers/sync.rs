@@ -91,6 +91,7 @@ use super::{
         search_local_cover,
         search_local_covers,
         stored_cover_files,
+        stored_cover_roots,
     },
     stale::{
         StoredCover,
@@ -332,8 +333,14 @@ pub(crate) async fn artist_cover_wanted(
     artist_public_id: &str,
     options: CoverSyncOptions,
 ) -> Result<bool> {
-    let files = stored_cover_files(&*db.read().await, artist_id, None)?;
-    let has_cover = search_cover_files(files).await?;
+    let (files, roots) = {
+        let db_read = db.read().await;
+        (
+            stored_cover_files(&*db_read, artist_id, None)?,
+            stored_cover_roots(&*db_read)?,
+        )
+    };
+    let has_cover = search_cover_files(files, roots).await?;
     let db_read = db.read().await;
     Ok(provider_sync_basis(&db_read, artist_id, artist_public_id, has_cover, options)?.is_some())
 }
@@ -407,7 +414,7 @@ pub(crate) async fn sync_release_cover_for_tracks<S: CallSource>(
     };
 
     let schemes = registry_for(source).await.read().await.id_schemes();
-    let (dirs, files, rejected_local, roots) = {
+    let (dirs, files, rejected_local, roots, stored_roots) = {
         let db_read = db.read().await;
         let dirs =
             cover_dirs_for_release(&db_read, folders, release_id, tracks, paths.library_root)?;
@@ -418,10 +425,11 @@ pub(crate) async fn sync_release_cover_for_tracks<S: CallSource>(
             files,
             rejected_local,
             MediaRoots::for_principal(&*db_read, None)?.for_covers(),
+            stored_cover_roots(&*db_read)?,
         )
     };
-    let has_cover =
-        search_local_cover(dirs, roots).await?.is_some() || search_cover_files(files).await?;
+    let has_cover = search_local_cover(dirs, roots).await?.is_some()
+        || search_cover_files(files, stored_roots).await?;
     let (basis, provider_contexts) = {
         let db_read = db.read().await;
         let sorted_providers = active_providers(&db_read)?;
@@ -523,8 +531,14 @@ pub(crate) async fn sync_artist_cover<S: CallSource>(
     };
 
     let schemes = registry_for(source).await.read().await.id_schemes();
-    let files = stored_cover_files(&*db.read().await, artist_id, None)?;
-    let has_cover = search_cover_files(files).await?;
+    let (files, roots) = {
+        let db_read = db.read().await;
+        (
+            stored_cover_files(&*db_read, artist_id, None)?,
+            stored_cover_roots(&*db_read)?,
+        )
+    };
+    let has_cover = search_cover_files(files, roots).await?;
     let (basis, provider_contexts) = {
         let db_read = db.read().await;
         let sorted_providers = active_providers(&db_read)?.only(provider_filter);
@@ -982,7 +996,7 @@ pub(crate) async fn sync_release_covers_for_library(
             searches.push(((release_id, release.id, stored, rejected_local), dirs.owned));
         }
 
-        let roots = MediaRoots::for_principal(&*db_read, None)?.for_covers();
+        let roots = stored_cover_roots(&*db_read)?;
         (sorted_providers, searches, roots, folders)
     };
     let roots = Arc::new(roots);
@@ -990,7 +1004,7 @@ pub(crate) async fn sync_release_covers_for_library(
         searches,
         move |((release_id, public_id, stored, rejected_local), dirs)| {
             let local_cover = find_local_cover(&dirs, &roots).ok()?;
-            let has_cover = local_cover.is_some() || any_cover_file(&stored);
+            let has_cover = local_cover.is_some() || any_cover_file(&stored, &roots);
             Some((release_id, public_id, has_cover, rejected_local))
         },
     )

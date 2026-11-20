@@ -60,6 +60,8 @@ pub(crate) struct MediaRoots {
     covers: Option<PathBuf>,
     /// What a followed link may lead to outside every library, by the target's real name.
     outside_rule: fn(&Path) -> bool,
+    /// Whether a file a library holds must be held by the library its path is named in.
+    confined: bool,
 }
 
 impl MediaRoots {
@@ -82,6 +84,7 @@ impl MediaRoots {
             libraries,
             covers: None,
             outside_rule: is_media_file,
+            confined: false,
         })
     }
 
@@ -99,10 +102,11 @@ impl MediaRoots {
         self
     }
 
-    /// Narrows what a followed link may lead to outside every library to cover images, for files
-    /// served as covers.
+    /// Narrows what a followed link may lead to outside every library to cover images, and a file
+    /// a library holds to one of the library its path is named in, for files served as covers.
     pub(crate) fn for_covers(mut self) -> Self {
         self.outside_rule = is_cover_file;
+        self.confined = true;
         self
     }
 
@@ -158,17 +162,22 @@ impl MediaRoots {
     /// The deepest library holding `lexical` by name, of libraries at one root the earliest
     /// created. Its setting decides whether a link there is followed.
     fn owner(&self, lexical: &Path) -> Option<&LibraryRoot> {
-        let mut owner: Option<&LibraryRoot> = None;
-        for library in &self.libraries {
+        self.owner_place(lexical)
+            .map(|place| &self.libraries[place])
+    }
+
+    /// [`Self::owner`]'s place among the roots.
+    fn owner_place(&self, lexical: &Path) -> Option<usize> {
+        let mut owner: Option<(usize, usize)> = None;
+        for (place, library) in self.libraries.iter().enumerate() {
+            let depth = library.lexical.components().count();
             if lexical.starts_with(&library.lexical)
-                && owner.is_none_or(|owner| {
-                    library.lexical.components().count() > owner.lexical.components().count()
-                })
+                && owner.is_none_or(|(_, deepest)| depth > deepest)
             {
-                owner = Some(library);
+                owner = Some((place, depth));
             }
         }
-        owner
+        owner.map(|(place, _)| place)
     }
 
     /// The library speaking for `lexical`, if the viewer sees it.
@@ -201,8 +210,12 @@ impl MediaRoots {
         if covers.is_some_and(|covers| target.starts_with(covers)) {
             return true;
         }
-        match self.real_roots().holder(target) {
-            Some(holder) => self.libraries[holder].visible,
+        let real = self.real_roots();
+        match real.holder(target) {
+            Some(holder) => {
+                self.libraries[holder].visible
+                    && (!self.confined || self.owner_place(&lexical) == Some(holder))
+            }
             None => {
                 owner.is_some_and(|owner| owner.follows_links)
                     && (self.outside_rule)(target)
@@ -256,6 +269,7 @@ impl MediaRoots {
                 .collect(),
             covers: None,
             outside_rule: is_media_file,
+            confined: false,
         }
     }
 
@@ -597,6 +611,34 @@ mod tests {
         assert!(
             layout.system().resolve(&audio).is_ok(),
             "plugin files keep the media rule"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_cover_is_one_of_the_library_holding_its_folder() -> anyhow::Result<()> {
+        let layout = layout(false)?;
+        let image = layout.other.join("cover.png");
+        fs::write(&image, "image")?;
+        let link = layout.library.join("cover.jpg");
+        symlink(&image, &link)?;
+
+        assert!(refused(&layout.system().for_covers(), &link));
+        assert_eq!(
+            layout.system().for_covers().resolve(&image)?,
+            image,
+            "named in its own library"
+        );
+        assert_eq!(layout.system().resolve(&link)?, image, "not as a cover");
+
+        let album = layout.other.join("album");
+        fs::create_dir_all(&album)?;
+        fs::write(album.join("cover.png"), "image")?;
+        let folder = layout.library.join("album");
+        symlink(&album, &folder)?;
+        assert!(
+            refused(&layout.system().for_covers(), &folder.join("cover.png")),
+            "a folder linked into another library"
         );
         Ok(())
     }

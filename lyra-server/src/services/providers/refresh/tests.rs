@@ -485,6 +485,12 @@ async fn the_pass_refreshes_the_artists_it_fetches_a_cover_for_with_their_cover_
         )?;
         registry.set_refresh_callback("coverless", EntityType::Artist, coverless);
     }
+    // Where an upload is kept, which serving a cover allows.
+    let uploads = crate::services::covers::configured_covers_root()
+        .join(format!("manual-{}", lyra_db::nanoid()));
+    std::fs::create_dir_all(&uploads)?;
+    let upload = uploads.join("covered.jpg");
+    std::fs::write(&upload, b"cover")?;
     let artists = {
         let mut db = STATE.db.write().await;
         let covered = insert_artist(&mut db, "Covered")?;
@@ -496,7 +502,7 @@ async fn the_pass_refreshes_the_artists_it_fetches_a_cover_for_with_their_cover_
                 lyra_db::Cover {
                     db_id: None,
                     id: lyra_db::nanoid(),
-                    path: crate::services::testing::existing_cover_path(),
+                    path: upload.to_string_lossy().into_owned(),
                     mime_type: "image/png".to_string(),
                     hash: "covered".to_string(),
                     blurhash: None,

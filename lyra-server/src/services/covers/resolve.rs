@@ -80,28 +80,37 @@ pub(crate) fn stored_cover_files(
         .collect())
 }
 
-pub(crate) fn any_cover_file(files: &[PathBuf]) -> bool {
-    files.iter().any(|file| file.is_file())
+/// Where a stored cover may be served from: the libraries, as covers, and the covers directory.
+pub(crate) fn stored_cover_roots(db: &impl lyra_db::DbAccess) -> Result<MediaRoots> {
+    Ok(MediaRoots::for_principal(db, None)?
+        .and_covers(configured_covers_root())
+        .for_covers())
+}
+
+/// Whether any of `files` is a cover `roots` would serve.
+pub(crate) fn any_cover_file(files: &[PathBuf], roots: &MediaRoots) -> bool {
+    files.iter().any(|file| roots.admits_file(file).is_some())
 }
 
 /// [`any_cover_file`] off the async threads.
-pub(crate) async fn search_cover_files(files: Vec<PathBuf>) -> Result<bool> {
-    tokio::task::spawn_blocking(move || any_cover_file(&files))
+pub(crate) async fn search_cover_files(files: Vec<PathBuf>, roots: MediaRoots) -> Result<bool> {
+    tokio::task::spawn_blocking(move || any_cover_file(&files, &roots))
         .await
         .context("cover file search task panicked")
 }
 
-/// Whether the owner has a stored cover from any source whose file is there, other than a local
+/// Whether the owner has a stored cover from any source that would be served, other than a local
 /// cover known not to be the owner's.
 pub(crate) fn has_stored_cover(
     db: &impl lyra_db::DbAccess,
     owner_db_id: DbId,
     rejected_local: Option<&Path>,
 ) -> Result<bool> {
+    let roots = stored_cover_roots(db)?;
     Ok(lyra_db::covers::sources(db, owner_db_id)?
         .iter()
         .filter(|sourced| !is_rejected_local(sourced, rejected_local))
-        .any(|sourced| Path::new(&sourced.cover.path).is_file()))
+        .any(|sourced| roots.admits_file(Path::new(&sourced.cover.path)).is_some()))
 }
 
 /// Whether automatic scans and provider syncs must leave the owner's covers alone.
@@ -367,6 +376,58 @@ mod tests {
         let png = library.path().join("cover.png");
         std::fs::write(&png, "image")?;
         assert_eq!(find_local_cover(&dirs, &roots()?)?, Some(png));
+        Ok(())
+    }
+
+    #[test]
+    fn a_cover_link_into_another_library_is_passed_over() -> anyhow::Result<()> {
+        let (library, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let image = other.path().join("cover.png");
+        std::fs::write(&image, "image")?;
+        std::os::unix::fs::symlink(&image, library.path().join("cover.jpg"))?;
+        let mut db = TestDb::initialized()?.into_inner();
+        for (name, dir) in [("Library", &library), ("Other", &other)] {
+            lyra_db::test_db::insert_library(
+                &mut db,
+                name,
+                dir.path().to_str().expect("UTF-8 temp path"),
+            )?;
+        }
+        let roots = MediaRoots::for_principal(&db, None)?.for_covers();
+
+        assert_eq!(
+            find_local_cover(&[library.path().to_path_buf()], &roots)?,
+            None
+        );
+        assert_eq!(
+            find_local_cover(&[other.path().to_path_buf()], &roots)?,
+            Some(image)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_cover_leading_into_another_library_counts_as_none() -> anyhow::Result<()> {
+        let (library, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let image = other.path().join("cover.png");
+        std::fs::write(&image, "image")?;
+        let stored = library.path().join("cover.jpg");
+        std::fs::write(&stored, "image")?;
+        let mut db = TestDb::initialized()?.into_inner();
+        for (name, dir) in [("Library", &library), ("Other", &other)] {
+            lyra_db::test_db::insert_library(
+                &mut db,
+                name,
+                dir.path().to_str().expect("UTF-8 temp path"),
+            )?;
+        }
+        let roots = MediaRoots::for_principal(&db, None)?.for_covers();
+        assert!(any_cover_file(std::slice::from_ref(&stored), &roots));
+
+        std::fs::remove_file(&stored)?;
+        std::os::unix::fs::symlink(&image, &stored)?;
+        assert!(stored.is_file());
+        assert!(!any_cover_file(&[stored], &roots));
         Ok(())
     }
 

@@ -3416,8 +3416,10 @@ FILE "album.flac" WAVE
             sole_release_of(&library, &two).await?,
             sole_release_of(&library, &manual).await?,
         );
-        let elsewhere = tempfile::tempdir()?;
-        let manual_file = elsewhere.path().join("manual.png");
+        // Where an upload is kept, which serving a cover allows.
+        let uploads = configured_covers_root().join(format!("manual-{}", lyra_db::nanoid()));
+        std::fs::create_dir_all(&uploads)?;
+        let manual_file = uploads.join("manual.png");
         std::fs::write(&manual_file, PNG_1X1)?;
         store_cover(third, CoverSource::Manual, &manual_file).await?;
         for release in [first, second, third] {
@@ -3491,6 +3493,7 @@ FILE "album.flac" WAVE
             !provider_cover(third).await?,
             "a manual cover still counts as having one"
         );
+        let _ = std::fs::remove_dir_all(uploads);
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
