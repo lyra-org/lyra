@@ -94,6 +94,16 @@ enum BootstrapSource {
     Capture,
 }
 
+impl BootstrapSource {
+    /// The option naming the library's directory.
+    fn option(self) -> &'static str {
+        match self {
+            Self::Config => "config library.path",
+            Self::Capture => "--library",
+        }
+    }
+}
+
 /// Dev bootstrap: creates the config `library` block's library if it does not
 /// exist and starts a background sync. No-op without the block.
 pub(crate) async fn prepare_configured_library(config: &Config) -> anyhow::Result<()> {
@@ -116,17 +126,8 @@ pub(crate) async fn prepare_configured_library(config: &Config) -> anyhow::Resul
 }
 
 /// Finds or creates the library at `dir` and syncs it to completion so a
-/// capture run sees its tracks. `dir` must already exist so a typo never
-/// persists a library at a path that cannot be scanned.
+/// capture run sees its tracks.
 pub(crate) async fn prepare_capture_library(dir: PathBuf) -> anyhow::Result<Library> {
-    let is_dir = tokio::fs::metadata(&dir)
-        .await
-        .map(|meta| meta.is_dir())
-        .unwrap_or(false);
-    if !is_dir {
-        anyhow::bail!("--library {} is not an existing directory", dir.display());
-    }
-
     let config = LibraryConfig {
         path: Some(dir),
         ..Default::default()
@@ -137,7 +138,9 @@ pub(crate) async fn prepare_capture_library(dir: PathBuf) -> anyhow::Result<Libr
 }
 
 /// Finds the library stored for `config.path` or creates it as a system
-/// library (admin-bypass-only until access is granted).
+/// library (admin-bypass-only until access is granted). The path must be an
+/// existing directory, so a typo never persists a library at a path that
+/// can't be scanned or compared with other libraries' directories.
 async fn find_or_create_library(
     config: &LibraryConfig,
     source: BootstrapSource,
@@ -146,6 +149,17 @@ async fn find_or_create_library(
         .path
         .clone()
         .ok_or_else(|| anyhow::anyhow!("bootstrap library has no path"))?;
+    let is_dir = tokio::fs::metadata(&path)
+        .await
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false);
+    if !is_dir {
+        anyhow::bail!(
+            "{} {} is not an existing directory",
+            source.option(),
+            path.display()
+        );
+    }
 
     // Raw path preserved for symlink retargeting; canonicalize off the lock.
     let path_key = {
@@ -209,18 +223,12 @@ fn find_or_create_library_locked(
                  pass --library with that library's directory or rename it via the API"
             ),
         }),
-        Err(lyra_db::libraries::LibraryCreateError::PathInUse(conflicting_path)) => {
-            // Unreachable unless `find_by_path_key`/`create` normalization diverges.
-            tracing::error!(
-                conflicting = %conflicting_path.display(),
-                requested = %path.display(),
-                path_key = %path_key,
-                "bootstrap library path_key divergence"
-            );
+        Err(lyra_db::libraries::LibraryCreateError::PathOverlap { existing, .. }) => {
             Err(anyhow::anyhow!(
-                "library path {} is already in use by another library; \
-                 schema invariant violated",
-                conflicting_path.display()
+                "{} {} overlaps the library at {}; libraries cannot hold one another",
+                source.option(),
+                path.display(),
+                existing.display()
             ))
         }
         Err(lyra_db::libraries::LibraryCreateError::InvalidName(e)) => {
@@ -301,6 +309,51 @@ mod tests {
         assert!(capture_msg.contains("--library"), "{capture_msg}");
         assert!(!capture_msg.contains("config.json"), "{capture_msg}");
         Ok(())
+    }
+
+    #[test]
+    fn a_path_overlapping_another_library_names_that_library() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let parent = unique_dir();
+        let child = format!("{parent}/child");
+        find_or_create_at(&mut db, &child, BootstrapSource::Config)?;
+
+        let path = PathBuf::from(&parent);
+        let config = LibraryConfig {
+            path: Some(path.clone()),
+            name: Some("Parent".into()),
+            ..Default::default()
+        };
+        let error = find_or_create_library_locked(
+            &mut db,
+            &config,
+            path.clone(),
+            path_key_for(&path),
+            BootstrapSource::Capture,
+        )
+        .expect_err("a parent of a library overlaps it");
+        let message = error.to_string();
+        assert!(message.starts_with("--library"), "{message}");
+        assert!(
+            message.contains(&format!("overlaps the library at {child}")),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_missing_directory_is_refused_before_any_library_is_stored() {
+        let config = LibraryConfig {
+            path: Some(PathBuf::from("music/missing")),
+            ..Default::default()
+        };
+        let error = super::find_or_create_library(&config, BootstrapSource::Config)
+            .await
+            .expect_err("a missing directory");
+        assert_eq!(
+            error.to_string(),
+            "config library.path music/missing is not an existing directory"
+        );
     }
 
     #[test]

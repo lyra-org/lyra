@@ -288,8 +288,13 @@ pub fn get_by_release(
 pub enum LibraryCreateError {
     #[error("a library named '{0}' already exists")]
     NameInUse(String),
-    #[error("a library already exists for directory: {}", .0.display())]
-    PathInUse(PathBuf),
+    /// The directory is, holds or lies inside the directory of the library at `existing`.
+    #[error(
+        "directory {} overlaps the library at {}",
+        .path.display(),
+        .existing.display()
+    )]
+    PathOverlap { path: PathBuf, existing: PathBuf },
     #[error("invalid library name: {0}")]
     InvalidName(#[from] LibraryNameError),
     #[error(transparent)]
@@ -335,8 +340,20 @@ pub fn create_system(
     Ok(created)
 }
 
-/// Uniqueness + node insert + `from("libraries")` edge. Access edge is the
-/// caller's job.
+/// The library whose directory is, holds or lies inside `path_key`, compared by path components.
+fn overlapping_library(
+    db: &impl super::DbAccess,
+    path_key: &str,
+) -> anyhow::Result<Option<Library>> {
+    let path = Path::new(path_key);
+    Ok(get(db)?.into_iter().find(|library| {
+        let existing = Path::new(&library.path_key);
+        path.starts_with(existing) || existing.starts_with(path)
+    }))
+}
+
+/// Uniqueness, no overlap with another library, node insert + `from("libraries")` edge. Access
+/// edge is the caller's job.
 fn create_inner(
     db: &mut impl super::DbAccess,
     request: LibraryInsert,
@@ -346,8 +363,11 @@ fn create_inner(
     if find_by_name_key(db, &name_key)?.is_some() {
         return Err(LibraryCreateError::NameInUse(name));
     }
-    if find_by_path_key(db, &request.path_key)?.is_some() {
-        return Err(LibraryCreateError::PathInUse(request.path));
+    if let Some(existing) = overlapping_library(db, &request.path_key)? {
+        return Err(LibraryCreateError::PathOverlap {
+            path: request.path,
+            existing: existing.path,
+        });
     }
 
     let mut created = Library {
@@ -1429,7 +1449,55 @@ mod tests {
         let outcome = db.transaction_mut(|t| -> anyhow::Result<_> {
             Ok(create_system(t, insert_request_at("Second", &dup_input)))
         })?;
-        assert!(matches!(outcome, Err(LibraryCreateError::PathInUse(_))));
+        assert!(matches!(
+            outcome,
+            Err(LibraryCreateError::PathOverlap { .. })
+        ));
+        Ok(())
+    }
+
+    fn create_at(
+        db: &mut DbAny,
+        name: &str,
+        dir: &str,
+    ) -> anyhow::Result<Result<Library, LibraryCreateError>> {
+        db.transaction_mut(|t| -> anyhow::Result<_> {
+            Ok(create_system(t, insert_request_at(name, dir)))
+        })
+    }
+
+    #[test]
+    fn create_rejects_a_directory_holding_or_inside_another_library() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let base = format!("/tmp/lyra-test-overlap-{}", nanoid());
+        let music = format!("{base}/music");
+        create_at(&mut db, "Music", &music)??;
+
+        for (name, dir) in [
+            ("Parent", base.clone()),
+            ("Root", "/".to_string()),
+            ("Child", format!("{music}/rock")),
+            ("Grandchild", format!("{music}/rock/live")),
+        ] {
+            match create_at(&mut db, name, &dir)? {
+                Err(LibraryCreateError::PathOverlap { existing, .. }) => {
+                    assert_eq!(existing, PathBuf::from(&music), "{dir}");
+                }
+                other => panic!("{dir} should overlap {music}: {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn create_accepts_a_sibling_sharing_a_name_prefix() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let base = format!("/tmp/lyra-test-siblings-{}", nanoid());
+        create_at(&mut db, "Music", &format!("{base}/music"))??;
+
+        create_at(&mut db, "Music 2", &format!("{base}/music2"))??;
+        create_at(&mut db, "Musi", &format!("{base}/musi"))??;
+        assert_eq!(get(&db)?.len(), 3);
         Ok(())
     }
 

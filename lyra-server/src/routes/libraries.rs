@@ -338,7 +338,7 @@ async fn create_library(
             }
             Err(
                 err @ (lyra_db::libraries::LibraryCreateError::NameInUse(_)
-                | lyra_db::libraries::LibraryCreateError::PathInUse(_)),
+                | lyra_db::libraries::LibraryCreateError::PathOverlap { .. }),
             ) => {
                 return Err(AppError::conflict(err.to_string()));
             }
@@ -502,7 +502,7 @@ fn delete_library_docs(op: TransformOperation) -> TransformOperation {
 fn create_library_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Create library")
         .description(
-            "Creates a new library entry and starts background ingestion. Returns 201 when created.",
+            "Creates a new library entry and starts background ingestion. Returns 201 when created. `directory` must be an existing directory; a name another library has, or a directory that is, holds or lies inside another library's directory, answers 409.",
         )
         .response::<201, Json<LibraryResponse>>()
 }
