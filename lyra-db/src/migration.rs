@@ -35,6 +35,7 @@ use super::bootstrap::{
 
 mod listen_totals;
 mod reported_session_key;
+mod repository_entry_digest;
 mod track_source_key;
 mod track_sources_root;
 mod unreferenced;
@@ -52,6 +53,7 @@ pub(crate) const STEPS: &[Step] = &[
     unreferenced::run,
     track_source_key::run,
     track_sources_root::run,
+    repository_entry_digest::run,
 ];
 
 const STAMP_ALIAS: &str = "server";
