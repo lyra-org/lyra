@@ -324,7 +324,8 @@ pub(crate) struct PlaylistFilter {
 
 struct ListEntry {
     playlist: Playlist,
-    sort_name: String,
+    /// The name's [order key](search::order_key).
+    name_order: String,
     summary: PlaylistSummary,
     favorited_at: Option<i64>,
     match_score: u32,
@@ -332,10 +333,7 @@ struct ListEntry {
 
 fn compare_field(a: &ListEntry, b: &ListEntry, key: SortKey) -> Ordering {
     match key {
-        SortKey::Name => a
-            .sort_name
-            .cmp(&b.sort_name)
-            .then_with(|| a.playlist.name.cmp(&b.playlist.name)),
+        SortKey::Name => a.name_order.cmp(&b.name_order),
         SortKey::CreatedAt => {
             lyra_db::compare_option(&a.playlist.created_at_ms, &b.playlist.created_at_ms)
         }
@@ -370,7 +368,13 @@ fn compare_entries(a: &ListEntry, b: &ListEntry, sort: &[(SortKey, Direction)]) 
 
     b.match_score
         .cmp(&a.match_score)
-        .then_with(|| a.sort_name.cmp(&b.sort_name))
+        .then_with(|| a.name_order.cmp(&b.name_order))
+        .then_with(|| {
+            a.playlist
+                .name
+                .to_lowercase()
+                .cmp(&b.playlist.name.to_lowercase())
+        })
         .then_with(|| a.playlist.name.cmp(&b.playlist.name))
         .then_with(|| a.playlist.id.cmp(&b.playlist.id))
 }
@@ -435,7 +439,7 @@ pub(crate) fn list_visible(
             continue;
         }
         entries.push(ListEntry {
-            sort_name: playlist.name.to_lowercase(),
+            name_order: search::order_key(&playlist.name),
             favorited_at: favorited_at.get(&playlist_db_id).copied(),
             playlist,
             summary: PlaylistSummary::default(),
@@ -833,6 +837,29 @@ mod tests {
             "name sort should not pay for summaries"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn list_visible_orders_names_as_the_catalog_does() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let (user_db_id, principal) = owner(&mut db)?;
+        for name in ["Zebra", "Été", "ete", "ハナ", "バス", "あお"] {
+            create_playlist(&mut db, user_db_id, name)?;
+        }
+
+        let (ordered, _) = list_visible(&db, &principal, PlaylistFilter::default(), &[], None)?;
+        assert_eq!(
+            names(&ordered),
+            ["ete", "Été", "Zebra", "あお", "バス", "ハナ"]
+        );
+        // Descending reverses the keys, and names with equal keys keep their order.
+        let sort = [(SortKey::Name, Direction::Descending)];
+        let (ordered, _) = list_visible(&db, &principal, PlaylistFilter::default(), &sort, None)?;
+        assert_eq!(
+            names(&ordered),
+            ["ハナ", "バス", "あお", "Zebra", "ete", "Été"]
+        );
         Ok(())
     }
 
