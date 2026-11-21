@@ -83,3 +83,24 @@ Hand curation of metadata goes through one ordered set of operations, `POST /api
 and its preview. A new curation operation joins the set rather than taking a mutation path of its
 own. Work that can't join a transaction, such as a mapping change's background reingest, keeps its
 own endpoint, as do covers, lyrics and track remaps.
+
+## Discovery
+
+While the `discovery.enabled` setting is on, the server announces itself over mDNS (DNS-SD) as
+`_lyra._tcp.local.`, on interfaces with a private or link-local IPv4 address. The instance name
+is the first label of the machine's hostname, and the SRV and A records carry the port and the
+IPv4 addresses. The TXT record holds:
+
+| Key | Value |
+|---|---|
+| `id` | The server id, as `GET /api/server/public` returns it in `server_id`. |
+| `tls` | `1` when the port serves HTTPS, `0` when it serves plain HTTP. |
+| `url` | The `published_url` setting; absent when it isn't set or doesn't fit a TXT entry. |
+
+A client treats an advert as a lead, not as proof:
+
+1. With `tls=0`, it connects to `http://<address>:<port>`. With `tls=1`, it connects through
+   `url`, as a certificate rarely covers a LAN address; without a `url`, it lists the server but
+   has the user enter its address.
+2. It calls `GET /api/server/public` there and keeps the server only if `server_id` equals the
+   TXT `id`.
