@@ -480,6 +480,29 @@ fn par_map<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> U + Sync) -> Vec<U> 
     })
 }
 
+/// Each entity's place in the order the database gives credits at one position: lowercase sort
+/// name, lowercase name, id.
+fn credit_rank(entities: &[Named]) -> Vec<u32> {
+    let keys = entities
+        .iter()
+        .map(|entity| {
+            let name = entity.name.to_lowercase();
+            let sort_name = entity
+                .sort_name
+                .as_deref()
+                .map_or_else(|| name.clone(), str::to_lowercase);
+            (sort_name, name, entity.id.0)
+        })
+        .collect::<Vec<_>>();
+    let mut order = (0..entities.len()).collect::<Vec<_>>();
+    order.sort_unstable_by(|a, b| keys[*a].cmp(&keys[*b]));
+    let mut rank = vec![0; entities.len()];
+    for (place, slot) in order.into_iter().enumerate() {
+        rank[slot] = place as u32;
+    }
+    rank
+}
+
 /// Each slot's dense rank, given the slots in an order where equal values are adjacent.
 fn dense_rank(order: &[usize], len: usize, same: impl Fn(usize, usize) -> bool) -> Vec<u32> {
     let mut rank = vec![0; len];
@@ -765,7 +788,7 @@ pub(crate) struct Snapshot {
     genre_releases: Links,
     release_genres: Links,
     /// The first artist credited on each track and release: the one with the lowest credit
-    /// order, and the first in name order among several.
+    /// order, and among several the first as the database orders credits.
     track_lead: Vec<Option<u32>>,
     release_lead: Vec<Option<u32>>,
     pub(crate) unavailable: Unavailable,
@@ -818,6 +841,7 @@ impl Snapshot {
             tracks,
             releases,
             artists,
+            credit_rank,
             genres,
             release_dates,
             release_created,
@@ -862,17 +886,17 @@ impl Snapshot {
                         .iter()
                         .map(|artist| artist.credited)
                         .collect::<Vec<_>>();
-                    let artists = Table::new(
-                        artists
-                            .into_iter()
-                            .map(|artist| Named {
-                                id: artist.id,
-                                name: artist.name,
-                                sort_name: artist.sort_name,
-                                aliases: artist.scan_aliases,
-                            })
-                            .collect(),
-                    );
+                    let artists = artists
+                        .into_iter()
+                        .map(|artist| Named {
+                            id: artist.id,
+                            name: artist.name,
+                            sort_name: artist.sort_name,
+                            aliases: artist.scan_aliases,
+                        })
+                        .collect::<Vec<_>>();
+                    let credit_rank = credit_rank(&artists);
+                    let artists = Table::new(artists);
                     let genre_created = genres
                         .iter()
                         .map(|genre| or_missing(genre.created))
@@ -891,6 +915,7 @@ impl Snapshot {
                     (
                         releases,
                         artists,
+                        credit_rank,
                         genres,
                         release_dates,
                         release_created,
@@ -904,6 +929,7 @@ impl Snapshot {
             let (
                 releases,
                 artists,
+                credit_rank,
                 genres,
                 release_dates,
                 release_created,
@@ -916,6 +942,7 @@ impl Snapshot {
                 tracks,
                 releases,
                 artists,
+                credit_rank,
                 genres,
                 release_dates,
                 release_created,
@@ -1043,7 +1070,7 @@ impl Snapshot {
                         .iter()
                         .filter(|credit| credit.order == first)
                         .map(|credit| credit.artist)
-                        .min_by_key(|artist| artists.rank[*artist as usize])
+                        .min_by_key(|artist| credit_rank[*artist as usize])
                 })
                 .collect::<Vec<_>>()
         };
@@ -1677,6 +1704,33 @@ mod tests {
         assert!(releases.by_key.get().is_none());
         assert_eq!(releases.named("HUNTER").len(), 1);
         assert!(releases.by_key.get().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn the_lead_among_equal_credits_is_the_database_first_credited() -> anyhow::Result<()> {
+        use lyra_db::{
+            CreditType,
+            fixtures::{
+                connect_credit,
+                insert_artist,
+                insert_track,
+            },
+        };
+        let mut db = lyra_db::test_db::new_test_db()?;
+        let track = insert_track(&mut db, "Duet")?;
+        for name in ["Zed", "Édith", "ゆき", "アキ"] {
+            let artist = insert_artist(&mut db, name)?;
+            connect_credit(&mut db, track, artist, CreditType::Artist, None, 0)?;
+        }
+        let index = Snapshot::build(&db)?;
+        let lead = index.track_lead[index.tracks.slot(track).expect("a track") as usize]
+            .map(|artist| index.artists.id(artist));
+        let first = lyra_db::artists::first_credited_names(&db, &[track])?;
+        let lead_name = lyra_db::artists::get_by_id(&db, lead.expect("a lead"))?
+            .expect("the artist exists")
+            .artist_name;
+        assert_eq!(first.get(&track), Some(&lead_name));
         Ok(())
     }
 
