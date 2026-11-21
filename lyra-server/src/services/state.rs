@@ -369,9 +369,8 @@ pub(crate) struct AppState {
     /// The values this process started with; restart-required settings are
     /// compared against them.
     pub(crate) startup_settings: SwapHandle<Arc<[EffectiveSetting]>>,
-    /// Signalled by every [`AppState::publish_settings`] so long-lived loops
-    /// re-read the config.
-    pub(crate) settings_changed: tokio::sync::Notify,
+    /// Marked changed by every [`AppState::publish_settings`].
+    settings_changed: tokio::sync::watch::Sender<()>,
     generation: SwapHandle<Arc<GenerationState>>,
 }
 
@@ -382,7 +381,7 @@ fn build_app_state(boot: Boot, created: lyra_db::Created, resolved: ResolvedSett
         startup_config: SwapHandle::new(Arc::clone(&resolved.config)),
         startup_settings: SwapHandle::new(Arc::from(resolved.effective.clone())),
         settings: SettingsHandle::new(Arc::new(resolved)),
-        settings_changed: tokio::sync::Notify::new(),
+        settings_changed: tokio::sync::watch::Sender::new(()),
         generation: SwapHandle::default(),
     }
 }
@@ -414,10 +413,16 @@ impl AppState {
         Arc::clone(&self.settings.get().config)
     }
 
+    /// Waits for the next settings publish after this call, so a long-lived loop
+    /// re-reads the config.
+    pub(crate) fn watch_settings_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.settings_changed.subscribe()
+    }
+
     /// Publishes a re-resolution and wakes anything waiting on a change.
     pub(crate) fn publish_settings(&self, resolved: Arc<ResolvedSettings>) {
         self.settings.replace(resolved);
-        self.settings_changed.notify_one();
+        self.settings_changed.send_replace(());
     }
 }
 

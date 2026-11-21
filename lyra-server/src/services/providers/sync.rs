@@ -164,6 +164,7 @@ async fn sleep_until_due(due: Option<Instant>) {
 /// Reads `sync.interval_secs` from the live config: every settings
 /// publish wakes the loop so a changed interval reschedules immediately.
 pub(crate) async fn run_provider_sync_loop(shutdown: Arc<Notify>) {
+    let mut settings_changed = STATE.watch_settings_changes();
     run_all_provider_syncs().await;
     let mut last_run = Instant::now();
 
@@ -175,7 +176,7 @@ pub(crate) async fn run_provider_sync_loop(shutdown: Arc<Notify>) {
                 run_all_provider_syncs().await;
                 last_run = Instant::now();
             }
-            _ = STATE.settings_changed.notified() => {}
+            Ok(()) = settings_changed.changed() => {}
             _ = shutdown.notified() => {
                 tracing::info!("background sync loop shutting down");
                 break;
