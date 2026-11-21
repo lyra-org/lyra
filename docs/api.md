@@ -67,6 +67,10 @@ A paged list endpoint takes `offset` and `limit` beside its filters and sort, an
   the items by as many as it added or removed.
 - A catalog list and the plugin query for the same entities page through the same service call
   (`services::catalog::page`), so both order and count alike.
+- Name order compares names first ignoring case, accents, apostrophes, and whether kana are
+  hiragana, katakana or voiced, so `Édith` sorts among names starting with `e` and `バス` among
+  names starting with `は`; names equal there keep a fixed order among themselves. Name ranges,
+  such as a plugin query's `sort_name_prefix`, compare at that first level alone.
 
 ## Previews
 
