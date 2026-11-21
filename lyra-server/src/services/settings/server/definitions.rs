@@ -62,6 +62,11 @@ const PLUGINS: SettingGroup = SettingGroup {
     label: "Plugins",
     permission: Permission::ManageServer,
 };
+const DISCOVERY: SettingGroup = SettingGroup {
+    id: "discovery",
+    label: "Discovery",
+    permission: Permission::ManageServer,
+};
 
 const fn setting(
     key: &'static str,
@@ -288,6 +293,14 @@ pub(super) static ALL: &[SettingDefinition] = &[
         PLUGINS,
         "Install plugin updates automatically",
         "Install newer plugin releases found by the daily check unless they let plugins reach new scopes or HTTP hosts, or break an installed plugin; when off, updates are only reported. Releases are not signed, so this trusts each repository and its forge. Updates from plain HTTP repositories not on this machine are only reported.",
+        Live,
+        Kind::Bool { default: true },
+    ),
+    setting(
+        "discovery.enabled",
+        DISCOVERY,
+        "Announce on the local network",
+        "Advertise this server over mDNS (DNS-SD) as _lyra._tcp so apps on the local network can find it.",
         Live,
         Kind::Bool { default: true },
     ),

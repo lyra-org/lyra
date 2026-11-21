@@ -35,6 +35,7 @@ pub(crate) struct Config {
     pub(crate) transcoding: TranscodingConfig,
     pub(crate) covers: CoversConfig,
     pub(crate) plugins: PluginsConfig,
+    pub(crate) discovery: DiscoveryConfig,
 }
 
 impl Config {
@@ -89,6 +90,9 @@ impl Config {
             },
             plugins: PluginsConfig {
                 auto_update: settings.value("plugins.auto_update"),
+            },
+            discovery: DiscoveryConfig {
+                enabled: settings.value("discovery.enabled"),
             },
         }
     }
@@ -166,4 +170,9 @@ pub(crate) struct CoversConfig {
 pub(crate) struct PluginsConfig {
     /// Install updates the daily check finds that need no approval.
     pub(crate) auto_update: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DiscoveryConfig {
+    pub(crate) enabled: bool,
 }

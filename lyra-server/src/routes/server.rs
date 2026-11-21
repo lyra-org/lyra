@@ -770,7 +770,8 @@ mod tests {
                 "hls",
                 "transcoding",
                 "covers",
-                "plugins"
+                "plugins",
+                "discovery"
             ]
         );
         assert_eq!(body["groups"][3]["label"], json!("Authentication"));

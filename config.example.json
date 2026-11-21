@@ -51,5 +51,8 @@
   },
   "plugins": {
     "auto_update": true
+  },
+  "discovery": {
+    "enabled": true
   }
 }

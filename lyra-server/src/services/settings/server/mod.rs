@@ -313,6 +313,7 @@ mod tests {
         config::{
             CorsConfig,
             CoversConfig,
+            DiscoveryConfig,
             HlsConfig,
             PluginsConfig,
             SyncConfig,
@@ -393,6 +394,7 @@ mod tests {
                 transform_cache_max_bytes: 536_870_912,
             },
             plugins: PluginsConfig { auto_update: true },
+            discovery: DiscoveryConfig { enabled: true },
         };
         assert_eq!(*resolved.config, expected);
         assert_eq!(resolved.effective.len(), registry().definitions().len());

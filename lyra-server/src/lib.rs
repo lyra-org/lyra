@@ -205,6 +205,11 @@ async fn serve(
         log_task_failure("plugin update checks", update_checks.await);
     });
 
+    let discovery = tokio::spawn(services::discovery::run(
+        listener.local_addr()?.port(),
+        services::shutdown::token(),
+    ));
+
     services::auth::setup_code::issue().await?;
     routes::serve_app(app, config.as_ref(), listener, tls, shutdown_token).await?;
 
@@ -217,6 +222,7 @@ async fn serve(
     services::drain_library_syncs().await;
     services::metadata::mapping_admin::wait_for_reingest().await;
     stop_background_sync(bg_handle, BACKGROUND_SYNC_DRAIN_TIMEOUT).await;
+    log_task_failure("local network discovery", discovery.await);
     // A restart in progress ends before the plugins it would start are torn down.
     log_task_failure("plugin supervisor", plugin_supervisor.await);
 

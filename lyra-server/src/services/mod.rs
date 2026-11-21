@@ -39,6 +39,7 @@ pub(crate) mod boot;
 pub(crate) mod catalog;
 pub(crate) mod covers;
 pub(crate) mod delivery;
+pub(crate) mod discovery;
 pub(crate) mod entities;
 pub(crate) mod entries;
 pub(crate) mod favorites;
