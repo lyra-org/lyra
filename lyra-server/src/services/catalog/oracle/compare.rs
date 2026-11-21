@@ -76,6 +76,12 @@ const ARTIST_NAMES: &[&str] = &[
     "The Blue Notes",
     "blue",
     "Ayumi",
+    "Édith Piaf",
+    "ZZ Top",
+    "あいみょん",
+    "アイドル",
+    "ガールズ",
+    "カーペンターズ",
 ];
 const WORDS: &[&str] = &[
     "Blue",
@@ -96,8 +102,25 @@ const WORDS: &[&str] = &[
     "Ayu",
     "Ayumi",
     "Zero",
+    "Zz",
+    "Écho",
+    "あお",
+    "アイ",
+    "バス",
+    "ハナ",
+    "ハート",
 ];
-const GENRES: &[&str] = &["Rock", "Jazz", "Acid Jazz", "Ambient", "J-Pop"];
+const GENRES: &[&str] = &[
+    "Rock",
+    "Jazz",
+    "Acid Jazz",
+    "Ambient",
+    "J-Pop",
+    "Électro",
+    "はな",
+    "ハナ",
+    "バス",
+];
 const TAGS: &[&str] = &["Vinyl", "vinyl", "Live"];
 
 struct Fixture {
@@ -166,7 +189,7 @@ fn fixture(seed: u64) -> anyhow::Result<Fixture> {
     };
 
     let mut releases = Vec::new();
-    for _ in 0..14 {
+    for index in 0..14 {
         let release_db_id = insert_release(&mut db, &title(&mut rng))?;
         let mut release =
             lyra_db::releases::get_by_id(&db, release_db_id)?.expect("release exists");
@@ -191,8 +214,11 @@ fn fixture(seed: u64) -> anyhow::Result<Fixture> {
                 connect(&mut db, *library, release_db_id)?;
             }
         }
+        // Every genre is on some release: each of the first takes one in turn, beside those
+        // picked at random.
         let genres = (0..rng.below(3))
             .map(|_| rng.pick(GENRES).to_string())
+            .chain(GENRES.get(index).map(ToString::to_string))
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
@@ -410,14 +436,25 @@ where
                                 .map(move |sort| (Some(*name), Some("blue"), sort, 0)),
                         )
                 }));
+            let mut ranged = 0;
             for (name, search, sort, seed) in queries {
                 let mut query = Query::<C>::new(filter.clone());
                 query.matching.name = name.map(str::to_string);
                 query.matching.search = search.map(str::to_string);
                 query.sort = sort.clone();
                 query.seed = seed;
-                if search.is_none() && sort.len() == 1 && sort[0].1 == Direction::Descending {
-                    query.matching.names = NameRange::new(Some("b".to_string()), None, None);
+                // Descending sorts take turns bounding names by a Latin prefix, a range between
+                // accented and kana bounds, and a kana prefix.
+                if search.is_none()
+                    && let [(_, Direction::Descending)] = sort.as_slice()
+                {
+                    let bound = |bound: &str| Some(bound.to_string());
+                    ranged += 1;
+                    query.matching.names = match ranged % 3 {
+                        0 => NameRange::new(bound("b"), None, None),
+                        1 => NameRange::new(None, bound("É"), bound("ぱ")),
+                        _ => NameRange::new(bound("ハ"), None, None),
+                    };
                 }
                 let expected = order(db, &viewer, &query, kind, &mut reads);
                 let found = catalog::pipeline::leading_in(&cx, &query, None);

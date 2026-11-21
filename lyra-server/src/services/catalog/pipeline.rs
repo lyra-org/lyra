@@ -52,6 +52,7 @@ use super::{
     },
 };
 use crate::services::search::{
+    self,
     Needle,
     Tier,
     Word,
@@ -458,7 +459,8 @@ pub(crate) struct ShuffleUnit {
     pub(crate) place: u64,
 }
 
-/// Bounds on the lowercase sort name.
+/// Bounds on the sort name, compared by [order key](search::order_key). A prefix whose key is
+/// empty matches nothing.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NameRange {
     prefix: Option<String>,
@@ -472,11 +474,11 @@ impl NameRange {
         at_least: Option<String>,
         below: Option<String>,
     ) -> Self {
-        let lower = |bound: Option<String>| bound.map(|bound| bound.to_lowercase());
+        let key = |bound: Option<String>| bound.as_deref().map(search::order_key);
         Self {
-            prefix: lower(prefix),
-            at_least: lower(at_least),
-            below: lower(below),
+            prefix: key(prefix),
+            at_least: key(at_least),
+            below: key(below),
         }
     }
 
@@ -484,15 +486,16 @@ impl NameRange {
         self.prefix.is_none() && self.at_least.is_none() && self.below.is_none()
     }
 
-    pub(crate) fn contains(&self, sort_name: &str) -> bool {
+    /// Whether the range holds a sort name whose order key is `sort_order`.
+    pub(crate) fn contains(&self, sort_order: &str) -> bool {
         self.prefix
             .as_deref()
-            .is_none_or(|prefix| sort_name.starts_with(prefix))
+            .is_none_or(|prefix| !prefix.is_empty() && sort_order.starts_with(prefix))
             && self
                 .at_least
                 .as_deref()
-                .is_none_or(|bound| sort_name >= bound)
-            && self.below.as_deref().is_none_or(|bound| sort_name < bound)
+                .is_none_or(|bound| sort_order >= bound)
+            && self.below.as_deref().is_none_or(|bound| sort_order < bound)
     }
 }
 
@@ -624,7 +627,7 @@ fn narrowed<C: Catalog>(
 ) -> Result<(Bits, Option<Vec<u32>>), CatalogError> {
     let table = C::table(&cx.index);
     let mut candidates = available_candidates::<C>(cx, &matching.filter, prepared)?;
-    let in_names = |slot: &u32| matching.names.contains(table.sort_name(*slot));
+    let in_names = |slot: &u32| matching.names.contains(table.sort_order(*slot));
     // A name matches few slots, so each is checked on its own and only they are sorted.
     let named = matching.name.as_deref().map(|name| {
         table
@@ -1303,6 +1306,54 @@ mod tests {
         query.matching.name = Some("Björk".to_string());
         query.matching.search = Some("trio".to_string());
         assert!(order(&db, &Viewer::System, &query)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn names_order_and_bound_by_folded_kana_and_accents() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let mut titles = HashMap::new();
+        for title in [
+            "Zz", "Édith", "edith", "ハナ", "バス", "はな", "あお", "アイ", "Alpha",
+        ] {
+            titles.insert(insert_track(&mut db, title)?, title);
+        }
+        let listed = |sort: SortSpec<TrackKey>, names: NameRange| {
+            let mut query = Query::<Tracks>::new(TrackFilter::default());
+            query.sort = sort;
+            query.matching.names = names;
+            order(&db, &Viewer::System, &query)
+                .expect("the query runs")
+                .iter()
+                .map(|id| titles[id])
+                .collect::<Vec<_>>()
+        };
+        let all = NameRange::default;
+        let ascending = [
+            "Alpha", "edith", "Édith", "Zz", "アイ", "あお", "バス", "はな", "ハナ",
+        ];
+        assert_eq!(listed(Vec::new(), all()), ascending);
+        assert_eq!(
+            listed(vec![(TrackKey::Name, Direction::Ascending)], all()),
+            ascending
+        );
+        assert_eq!(
+            listed(vec![(TrackKey::Name, Direction::Descending)], all()),
+            [
+                "はな", "ハナ", "バス", "あお", "アイ", "Zz", "edith", "Édith", "Alpha"
+            ]
+        );
+
+        let bound = |bound: &str| Some(bound.to_string());
+        let ranged =
+            |prefix, at_least, below| listed(Vec::new(), NameRange::new(prefix, at_least, below));
+        assert_eq!(ranged(bound("É"), None, None), ["edith", "Édith"]);
+        assert_eq!(ranged(bound("ぱ"), None, None), ["バス", "はな", "ハナ"]);
+        assert!(ranged(bound("'"), None, None).is_empty());
+        assert_eq!(
+            ranged(None, bound("E"), bound("ハ")),
+            ["edith", "Édith", "Zz", "アイ", "あお"]
+        );
         Ok(())
     }
 

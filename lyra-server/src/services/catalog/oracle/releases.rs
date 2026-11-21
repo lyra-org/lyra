@@ -130,8 +130,8 @@ impl Old for Releases {
                 row.values = keys
                     .iter()
                     .map(|key| match key {
-                        ReleaseKey::Name => Some(SortValue::Text(row.lower_name().to_string())),
-                        ReleaseKey::SortName => Some(SortValue::Text(row.sort_name().to_string())),
+                        ReleaseKey::Name => Some(SortValue::Text(row.name_order().to_string())),
+                        ReleaseKey::SortName => Some(SortValue::Text(row.sort_order().to_string())),
                         ReleaseKey::DateCreated => {
                             number("file_created_at_ms").or_else(|| number("created_at_ms"))
                         }
@@ -147,7 +147,7 @@ impl Old for Releases {
                         ReleaseKey::TrackCount => Some(SortValue::Number(totals.track_count)),
                         ReleaseKey::ArtistName => artist_names
                             .get(&id)
-                            .map(|name| SortValue::Text(name.to_lowercase())),
+                            .map(|name| SortValue::Text(search::order_key(name))),
                         ReleaseKey::ListenCount => Some(SortValue::Number(totals.listen_count)),
                         ReleaseKey::LastPlayedAt => totals.last_played_at.map(SortValue::Number),
                         ReleaseKey::Rating => ratings

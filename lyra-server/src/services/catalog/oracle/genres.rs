@@ -88,7 +88,7 @@ impl Old for Genres {
                 row.values = keys
                     .iter()
                     .map(|key| match key {
-                        GenreKey::Name => Some(SortValue::Text(row.lower_name().to_string())),
+                        GenreKey::Name => Some(SortValue::Text(row.name_order().to_string())),
                         GenreKey::DateCreated => {
                             genre.number("created_at_ms").map(SortValue::Number)
                         }

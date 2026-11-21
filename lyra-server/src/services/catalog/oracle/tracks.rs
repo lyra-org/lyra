@@ -203,8 +203,8 @@ impl Old for Tracks {
                 row.values = keys
                     .iter()
                     .map(|key| match key {
-                        TrackKey::Name => Some(SortValue::Text(row.lower_name().to_string())),
-                        TrackKey::SortName => Some(SortValue::Text(row.sort_name().to_string())),
+                        TrackKey::Name => Some(SortValue::Text(row.name_order().to_string())),
+                        TrackKey::SortName => Some(SortValue::Text(row.sort_order().to_string())),
                         TrackKey::DateCreated => {
                             number("file_created_at_ms").or_else(|| number("created_at_ms"))
                         }
@@ -217,7 +217,7 @@ impl Old for Tracks {
                             .map(|title| SortValue::Text(title.clone())),
                         TrackKey::ArtistName => artist_names
                             .get(&id)
-                            .map(|name| SortValue::Text(name.to_lowercase())),
+                            .map(|name| SortValue::Text(search::order_key(name))),
                         TrackKey::ReleaseArtistName => release_artist_names
                             .get(&id)
                             .map(|name| SortValue::Text(name.clone())),
@@ -293,7 +293,8 @@ impl TrackReleases {
             .collect()
     }
 
-    /// Each track's lowercased value from its releases; the least when a track is on several.
+    /// The order key of each track's value from its releases; the least when a track is on
+    /// several.
     fn least(&self, values: &HashMap<DbId, String>) -> HashMap<DbId, String> {
         self.0
             .iter()
@@ -301,7 +302,7 @@ impl TrackReleases {
                 let value = releases
                     .iter()
                     .filter_map(|release| values.get(release))
-                    .map(|value| value.to_lowercase())
+                    .map(|value| search::order_key(value))
                     .min()?;
                 Some((*track, value))
             })

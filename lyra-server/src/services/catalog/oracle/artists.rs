@@ -147,8 +147,8 @@ impl Old for Artists {
                 row.values = keys
                     .iter()
                     .map(|key| match key {
-                        ArtistKey::Name => Some(SortValue::Text(row.lower_name().to_string())),
-                        ArtistKey::SortName => Some(SortValue::Text(row.sort_name().to_string())),
+                        ArtistKey::Name => Some(SortValue::Text(row.name_order().to_string())),
+                        ArtistKey::SortName => Some(SortValue::Text(row.sort_order().to_string())),
                         ArtistKey::DateCreated => artist
                             .number("file_created_at_ms")
                             .or_else(|| artist.number("created_at_ms"))

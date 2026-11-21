@@ -14,6 +14,7 @@ pub(crate) mod bits;
 pub(crate) mod words;
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{
         Arc,
@@ -59,17 +60,18 @@ pub(crate) const MISSING: u64 = u64::MAX;
 pub(crate) struct Table {
     pub(crate) ids: Vec<DbId>,
     slots: HashMap<DbId, u32>,
-    /// The lowercase sort name, which name ranges bound.
-    sort_names: Strings,
+    /// The [order key](search::order_key) of the sort name, which name ranges bound.
+    sort_orders: Strings,
     /// The search keys of each name and of each sort name differing from it.
     keys: Strings,
     sort_keys: Strings,
     /// Every slot in order of its name's search key, built on first use.
     by_key: OnceLock<Box<[u32]>>,
-    /// Each slot's place in name order: sort name, lowercase name, name, id.
+    /// Each slot's place in name order: the sort name's order key, lowercase sort name,
+    /// lowercase name, name, id.
     pub(crate) rank: Vec<u32>,
     by_rank: Arc<[u32]>,
-    /// Each slot's lowercase name as a dense rank, equal names equal.
+    /// The order key of each slot's name and of its sort name as dense ranks, equal keys equal.
     pub(crate) name_rank: Vec<u32>,
     pub(crate) sort_name_rank: Vec<u32>,
     words: Words,
@@ -171,7 +173,7 @@ impl Table {
             .map(|(slot, id)| (*id, slot as u32))
             .collect::<HashMap<_, _>>();
 
-        let sort_name = |slot: usize| {
+        let sort_lower = |slot: usize| {
             let prepared = &prepared[slot];
             prepared.sort_lower.as_deref().unwrap_or(&prepared.lower)
         };
@@ -192,8 +194,10 @@ impl Table {
         let ranks = || {
             let mut by_rank = (0..len).collect::<Vec<_>>();
             by_rank.sort_unstable_by(|a, b| {
-                sort_name(*a)
-                    .cmp(sort_name(*b))
+                prepared[*a]
+                    .sort_order()
+                    .cmp(prepared[*b].sort_order())
+                    .then_with(|| sort_lower(*a).cmp(sort_lower(*b)))
                     .then_with(|| prepared[*a].lower.cmp(&prepared[*b].lower))
                     .then_with(|| entities[*a].name.cmp(&entities[*b].name))
                     .then_with(|| ids[*a].0.cmp(&ids[*b].0))
@@ -202,30 +206,34 @@ impl Table {
             for (place, slot) in by_rank.iter().enumerate() {
                 rank[*slot] = place as u32;
             }
-            let sort_name_rank = dense_rank(&by_rank, len, |a, b| sort_name(a) == sort_name(b));
+            let sort_name_rank = dense_rank(&by_rank, len, |a, b| {
+                prepared[a].sort_order() == prepared[b].sort_order()
+            });
             (rank, by_rank, sort_name_rank)
         };
         let name_rank = || {
             let mut by_name = (0..len).collect::<Vec<_>>();
-            by_name.sort_unstable_by(|a, b| prepared[*a].lower.cmp(&prepared[*b].lower));
-            dense_rank(&by_name, len, |a, b| prepared[a].lower == prepared[b].lower)
+            by_name.sort_unstable_by(|a, b| prepared[*a].order().cmp(prepared[*b].order()));
+            dense_rank(&by_name, len, |a, b| {
+                prepared[a].order() == prepared[b].order()
+            })
         };
         let parallel = len > PARALLEL_CHUNK;
         let (words, ((rank, by_rank, sort_name_rank), name_rank)) =
             beside(parallel, words, || beside(parallel, ranks, name_rank));
 
-        let mut sort_names = Strings::default();
+        let mut sort_orders = Strings::default();
         let mut keys = Strings::default();
         let mut sort_keys = Strings::default();
-        for (slot, prepared) in prepared.iter().enumerate() {
-            sort_names.push(sort_name(slot));
+        for prepared in &prepared {
+            sort_orders.push(prepared.sort_order());
             keys.push(&prepared.key);
             sort_keys.push(prepared.sort_key.as_deref().unwrap_or(""));
         }
         Self {
             ids,
             slots,
-            sort_names,
+            sort_orders,
             keys,
             sort_keys,
             by_key: OnceLock::new(),
@@ -260,8 +268,9 @@ impl Table {
         Arc::clone(&self.by_rank)
     }
 
-    pub(crate) fn sort_name(&self, slot: u32) -> &str {
-        self.sort_names.get(slot)
+    /// The order key of the slot's sort name.
+    pub(crate) fn sort_order(&self, slot: u32) -> &str {
+        self.sort_orders.get(slot)
     }
 
     /// The slots whose name is `name`, compared by search [`key`](search::key) as an exact search
@@ -389,7 +398,7 @@ impl Table {
         self.cache.memory()
             + self.ids.capacity() * 8
             + self.slots.capacity() * 16
-            + self.sort_names.memory()
+            + self.sort_orders.memory()
             + self.keys.memory()
             + self.sort_keys.memory()
             + (self.rank.capacity()
@@ -406,10 +415,14 @@ impl Table {
 struct Prepared {
     lower: String,
     folded: String,
+    /// The name's order key, when it differs from `folded`.
+    order: Option<String>,
     key: String,
     sort_lower: Option<String>,
-    /// The folded sort name and its key, when it folds to other than the name.
+    /// The folded sort name, its order key when that differs from it, and its search key, when
+    /// it folds to other than the name.
     sort_folded: Option<String>,
+    sort_order: Option<String>,
     sort_key: Option<String>,
     aliases: Vec<String>,
 }
@@ -422,11 +435,17 @@ impl Prepared {
             .as_deref()
             .map(search::fold)
             .filter(|sort_folded| *sort_folded != folded);
+        let changed = |folded: &str| match search::folded_order_key(folded) {
+            Cow::Owned(order) => Some(order),
+            Cow::Borrowed(_) => None,
+        };
         Self {
             lower: entity.name.to_lowercase(),
+            order: changed(&folded),
             key: search::key(&folded),
             folded,
             sort_lower: entity.sort_name.as_deref().map(str::to_lowercase),
+            sort_order: sort_folded.as_deref().and_then(changed),
             sort_key: sort_folded.as_deref().map(search::key),
             sort_folded,
             aliases: entity
@@ -434,6 +453,19 @@ impl Prepared {
                 .iter()
                 .map(|alias| search::fold(alias))
                 .collect(),
+        }
+    }
+
+    /// The name's order key.
+    fn order(&self) -> &str {
+        self.order.as_deref().unwrap_or(&self.folded)
+    }
+
+    /// The order key of the sort name, or of the name without one.
+    fn sort_order(&self) -> &str {
+        match &self.sort_folded {
+            Some(folded) => self.sort_order.as_deref().unwrap_or(folded),
+            None => self.order(),
         }
     }
 }

@@ -518,30 +518,42 @@ pub(crate) struct Row {
     /// The display name, which search matches against.
     pub(crate) name: String,
     lower_name: String,
-    /// The lowercase sort title, when the entity has one.
+    /// The lowercase sort title, when the entity has one, which search also matches.
     sort_title: Option<String>,
+    /// The order keys of the name and of the sort name.
+    name_order: String,
+    sort_order: String,
     pub(crate) values: Vec<Option<SortValue>>,
 }
 
 impl Row {
     /// A row with no values yet, sorting by `sort_title` when given and by `name` otherwise.
     pub(crate) fn new(id: DbId, name: String, sort_title: Option<&str>) -> Self {
+        let name_order = search::order_key(&name);
         Self {
             id,
             lower_name: name.to_lowercase(),
+            sort_order: sort_title.map_or_else(|| name_order.clone(), search::order_key),
+            name_order,
             sort_title: sort_title.map(str::to_lowercase),
             name,
             values: Vec::new(),
         }
     }
 
-    pub(crate) fn lower_name(&self) -> &str {
-        &self.lower_name
+    /// The lowercase sort name, which ties break on after the sort name's order key.
+    fn lower_sort_name(&self) -> &str {
+        self.sort_title.as_deref().unwrap_or(&self.lower_name)
     }
 
-    /// The lowercase sort name, which search also matches, ties break on and name ranges bound.
-    pub(crate) fn sort_name(&self) -> &str {
-        self.sort_title.as_deref().unwrap_or(&self.lower_name)
+    /// The order key of the name.
+    pub(crate) fn name_order(&self) -> &str {
+        &self.name_order
+    }
+
+    /// The order key of the sort name, which name ranges bound.
+    pub(crate) fn sort_order(&self) -> &str {
+        &self.sort_order
     }
 }
 
@@ -746,7 +758,7 @@ pub(crate) fn order<C: Old>(
     let related = &mut reads.related;
     let mut entries = Vec::new();
     for row in rows {
-        if !query.matching.names.contains(row.sort_name()) {
+        if !query.matching.names.contains(row.sort_order()) {
             continue;
         }
         if name
@@ -835,9 +847,10 @@ fn compare<K: SortKey>(
     }
 
     a.row
-        .sort_name()
-        .cmp(b.row.sort_name())
-        .then_with(|| a.row.lower_name().cmp(b.row.lower_name()))
+        .sort_order()
+        .cmp(b.row.sort_order())
+        .then_with(|| a.row.lower_sort_name().cmp(b.row.lower_sort_name()))
+        .then_with(|| a.row.lower_name.cmp(&b.row.lower_name))
         .then_with(|| a.row.name.cmp(&b.row.name))
         .then_with(|| a.row.id.0.cmp(&b.row.id.0))
 }

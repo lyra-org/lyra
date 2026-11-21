@@ -513,7 +513,7 @@ mod tests {
         /// `artists` ordered by name, as browsing orders them.
         fn by_name(&self, artists: &HashSet<DbId>) -> Vec<DbId> {
             let mut ordered = artists.iter().copied().collect::<Vec<_>>();
-            ordered.sort_by_key(|artist| self.names[artist].to_lowercase());
+            ordered.sort_by_key(|artist| crate::services::search::order_key(self.names[artist]));
             ordered
         }
     }

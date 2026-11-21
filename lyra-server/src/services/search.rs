@@ -5,7 +5,10 @@
 
 //! Search matching. Each word of a query must match the start of a word in the searched text,
 //! with case, diacritics, apostrophes and punctuation folded on both sides. A query word in a
-//! script written without spaces matches anywhere in a word instead.
+//! script written without spaces matches anywhere in a word instead. Name order builds on the
+//! same folding.
+
+use std::borrow::Cow;
 
 use unicode_normalization::{
     UnicodeNormalization,
@@ -40,6 +43,29 @@ pub(crate) fn fold(text: &str) -> String {
         }
     }
     folded
+}
+
+/// What name order compares first: `text` [folded](fold), with katakana as hiragana and without
+/// kana voicing marks, so は, ば, パ and ハ share a place.
+pub(crate) fn order_key(text: &str) -> String {
+    folded_order_key(&fold(text)).into_owned()
+}
+
+/// The [`order_key`] of text already folded.
+pub(crate) fn folded_order_key(folded: &str) -> Cow<'_, str> {
+    if folded.is_ascii() || folded.chars().all(|c| ordered_char(c) == Some(c)) {
+        return Cow::Borrowed(folded);
+    }
+    Cow::Owned(folded.chars().filter_map(ordered_char).collect())
+}
+
+/// `c` as name order compares it, or `None` for a kana voicing mark.
+fn ordered_char(c: char) -> Option<char> {
+    match c {
+        '\u{3099}' | '\u{309A}' => None,
+        '\u{30A1}'..='\u{30F6}' | '\u{30FD}' => char::from_u32(u32::from(c) - 0x60),
+        c => Some(c),
+    }
 }
 
 fn is_apostrophe(c: char) -> bool {
@@ -334,6 +360,46 @@ mod tests {
         let names = vec!["夜に駆ける", "優しい彗星", "Tokyo"];
         assert_eq!(run("駆ける", names.clone()), vec!["夜に駆ける"]);
         assert_eq!(run("彗星", names), vec!["優しい彗星"]);
+    }
+
+    #[test]
+    fn name_order_ignores_case_and_accents() {
+        assert_eq!(order_key("Édith"), "edith");
+        assert!(order_key("Édith") < order_key("Zz"));
+        assert_eq!(order_key("Straße"), "strasse");
+        assert!(matches!(folded_order_key("plain ascii"), Cow::Borrowed(_)));
+        assert!(matches!(folded_order_key("東京事変"), Cow::Borrowed(_)));
+        assert_eq!(order_key("'"), "");
+    }
+
+    #[test]
+    fn name_order_reads_katakana_as_hiragana() {
+        assert_eq!(order_key("アイドル"), "あいとる");
+        assert!(order_key("アイ") < order_key("あお"));
+        assert_eq!(order_key("ァヶ"), "ぁゖ");
+        assert_eq!(order_key("ヴ"), "う");
+        assert_eq!(folded_order_key("\u{30F4}"), "\u{3094}");
+        assert_eq!(order_key("ヵ"), "ゕ");
+        assert_eq!(order_key("ヽヾ"), "ゝゝ");
+        assert_eq!(order_key("ヷヸヹヺ"), "わゐゑを");
+        assert_eq!(order_key("ｶﾞｰﾙ"), "かーる");
+    }
+
+    #[test]
+    fn name_order_keeps_kana_marks_that_have_no_hiragana() {
+        for kept in ["\u{30A0}", "・", "ー", "\u{30FF}", "\u{30F7}", "\u{31F0}"] {
+            assert_eq!(folded_order_key(kept), kept, "{kept:?}");
+        }
+        assert_eq!(order_key("ロック・ア"), "ろっく・あ");
+    }
+
+    #[test]
+    fn name_order_places_voiced_kana_beside_their_unvoiced_ones() {
+        assert_eq!(order_key("ば"), order_key("は"));
+        assert_eq!(order_key("パ"), order_key("は"));
+        assert!(order_key("バス") < order_key("ハナ"));
+        assert!(order_key("カーペンターズ") < order_key("ガールズ"));
+        assert_eq!(order_key("ボーイ"), "ほーい");
     }
 
     #[test]

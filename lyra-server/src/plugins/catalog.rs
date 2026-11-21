@@ -709,9 +709,27 @@ pub(crate) fn query_fields(sort_key: &'static str) -> Vec<FieldDescriptor> {
 #[cfg(feature = "docgen")]
 pub(crate) fn match_fields() -> Vec<FieldDescriptor> {
     vec![
-        field("sort_name_prefix", Option::<String>::luau_type()),
-        field("sort_name_at_least", Option::<String>::luau_type()),
-        field("sort_name_below", Option::<String>::luau_type()),
+        FieldDescriptor {
+            name: "sort_name_prefix",
+            ty: Option::<String>::luau_type(),
+            description: Some(
+                "Keeps only items whose sort name, or name without one, starts with this. Names and bounds compare as name order does: ignoring case, accents, apostrophes and whether kana are hiragana, katakana or voiced, so `e` keeps `Édith` and `は` keeps `パンク`. A prefix with nothing left to compare keeps nothing.",
+            ),
+        },
+        FieldDescriptor {
+            name: "sort_name_at_least",
+            ty: Option::<String>::luau_type(),
+            description: Some(
+                "Keeps only items whose sort name, or name without one, comes at or after this, compared as `sort_name_prefix` compares.",
+            ),
+        },
+        FieldDescriptor {
+            name: "sort_name_below",
+            ty: Option::<String>::luau_type(),
+            description: Some(
+                "Keeps only items whose sort name, or name without one, comes before this, compared as `sort_name_prefix` compares.",
+            ),
+        },
         FieldDescriptor {
             name: "name",
             ty: Option::<String>::luau_type(),

@@ -18,8 +18,8 @@ end
 -- and their songs: Jazz is only on a hidden album, which Rock's counts leave out.
 local genres = call.ok("getGenres", key).genres.genre
 assert(#genres == 2, `two genres, got {#genres}`)
-assert(genres[1].value == "Rock" and genres[1].albumCount == 2 and genres[1].songCount == 3, "Rock")
-assert(genres[2].value == "Électro" and genres[2].albumCount == 1 and genres[2].songCount == 1, "Électro")
+assert(genres[1].value == "Électro" and genres[1].albumCount == 1 and genres[1].songCount == 1, "Électro")
+assert(genres[2].value == "Rock" and genres[2].albumCount == 2 and genres[2].songCount == 3, "Rock")
 local genres_xml = call.raw("getGenres", { apiKey = key }).body
 local rock_xml = string.match(genres_xml, "<genre [^>]*>Rock</genre>")
 assert(rock_xml, genres_xml)
