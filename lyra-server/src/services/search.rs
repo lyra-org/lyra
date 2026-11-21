@@ -27,7 +27,8 @@ pub(crate) fn fold(text: &str) -> String {
         match c {
             // Kana voicing marks change the word, not its accent.
             '\u{3099}' | '\u{309A}' => folded.push(c),
-            c if is_combining_mark(c) => {}
+            // Compatibility forms, such as the fullwidth apostrophe, decompose to apostrophes.
+            c if is_combining_mark(c) || is_apostrophe(c) => {}
             'ß' | 'ẞ' => folded.push_str("ss"),
             'æ' | 'Æ' => folded.push_str("ae"),
             'œ' | 'Œ' => folded.push_str("oe"),
@@ -314,6 +315,7 @@ mod tests {
             vec!["Guns N’ Roses"]
         );
         assert_eq!(run("dont", vec!["Don’t Stop"]), vec!["Don’t Stop"]);
+        assert_eq!(fold("Don＇t ｀n"), "dont n");
         assert_eq!(run("jay z", vec!["JAY-Z"]), vec!["JAY-Z"]);
     }
 
