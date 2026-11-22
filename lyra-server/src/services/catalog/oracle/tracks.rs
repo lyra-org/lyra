@@ -68,7 +68,10 @@ impl Old for Tracks {
                 db,
                 credited_owners::<lyra_db::Release>(db, artists)?
                     .into_iter()
-                    .filter(|release| seen(&visible, *release)),
+                    .filter(|release| {
+                        seen(&visible, *release)
+                            && releases.ids().is_none_or(|ids| ids.contains(release))
+                    }),
             ),
             _ => credited_owners::<Track>(db, artists),
         };

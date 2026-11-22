@@ -272,7 +272,13 @@ impl Catalog for Tracks {
             (None, None) => Bits::full(len),
         };
         let reach = |artists: &Bits, role| match role {
-            CreditRole::Release => links.tracks_of_releases(&links.releases_of_artists(artists)),
+            CreditRole::Release => {
+                let mut credited = links.releases_of_artists(artists);
+                if let Some(releases) = &releases {
+                    credited.and(releases);
+                }
+                links.tracks_of_releases(&credited)
+            }
             _ => links.tracks_of_artists(artists),
         };
         if let Some(credit) = &filter.artists {

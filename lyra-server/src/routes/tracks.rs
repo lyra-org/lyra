@@ -1860,6 +1860,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_release_credit_outside_the_library_scope_credits_no_track_in_it()
+    -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        setup_route_test().await?;
+        let (principal, artist, compilation_library) = {
+            let mut db = STATE.db.write().await;
+            let compilations =
+                insert_library(&mut db, "Scoped Compilations", "/tmp/lyra-scoped-a")?;
+            let albums = insert_library(&mut db, "Scoped Albums", "/tmp/lyra-scoped-b")?;
+            let artist = insert_artist(&mut db, "Cara")?;
+            let various = insert_release(&mut db, "Various")?;
+            connect(&mut db, compilations, various)?;
+            let album = insert_release(&mut db, "Cara Album")?;
+            connect(&mut db, albums, album)?;
+            connect_artist(&mut db, album, artist)?;
+            let shared = insert_track(&mut db, "Shared Single")?;
+            lyra_db::fixtures::link_track(&mut db, various, shared)?;
+            lyra_db::fixtures::link_track(&mut db, album, shared)?;
+            let featured = insert_track(&mut db, "Featured Spot")?;
+            lyra_db::fixtures::link_track(&mut db, various, featured)?;
+            connect_artist(&mut db, featured, artist)?;
+            let user = lyra_db::test_db::insert_user(&mut db, &nanoid())?;
+            let library_id = |id| -> anyhow::Result<String> {
+                Ok(lyra_db::libraries::get_by_id(&*db, id)?
+                    .ok_or_else(|| anyhow::anyhow!("library missing"))?
+                    .id)
+            };
+            let public_id = |id| -> anyhow::Result<String> {
+                lyra_db::lookup::find_id_by_db_id(&*db, id)?
+                    .ok_or_else(|| anyhow::anyhow!("public id missing"))
+            };
+            let libraries = HashSet::from([library_id(compilations)?, library_id(albums)?]);
+            (
+                Principal::for_user(&*db, user, vec![lyra_db::Permission::Admin], libraries),
+                public_id(artist)?,
+                library_id(compilations)?,
+            )
+        };
+
+        for (library_id, expected) in [
+            (None, vec!["Featured Spot", "Shared Single"]),
+            (Some(compilation_library), vec!["Featured Spot"]),
+        ] {
+            let page = list_track_responses(
+                &principal,
+                TrackListOptions {
+                    query: None,
+                    library_id: library_id.clone(),
+                    artists: super::super::ArtistCreditQuery::new(&[&artist], None, None),
+                    ..TrackListOptions::for_query(
+                        None,
+                        String::new(),
+                        catalog::PersonalFilter::default(),
+                        None,
+                        crate::routes::PageQuery::default().resolve(),
+                    )
+                },
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+            let mut titles = page
+                .items
+                .into_iter()
+                .map(|track| track.title)
+                .collect::<Vec<_>>();
+            titles.sort();
+            assert_eq!(titles, expected, "library {library_id:?}");
+            assert_eq!(page.total, expected.len() as u64, "library {library_id:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn list_track_responses_rejects_unseen_artists_and_roles_without_one()
     -> anyhow::Result<()> {
         use axum::{
