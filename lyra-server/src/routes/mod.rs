@@ -253,6 +253,128 @@ impl PersonalFilterQuery {
     }
 }
 
+/// The `artist_id` filter of the track and release lists, with the credit roles it matches.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub(crate) struct ArtistCreditQuery {
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Comma-separated public artist IDs: keeps the items credited to any of them, in the roles `credit_role` names. An ID that doesn't name an artist the caller can see fails with 404."
+        )
+    )]
+    #[serde(default, deserialize_with = "deserialize_inc")]
+    artist_id: Option<Vec<String>>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Which credits `artist_id` matches, ignoring case: `track` (credits on tracks), `release` (credits on releases) or `any`, the default. A track matches a release credit through a release holding it, and a release a track credit through a track it holds. Needs `artist_id`."
+        )
+    )]
+    credit_role: Option<String>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Leaves out the items `artist_id` matches in this role, read as `credit_role` reads it: tracks with `credit_role=track&exclude_credit_role=release` are the artist's appearances on releases not credited to them. Needs `artist_id`."
+        )
+    )]
+    exclude_credit_role: Option<String>,
+}
+
+impl ArtistCreditQuery {
+    #[cfg(test)]
+    pub(crate) fn new(artist_ids: &[&str], role: Option<&str>, excluding: Option<&str>) -> Self {
+        Self {
+            artist_id: (!artist_ids.is_empty())
+                .then(|| artist_ids.iter().map(|id| (*id).to_string()).collect()),
+            credit_role: role.map(str::to_string),
+            exclude_credit_role: excluding.map(str::to_string),
+        }
+    }
+
+    /// The credit filter, its artists resolved for `viewer`, or `None` without `artist_id`. An
+    /// ID naming no artist the viewer sees is not found, as a missing one is.
+    pub(crate) fn resolve(
+        self,
+        db: &agdb::DbAny,
+        viewer: &crate::services::catalog::Viewer,
+    ) -> Result<Option<crate::services::catalog::ArtistCredit>, AppError> {
+        use crate::services::catalog::{
+            ArtistCredit,
+            CreditRole,
+            artists::Artists,
+        };
+
+        let role = |name: &str, raw: Option<String>| {
+            raw.map(|raw| match raw.trim() {
+                "" => Err(AppError::bad_request(format!("{name} cannot be empty"))),
+                raw => Ok(CreditRole::parse(&raw.to_ascii_lowercase())?),
+            })
+            .transpose()
+        };
+        let credit_role = role("credit_role", self.credit_role)?;
+        let excluding = role("exclude_credit_role", self.exclude_credit_role)?;
+        let Some(artist_id) = self.artist_id else {
+            if credit_role.is_some() || excluding.is_some() {
+                return Err(AppError::bad_request(
+                    "credit_role and exclude_credit_role need artist_id",
+                ));
+            }
+            return Ok(None);
+        };
+        let ids = parse_id_list(Some(artist_id));
+        if ids.is_empty() {
+            return Err(AppError::bad_request("artist_id cannot be empty"));
+        }
+        let artists = visible_db_ids::<Artists>(db, viewer, &ids, "Artist")?;
+        Ok(Some(ArtistCredit {
+            artists,
+            role: credit_role.unwrap_or(CreditRole::Any),
+            excluding,
+        }))
+    }
+}
+
+/// The entities of catalog `C` that the public `ids` name, in order. An ID naming nothing the
+/// viewer sees is not found as a `kind`, as a missing one is.
+pub(crate) fn visible_db_ids<C: crate::services::catalog::pipeline::Catalog>(
+    db: &agdb::DbAny,
+    viewer: &crate::services::catalog::Viewer,
+    ids: &[String],
+    kind: &str,
+) -> Result<Vec<DbId>, AppError> {
+    let mut found = Vec::with_capacity(ids.len());
+    for id in ids {
+        found.push(lyra_db::lookup::find_node_id_by_id(db, id)?);
+    }
+    let visible = crate::services::catalog::lookups::visible::<C>(
+        db,
+        viewer,
+        &found.iter().flatten().copied().collect::<Vec<_>>(),
+    )?;
+    ids.iter()
+        .zip(found)
+        .map(|(id, db_id)| {
+            db_id
+                .filter(|db_id| visible.contains(db_id))
+                .ok_or_else(|| AppError::not_found(format!("{kind} not found: {id}")))
+        })
+        .collect()
+}
+
+/// The IDs of a comma-separated query parameter, trimmed, blank ones left out, each once.
+pub(crate) fn parse_id_list(values: Option<Vec<String>>) -> Vec<String> {
+    let mut ids = Vec::new();
+    for value in values.into_iter().flatten() {
+        for id in value.split(',').map(str::trim) {
+            if !id.is_empty() && !ids.iter().any(|seen| seen == id) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
 /// Operations that change credentials or server-wide behavior require an
 /// interactive session; an API key alone must not be able to perform them.
 pub(super) async fn forbid_api_key_credential(

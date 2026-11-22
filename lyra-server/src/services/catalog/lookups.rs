@@ -3,7 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-//! Lookups by id and by relation, limited to what the viewer can see.
+//! Lookups by id and by relation, limited to what the viewer can see. They read the catalog index,
+//! which is rebuilt on every call under a catalog write guard, so they must not run under one.
 
 use std::collections::{
     HashMap,
