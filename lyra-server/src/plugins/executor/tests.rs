@@ -7,7 +7,6 @@ use harmony_core::{
     CallContext,
     MemorySourceLoader,
     ModuleSpec,
-    UserDataBinding,
     luau::RequireRuntime,
     plugin::{
         PluginDiscoveryError,
@@ -794,7 +793,7 @@ fn plugin_executor_declares_metadata_provider_ids_and_options() -> Result<()> {
             local provider = metadata.Provider.new("raw-provider")
             provider:id({
                 id_type = "release_id",
-                entity = metadata.EntityType.Release,
+                entity = "release",
                 unique = true,
                 scheme = "example:release",
             }, "https://example.test/release/{id}")
@@ -805,18 +804,10 @@ fn plugin_executor_declares_metadata_provider_ids_and_options() -> Result<()> {
                 default = true,
                 requires_settings = { "token" },
             })
-
-            return metadata.EntityType.Release
         "#[..],
     )?;
 
-    assert_eq!(values.len(), 1);
-    let entity =
-        crate::plugins::types::LuauEntityType::class().read_value("entity", values[0].clone())?;
-    assert_eq!(
-        crate::services::EntityType::from(entity),
-        crate::services::EntityType::Release
-    );
+    assert!(values.is_empty());
 
     let registry =
         futures::executor::block_on(crate::services::providers::provider_registry().read_owned());
@@ -915,9 +906,8 @@ fn provider_id_keeps_one_generator_handler_per_registration() -> Result<()> {
         "init.luau",
         &br#"
             local metadata = require("@lyra/metadata")
-            local ET = metadata.EntityType
             provider = metadata.Provider.new("replaced-generator-provider")
-            provider:id({ id_type = "thing_id", entity = ET.Release, scheme = "example:thing" }, function()
+            provider:id({ id_type = "thing_id", entity = "release", scheme = "example:thing" }, function()
                 return nil
             end)
         "#[..],
@@ -929,7 +919,7 @@ fn provider_id_keeps_one_generator_handler_per_registration() -> Result<()> {
         "replace.luau",
         &br#"
             local metadata = require("@lyra/metadata")
-            provider:id({ id_type = "thing_id", entity = metadata.EntityType.Release, scheme = "example:thing" }, function()
+            provider:id({ id_type = "thing_id", entity = "release", scheme = "example:thing" }, function()
                 return nil
             end)
         "#[..],
@@ -942,7 +932,7 @@ fn provider_id_keeps_one_generator_handler_per_registration() -> Result<()> {
             "conflict.luau",
             &br#"
                 local metadata = require("@lyra/metadata")
-                provider:id({ id_type = "thing_id", entity = metadata.EntityType.Artist, scheme = "example:other" }, function()
+                provider:id({ id_type = "thing_id", entity = "artist", scheme = "example:other" }, function()
                     return nil
                 end)
             "#[..],
@@ -971,7 +961,7 @@ fn plugin_executor_rejects_invalid_id_scheme() -> Result<()> {
                 local provider = metadata.Provider.new("invalid-scheme-provider")
                 provider:id({
                     id_type = "thing_id",
-                    entity = metadata.EntityType.Release,
+                    entity = "release",
                     scheme = "Example:Thing",
                 })
             "#[..],
@@ -1509,10 +1499,10 @@ fn plugin_executor_rejects_handles_from_another_runtime() -> Result<()> {
                     local api = require("@lyra/api")
                     local mix = require("@lyra/mix")
                     local provider = metadata.Provider.new("{name}")
-                    provider:refresh(metadata.EntityType.Release, function()
+                    provider:refresh("release", function()
                         return "{name}"
                     end)
-                    provider:id({{ id_type = "thing_id", entity = metadata.EntityType.Release, scheme = "test:{name}" }}, function()
+                    provider:id({{ id_type = "thing_id", entity = "release", scheme = "test:{name}" }}, function()
                         return "https://example.com/{name}"
                     end)
                     api.get("/{name}", function()
@@ -2642,7 +2632,7 @@ fn plugin_executor_stop_drops_the_plugins_callbacks() -> Result<()> {
             local mix = require("@lyra/mix")
             local playbacks = require("@lyra/playback_sessions")
             local listens = require("@lyra/listens")
-            metadata.Provider.new("stopped-provider"):refresh(metadata.EntityType.Release, function()
+            metadata.Provider.new("stopped-provider"):refresh("release", function()
                 return nil
             end)
             api.get("/stopped", function()

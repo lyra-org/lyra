@@ -66,6 +66,7 @@ fn metadata_type_aliases() -> Vec<TypeAliasDescriptor> {
             map(string(), ty("ProviderCustomFieldsByVersion")),
         ),
         <crate::plugins::types::LuauCoverUpdate as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
+        <crate::plugins::types::LuauEntityType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
         <crate::plugins::types::LuauArtistType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
         <crate::plugins::types::LuauArtistRelationType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
         <crate::plugins::types::LuauCreditType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
@@ -720,12 +721,7 @@ fn metadata_interfaces() -> Vec<InterfaceDescriptor> {
 
 #[cfg(feature = "docgen")]
 fn metadata_classes() -> Vec<ClassDescriptor> {
-    vec![
-        <crate::plugins::types::LuauEntityType as harmony_luau::DescribeUserData>::class_descriptor(
-        ),
-        layer_class(),
-        provider_class(),
-    ]
+    vec![layer_class(), provider_class()]
 }
 
 #[cfg(feature = "docgen")]

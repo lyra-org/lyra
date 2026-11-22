@@ -12,7 +12,7 @@ local hidden = fixture.libraries.hidden
 local held = false
 local holding = 0
 local provider = metadata.Provider.new("held-refresh")
-provider:refresh(metadata.EntityType.Release, function(_ctx: metadata.ReleaseRefreshContext)
+provider:refresh("release", function(_ctx: metadata.ReleaseRefreshContext)
 	holding += 1
 	while held do
 		task.wait(0.02)

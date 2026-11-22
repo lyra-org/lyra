@@ -136,10 +136,6 @@ macro_rules! mirror_string_enum {
     };
 }
 
-mirror_userdata_enum!(LuauEntityType for crate::services::EntityType, "EntityType", [
-    Release, Artist, Track,
-]);
-
 mirror_userdata_enum!(LuauMixSeedType for crate::services::mix::MixSeedType, "SeedType", [
     Track, Release, Artist, Genre, Playlist,
 ]);
@@ -165,6 +161,10 @@ impl LuauTypeInfo for LuauSecondaryReleaseType {
         LuauType::literal("SecondaryReleaseType")
     }
 }
+
+mirror_string_enum!(LuauEntityType for crate::services::EntityType, "EntityType", [
+    Release, Artist, Track,
+]);
 
 mirror_string_enum!(LuauArtistType for lyra_db::ArtistType, "ArtistType", [
     Person, Group, Character, Orchestra, Choir,
@@ -627,6 +627,20 @@ mod tests {
         }
     }
 
+    /// `source`, which only serializes, converts to the string it serializes as.
+    fn assert_serialized_as<M, S>(source: S)
+    where
+        M: StringEnum + From<S>,
+        S: serde::Serialize + Copy + std::fmt::Debug,
+    {
+        assert_eq!(
+            serde_json::to_value(source).ok(),
+            Some(serde_json::Value::from(M::from(source).as_str())),
+            "{} {source:?}",
+            M::NAME
+        );
+    }
+
     #[test]
     fn string_enum_mirrors_match_their_serialized_spelling() {
         assert_spelled_as_serialized::<LuauArtistType, lyra_db::ArtistType>();
@@ -636,12 +650,14 @@ mod tests {
             crate::services::entities::ArtistCreditSource::Track,
             crate::services::entities::ArtistCreditSource::Release,
         ] {
-            assert_eq!(
-                serde_json::to_value(source).ok(),
-                Some(serde_json::Value::from(
-                    LuauArtistCreditSource::from(source).as_str()
-                ))
-            );
+            assert_serialized_as::<LuauArtistCreditSource, _>(source);
+        }
+        for entity in [
+            crate::services::EntityType::Release,
+            crate::services::EntityType::Artist,
+            crate::services::EntityType::Track,
+        ] {
+            assert_serialized_as::<LuauEntityType, _>(entity);
         }
         assert_spelled_as_serialized::<LuauPlaybackState, lyra_db::PlaybackState>();
         assert_spelled_as_serialized::<

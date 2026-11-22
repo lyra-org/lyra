@@ -164,10 +164,9 @@ async fn a_nested_refresh_deduplicates_by_what_the_calling_vm_declares() -> anyh
         &["lyra.metadata", "lyra.metadata.refresh"],
         r#"
             local metadata = require("@lyra/metadata")
-            local ET = metadata.EntityType
             local provider = metadata.Provider.new("declaring")
-            provider:id({ id_type = "release_id", entity = ET.Release, unique = true, scheme = "declaring" })
-            provider:refresh(ET.Release, function(ctx)
+            provider:id({ id_type = "release_id", entity = "release", unique = true, scheme = "declaring" })
+            provider:refresh("release", function(ctx)
                 local layer = provider:layer(ctx.id)
                 layer:set_id("release_id", "same")
                 layer:save()
@@ -223,7 +222,7 @@ async fn a_nested_refresh_waits_for_the_providers_running_call() -> anyhow::Resu
         &["lyra.metadata", "lyra.metadata.refresh"],
         r#"
             local metadata = require("@lyra/metadata")
-            metadata.Provider.new("locked"):refresh(metadata.EntityType.Release, function()
+            metadata.Provider.new("locked"):refresh("release", function()
                 return nil
             end)
         "#,

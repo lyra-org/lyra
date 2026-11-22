@@ -338,7 +338,7 @@ local module = {}
 module.library_language = library_language
 
 function module.register(provider: metadata.Provider)
-	provider:refresh(metadata.EntityType.Artist, function(ctx: metadata.ArtistRefreshContext)
+	provider:refresh("artist", function(ctx: metadata.ArtistRefreshContext)
 		local artist_id = ctx.id
 		if not artist_id then
 			return nil

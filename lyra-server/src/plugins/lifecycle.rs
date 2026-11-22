@@ -669,7 +669,7 @@ mod tests {
                 local task = require("@harmony/task")
                 local metadata = require("@lyra/metadata")
                 task.delay(0.05, function()
-                    metadata.Provider.new("{provider}"):refresh(metadata.EntityType.Release, function()
+                    metadata.Provider.new("{provider}"):refresh("release", function()
                         return nil
                     end)
                 end)
@@ -1061,7 +1061,7 @@ mod tests {
             r#"
                 local task = require("@harmony/task")
                 local metadata = require("@lyra/metadata")
-                metadata.Provider.new("held"):refresh(metadata.EntityType.Release, function(ctx)
+                metadata.Provider.new("held"):refresh("release", function(ctx)
                     task.wait(0.4)
                     return ctx.value
                 end)

@@ -70,19 +70,18 @@ impl TempPluginDir {
                 r#"
                     local http = require("@harmony/http")
                     local metadata = require("@lyra/metadata")
-                    local ET = metadata.EntityType
                     http.set_rate_limit({{ domain = "127.0.0.1", requests_per_second = 100 }})
                     local provider = metadata.Provider.new("{PLUGIN_ID}")
-                    provider:id({{ id_type = "artist_id", entity = ET.Artist, scheme = "coverpass:artist" }},
+                    provider:id({{ id_type = "artist_id", entity = "artist", scheme = "coverpass:artist" }},
                         "https://example.test/artist/{{id}}")
-                    provider:refresh(ET.Artist, function(ctx)
+                    provider:refresh("artist", function(ctx)
                         if ctx.external_ids["coverpass:artist"] == "wrong" then
                             local layer = provider:layer(ctx.id)
                             layer:set_id("artist_id", "right")
                             layer:save()
                         end
                     end)
-                    provider:cover(ET.Artist, {{}}, function(ctx)
+                    provider:cover("artist", {{}}, function(ctx)
                         local id = ctx.external_ids["coverpass:artist"]
                         if id == nil then
                             return nil

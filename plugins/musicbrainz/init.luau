@@ -25,7 +25,6 @@ http.set_rate_limit({
 	backoff_ms = 2000,
 })
 
-local ET = metadata.EntityType
 local provider = metadata.Provider.new("musicbrainz", { display_name = "MusicBrainz" })
 local BASE_URL = musicbrainz_api.BASE_URL
 local COVER_CACHE_STORE_NAME = "cover_releases"
@@ -301,12 +300,12 @@ local function single_cover_candidates_payload(url: string): ProviderCoverResult
 end
 
 local id_specs: { ProviderIdSpec } = {
-	{ id_type = "release", entity = ET.Release, unique = true },
-	{ id_type = "release-group", entity = ET.Release },
-	{ id_type = "artist", entity = ET.Artist, unique = true },
-	{ id_type = "recording", entity = ET.Track, unique = true },
-	{ id_type = "track", field = "release_track_id", entity = ET.Track, unique = true },
-	{ id_type = "work", entity = ET.Track },
+	{ id_type = "release", entity = "release", unique = true },
+	{ id_type = "release-group", entity = "release" },
+	{ id_type = "artist", entity = "artist", unique = true },
+	{ id_type = "recording", entity = "track", unique = true },
+	{ id_type = "track", field = "release_track_id", entity = "track", unique = true },
+	{ id_type = "work", entity = "track" },
 }
 
 for _, id_spec in id_specs do
@@ -355,7 +354,7 @@ local function release_cover_handler(ctx: ReleaseCoverContext): ProviderCoverRes
 	return nil
 end
 
-provider:cover(ET.Release, {
+provider:cover("release", {
 	require = {
 		any_of = { "external_ids.musicbrainz:release", "external_ids.musicbrainz:release-group" },
 	},
@@ -392,7 +391,7 @@ local function search_musicbrainz(endpoint: string, query: string): JsonObject?
 	return (musicbrainz_api.mb_get(`/{endpoint}?query={http.encode_uri_component(query)}`))
 end
 
-provider:search(ET.Release, function(query: string): { SearchResultItem }
+provider:search("release", function(query: string): { SearchResultItem }
 	local data = search_musicbrainz("release", query)
 	local results: { SearchResultItem } = {}
 	if not data then
@@ -422,7 +421,7 @@ provider:search(ET.Release, function(query: string): { SearchResultItem }
 	return results
 end)
 
-provider:search(ET.Artist, function(query: string): { SearchResultItem }
+provider:search("artist", function(query: string): { SearchResultItem }
 	local data = search_musicbrainz("artist", query)
 	local results: { SearchResultItem } = {}
 	if not data then
@@ -443,7 +442,7 @@ provider:search(ET.Artist, function(query: string): { SearchResultItem }
 	return results
 end)
 
-provider:search(ET.Track, function(query: string): { SearchResultItem }
+provider:search("track", function(query: string): { SearchResultItem }
 	local data = search_musicbrainz("recording", query)
 	local results: { SearchResultItem } = {}
 	if not data then
@@ -468,7 +467,7 @@ end)
 
 provider:id({
 	id_type = "acoustid_track_id",
-	entity = ET.Track,
+	entity = "track",
 	scheme = "acoustid:track",
 	label = "AcoustID",
 }, "https://acoustid.org/track/{id}")

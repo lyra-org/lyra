@@ -3,7 +3,7 @@ local metadata = require("@lyra/metadata")
 -- Cover sync downloads the URLs a cover handler returns, so registering one needs the network.
 local provider = metadata.Provider.new("cover-without-http")
 local ok, err = pcall(function()
-	provider:cover(metadata.EntityType.Release, {}, function()
+	provider:cover("release", {}, function()
 		return nil
 	end)
 end)

@@ -14,8 +14,6 @@ local albums = require("./resolution/albums")
 local api = require("./api")
 local matching = require("./matching")
 
-local ET = metadata.EntityType
-
 local BASE_URL = api.BASE_URL
 
 type Provider = metadata.Provider
@@ -507,38 +505,38 @@ end
 function handlers.register(provider: Provider)
 	provider:id({
 		id_type = "artist_id",
-		entity = ET.Artist,
+		entity = "artist",
 		unique = true,
 		scheme = ARTIST_SCHEME,
 	}, audiodb_url("artist/{id}"))
 
 	provider:id({
 		id_type = "album_id",
-		entity = ET.Release,
+		entity = "release",
 		unique = true,
 		scheme = ALBUM_SCHEME,
 	}, audiodb_url("album/{id}"))
 
 	provider:id({
 		id_type = "track_id",
-		entity = ET.Track,
+		entity = "track",
 		unique = true,
 		scheme = "theaudiodb:track",
 	}, audiodb_url("track/{id}"))
 
-	provider:search(ET.Artist, function(query: string): { SearchResultItem }
+	provider:search("artist", function(query: string): { SearchResultItem }
 		return artist_search_results(query)
 	end)
 
-	provider:search(ET.Release, function(query: string): { SearchResultItem }
+	provider:search("release", function(query: string): { SearchResultItem }
 		return release_search_results(query)
 	end)
 
-	provider:search(ET.Track, function(query: string): { SearchResultItem }
+	provider:search("track", function(query: string): { SearchResultItem }
 		return track_search_results(query)
 	end)
 
-	provider:cover(ET.Artist, {
+	provider:cover("artist", {
 		require = {
 			any_of = { "external_ids.theaudiodb:artist", "artist_name", "sort_name" },
 		},
@@ -550,7 +548,7 @@ function handlers.register(provider: Provider)
 		return artist_cover_payload(artist)
 	end)
 
-	provider:cover(ET.Release, {
+	provider:cover("release", {
 		require = {
 			all_of = { "release_title" },
 			any_of = { "external_ids.theaudiodb:album", "artist_names" },
@@ -570,7 +568,7 @@ function handlers.register(provider: Provider)
 		default = false,
 	})
 
-	provider:refresh(ET.Artist, function(ctx: metadata.ArtistRefreshContext)
+	provider:refresh("artist", function(ctx: metadata.ArtistRefreshContext)
 		local artist_id = ctx.id
 		if artist_id == nil then
 			return nil
@@ -596,7 +594,7 @@ function handlers.register(provider: Provider)
 		return query.musicbrainz_id ~= nil
 	end)
 
-	provider:refresh(ET.Release, function(ctx: metadata.ReleaseRefreshContext)
+	provider:refresh("release", function(ctx: metadata.ReleaseRefreshContext)
 		local release_id = ctx.id
 		if release_id == nil then
 			return nil

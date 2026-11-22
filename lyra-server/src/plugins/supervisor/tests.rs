@@ -23,7 +23,7 @@ fn install_provider_plugin(plugins_dir: &Path) -> anyhow::Result<()> {
         &format!(
             r#"
                 local metadata = require("@lyra/metadata")
-                metadata.Provider.new("{PROVIDER}"):refresh(metadata.EntityType.Release, function()
+                metadata.Provider.new("{PROVIDER}"):refresh("release", function()
                     return nil
                 end)
             "#

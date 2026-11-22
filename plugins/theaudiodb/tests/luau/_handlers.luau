@@ -1,7 +1,6 @@
 --!strict
 -- Registers the plugin's handlers on a stand-in provider, runs them against the scripted
 -- responses of `_audiodb`, and records what they save.
-local metadata = require("@lyra/metadata")
 
 local audiodb = require("./_audiodb")
 local handlers = require("../../handlers")
@@ -52,7 +51,7 @@ handlers.register(provider :: any)
 
 -- The URL of the cover the artist cover handler picks for `ctx`, if any.
 function module.artist_cover(ctx: any): string?
-	local result = covers[metadata.EntityType.Artist](ctx)
+	local result = covers["artist"](ctx)
 	return if result then result.candidates[result.selected_index].url else nil
 end
 
@@ -67,12 +66,12 @@ end
 
 -- Runs the artist refresh handler on `ctx` with nothing saved yet.
 function module.refresh_artist(ctx: any)
-	run(metadata.EntityType.Artist, ctx)
+	run("artist", ctx)
 end
 
 -- Runs the release refresh handler on `ctx` with nothing saved yet.
 function module.refresh_release(ctx: any)
-	run(metadata.EntityType.Release, ctx)
+	run("release", ctx)
 end
 
 return module

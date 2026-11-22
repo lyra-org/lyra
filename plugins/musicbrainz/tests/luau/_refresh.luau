@@ -1,7 +1,6 @@
 -- Runs the release refresh handler against scripted HTTP responses and records
 -- what it sends, saves and unmatches.
 local lookup = require("../../resolution/lookup")
-local metadata = require("@lyra/metadata")
 local musicbrainz_api = require("../../resolution/musicbrainz_api")
 local serde = require("@harmony/serde")
 
@@ -58,7 +57,7 @@ local release_filter: ((any) -> boolean)? = nil
 local function noop() end
 local provider = setmetatable({
 	refresh = function(_self: any, entity_type: any, handler: (any) -> (), filter: (any) -> boolean)
-		if entity_type == metadata.EntityType.Release then
+		if entity_type == "release" then
 			release_handler = handler
 			release_filter = filter
 		end

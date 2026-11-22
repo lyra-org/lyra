@@ -310,7 +310,7 @@ fn cover_callback(
     ensure_provider_owner(vm, context, &provider.plugin_id, &provider.provider_id)?;
     if !matches!(entity_type, EntityType::Release | EntityType::Artist) {
         return Err(crate::plugins::runtime_error(
-            "provider:cover entity_type must be EntityType.Release or EntityType.Artist",
+            "provider:cover entity_type must be \"release\" or \"artist\"",
         ));
     }
 
@@ -674,7 +674,7 @@ mod tests {
                     local metadata = require("@lyra/metadata")
                     local provider = metadata.Provider.new("searchtest")
 
-                    provider:search(metadata.EntityType.Release, function(query)
+                    provider:search("release", function(query)
                         if type(query) ~= "string" then
                             error("expected string query, got " .. type(query))
                         end
@@ -704,7 +704,7 @@ mod tests {
         local metadata = require("@lyra/metadata")
         local provider = metadata.Provider.new("gonetest")
 
-        provider:refresh(metadata.EntityType.Release, function(context)
+        provider:refresh("release", function(context)
             local layer = provider:layer(context.id)
             layer:set_field("release_title", "Written first")
             layer:save()

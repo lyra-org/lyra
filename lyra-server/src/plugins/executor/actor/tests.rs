@@ -216,27 +216,27 @@ fn dispatch_runtime(
         &br#"
         local metadata = require("@lyra/metadata")
         local gate = require("@test/gate")
-        metadata.Provider.new("dispatch-slow"):refresh(metadata.EntityType.Release, function(ctx)
+        metadata.Provider.new("dispatch-slow"):refresh("release", function(ctx)
             gate.wait()
             gate.mark()
             return ctx.value
         end)
-        metadata.Provider.new("dispatch-fast"):refresh(metadata.EntityType.Release, function(ctx)
+        metadata.Provider.new("dispatch-fast"):refresh("release", function(ctx)
             return ctx.value
         end)
-        metadata.Provider.new("dispatch-outer"):refresh(metadata.EntityType.Release, function(ctx)
+        metadata.Provider.new("dispatch-outer"):refresh("release", function(ctx)
             gate.refresh("dispatch-slow")
             return ctx.value
         end)
-        metadata.Provider.new("dispatch-spinning"):refresh(metadata.EntityType.Release, function()
+        metadata.Provider.new("dispatch-spinning"):refresh("release", function()
             gate.wait()
             while true do end
         end)
-        metadata.Provider.new("dispatch-outer-spinning"):refresh(metadata.EntityType.Release, function(ctx)
+        metadata.Provider.new("dispatch-outer-spinning"):refresh("release", function(ctx)
             gate.refresh("dispatch-spinning")
             return ctx.value
         end)
-        metadata.Provider.new("dispatch-with-coroutine"):refresh(metadata.EntityType.Release, function(ctx)
+        metadata.Provider.new("dispatch-with-coroutine"):refresh("release", function(ctx)
             coroutine.resume(coroutine.create(function()
                 gate.wait()
                 gate.mark()

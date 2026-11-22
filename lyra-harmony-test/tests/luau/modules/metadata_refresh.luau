@@ -4,7 +4,7 @@ local metadata = require("@lyra/metadata")
 local ids = fixture.ids
 local refreshed: { string } = {}
 local provider = metadata.Provider.new("refresh-test")
-provider:refresh(metadata.EntityType.Release, function(ctx: metadata.ReleaseRefreshContext)
+provider:refresh("release", function(ctx: metadata.ReleaseRefreshContext)
 	table.insert(refreshed, ctx.id :: string)
 	return nil
 end)

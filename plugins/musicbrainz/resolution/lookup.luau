@@ -295,7 +295,7 @@ end
 
 function module.register_refresh(provider_instance: Provider): ()
 	apply.set_provider(provider_instance)
-	provider_instance:refresh(metadata.EntityType.Artist, function(ctx: ArtistRefreshContext)
+	provider_instance:refresh("artist", function(ctx: ArtistRefreshContext)
 		local artist_entity_id = ctx.id
 		if artist_entity_id == nil then
 			return nil
@@ -312,7 +312,7 @@ function module.register_refresh(provider_instance: Provider): ()
 		return musicbrainz_artist_id(ctx.external_ids) ~= nil
 	end)
 
-	provider_instance:refresh(metadata.EntityType.Release, function(ctx: metadata.ReleaseRefreshContext)
+	provider_instance:refresh("release", function(ctx: metadata.ReleaseRefreshContext)
 		musicbrainz_api.begin_refresh()
 		refresh_release(ctx :: ReleaseContext, ctx.options)
 		musicbrainz_api.end_refresh()

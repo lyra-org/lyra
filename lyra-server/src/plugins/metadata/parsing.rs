@@ -6,7 +6,6 @@
 use std::time::Duration;
 
 use agdb::DbId;
-use harmony_core::UserDataBinding;
 use harmony_luau as luau;
 
 use crate::plugins::args::{
@@ -269,10 +268,16 @@ fn required_entity_type(
     table: &luau::Table,
     key: &'static str,
 ) -> luau::runtime::Result<EntityType> {
-    let value = table.get(key)?;
-    crate::plugins::types::LuauEntityType::class()
-        .read_value(key, value)
-        .map(Into::into)
+    match table.get(key)? {
+        luau::Value::String(value) => crate::plugins::args::string_enum_value::<
+            crate::plugins::types::LuauEntityType,
+        >(&value, key)
+        .map(Into::into),
+        other => Err(crate::plugins::runtime_error(format!(
+            "{key} must be an EntityType string, got {}",
+            other.type_name()
+        ))),
+    }
 }
 
 pub(super) fn optional_artist_type(

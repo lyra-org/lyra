@@ -2167,10 +2167,9 @@ FILE "album.flac" WAVE
     ) -> anyhow::Result<QueuedRefreshScan> {
         const PROVIDER: &str = r#"
             local metadata = require("@lyra/metadata")
-            local ET = metadata.EntityType
             local provider = metadata.Provider.new("queued")
-            provider:id({ id_type = "artist_id", entity = ET.Artist, unique = true, scheme = "queued:artist" })
-            provider:refresh(ET.Release, function(ctx)
+            provider:id({ id_type = "artist_id", entity = "artist", unique = true, scheme = "queued:artist" })
+            provider:refresh("release", function(ctx)
                 local layer = provider:layer(ctx.artists[1].id)
                 layer:set_field("artist_name", "Canonical Spelling")
                 layer:set_id("artist_id", "same-artist")
@@ -2352,10 +2351,9 @@ FILE "album.flac" WAVE
             r#"
             local http = require("@harmony/http")
             local metadata = require("@lyra/metadata")
-            local ET = metadata.EntityType
             local provider = metadata.Provider.new("renaming")
-            provider:id({{ id_type = "artist_id", entity = ET.Artist, unique = true, scheme = "renaming:artist" }})
-            provider:refresh(ET.Release, function(ctx)
+            provider:id({{ id_type = "artist_id", entity = "artist", unique = true, scheme = "renaming:artist" }})
+            provider:refresh("release", function(ctx)
                 local layer = provider:layer(ctx.artists[1].id)
                 layer:set_id("artist_id", "same-artist")
                 layer:save()
@@ -2387,10 +2385,9 @@ FILE "album.flac" WAVE
             r#"
             local http = require("@harmony/http")
             local metadata = require("@lyra/metadata")
-            local ET = metadata.EntityType
             local provider = metadata.Provider.new("rejoining")
-            provider:id({{ id_type = "release_id", entity = ET.Release, unique = true, scheme = "rejoining:release" }})
-            provider:refresh(ET.Release, function(ctx)
+            provider:id({{ id_type = "release_id", entity = "release", unique = true, scheme = "rejoining:release" }})
+            provider:refresh("release", function(ctx)
                 local layer = provider:layer(ctx.id)
                 layer:set_id("release_id", "same-release")
                 layer:save()
@@ -2440,10 +2437,9 @@ FILE "album.flac" WAVE
     -> anyhow::Result<()> {
         const PROVIDERS: &str = r#"
             local metadata = require("@lyra/metadata")
-            local ET = metadata.EntityType
             local first = metadata.Provider.new("first")
-            first:id({ id_type = "artist_id", entity = ET.Artist, unique = true, scheme = "first:artist" })
-            first:refresh(ET.Release, function(ctx)
+            first:id({ id_type = "artist_id", entity = "artist", unique = true, scheme = "first:artist" })
+            first:refresh("release", function(ctx)
                 if ctx.release_title == "Variant Unmatched" then
                     error("no match")
                 end
@@ -2452,7 +2448,7 @@ FILE "album.flac" WAVE
                 layer:save()
             end)
             local second = metadata.Provider.new("second")
-            second:refresh(ET.Release, function(ctx)
+            second:refresh("release", function(ctx)
                 if ctx.artists[1].artist_name ~= "Canonical Spelling" then
                     error("stale context: " .. ctx.artists[1].artist_name)
                 end

@@ -55,7 +55,7 @@ impl TempSimilarPluginDir {
                 local provider = metadata.Provider.new("similartest")
                 provider:id({
                     id_type = "release_group_id",
-                    entity = metadata.EntityType.Release,
+                    entity = "release",
                     scheme = "similartest:release-group",
                 })
                 provider:similar_releases({

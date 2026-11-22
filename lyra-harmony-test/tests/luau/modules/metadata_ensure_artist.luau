@@ -3,7 +3,7 @@ local artists = require("@lyra/artists")
 local metadata = require("@lyra/metadata")
 
 local provider = metadata.Provider.new("ensure-artist-test")
-provider:id({ id_type = "artist_id", entity = metadata.EntityType.Artist, scheme = "test:artist-id" })
+provider:id({ id_type = "artist_id", entity = "artist", scheme = "test:artist-id" })
 
 local function artist_type(id: string): string?
 	return artists.get({ id })[id].artist_type

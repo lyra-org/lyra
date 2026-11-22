@@ -133,7 +133,7 @@ async fn a_pass_running_through_a_reload_skips_nothing() -> anyhow::Result<()> {
         &["harmony.task", "lyra.metadata"],
         r#"
             local metadata = require("@lyra/metadata")
-            metadata.Provider.new("slow-start"):refresh(metadata.EntityType.Release, function(ctx)
+            metadata.Provider.new("slow-start"):refresh("release", function(ctx)
                 return ctx.value
             end)
             require("@harmony/task").wait(0.3)
@@ -173,9 +173,9 @@ async fn a_call_never_observes_a_partly_registered_runtime() -> anyhow::Result<(
             local metadata = require("@lyra/metadata")
             local task = require("@harmony/task")
             local handler = function() return nil end
-            metadata.Provider.new("first"):refresh(metadata.EntityType.Release, handler)
+            metadata.Provider.new("first"):refresh("release", handler)
             task.wait(0.3)
-            metadata.Provider.new("second"):refresh(metadata.EntityType.Release, handler)
+            metadata.Provider.new("second"):refresh("release", handler)
         "#,
     )
     .await?;
@@ -515,7 +515,7 @@ async fn id_links_projected_during_entrypoints_use_the_new_vms_generators() -> a
                 local metadata = require("@lyra/metadata")
                 local provider = metadata.Provider.new("linker")
                 provider:id(
-                    {{ id_type = "thing_id", entity = metadata.EntityType.Release, scheme = "test:linker" }},
+                    {{ id_type = "thing_id", entity = "release", scheme = "test:linker" }},
                     function(id) return "https://{host}.example/" .. id end
                 )
                 local release = entities.get({{ "{release}" }}, {{ include = "links" }})["{release}"]
@@ -585,7 +585,7 @@ async fn write_restart_plugins(plugins_dir: &tempfile::TempDir) -> anyhow::Resul
         &["lyra.metadata"],
         r#"
             local metadata = require("@lyra/metadata")
-            metadata.Provider.new("bystander"):refresh(metadata.EntityType.Release, function(ctx)
+            metadata.Provider.new("bystander"):refresh("release", function(ctx)
                 return ctx.value
             end)
         "#,
@@ -595,7 +595,7 @@ async fn write_restart_plugins(plugins_dir: &tempfile::TempDir) -> anyhow::Resul
 
 const SLOW_RESTARTING: &str = r#"
     local metadata = require("@lyra/metadata")
-    metadata.Provider.new("restarting"):refresh(metadata.EntityType.Release, function(ctx)
+    metadata.Provider.new("restarting"):refresh("release", function(ctx)
         return ctx.value
     end)
     require("@harmony/task").wait(1)
@@ -748,7 +748,7 @@ async fn a_conflict_at_replacement_leaves_the_plugin_absent_and_settles() -> any
         plugins_dir.path().join("restarting/init.luau"),
         r#"
             local metadata = require("@lyra/metadata")
-            metadata.Provider.new("bystander"):refresh(metadata.EntityType.Release, function()
+            metadata.Provider.new("bystander"):refresh("release", function()
                 return nil
             end)
         "#,
@@ -778,7 +778,7 @@ async fn a_handler_running_during_a_restart_finishes_with_its_result() -> anyhow
         &["harmony.task", "lyra.metadata"],
         r#"
             local metadata = require("@lyra/metadata")
-            metadata.Provider.new("held"):refresh(metadata.EntityType.Release, function(ctx)
+            metadata.Provider.new("held"):refresh("release", function(ctx)
                 require("@harmony/task").wait(0.4)
                 return ctx.value
             end)
@@ -1021,7 +1021,7 @@ async fn shutdown_cuts_short_a_restart_entrypoint_and_settles() -> anyhow::Resul
         &["harmony.task", "lyra.metadata"],
         r#"
             local metadata = require("@lyra/metadata")
-            metadata.Provider.new("stuck"):refresh(metadata.EntityType.Release, function()
+            metadata.Provider.new("stuck"):refresh("release", function()
                 return nil
             end)
         "#,
@@ -1312,7 +1312,7 @@ async fn id_links_projected_during_a_restart_use_its_new_generators() -> anyhow:
                 local metadata = require("@lyra/metadata")
                 local provider = metadata.Provider.new("linker")
                 provider:id(
-                    {{ id_type = "thing_id", entity = metadata.EntityType.Release, scheme = "test:linker" }},
+                    {{ id_type = "thing_id", entity = "release", scheme = "test:linker" }},
                     function(id) return "https://{host}.example/" .. id end
                 )
                 local release = entities.get({{ "{release}" }}, {{ include = "links" }})["{release}"]
@@ -1464,7 +1464,7 @@ async fn external_ids_are_projected_from_the_calling_vms_scope() -> anyhow::Resu
                 local entities = require("@lyra/entities")
                 local metadata = require("@lyra/metadata")
                 metadata.Provider.new("ids"):id(
-                    {{ id_type = "thing_id", entity = metadata.EntityType.Release, scheme = "test:ids" }}
+                    {{ id_type = "thing_id", entity = "release", scheme = "test:ids" }}
                 )
                 local release = entities.get({{ "{release}" }}, {{ include = "external_ids" }})["{release}"]
                 assert(release.includes.external_ids["test:ids"] == "x", "the scheme was not resolved")
@@ -1749,7 +1749,7 @@ async fn a_listing_omits_a_restarting_plugins_links_and_does_not_remember_that()
         r#"
             local metadata = require("@lyra/metadata")
             metadata.Provider.new("linker"):id(
-                { id_type = "thing_id", entity = metadata.EntityType.Release, scheme = "test:linker" },
+                { id_type = "thing_id", entity = "release", scheme = "test:linker" },
                 function(id) return "https://new.example/" .. id end
             )
             require("@harmony/task").wait(0.8)
@@ -1841,7 +1841,7 @@ async fn queued_metadata_handlers_run_with_their_own_deadline_in_the_chain() -> 
             local crypt = require("@harmony/crypt")
             local metadata = require("@lyra/metadata")
             local provider = metadata.Provider.new("chained")
-            provider:refresh(metadata.EntityType.Release, function(ctx)
+            provider:refresh("release", function(ctx)
                 crypt.chain_budget()
                 return ctx.value
             end)

@@ -23,7 +23,6 @@ use harmony_core::{
     ResumeBound,
     ResumeLimit,
     Scheduler,
-    UserDataBinding,
     Watched,
     WatchedThread,
 };
@@ -463,7 +462,7 @@ async fn run_id_link(
                 failed(format!("{error:#}"))
             }
         })?;
-    let ctx = id_link_context(vm, &handler, call).map_err(|error| failed(format!("{error:#}")))?;
+    let ctx = id_link_context(call);
     let id = harmony_luau::Value::String(call.id.clone().into_bytes());
     let outcome = run_handler(
         vm,
@@ -502,11 +501,7 @@ fn id_link_outcome(outcome: Result<Option<Vec<harmony_luau::Value>>>) -> IdLinkC
 
 /// Built only from `IdLinkCall`, whose fields all feed the link cache key,
 /// so cached results can't come from a different context.
-fn id_link_context(
-    vm: &harmony_luau::Vm,
-    handler: &crate::plugins::metadata::MetadataCallback,
-    call: &IdLinkCall,
-) -> Result<harmony_luau::Value> {
+fn id_link_context(call: &IdLinkCall) -> harmony_luau::Value {
     use harmony_luau::{
         OwnedTable,
         Value,
@@ -527,16 +522,12 @@ fn id_link_context(
     let mut ctx = OwnedTable::with_capacity(0, 4);
     ctx.set_field(
         "entity",
-        crate::plugins::types::LuauEntityType::class().create_value(
-            vm,
-            &handler.function.origin,
-            call.entity.into(),
-        )?,
+        Value::from(crate::plugins::types::LuauEntityType::from(call.entity)),
     );
     ctx.set_field("id_type", string(&call.id_type));
     ctx.set_field("library", Value::TableData(library));
     ctx.set_field("external_ids", Value::TableData(external_ids));
-    Ok(Value::TableData(ctx))
+    Value::TableData(ctx)
 }
 
 fn decode_id_link(value: Option<harmony_luau::Value>) -> IdLinkCallResult {

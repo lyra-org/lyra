@@ -12,7 +12,6 @@ local plugins = require("@lyra/plugins")
 local artists = require("@self/resolution/artists")
 local shared = require("@self/resolution/shared")
 
-local ET = metadata.EntityType
 local provider = metadata.Provider.new("wikidata", { display_name = "Wikidata" })
 
 local GENRE_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000 -- 30 days for genre details
@@ -52,12 +51,12 @@ local extract_claim_qid = shared.extract_claim_qid
 
 provider:id({
 	id_type = "qid",
-	entity = ET.Release,
+	entity = "release",
 	scheme = "wikidata:item",
 }, "https://www.wikidata.org/wiki/{id}")
 provider:id({
 	id_type = "qid",
-	entity = ET.Artist,
+	entity = "artist",
 	scheme = "wikidata:item",
 }, "https://www.wikidata.org/wiki/{id}")
 
@@ -469,7 +468,7 @@ local function get_artist_name(ctx: metadata.ReleaseRefreshContext): string?
 	return nil
 end
 
-provider:refresh(ET.Release, function(ctx: metadata.ReleaseRefreshContext)
+provider:refresh("release", function(ctx: metadata.ReleaseRefreshContext)
 	local release_title = ctx.release_title
 	local release_id = ctx.id
 	if not release_title or release_title == "" or not release_id then

@@ -888,7 +888,7 @@ mod tests {
             source.path().join("init.luau"),
             r#"
                 local metadata = require("@lyra/metadata")
-                metadata.Provider.new("source-lifetime"):refresh(metadata.EntityType.Release, function(_ctx)
+                metadata.Provider.new("source-lifetime"):refresh("release", function(_ctx)
                     return require("@self/value")
                 end)
             "#,
