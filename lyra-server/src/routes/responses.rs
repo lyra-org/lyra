@@ -284,6 +284,22 @@ pub struct ReleaseResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(
         feature = "docgen",
+        schemars(
+            description = "The release's primary type, as MusicBrainz classifies release groups; omitted when unknown."
+        )
+    )]
+    pub release_type: Option<lyra_db::releases::ReleaseType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "The MusicBrainz secondary types that qualify the primary type, such as `compilation` or `live`; omitted when there are none."
+        )
+    )]
+    pub secondary_types: Option<Vec<lyra_db::releases::SecondaryReleaseType>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "docgen",
         schemars(description = "Release date as YYYY, YYYY-MM, or YYYY-MM-DD.")
     )]
     pub release_date: Option<String>,
@@ -309,6 +325,8 @@ impl ReleaseResponse {
             id: release.id,
             title: release.release_title,
             sort_title: release.sort_title,
+            release_type: release.release_type,
+            secondary_types: release.secondary_types,
             release_date: release.release_date,
             description: release.description,
             genres: None,
@@ -327,6 +345,8 @@ impl ReleaseResponse {
             title: "unavailable".to_string(),
             available: None,
             sort_title: None,
+            release_type: None,
+            secondary_types: None,
             release_date: None,
             description: None,
             genres: None,
