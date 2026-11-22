@@ -61,7 +61,6 @@ type CreditedArtistProjectionInfo = entities.CreditedArtistProjectionInfo
 type CreditType = entities.CreditType
 type ArtistCreditSource = entities.ArtistCreditSource
 
-local ArtistCreditSource = entities.ArtistCreditSource
 type ArtistRelationInfo = artists_module.ArtistRelationInfo
 type Track = tracks.Track
 type Release = releases.Release
@@ -670,7 +669,7 @@ end
 
 function helpers.person_type_for_credit(credit_type: CreditType, source: ArtistCreditSource): PersonType
 	if credit_type == "artist" then
-		return if source == ArtistCreditSource.Release then "AlbumArtist" else "Artist"
+		return if source == "release" then "AlbumArtist" else "Artist"
 	elseif credit_type == "vocalist" or credit_type == "instrumentalist" then
 		return "Actor"
 	elseif credit_type == "composer" then

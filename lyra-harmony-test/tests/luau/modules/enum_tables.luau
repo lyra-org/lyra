@@ -7,7 +7,7 @@ local modules: { [string]: any } = {
 
 local removed = {
 	artists = { "CreditType" },
-	entities = { "CreditType" },
+	entities = { "CreditType", "ArtistCreditSource" },
 	metadata = { "CreditType" },
 }
 

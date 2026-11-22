@@ -6,7 +6,6 @@
 #[cfg(feature = "docgen")]
 mod types;
 
-use harmony_core::ModuleSpec;
 use harmony_luau as luau;
 use harmony_luau::FromCallFrame;
 #[cfg(feature = "docgen")]
@@ -19,8 +18,6 @@ use harmony_luau::{
     FieldDescriptor,
     LuauType,
     LuauTypeInfo,
-    ModuleDescriptor,
-    ModuleFieldDescriptor,
     TypeAliasDescriptor,
 };
 #[cfg(feature = "docgen")]
@@ -117,12 +114,7 @@ impl LuauTypeInfo for EntityProjection {
 
 pub(crate) struct EntitiesModule;
 
-#[harmony_macros::module(
-    id = "lyra/entities",
-    docs_feature = "docgen",
-    extend = extend_module,
-    describe = describe_module
-)]
+#[harmony_macros::module(id = "lyra/entities", docs_feature = "docgen")]
 impl EntitiesModule {
     #[harmony(
         description = "The kind of node `id` names, such as `\"Track\"`, or nil when it names nothing the caller can see."
@@ -199,10 +191,6 @@ impl EntitiesModule {
         }
         Ok(table)
     }
-}
-
-fn extend_module(spec: ModuleSpec) -> ModuleSpec {
-    spec.initializer(install_entity_constants)
 }
 
 /// Projects under one DB read, then resolves the `links` include after the
@@ -330,33 +318,6 @@ fn projection_to_luau_owned(
     }
 }
 
-fn install_entity_constants(
-    vm: &luau::Vm,
-    _origin: &harmony_core::ChunkOrigin,
-    root: &luau::Table,
-) -> luau::runtime::Result<()> {
-    install_string_table(
-        vm,
-        root,
-        "ArtistCreditSource",
-        &[("Track", "track"), ("Release", "release")],
-    )
-}
-
-fn install_string_table(
-    vm: &luau::Vm,
-    root: &luau::Table,
-    key: &str,
-    entries: &[(&str, &str)],
-) -> luau::runtime::Result<()> {
-    let table = vm.create_table()?;
-    for (name, value) in entries {
-        table.set(name, luau::Value::String(value.as_bytes().to_vec()))?;
-    }
-    table.set_readonly(true)?;
-    root.set(key, &table)
-}
-
 #[cfg(feature = "docgen")]
 fn field(name: &'static str, ty: LuauType) -> FieldDescriptor {
     FieldDescriptor {
@@ -439,11 +400,7 @@ fn artist_type() -> LuauType {
 fn entity_type_aliases() -> Vec<TypeAliasDescriptor> {
     vec![
         <crate::plugins::types::LuauCreditType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
-        TypeAliasDescriptor::new(
-            "ArtistCreditSource",
-            string_enum(["track", "release"]),
-            None,
-        ),
+        <crate::plugins::types::LuauArtistCreditSource as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
         TypeAliasDescriptor::new(
             "ReleaseType",
             string_enum(lyra_db::releases::ReleaseType::ALL.map(|value| value.as_str())),
@@ -508,21 +465,6 @@ fn entity_interfaces() -> Vec<harmony_luau::InterfaceDescriptor> {
         types::LuauArtistProjectionInfo::interface_descriptor(),
         crate::plugins::types::LuauIdLink::interface_descriptor(),
     ]
-}
-
-#[cfg(feature = "docgen")]
-fn describe_module(descriptor: &mut ModuleDescriptor) {
-    descriptor.fields = [
-        (vec!["ArtistCreditSource", "Track"], "track"),
-        (vec!["ArtistCreditSource", "Release"], "release"),
-    ]
-    .into_iter()
-    .map(|(path, value)| ModuleFieldDescriptor {
-        path,
-        description: None,
-        ty: LuauType::string_literal(value),
-    })
-    .collect();
 }
 
 #[cfg(feature = "docgen")]

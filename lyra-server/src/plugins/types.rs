@@ -189,6 +189,13 @@ mirror_string_enum!(LuauCreditType for lyra_db::CreditType, "CreditType", [
     Remixer,
 ]);
 
+mirror_string_enum!(
+    LuauArtistCreditSource for crate::services::entities::ArtistCreditSource,
+    "ArtistCreditSource",
+    description = "Where an artist's credit sits: on the track itself, or on its release, whose credits a track without credits of its own takes.",
+    [Track, Release]
+);
+
 mirror_string_enum!(LuauPlaybackState for lyra_db::PlaybackState, "PlaybackState", [
     Playing, Paused, Stopped, Buffering, Completed,
 ]);
@@ -621,6 +628,17 @@ mod tests {
     #[test]
     fn string_enum_mirrors_match_their_serialized_spelling() {
         assert_spelled_as_serialized::<LuauCreditType, lyra_db::CreditType>();
+        for source in [
+            crate::services::entities::ArtistCreditSource::Track,
+            crate::services::entities::ArtistCreditSource::Release,
+        ] {
+            assert_eq!(
+                serde_json::to_value(source).ok(),
+                Some(serde_json::Value::from(
+                    LuauArtistCreditSource::from(source).as_str()
+                ))
+            );
+        }
         assert_spelled_as_serialized::<LuauPlaybackState, lyra_db::PlaybackState>();
         assert_spelled_as_serialized::<
             LuauPlaybackEvent,

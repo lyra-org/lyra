@@ -8,10 +8,8 @@
 use std::sync::OnceLock;
 
 use harmony_luau::{
-    ClassDescriptor,
     DescribeInterface,
     DescribeTypeAlias,
-    DescribeUserData,
     FieldDescriptor,
     InterfaceDescriptor,
     LuauType,
@@ -21,6 +19,7 @@ use harmony_luau::{
 
 use crate::plugins::types::{
     LuauArtist,
+    LuauArtistCreditSource,
     LuauCreditType,
     LuauIdLink,
     LuauRelease,
@@ -28,7 +27,6 @@ use crate::plugins::types::{
 };
 use crate::services::{
     entities::{
-        ArtistCreditSource,
         ArtistProjectionIncludes,
         ArtistProjectionInfo,
         ArtistProjectionKind,
@@ -213,38 +211,3 @@ describe_interface!(LuauArtistProjectionInfo for ArtistProjectionInfo, "ArtistPr
     entity: LuauArtist as "entity",
     includes: LuauArtistProjectionIncludes as "includes",
 });
-
-/// [`ArtistCreditSource`] as described to Luau.
-pub(crate) struct LuauArtistCreditSource;
-
-impl LuauTypeInfo for LuauArtistCreditSource {
-    fn luau_type() -> LuauType {
-        LuauType::literal("ArtistCreditSource")
-    }
-}
-
-impl DescribeUserData for LuauArtistCreditSource {
-    fn class_descriptor() -> ClassDescriptor {
-        ClassDescriptor {
-            name: "ArtistCreditSource",
-            description: None,
-            fields: vec![
-                FieldDescriptor {
-                    name: "Track",
-                    ty: Self::luau_type(),
-                    description: None,
-                },
-                FieldDescriptor {
-                    name: "Release",
-                    ty: Self::luau_type(),
-                    description: None,
-                },
-            ],
-            methods: vec![],
-        }
-    }
-}
-
-const _: fn(ArtistCreditSource) = |value| match value {
-    ArtistCreditSource::Track | ArtistCreditSource::Release => {}
-};
