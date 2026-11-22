@@ -98,7 +98,8 @@ async fn post_mix(
     // Hydrated under a guard of its own, so tracks deleted or hidden since the mix drop here.
     let db = &*STATE.db.read().await;
     let tracks = filter_accessible_tracks(db, &principal, tracks)?;
-    let details = track_service::list_details_for_tracks(db, includes.service, tracks)?;
+    let viewer = crate::services::catalog::Viewer::user(db, principal.clone())?;
+    let details = track_service::list_details_for_tracks(db, &viewer, includes.service, tracks)?;
     let chains = TrackChains::of(db, details.iter().map(|detail| &detail.track))?;
     let responses = route_tracks::track_responses(db, &principal, details, includes, &chains)?;
     Ok(Json(

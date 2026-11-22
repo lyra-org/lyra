@@ -571,6 +571,9 @@ pub(crate) struct TrackCreditedArtistContext<'a> {
     /// When set, the release fallback only considers this specific release,
     /// preventing credits from other releases bleeding into the response.
     pub(crate) scope_release_id: Option<DbId>,
+    /// When set and `releases_by_track` is not, tracks inherit only from the releases this
+    /// viewer sees, read from the catalog index; the caller must not hold a catalog write guard.
+    pub(crate) viewer: Option<&'a crate::services::catalog::Viewer>,
 }
 
 pub(crate) fn resolve_track_artists_with_context(
@@ -757,7 +760,10 @@ pub(crate) fn resolve_track_credited_artists_with_context(
     let releases_by_track: &HashMap<DbId, Vec<Release>> = match ctx.releases_by_track {
         Some(pre) => pre,
         None => {
-            fetched_releases_by_track = lyra_db::releases::get_by_tracks(db, &unresolved)?;
+            fetched_releases_by_track = match ctx.viewer {
+                Some(viewer) => relations::visible_releases_by_track(db, viewer, &unresolved)?,
+                None => lyra_db::releases::get_by_tracks(db, &unresolved)?,
+            };
             &fetched_releases_by_track
         }
     };
@@ -1314,6 +1320,7 @@ mod benches {
                 releases_by_track: None,
                 credited_artists_by_release: None,
                 scope_release_id: Some(release_id),
+                viewer: None,
             };
             resolve_track_credited_artists_with_context(&db, &track_ids, &ctx).unwrap()
         });

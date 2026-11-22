@@ -8,9 +8,12 @@ use agdb::{
     DbId,
 };
 
-use super::entities::{
-    ResolvedCreditedArtist,
-    relations,
+use super::{
+    catalog::Viewer,
+    entities::{
+        ResolvedCreditedArtist,
+        relations,
+    },
 };
 use lyra_db::{
     Release,
@@ -25,33 +28,37 @@ pub(crate) struct TrackIncludes {
 
 pub(crate) struct TrackDetails {
     pub(crate) track: Track,
+    /// The releases holding the track that the viewer sees.
     pub(crate) releases: Option<Vec<Release>>,
+    /// The track's artists, else those of the releases holding it that the viewer sees.
     pub(crate) artists: Option<Vec<ResolvedCreditedArtist>>,
 }
 
+/// The details of `tracks`, with the includes the viewer sees. They read the catalog index, so the
+/// caller must not hold a catalog write guard.
 pub(crate) fn list_details_for_tracks(
     db: &DbAny,
+    viewer: &Viewer,
     includes: TrackIncludes,
     tracks: Vec<Track>,
 ) -> anyhow::Result<Vec<TrackDetails>> {
     let track_ids = relations::db_ids_from_tracks(&tracks);
 
-    let releases_by_track = if includes.releases {
-        Some(relations::track_releases_by_track(db, &track_ids)?)
-    } else {
-        None
-    };
-    let artists_by_track = if includes.artists {
-        Some(relations::track_credited_artists_by_track(
-            db,
-            &track_ids,
-            releases_by_track.as_ref(),
-            None,
-            None,
-        )?)
-    } else {
-        None
-    };
+    let releases_by_track = includes
+        .releases
+        .then(|| relations::visible_releases_by_track(db, viewer, &track_ids))
+        .transpose()?;
+    let artists_by_track = includes
+        .artists
+        .then(|| {
+            relations::visible_track_credited_artists_by_track(
+                db,
+                viewer,
+                &track_ids,
+                releases_by_track.as_ref(),
+            )
+        })
+        .transpose()?;
 
     let mut details = Vec::with_capacity(tracks.len());
     for track in tracks {
@@ -79,6 +86,7 @@ pub(crate) fn list_details_for_tracks(
 
 pub(crate) fn get_details(
     db: &DbAny,
+    viewer: &Viewer,
     track_db_id: DbId,
     includes: TrackIncludes,
 ) -> anyhow::Result<Option<TrackDetails>> {
@@ -86,7 +94,7 @@ pub(crate) fn get_details(
         return Ok(None);
     };
 
-    Ok(list_details_for_tracks(db, includes, vec![track])?
+    Ok(list_details_for_tracks(db, viewer, includes, vec![track])?
         .into_iter()
         .next())
 }
@@ -112,7 +120,7 @@ mod tests {
 
     fn list_details(db: &DbAny, includes: TrackIncludes) -> anyhow::Result<Vec<TrackDetails>> {
         let tracks = roots::members(db, Root::Tracks)?;
-        list_details_for_tracks(db, includes, tracks)
+        list_details_for_tracks(db, &Viewer::System, includes, tracks)
     }
 
     #[test]
@@ -171,7 +179,12 @@ mod tests {
     #[test]
     fn get_details_returns_none_for_missing_track() -> anyhow::Result<()> {
         let db = new_test_db()?;
-        let result = get_details(&db, DbId(999_999), TrackIncludes::default())?;
+        let result = get_details(
+            &db,
+            &Viewer::System,
+            DbId(999_999),
+            TrackIncludes::default(),
+        )?;
         assert!(result.is_none());
         Ok(())
     }
@@ -190,7 +203,8 @@ mod tests {
             releases: true,
             artists: true,
         };
-        let details = get_details(&db, track_id, includes)?.expect("track should exist");
+        let details =
+            get_details(&db, &Viewer::System, track_id, includes)?.expect("track should exist");
 
         assert_eq!(details.track.track_title, "Goodbye Pork Pie Hat");
 
@@ -222,7 +236,8 @@ mod tests {
             releases: false,
             artists: true,
         };
-        let details = get_details(&db, track_id, includes)?.expect("track should exist");
+        let details =
+            get_details(&db, &Viewer::System, track_id, includes)?.expect("track should exist");
 
         let artists = details.artists.expect("artists included");
         assert_eq!(artists.len(), 1);
@@ -230,6 +245,48 @@ mod tests {
         assert_eq!(artists[0].credit.credit_type, lyra_db::CreditType::Artist);
         assert_eq!(artists[0].source, ArtistCreditSource::Release);
 
+        Ok(())
+    }
+
+    #[test]
+    fn list_details_gives_a_repeated_track_the_same_includes() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let release_id = insert_release(&mut db, "Mingus Ah Um")?;
+        let track_id = insert_track(&mut db, "Fables of Faubus")?;
+        let artist_id = insert_artist(&mut db, "Mingus")?;
+        link_track(&mut db, release_id, track_id)?;
+        connect_artist(&mut db, release_id, artist_id)?;
+        let track = lyra_db::tracks::get_by_id(&db, track_id)?.expect("track should exist");
+
+        for releases in [true, false] {
+            let includes = TrackIncludes {
+                releases,
+                artists: true,
+            };
+            let details = list_details_for_tracks(
+                &db,
+                &Viewer::System,
+                includes,
+                vec![track.clone(), track.clone()],
+            )?;
+            assert_eq!(details.len(), 2);
+            for detail in details {
+                let release_titles = detail.releases.map(|releases| {
+                    releases
+                        .into_iter()
+                        .map(|release| release.release_title)
+                        .collect::<Vec<_>>()
+                });
+                assert_eq!(
+                    release_titles,
+                    releases.then(|| vec!["Mingus Ah Um".to_string()])
+                );
+                let artists = detail.artists.expect("artists included");
+                assert_eq!(artists.len(), 1);
+                assert_eq!(artists[0].artist.artist_name, "Mingus");
+                assert_eq!(artists[0].source, ArtistCreditSource::Release);
+            }
+        }
         Ok(())
     }
 }

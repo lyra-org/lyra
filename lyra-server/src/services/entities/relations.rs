@@ -96,6 +96,29 @@ pub(crate) fn track_releases_by_track(
     lyra_db::releases::get_by_tracks(db, track_ids)
 }
 
+/// The releases holding each of `track_ids` that the viewer sees, in name order, keyed by every
+/// id given: a track the viewer doesn't see, or that is on no release it sees, maps to none. It
+/// reads the catalog index, so the caller must not hold a catalog write guard.
+pub(crate) fn visible_releases_by_track(
+    db: &DbAny,
+    viewer: &crate::services::catalog::Viewer,
+    track_ids: &[DbId],
+) -> anyhow::Result<HashMap<DbId, Vec<Release>>> {
+    let found = crate::services::catalog::lookups::releases_by_track(db, viewer, track_ids)?;
+    Ok(track_ids
+        .iter()
+        .map(|track| {
+            let releases = found
+                .get(track)
+                .into_iter()
+                .flatten()
+                .map(|release| release.item.clone())
+                .collect();
+            (*track, releases)
+        })
+        .collect())
+}
+
 pub(crate) fn release_credited_artists_by_release(
     db: &DbAny,
     release_ids: &[DbId],
@@ -149,6 +172,25 @@ pub(crate) fn track_credited_artists_by_track(
         releases_by_track,
         credited_artists_by_release,
         scope_release_id,
+        viewer: None,
+    };
+    resolve_track_credited_artists_with_context(db, track_ids, &ctx)
+}
+
+/// The credited artists of each track; a track without credits of its own inherits those of the
+/// releases holding it that the viewer sees, from `releases_by_track` when given, else read from
+/// the catalog index, so the caller must not hold a catalog write guard.
+pub(crate) fn visible_track_credited_artists_by_track(
+    db: &DbAny,
+    viewer: &crate::services::catalog::Viewer,
+    track_ids: &[DbId],
+    releases_by_track: Option<&HashMap<DbId, Vec<Release>>>,
+) -> anyhow::Result<HashMap<DbId, Vec<ResolvedCreditedArtist>>> {
+    let ctx = TrackCreditedArtistContext {
+        releases_by_track,
+        credited_artists_by_release: None,
+        scope_release_id: None,
+        viewer: Some(viewer),
     };
     resolve_track_credited_artists_with_context(db, track_ids, &ctx)
 }

@@ -60,6 +60,7 @@ pub(super) fn prefetch_by_owner(
             releases_by_track,
             credited_artists_by_release: Some(&credited_artists_by_release),
             scope_release_id: None,
+            viewer: None,
         };
         resolve_track_credited_artists_with_context(db, track_ids, &ctx)?
     };

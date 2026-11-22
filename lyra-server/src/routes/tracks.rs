@@ -444,7 +444,8 @@ pub(crate) fn track_page(
         .catalog(db, &viewer, query)?
         .try_map_items(|tracks| {
             let tracks = tracks.into_iter().map(|listed| listed.item).collect();
-            let details = track_service::list_details_for_tracks(db, includes.service, tracks)?;
+            let details =
+                track_service::list_details_for_tracks(db, &viewer, includes.service, tracks)?;
             let chains = TrackChains::of(db, details.iter().map(|detail| &detail.track))?;
             track_responses(db, principal, details, includes, &chains)
         })
@@ -462,7 +463,8 @@ pub(crate) async fn get_track_response(
     crate::services::auth::access::require_entity_accessible(db, principal, track_db_id, || {
         AppError::not_found(format!("Track not found: {id}"))
     })?;
-    let detail = track_service::get_details(db, track_db_id, includes.service)?
+    let viewer = catalog::Viewer::user(db, principal.clone())?;
+    let detail = track_service::get_details(db, &viewer, track_db_id, includes.service)?
         .ok_or_else(|| AppError::not_found(format!("Track not found: {}", id)))?;
 
     let chains = TrackChains::of(db, [&detail.track])?;
@@ -1944,6 +1946,90 @@ mod tests {
             query.artists,
             super::super::ArtistCreditQuery::new(&["a,b"], Some("track"), Some("release"))
         );
+    }
+
+    #[tokio::test]
+    async fn track_releases_and_inherited_artists_leave_out_hidden_releases() -> anyhow::Result<()>
+    {
+        let _guard = runtime_test_lock().await;
+        setup_route_test().await?;
+        let (principal, track_id) = {
+            let mut db = STATE.db.write().await;
+            let shown = insert_library(&mut db, "Shown Holder", "/tmp/lyra-shown-holder")?;
+            let hidden = insert_library(&mut db, "Hidden Holder", "/tmp/lyra-hidden-holder")?;
+            let track = insert_track(&mut db, "Shared Track")?;
+            for (library, title, artist) in [
+                (shown, "Shown Release", "Shown Artist"),
+                (hidden, "Hidden Release", "Hidden Artist"),
+            ] {
+                let release = insert_release(&mut db, title)?;
+                connect(&mut db, library, release)?;
+                lyra_db::fixtures::link_track(&mut db, release, track)?;
+                let artist = insert_artist(&mut db, artist)?;
+                connect_artist(&mut db, release, artist)?;
+            }
+            let user = lyra_db::test_db::insert_user(&mut db, &nanoid())?;
+            let shown_id = lyra_db::libraries::get_by_id(&*db, shown)?
+                .ok_or_else(|| anyhow::anyhow!("library missing"))?
+                .id;
+            let track_id = lyra_db::tracks::get_by_id(&*db, track)?
+                .ok_or_else(|| anyhow::anyhow!("track missing"))?
+                .id;
+            (
+                Principal::for_user(&*db, user, Vec::new(), HashSet::from([shown_id])),
+                track_id,
+            )
+        };
+        let names = |track: &TrackResponse| {
+            let releases = track
+                .releases
+                .iter()
+                .flatten()
+                .map(|release| release.title.clone())
+                .collect::<Vec<_>>();
+            let artists = track
+                .artists
+                .iter()
+                .flatten()
+                .map(|artist| artist.name.clone())
+                .collect::<Vec<_>>();
+            (releases, artists)
+        };
+        let expected = (
+            vec!["Shown Release".to_string()],
+            vec!["Shown Artist".to_string()],
+        );
+
+        let track = get_track_response(
+            &principal,
+            track_id,
+            Some(vec!["releases,artists".to_string()]),
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(names(&track), expected);
+
+        let page = list_track_responses(
+            &principal,
+            TrackListOptions {
+                inc: Some(vec!["artists".to_string()]),
+                query: None,
+                library_id: None,
+                release_id: None,
+                artists: Default::default(),
+                sort_by: None,
+                sort_order: None,
+                personal: catalog::PersonalFilter::default(),
+                bookmarked: None,
+                page_request: super::super::PageRequest::first(100),
+                available: None,
+            },
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(names(&page.items[0]), (Vec::new(), expected.1));
+        Ok(())
     }
 
     #[tokio::test]
