@@ -27,6 +27,7 @@ use crate::routes::request::bearer_credential;
 use crate::{
     routes::{
         AppError,
+        CatalogTotals,
         covers as route_covers,
         deserialize_inc,
         parse_inc_values,
@@ -42,6 +43,7 @@ use crate::{
             self,
             genres::{
                 GenreFilter,
+                GenreKey,
                 Genres,
             },
         },
@@ -64,6 +66,27 @@ struct GenreResponse {
         schemars(description = "Whether any of the genre's releases can play.")
     )]
     available: bool,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "The releases in the genre that the caller can see, within the request's `library_id` and `available` filters: those `GET /api/releases?genre_id=` lists."
+        )
+    )]
+    release_count: u64,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "The tracks on the releases `release_count` counts, within the same filters: those `GET /api/tracks?genre_id=` lists."
+        )
+    )]
+    track_count: u64,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Summed duration in milliseconds of the tracks `track_count` counts; tracks with no known duration contribute nothing."
+        )
+    )]
+    total_duration_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     parents: Option<Vec<GenreSummary>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -163,16 +186,40 @@ fn genre_to_summary(genre: genres::Genre) -> GenreSummary {
     }
 }
 
+/// The totals of each of `ids` the viewer can see under `filter`.
+fn genre_totals(
+    db: &agdb::DbAny,
+    viewer: &catalog::Viewer,
+    filter: &GenreFilter,
+    ids: Vec<DbId>,
+) -> Result<HashMap<DbId, CatalogTotals>, AppError> {
+    CatalogTotals::of::<Genres>(
+        db,
+        viewer,
+        filter,
+        ids,
+        [
+            GenreKey::ReleaseCount,
+            GenreKey::TrackCount,
+            GenreKey::TotalDuration,
+        ],
+    )
+}
+
 fn genre_to_response(
     availability: &crate::services::catalog::Availability,
+    totals: &HashMap<DbId, CatalogTotals>,
     genre: genres::Genre,
 ) -> GenreResponse {
+    let genre_db_id = genre.db_id.clone().map(DbId::from);
+    let totals = genre_db_id
+        .and_then(|id| totals.get(&id).copied())
+        .unwrap_or_default();
     GenreResponse {
-        available: genre
-            .db_id
-            .clone()
-            .map(DbId::from)
-            .is_none_or(|id| availability.genre(id)),
+        available: genre_db_id.is_none_or(|id| availability.genre(id)),
+        release_count: totals.release_count,
+        track_count: totals.track_count,
+        total_duration_ms: totals.total_duration_ms,
         id: genre.id,
         name: genre.name,
         parents: None,
@@ -226,14 +273,24 @@ async fn list_genres(
     )?;
     let sort = super::parse_catalog_sort(sort_by, sort_order)?;
     let viewer = catalog::Viewer::user(db, principal.clone())?;
-    let mut query = catalog::Query::<Genres>::new(GenreFilter {
+    let filter = GenreFilter {
         library: library_scope,
         available,
         ..GenreFilter::default()
-    });
+    };
+    let mut query = catalog::Query::<Genres>::new(filter.clone());
     query.matching.search = search_term;
     query.sort = sort;
     let page = page_request.catalog(db, &viewer, query)?;
+    let totals = genre_totals(
+        db,
+        &viewer,
+        &filter,
+        page.items
+            .iter()
+            .filter_map(|listed| listed.item.db_id.clone().map(DbId::from))
+            .collect(),
+    )?;
     let covers = if inc.covers {
         let targets = page
             .items
@@ -253,7 +310,7 @@ async fn list_genres(
     Ok(Json(page.map(|listed| {
         let genre = listed.item;
         let genre_db_id = genre.db_id.clone().map(DbId::from);
-        let mut response = genre_to_response(&availability, genre);
+        let mut response = genre_to_response(&availability, &totals, genre);
         if inc.covers {
             response.cover = route_covers::cover_field(&covers, true, genre_db_id);
         }
@@ -304,20 +361,22 @@ async fn get_genre(
         None
     };
 
-    Ok(Json(GenreResponse {
-        available: crate::services::catalog::Availability::of(db)?.genre(genre_db_id),
-        id: genre.id,
-        name: genre.name,
-        parents,
-        children,
-        cover,
-    }))
+    let totals = genre_totals(db, &viewer, &GenreFilter::default(), vec![genre_db_id])?;
+    let mut response = genre_to_response(
+        &crate::services::catalog::Availability::of(db)?,
+        &totals,
+        genre,
+    );
+    response.parents = parents;
+    response.children = children;
+    response.cover = cover;
+    Ok(Json(response))
 }
 
 #[cfg(feature = "docgen")]
 fn list_genres_docs(op: TransformOperation) -> TransformOperation {
     op.summary("List genres").description(
-        "Returns genres as `{ items, total, offset }`, where `total` counts every genre the filters keep. Supported query parameters: `inc`, `query`, `library_id`, `sort_by`, `sort_order`, `available`, `limit`, `offset`, `seed`. `available=true` keeps the genres whose `available` field is true, counting only their tracks that can play; `available=false` keeps the genres of a release holding a track that can't play, partly playable ones included, counting only such tracks. Results are limited to genres attached to releases visible to the authenticated user. `library_id` scopes results to releases belonging to that public library ID. `sort_by` supports `name`, `date_created`, `last_played_at`, `listen_count`, `release_count`, `track_count`, `total_duration`, `random`, and `id`; `sort_order` supports `ascending` and `descending`. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. `query` matches genre names and aliases; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. Exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. `inc=covers` includes personalized display cover metadata.",
+        "Returns genres as `{ items, total, offset }`, where `total` counts every genre the filters keep. Supported query parameters: `inc`, `query`, `library_id`, `sort_by`, `sort_order`, `available`, `limit`, `offset`, `seed`. `available=true` keeps the genres whose `available` field is true, counting only their tracks that can play; `available=false` keeps the genres of a release holding a track that can't play, partly playable ones included, counting only such tracks. Results are limited to genres attached to releases visible to the authenticated user. `library_id` scopes results, and each genre's `release_count`, `track_count` and `total_duration_ms`, to releases belonging to that public library ID. `sort_by` supports `name`, `date_created`, `last_played_at`, `listen_count`, `release_count`, `track_count`, `total_duration`, `random`, and `id`; `sort_order` supports `ascending` and `descending`. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. `query` matches genre names and aliases; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. Exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. `inc=covers` includes personalized display cover metadata.",
     )
 }
 
@@ -832,6 +891,98 @@ mod tests {
         assert_eq!(genres.items.len(), 1);
         assert_eq!(genres.items[0].name, "Rock");
         assert_eq!(genres.total, genres.items.len() as u64);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn genre_totals_follow_visibility_and_library() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        setup_route_test().await?;
+
+        let (user_db_id, genre_id, first_library_id) = {
+            let mut db = STATE.db.write().await;
+            let user_db_id =
+                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("genre-totals")?)?;
+            let first = insert_library(&mut db, "Genre Totals First", "/tmp/lyra-genre-first")?;
+            let second = insert_library(&mut db, "Genre Totals Second", "/tmp/lyra-genre-second")?;
+            let hidden = insert_library(&mut db, "Genre Totals Hidden", "/tmp/lyra-genre-hidden")?;
+            for library in [first, second] {
+                lyra_db::libraries::grant_access(
+                    &mut *db,
+                    user_db_id,
+                    library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+            }
+            let mut genre_id = None;
+            for (library, title, durations) in [
+                (first, "First Rock", &[1_000, 2_000][..]),
+                (second, "Second Rock", &[3_000][..]),
+                (hidden, "Hidden Rock", &[9_000][..]),
+            ] {
+                let release = insert_test_release(&mut db, title)?;
+                connect(&mut db, library, release)?;
+                for (index, duration) in durations.iter().enumerate() {
+                    let track = insert_track(&mut db, &format!("{title} {index}"))?;
+                    connect(&mut db, release, track)?;
+                    let mut stored = lyra_db::tracks::get_by_id(&db, track)?
+                        .ok_or_else(|| anyhow::anyhow!("track missing"))?;
+                    stored.duration_ms = Some(*duration);
+                    lyra_db::tracks::update(&mut db, &stored)?;
+                }
+                lyra_db::genres::sync_release_genres(&mut *db, release, &["Rock".to_string()])?;
+                genre_id = lyra_db::genres::get_for_release(&*db, release)?
+                    .into_iter()
+                    .next()
+                    .map(|genre| genre.id);
+            }
+            let first_library_id = lyra_db::libraries::get_by_id(&db, first)?
+                .ok_or_else(|| anyhow::anyhow!("library missing"))?
+                .id;
+            (
+                user_db_id,
+                genre_id.ok_or_else(|| anyhow::anyhow!("genre missing"))?,
+                first_library_id,
+            )
+        };
+        let headers = create_headers_for_user(user_db_id).await?;
+        let list = |library_id: Option<String>| {
+            list_genres(
+                headers.clone(),
+                Query(GenreListQuery {
+                    inc: None,
+                    query: None,
+                    library_id,
+                    sort_by: None,
+                    sort_order: None,
+                    page: Default::default(),
+                    seed: Default::default(),
+                    available: Default::default(),
+                }),
+            )
+        };
+        let totals = |genre: &GenreResponse| {
+            (
+                genre.release_count,
+                genre.track_count,
+                genre.total_duration_ms,
+            )
+        };
+
+        let Json(everywhere) = list(None).await.map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(totals(&everywhere.items[0]), (2, 3, 6_000));
+        let Json(in_first) = list(Some(first_library_id))
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(totals(&in_first.items[0]), (1, 2, 3_000));
+        let Json(genre) = get_genre(
+            headers.clone(),
+            Path(genre_id),
+            Query(GenreQuery { inc: None }),
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(totals(&genre), (2, 3, 6_000));
         Ok(())
     }
 
