@@ -21,7 +21,13 @@ use agdb::{
 use lyra_metadata::LookupHints;
 
 use crate::services::EntityType;
-use crate::services::catalog::Viewer;
+use crate::services::catalog::{
+    Viewer,
+    lookups,
+    pipeline::Catalog,
+    releases::Releases,
+    tracks::Tracks,
+};
 use crate::services::providers::IdSchemes;
 use lyra_db::{
     Artist,
@@ -604,12 +610,12 @@ fn retain_visible_includes(
     }
     if let EntityProjectionInfo::Artist(artist) = projection {
         if let Some(releases) = &mut artist.includes.releases {
-            retain_visible(db, viewer, releases, |release| {
+            retain_visible::<Releases, _>(db, viewer, releases, |release| {
                 release.db_id.clone().map(DbId::from)
             })?;
         }
         if let Some(tracks) = &mut artist.includes.tracks {
-            retain_visible(db, viewer, tracks, |track| {
+            retain_visible::<Tracks, _>(db, viewer, tracks, |track| {
                 track.db_id.clone().map(DbId::from)
             })?;
         }
@@ -617,21 +623,16 @@ fn retain_visible_includes(
     Ok(())
 }
 
-fn retain_visible<T>(
+/// Keeps the items of `list`, of catalog `C`, that the viewer sees.
+fn retain_visible<C: Catalog, T>(
     db: &DbAny,
     viewer: &Viewer,
     list: &mut Vec<T>,
     db_id: impl Fn(&T) -> Option<DbId>,
 ) -> anyhow::Result<()> {
-    let mut kept = Vec::with_capacity(list.len());
-    for item in list.drain(..) {
-        if let Some(id) = db_id(&item)
-            && viewer.sees_entity(db, id)?
-        {
-            kept.push(item);
-        }
-    }
-    *list = kept;
+    let ids = list.iter().filter_map(&db_id).collect::<Vec<_>>();
+    let visible = lookups::visible::<C>(db, viewer, &ids)?;
+    list.retain(|item| db_id(item).is_some_and(|id| visible.contains(&id)));
     Ok(())
 }
 
@@ -743,15 +744,9 @@ pub(crate) fn project_entities(
         || has_include(EntityInclude::Credits))
         && !track_ids.is_empty();
     let releases_by_track = if needs_releases_by_track {
-        let mut releases_by_track = relations::track_releases_by_track(db, &track_ids)?;
-        if !viewer.sees_everything() {
-            for releases in releases_by_track.values_mut() {
-                retain_visible(db, viewer, releases, |release| {
-                    release.db_id.clone().map(DbId::from)
-                })?;
-            }
-        }
-        Some(releases_by_track)
+        Some(relations::visible_releases_by_track(
+            db, viewer, &track_ids,
+        )?)
     } else {
         None
     };

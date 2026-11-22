@@ -242,7 +242,8 @@ fn track_accessible_to_library_set(
         .any(|library| accessible_library_ids.contains(&library.id)))
 }
 
-/// Genres of the distinct releases containing `track_ids`.
+/// Genres of the distinct releases containing `track_ids`. Seed genres come from every release,
+/// visible or not, since the tracks they pick are kept to the viewer's libraries afterwards.
 fn collect_genres_from_track_ids(
     db: &DbAny,
     track_ids: &[DbId],

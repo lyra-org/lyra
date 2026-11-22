@@ -139,7 +139,7 @@ impl EntitiesModule {
     }
 
     #[harmony(
-        description = "Projections of the releases, tracks and artists with these ids that the caller can see, keyed by id. Ids naming anything else, or nothing, are left out.",
+        description = "Projections of the releases, tracks and artists with these ids that the caller can see, keyed by id. Ids naming anything else, or nothing, are left out. A track's `releases` include lists the releases holding it that the caller can see, in name order.",
         returns(HashMap<String, EntityProjection>)
     )]
     async fn get(

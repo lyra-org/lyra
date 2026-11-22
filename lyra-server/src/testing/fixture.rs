@@ -220,6 +220,9 @@ struct Track {
     key: String,
     title: String,
     release: Option<String>,
+    /// Further releases holding the track, as a compilation holds one of an album's.
+    #[serde(default)]
+    also_on: Vec<String>,
     disc: Option<u32>,
     track: Option<u32>,
     year: Option<u32>,
@@ -1039,6 +1042,10 @@ impl Fixture {
                 let (release_db_id, _) = keys.entity(release)?;
                 // A track just made has no release to leave.
                 let _ = lyra_db::releases::replace_track_release(db, release_db_id, track_db_id)?;
+            }
+            for release in &track.also_on {
+                let (release_db_id, _) = keys.entity(release)?;
+                fixtures::link_track(db, release_db_id, track_db_id)?;
             }
             let mut layer = LocalLayer::default();
             layer.supply(MetadataField::TrackTitle, Some(track.title.as_str()));

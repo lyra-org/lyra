@@ -242,7 +242,7 @@ impl ReleasesModule {
     }
 
     #[harmony(
-        description = "The releases the caller can see that hold each of these tracks, keyed by track id.",
+        description = "The releases the caller can see that hold each of these tracks, in name order, keyed by track id.",
         returns(HashMap<String, Vec<Release>>)
     )]
     async fn by_track(

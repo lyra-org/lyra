@@ -1,0 +1,34 @@
+run_as = "viewer"
+
+[[users]]
+key = "viewer"
+
+[[libraries]]
+key = "shown"
+name = "Shown"
+users = ["viewer"]
+
+[[libraries]]
+key = "hidden"
+name = "Hidden"
+
+[[releases]]
+key = "zebra"
+title = "Zebra Album"
+library = "shown"
+
+[[releases]]
+key = "alpha"
+title = "Alpha Compilation"
+library = "shown"
+
+[[releases]]
+key = "secret"
+title = "Middle Secret"
+library = "hidden"
+
+[[tracks]]
+key = "song"
+title = "Song"
+release = "zebra"
+also_on = ["alpha", "secret"]
