@@ -109,12 +109,21 @@ impl<'a> CoverFilter<'a> {
         db: &DbAny,
         release_db_id: DbId,
     ) -> anyhow::Result<Option<ResolvedCover>> {
+        if !self.viewer.sees_entity(db, release_db_id)? {
+            return Ok(None);
+        }
+        self.visible_release_cover(db, release_db_id)
+    }
+
+    /// [`CoverFilter::release_cover`] for a release the caller already knows the viewer sees.
+    pub(super) fn visible_release_cover(
+        &self,
+        db: &DbAny,
+        release_db_id: DbId,
+    ) -> anyhow::Result<Option<ResolvedCover>> {
         if let Some(library) = self.library
             && !lyra_db::graph::edge_exists(db, library, release_db_id)?
         {
-            return Ok(None);
-        }
-        if !self.viewer.sees_entity(db, release_db_id)? {
             return Ok(None);
         }
         self.owned_cover(db, release_db_id)

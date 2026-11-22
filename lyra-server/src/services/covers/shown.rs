@@ -51,6 +51,7 @@ impl CoverTarget<'_> {
 /// own cover; a track its own, else that of the first of its releases, by public id, that `filter`
 /// lets through; a playlist its own, else its display cover; a genre its display cover. Display
 /// covers are picked among the releases `filter` lets through. Targets without a cover are absent.
+/// A track's fallback reads the catalog index, so the caller must not hold a catalog write guard.
 pub(crate) fn resolve(
     db: &DbAny,
     filter: &CoverFilter<'_>,
@@ -94,13 +95,31 @@ pub(crate) fn resolve(
         return Ok(covers);
     }
 
-    for (track_db_id, mut releases) in lyra_db::releases::get_by_tracks(db, &uncovered_tracks)? {
+    // The viewer sees every release these hold, and tracks often share one.
+    let releases_by_track = crate::services::catalog::lookups::releases_by_track(
+        db,
+        filter.viewer(),
+        &uncovered_tracks,
+    )?;
+    let mut release_covers = HashMap::<DbId, Option<ResolvedCover>>::new();
+    for (track_db_id, mut releases) in releases_by_track {
         releases.sort_by(|a, b| a.id.cmp(&b.id));
-        let release_db_ids = releases
+        for release_db_id in releases
             .into_iter()
-            .filter_map(|release| release.db_id.map(DbId::from));
-        if let Some(cover) = filter.first_release_cover(db, release_db_ids)? {
-            covers.insert(track_db_id, cover);
+            .filter_map(|release| release.item.db_id.map(DbId::from))
+        {
+            let cover = match release_covers.get(&release_db_id) {
+                Some(cover) => cover.clone(),
+                None => {
+                    let cover = filter.visible_release_cover(db, release_db_id)?;
+                    release_covers.insert(release_db_id, cover.clone());
+                    cover
+                }
+            };
+            if let Some(cover) = cover {
+                covers.insert(track_db_id, cover);
+                break;
+            }
         }
     }
     Ok(covers)
