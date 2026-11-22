@@ -70,6 +70,11 @@ A paged list endpoint takes `offset` and `limit` beside its filters and sort, an
   as an artist's `track_count`, are the values its sort keys read (`services::catalog::counts`)
   under the list's filter, read for the page at once; an entity inside another resource carries
   none.
+- An entity's open-ended related lists are filters on the list endpoints, not includes: an
+  artist's tracks are `GET /api/tracks?artist_id=` and its releases `GET /api/releases?artist_id=`.
+  On catalog entities (tracks, releases, artists, genres), `inc` adds only related items bounded per
+  item, holding only what the caller can see; a new one reads them through the catalog lookups
+  plugins use (`services::catalog::lookups`).
 - Name order compares names first ignoring case, accents, apostrophes, and whether kana are
   hiragana, katakana or voiced, so `Édith` sorts among names starting with `e` and `バス` among
   names starting with `は`; names equal there keep a fixed order among themselves. Name ranges,
