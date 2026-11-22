@@ -6,7 +6,10 @@
 //! The cover each item shows, for REST responses and plugins alike. Covers are read from the
 //! stored records alone, never from the files; whoever serves the image checks its file.
 
-use std::collections::HashMap;
+use std::collections::{
+    HashMap,
+    HashSet,
+};
 
 use agdb::{
     DbAny,
@@ -54,19 +57,23 @@ pub(crate) fn resolve(
     targets: &[CoverTarget<'_>],
 ) -> anyhow::Result<HashMap<DbId, ResolvedCover>> {
     let mut covers = HashMap::with_capacity(targets.len());
+    let mut seen = HashSet::with_capacity(targets.len());
     let mut uncovered_tracks = Vec::new();
     for target in targets {
         match *target {
             CoverTarget::Release(db_id) | CoverTarget::Artist(db_id) => {
-                own_cover(db, &mut covers, db_id)?;
+                if seen.insert(db_id) {
+                    own_cover(db, &mut covers, db_id)?;
+                }
             }
             CoverTarget::Track(db_id) => {
-                if !own_cover(db, &mut covers, db_id)? {
+                if seen.insert(db_id) && !own_cover(db, &mut covers, db_id)? {
                     uncovered_tracks.push(db_id);
                 }
             }
             CoverTarget::Genre(genre) => {
                 if let Some(db_id) = genre.db_id.clone().map(DbId::from)
+                    && seen.insert(db_id)
                     && let Some(cover) = display::genres::cover_for_genre(db, filter, genre)?
                 {
                     covers.insert(db_id, cover);
@@ -74,6 +81,7 @@ pub(crate) fn resolve(
             }
             CoverTarget::Playlist(playlist) => {
                 if let Some(db_id) = playlist.db_id.clone().map(DbId::from)
+                    && seen.insert(db_id)
                     && let Some(cover) =
                         display::playlists::cover_for_playlist(db, filter, playlist)?
                 {
@@ -104,9 +112,6 @@ fn own_cover(
     covers: &mut HashMap<DbId, ResolvedCover>,
     db_id: DbId,
 ) -> anyhow::Result<bool> {
-    if covers.contains_key(&db_id) {
-        return Ok(true);
-    }
     let Some(cover) = lyra_db::covers::get(db, db_id)? else {
         return Ok(false);
     };
