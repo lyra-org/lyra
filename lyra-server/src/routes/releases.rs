@@ -228,7 +228,7 @@ fn resolve_genre_id_filter(
 
 /// The covers the responses of `details` show: each release's own, and its artists' and track
 /// artists', as included.
-pub(crate) fn release_cover_targets(
+fn release_cover_targets(
     details: &[releases::ReleaseDetails],
     include_covers: bool,
     include_artist_covers: bool,
@@ -287,7 +287,7 @@ pub(crate) fn release_responses(
 
 /// `detail`'s response, with its covers taken from `covers`, which holds those of
 /// [`release_cover_targets`].
-pub(crate) fn detail_to_release_response(
+fn detail_to_release_response(
     db: &DbAny,
     detail: releases::ReleaseDetails,
     covers: &HashMap<DbId, ResolvedCover>,

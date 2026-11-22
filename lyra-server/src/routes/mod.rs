@@ -149,6 +149,44 @@ pub(crate) fn credited_artist_responses(
         .collect()
 }
 
+/// An entity's release count, track count and total duration in milliseconds, as the catalog
+/// sorts by them.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CatalogTotals {
+    pub(crate) release_count: u64,
+    pub(crate) track_count: u64,
+    pub(crate) total_duration_ms: u64,
+}
+
+impl CatalogTotals {
+    /// The totals of each of `ids` the viewer can see under `filter`, read through `keys`: the
+    /// release count, track count and total duration sort keys, in that order.
+    pub(crate) fn of<C: crate::services::catalog::pipeline::Catalog>(
+        db: &agdb::DbAny,
+        viewer: &crate::services::catalog::Viewer,
+        filter: &C::Filter,
+        ids: Vec<DbId>,
+        keys: [C::Key; 3],
+    ) -> Result<HashMap<DbId, Self>, AppError> {
+        Ok(
+            crate::services::catalog::counts::<C>(db, viewer, filter, ids, &keys)?
+                .into_iter()
+                .map(|(id, values)| {
+                    let value = |index: usize| values.get(index).copied().unwrap_or_default();
+                    (
+                        id,
+                        Self {
+                            release_count: value(0),
+                            track_count: value(1),
+                            total_duration_ms: value(2),
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
 /// The `available` filter of a catalog list.
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Default, serde::Deserialize)]

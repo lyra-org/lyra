@@ -52,13 +52,6 @@ pub(crate) fn db_ids_from_releases(releases: &[Release]) -> Vec<DbId> {
         .collect()
 }
 
-pub(crate) fn db_ids_from_artists(artists: &[Artist]) -> Vec<DbId> {
-    artists
-        .iter()
-        .filter_map(|artist| artist.db_id.clone().map(DbId::from))
-        .collect()
-}
-
 pub(crate) fn album_track_sort_key(track: &Track) -> (u32, u32, String, i64) {
     let disc = track.disc.unwrap_or(1);
     let track_number = track.track.unwrap_or(u32::MAX);

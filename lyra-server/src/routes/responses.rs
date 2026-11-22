@@ -558,12 +558,32 @@ pub struct ArtistResponse {
     pub sort_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "The releases credited to the artist that the caller can see, within the request's `library_id` and `available` filters: those `GET /api/releases?artist_id=` lists with `credit_role=release`, leaving out releases where the artist holds only track credits. Present on the artist list, artist lookup and search; omitted where an artist appears inside another resource."
+        )
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_count: Option<u64>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "The tracks credited to the artist or on releases credited to it that the caller can see, within the request's `library_id` and `available` filters: those `GET /api/tracks?artist_id=` lists with its default `credit_role=any`. Present wherever `release_count` is."
+        )
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_count: Option<u64>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Summed duration in milliseconds of the tracks `track_count` counts; tracks with no known duration contribute nothing. Present wherever `release_count` is."
+        )
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credit: Option<ArtistCreditResponse>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub releases: Option<Vec<ReleaseResponse>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tracks: Option<Vec<TrackResponse>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relations: Option<Vec<ArtistRelationResponse>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -642,9 +662,10 @@ impl ArtistResponse {
             name: artist.artist_name,
             sort_name: artist.sort_name,
             description: artist.description,
+            release_count: None,
+            track_count: None,
+            total_duration_ms: None,
             credit: None,
-            releases: None,
-            tracks: None,
             relations: None,
             cover: None,
         }
@@ -674,9 +695,10 @@ impl ArtistResponse {
             available: None,
             sort_name: None,
             description: None,
+            release_count: None,
+            track_count: None,
+            total_duration_ms: None,
             credit: None,
-            releases: None,
-            tracks: None,
             relations: None,
             cover: None,
         }

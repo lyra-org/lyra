@@ -13,18 +13,17 @@ use agdb::{
     DbId,
 };
 
-use crate::services::entities::relations;
+use crate::services::catalog::{
+    Viewer,
+    lookups,
+};
 use lyra_db::{
     Artist,
     ArtistRelationType,
-    Release,
-    Track,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ArtistIncludes {
-    pub(crate) releases: bool,
-    pub(crate) tracks: bool,
     pub(crate) relations: bool,
 }
 
@@ -44,8 +43,7 @@ pub(crate) struct ResolvedRelation {
 
 pub(crate) struct ArtistDetails {
     pub(crate) artist: Artist,
-    pub(crate) releases: Option<Vec<Release>>,
-    pub(crate) tracks: Option<Vec<Track>>,
+    /// The artist's relations to artists the viewer sees.
     pub(crate) relations: Option<Vec<ResolvedRelation>>,
 }
 
@@ -100,67 +98,44 @@ pub(crate) fn get_relations_many(
     Ok(relations_by_artist_id)
 }
 
+/// The details of `artists`; the relations include reads the catalog index, so the caller must
+/// not hold a catalog write guard.
 pub(crate) fn list_details_for_artists(
     db: &DbAny,
+    viewer: &Viewer,
     includes: ArtistIncludes,
     artists: Vec<Artist>,
 ) -> anyhow::Result<Vec<ArtistDetails>> {
-    let artist_ids = relations::db_ids_from_artists(&artists);
-    let owned_entities = relations::artist_owned_entities_by_artist(
-        db,
-        &artist_ids,
-        includes.releases,
-        includes.tracks,
-    )?;
-    let mut releases_by_artist = owned_entities.releases_by_artist;
-    let mut tracks_by_artist = owned_entities.tracks_by_artist;
     let mut relations_by_artist = if includes.relations {
-        get_relations_many(db, &artist_ids)?
+        let artist_ids = artists
+            .iter()
+            .filter_map(|artist| artist.db_id.clone().map(DbId::from))
+            .collect::<Vec<_>>();
+        lookups::artist_relations(db, viewer, &artist_ids)?
     } else {
         HashMap::new()
     };
-
-    let mut details = Vec::with_capacity(artists.len());
-
-    for artist in artists {
-        let artist_db_id = artist
-            .db_id
-            .clone()
-            .map(DbId::from)
-            .ok_or_else(|| anyhow::anyhow!("artist missing db id"))?;
-        let releases = if includes.releases {
-            Some(releases_by_artist.remove(&artist_db_id).unwrap_or_default())
-        } else {
-            None
-        };
-        let tracks = if includes.tracks {
-            Some(tracks_by_artist.remove(&artist_db_id).unwrap_or_default())
-        } else {
-            None
-        };
-        let relations = if includes.relations {
-            Some(
+    artists
+        .into_iter()
+        .map(|artist| {
+            let artist_db_id = artist
+                .db_id
+                .clone()
+                .map(DbId::from)
+                .ok_or_else(|| anyhow::anyhow!("artist missing db id"))?;
+            let relations = includes.relations.then(|| {
                 relations_by_artist
                     .remove(&artist_db_id)
-                    .unwrap_or_default(),
-            )
-        } else {
-            None
-        };
-
-        details.push(ArtistDetails {
-            artist,
-            releases,
-            tracks,
-            relations,
-        });
-    }
-
-    Ok(details)
+                    .unwrap_or_default()
+            });
+            Ok(ArtistDetails { artist, relations })
+        })
+        .collect()
 }
 
 pub(crate) fn get_details(
     db: &DbAny,
+    viewer: &Viewer,
     artist_db_id: DbId,
     includes: ArtistIncludes,
 ) -> anyhow::Result<Option<ArtistDetails>> {
@@ -168,9 +143,11 @@ pub(crate) fn get_details(
         return Ok(None);
     };
 
-    Ok(list_details_for_artists(db, includes, vec![artist])?
-        .into_iter()
-        .next())
+    Ok(
+        list_details_for_artists(db, viewer, includes, vec![artist])?
+            .into_iter()
+            .next(),
+    )
 }
 
 #[cfg(test)]
@@ -199,7 +176,12 @@ mod tests {
     };
 
     fn list_details(db: &DbAny, includes: ArtistIncludes) -> anyhow::Result<Vec<ArtistDetails>> {
-        list_details_for_artists(db, includes, credited_names(db, ArtistFilter::default())?)
+        list_details_for_artists(
+            db,
+            &catalog::Viewer::System,
+            includes,
+            credited_names(db, ArtistFilter::default())?,
+        )
     }
 
     /// The artists a system query with `filter` returns.
@@ -242,95 +224,53 @@ mod tests {
     }
 
     #[test]
-    fn list_details_returns_artists_with_releases_and_tracks() -> anyhow::Result<()> {
+    fn list_details_omits_relations_unless_included() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
-        let artist_id = insert_artist(&mut db, "Coltrane")?;
-        let release_id = insert_release(&mut db, "A Love Supreme")?;
-        let track_id = insert_track(&mut db, "Acknowledgement")?;
+        let solo = insert_credited_artist(&mut db, "Solo Artist")?;
+        let band = insert_credited_artist(&mut db, "Band")?;
+        link_artist_relation(
+            &mut db,
+            solo,
+            band,
+            lyra_db::ArtistRelationType::MemberOf,
+            None,
+        )?;
 
-        connect_artist(&mut db, release_id, artist_id)?;
-        lyra_db::fixtures::link_track(&mut db, release_id, track_id)?;
-        connect_artist(&mut db, track_id, artist_id)?;
+        let details = list_details(&db, ArtistIncludes::default())?;
+        assert_eq!(details.len(), 2);
+        assert!(details.iter().all(|detail| detail.relations.is_none()));
 
-        let includes = ArtistIncludes {
-            releases: true,
-            tracks: true,
-            ..Default::default()
-        };
-        let details = list_details(&db, includes)?;
-
-        assert_eq!(details.len(), 1);
-        assert_eq!(details[0].artist.artist_name, "Coltrane");
+        let details = list_details(&db, ArtistIncludes { relations: true })?;
+        let related = details
+            .iter()
+            .map(|detail| {
+                let relations = detail.relations.as_ref().expect("relations included");
+                (
+                    detail.artist.artist_name.as_str(),
+                    relations
+                        .iter()
+                        .map(|relation| relation.artist.artist_name.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
-            details[0].artist.db_id.clone().map(DbId::from),
-            Some(artist_id)
+            related,
+            [("Band", vec!["Solo Artist"]), ("Solo Artist", vec!["Band"])]
         );
-
-        let releases = details[0].releases.as_ref().expect("releases included");
-        assert_eq!(releases.len(), 1);
-        assert_eq!(releases[0].release_title, "A Love Supreme");
-
-        let tracks = details[0].tracks.as_ref().expect("tracks included");
-        assert_eq!(tracks.len(), 1);
-        assert_eq!(tracks[0].track_title, "Acknowledgement");
-
-        Ok(())
-    }
-
-    #[test]
-    fn list_details_omits_includes_when_disabled() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        insert_credited_artist(&mut db, "Solo Artist")?;
-
-        let includes = ArtistIncludes {
-            releases: false,
-            tracks: false,
-            ..Default::default()
-        };
-        let details = list_details(&db, includes)?;
-
-        assert_eq!(details.len(), 1);
-        assert!(details[0].releases.is_none());
-        assert!(details[0].tracks.is_none());
         Ok(())
     }
 
     #[test]
     fn get_details_returns_none_for_missing_artist() -> anyhow::Result<()> {
         let db = new_test_db()?;
-        let result = get_details(&db, DbId(999_999), ArtistIncludes::default())?;
+        let result = get_details(
+            &db,
+            &catalog::Viewer::System,
+            DbId(999_999),
+            ArtistIncludes::default(),
+        )?;
         assert!(result.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn get_details_hydrates_releases_and_tracks() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let artist_id = insert_artist(&mut db, "Mingus")?;
-        let release_id = insert_release(&mut db, "The Black Saint")?;
-        let track_id = insert_track(&mut db, "Solo Dancer")?;
-
-        connect_artist(&mut db, release_id, artist_id)?;
-        lyra_db::fixtures::link_track(&mut db, release_id, track_id)?;
-        connect_artist(&mut db, track_id, artist_id)?;
-
-        let includes = ArtistIncludes {
-            releases: true,
-            tracks: true,
-            ..Default::default()
-        };
-        let details = get_details(&db, artist_id, includes)?.expect("artist should exist");
-
-        assert_eq!(details.artist.artist_name, "Mingus");
-
-        let releases = details.releases.expect("releases included");
-        assert_eq!(releases.len(), 1);
-        assert_eq!(releases[0].release_title, "The Black Saint");
-
-        let tracks = details.tracks.expect("tracks included");
-        assert_eq!(tracks.len(), 1);
-        assert_eq!(tracks[0].track_title, "Solo Dancer");
-
         Ok(())
     }
 
@@ -441,7 +381,15 @@ mod tests {
             ["Credited", "Uncredited"],
             "a type filter on a lookup by id ignores credits"
         );
-        assert!(get_details(&db, uncredited, ArtistIncludes::default())?.is_some());
+        assert!(
+            get_details(
+                &db,
+                &catalog::Viewer::System,
+                uncredited,
+                ArtistIncludes::default()
+            )?
+            .is_some()
+        );
 
         let user = lyra_db::test_db::insert_user(&mut db, "admin")?;
         lyra_db::favorites::add(

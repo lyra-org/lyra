@@ -490,6 +490,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn searched_artists_carry_totals_that_credited_artists_leave_out() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        setup().await?;
+        {
+            let mut db = STATE.db.write().await;
+            let release = insert_release(&mut db, "Blue")?;
+            let track = insert_track(&mut db, "Blue Track")?;
+            connect(&mut db, release, track)?;
+            let artist = insert_artist(&mut db, "Blue Artist")?;
+            connect_artist(&mut db, release, artist)?;
+        }
+        let principal = principal(true, HashSet::new()).await;
+
+        let response = search(&principal, "query=blue&release_inc=artists").await?;
+        let artist = &response.artists.items[0];
+        assert_eq!(
+            (artist.release_count, artist.track_count),
+            (Some(1), Some(1))
+        );
+        let credited = serde_json::to_value(&response.releases.items[0])?;
+        let credited = &credited["artists"][0];
+        assert_eq!(credited["name"], "Blue Artist");
+        for field in ["release_count", "track_count", "total_duration_ms"] {
+            assert!(credited.get(field).is_none(), "{field} on {credited}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn searched_tracks_carry_visible_entries_when_asked() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup().await?;

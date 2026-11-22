@@ -33,18 +33,16 @@ use crate::routes::request::bearer_credential;
 use crate::{
     routes::AppError,
     routes::{
+        CatalogTotals,
         PersonalFilterQuery,
         covers as route_covers,
         deserialize_inc,
-        releases as route_releases,
         responses::{
             ArtistRelationResponse,
             ArtistResponse,
             PageResponse,
             RelatedArtistResponse,
             RelationDirectionResponse,
-            ReleaseResponse,
-            TrackChains,
         },
     },
     services::STATE,
@@ -52,13 +50,13 @@ use crate::{
         artists as artist_service,
         auth::{
             Principal,
-            access,
             require_authenticated,
         },
         catalog::{
             self,
             artists::{
                 ArtistFilter,
+                ArtistKey,
                 Artists,
             },
         },
@@ -67,7 +65,6 @@ use crate::{
             ResolvedCover,
             shown::CoverTarget,
         },
-        releases as release_service,
     },
 };
 use std::collections::HashMap;
@@ -77,9 +74,7 @@ use std::collections::HashMap;
 struct ArtistQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Comma-separated or repeated values: releases, tracks, relations, covers, relation_covers, release_artists, release_covers, artist_covers."
-        )
+        schemars(description = "Comma-separated values: covers, relations, relation_covers.")
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     inc: Option<Vec<String>>,
@@ -90,9 +85,7 @@ struct ArtistQuery {
 struct ArtistListQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Comma-separated or repeated values: releases, tracks, relations, covers, relation_covers, release_artists, release_covers, artist_covers."
-        )
+        schemars(description = "Comma-separated values: covers, relations, relation_covers.")
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     inc: Option<Vec<String>>,
@@ -178,173 +171,59 @@ struct ArtistRouteIncludes {
     service: artist_service::ArtistIncludes,
     covers: bool,
     relation_covers: bool,
-    release_artists: bool,
-    release_covers: bool,
-    artist_covers: bool,
 }
 
 fn parse_inc(inc: Option<Vec<String>>) -> Result<ArtistRouteIncludes, AppError> {
-    let values = super::parse_inc_values(
-        inc,
-        &[
-            "releases",
-            "tracks",
-            "relations",
-            "covers",
-            "relation_covers",
-            "release_artists",
-            "release_covers",
-            "artist_covers",
-        ],
-    )?;
+    let values = super::parse_inc_values(inc, &["covers", "relations", "relation_covers"])?;
     let mut result = ArtistRouteIncludes {
-        service: artist_service::ArtistIncludes {
-            releases: false,
-            tracks: false,
-            relations: false,
-        },
+        service: artist_service::ArtistIncludes::default(),
         covers: false,
         relation_covers: false,
-        release_artists: false,
-        release_covers: false,
-        artist_covers: false,
     };
     for value in values {
         match value.as_str() {
-            "releases" => result.service.releases = true,
-            "tracks" => result.service.tracks = true,
-            "relations" => result.service.relations = true,
             "covers" => result.covers = true,
+            "relations" => result.service.relations = true,
             "relation_covers" => result.relation_covers = true,
-            "release_artists" => result.release_artists = true,
-            "release_covers" => result.release_covers = true,
-            "artist_covers" => result.artist_covers = true,
             _ => {}
         }
     }
     Ok(result)
 }
 
-fn filter_accessible_releases(
-    db: &DbAny,
-    principal: &Principal,
-    releases: Vec<lyra_db::Release>,
-) -> anyhow::Result<Vec<lyra_db::Release>> {
-    let mut filtered = Vec::with_capacity(releases.len());
-    for release in releases {
-        let Some(release_db_id) = release.db_id.clone().map(DbId::from) else {
-            continue;
-        };
-        if access::entity_accessible(db, principal, release_db_id)? {
-            filtered.push(release);
-        }
-    }
-    Ok(filtered)
-}
-
-fn filter_accessible_tracks(
-    db: &DbAny,
-    principal: &Principal,
-    tracks: Vec<lyra_db::Track>,
-) -> anyhow::Result<Vec<lyra_db::Track>> {
-    let mut filtered = Vec::with_capacity(tracks.len());
-    for track in tracks {
-        let Some(track_db_id) = track.db_id.clone().map(DbId::from) else {
-            continue;
-        };
-        if access::entity_accessible(db, principal, track_db_id)? {
-            filtered.push(track);
-        }
-    }
-    Ok(filtered)
-}
-
-fn filter_accessible_relations(
-    db: &DbAny,
-    principal: &Principal,
-    relations: Vec<artist_service::ResolvedRelation>,
-) -> anyhow::Result<Vec<artist_service::ResolvedRelation>> {
-    let mut filtered = Vec::with_capacity(relations.len());
-    for relation in relations {
-        let Some(artist_db_id) = relation.artist.db_id.clone().map(DbId::from) else {
-            continue;
-        };
-        if access::artist_accessible(db, principal, artist_db_id)? {
-            filtered.push(relation);
-        }
-    }
-    Ok(filtered)
-}
-
-/// An artist's details without what the caller can't see, with its releases' details when its
-/// release responses carry more than the release.
-struct ArtistParts {
-    detail: artist_service::ArtistDetails,
-    release_details: Option<Vec<release_service::ReleaseDetails>>,
-}
-
-fn prepare_artist(
-    db: &DbAny,
-    principal: &Principal,
-    viewer: &catalog::Viewer,
-    mut detail: artist_service::ArtistDetails,
-    includes: ArtistRouteIncludes,
-) -> anyhow::Result<ArtistParts> {
-    if let Some(releases) = detail.releases.take() {
-        detail.releases = Some(filter_accessible_releases(db, principal, releases)?);
-    }
-    if let Some(tracks) = detail.tracks.take() {
-        detail.tracks = Some(filter_accessible_tracks(db, principal, tracks)?);
-    }
-    if let Some(relations) = detail.relations.take() {
-        detail.relations = Some(filter_accessible_relations(db, principal, relations)?);
-    }
-    let release_details = match detail.releases.take() {
-        Some(releases) if includes.release_artists || includes.release_covers => {
-            Some(release_service::list_details_for_releases(
-                db,
-                viewer,
-                release_service::ReleaseIncludes {
-                    artists: includes.release_artists,
-                    tracks: false,
-                    track_artists: false,
-                    entries: false,
-                },
-                releases,
-            )?)
-        }
-        releases => {
-            detail.releases = releases;
-            None
-        }
-    };
-    Ok(ArtistParts {
-        detail,
-        release_details,
-    })
-}
-
-/// The responses of `details`, with the covers included resolved together.
+/// The responses of `details`, with the covers included resolved together and each artist's
+/// totals under `filter`.
 fn artist_responses(
     db: &DbAny,
     principal: &Principal,
+    viewer: &catalog::Viewer,
+    filter: &ArtistFilter,
     details: Vec<artist_service::ArtistDetails>,
     includes: ArtistRouteIncludes,
 ) -> Result<Vec<ArtistResponse>, AppError> {
-    let viewer = catalog::Viewer::user(db, principal.clone())?;
-    let parts = details
-        .into_iter()
-        .map(|detail| prepare_artist(db, principal, &viewer, detail, includes))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let totals = CatalogTotals::of::<Artists>(
+        db,
+        viewer,
+        filter,
+        details
+            .iter()
+            .filter_map(|detail| detail.artist.db_id.clone().map(DbId::from))
+            .collect(),
+        [
+            ArtistKey::ReleaseCount,
+            ArtistKey::TrackCount,
+            ArtistKey::TotalDuration,
+        ],
+    )?;
     let mut targets = Vec::new();
-    for part in &parts {
+    for detail in &details {
         if includes.covers
-            && let Some(artist_db_id) = part.detail.artist.db_id.clone().map(DbId::from)
+            && let Some(artist_db_id) = detail.artist.db_id.clone().map(DbId::from)
         {
             targets.push(CoverTarget::Artist(artist_db_id));
         }
         if includes.relation_covers
-            && let Some(relations) = &part.detail.relations
+            && let Some(relations) = &detail.relations
         {
             targets.extend(
                 relations
@@ -353,63 +232,27 @@ fn artist_responses(
                     .map(CoverTarget::Artist),
             );
         }
-        if let Some(release_details) = &part.release_details {
-            route_releases::release_cover_targets(
-                release_details,
-                includes.release_covers,
-                includes.artist_covers,
-                &mut targets,
-            );
-        }
     }
     let covers = route_covers::resolve_principal_covers(db, principal, &targets)?;
-    let mut items = Vec::with_capacity(parts.len());
-    for part in parts {
-        items.push(artist_to_response(db, part, includes, &covers)?);
-    }
-    Ok(items)
+    let availability = catalog::Availability::of(db)?;
+    Ok(details
+        .into_iter()
+        .map(|detail| artist_to_response(detail, includes, &covers, &totals, &availability))
+        .collect())
 }
 
 fn artist_to_response(
-    db: &DbAny,
-    parts: ArtistParts,
+    detail: artist_service::ArtistDetails,
     includes: ArtistRouteIncludes,
     covers: &HashMap<DbId, ResolvedCover>,
-) -> anyhow::Result<ArtistResponse> {
-    let ArtistParts {
-        detail,
-        release_details,
-    } = parts;
-    let cover = route_covers::cover_field(
-        covers,
-        includes.covers,
-        detail.artist.db_id.clone().map(DbId::from),
-    );
-    let availability = crate::services::catalog::Availability::of(db)?;
-    let releases = match release_details {
-        Some(release_details) => Some(
-            release_details
-                .into_iter()
-                .map(|detail| {
-                    route_releases::detail_to_release_response(
-                        db,
-                        detail,
-                        covers,
-                        includes.release_covers,
-                        includes.artist_covers,
-                        false,
-                        false,
-                    )
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?,
-        ),
-        None => detail.releases.map(|releases| {
-            releases
-                .into_iter()
-                .map(|release| ReleaseResponse::new(release, &availability))
-                .collect()
-        }),
-    };
+    totals: &HashMap<DbId, CatalogTotals>,
+    availability: &catalog::Availability,
+) -> ArtistResponse {
+    let artist_db_id = detail.artist.db_id.clone().map(DbId::from);
+    let cover = route_covers::cover_field(covers, includes.covers, artist_db_id);
+    let totals = artist_db_id
+        .and_then(|id| totals.get(&id).copied())
+        .unwrap_or_default();
     let relations = detail.relations.map(|v| {
         v.into_iter()
             .map(|r| {
@@ -439,28 +282,24 @@ fn artist_to_response(
             })
             .collect()
     });
-    Ok(ArtistResponse {
-        available: Some(
-            detail
-                .artist
-                .db_id
-                .clone()
-                .map(DbId::from)
-                .is_none_or(|id| availability.artist(id)),
-        ),
-        id: detail.artist.id,
-        name: detail.artist.artist_name,
-        sort_name: detail.artist.sort_name,
-        description: detail.artist.description,
-        credit: None,
-        releases,
-        tracks: detail
-            .tracks
-            .map(|tracks| TrackChains::responses(db, tracks))
-            .transpose()?,
-        relations,
-        cover,
-    })
+    let mut response = ArtistResponse::new(detail.artist, availability);
+    response.release_count = Some(totals.release_count);
+    response.track_count = Some(totals.track_count);
+    response.total_duration_ms = Some(totals.total_duration_ms);
+    response.relations = relations;
+    response.cover = cover;
+    response
+}
+
+/// The artist `id` names when the viewer sees it; any other id is not found.
+fn visible_artist(db: &DbAny, viewer: &catalog::Viewer, id: &str) -> Result<DbId, AppError> {
+    let not_found = || AppError::not_found(format!("Artist not found: {id}"));
+    let artist_db_id = lyra_db::lookup::find_node_id_by_id(db, id)?.ok_or_else(not_found)?;
+    if catalog::lookups::visible::<Artists>(db, viewer, &[artist_db_id])?.contains(&artist_db_id) {
+        Ok(artist_db_id)
+    } else {
+        Err(not_found())
+    }
 }
 
 pub(crate) async fn list_artist_responses(
@@ -495,20 +334,22 @@ pub(crate) fn artist_page(
     )?;
 
     let viewer = catalog::Viewer::user(db, principal.clone())?;
-    let mut query = catalog::Query::<Artists>::new(ArtistFilter {
+    let filter = ArtistFilter {
         library,
         personal,
         available,
         ..ArtistFilter::default()
-    });
+    };
+    let mut query = catalog::Query::<Artists>::new(filter.clone());
     query.matching.search = search_term;
     query.sort = sort;
     page_request
         .catalog(db, &viewer, query)?
         .try_map_items(|artists| {
             let artists = artists.into_iter().map(|listed| listed.item).collect();
-            let details = artist_service::list_details_for_artists(db, includes.service, artists)?;
-            artist_responses(db, principal, details, includes)
+            let details =
+                artist_service::list_details_for_artists(db, &viewer, includes.service, artists)?;
+            artist_responses(db, principal, &viewer, &filter, details, includes)
         })
 }
 
@@ -519,15 +360,19 @@ pub(crate) async fn get_artist_response(
 ) -> Result<ArtistResponse, AppError> {
     let db = &*STATE.db.read().await;
     let includes = parse_inc(inc)?;
-    let artist_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
-        .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
-    if !access::artist_accessible(db, principal, artist_db_id)? {
-        return Err(AppError::not_found(format!("Artist not found: {id}")));
-    }
-    let detail = artist_service::get_details(db, artist_db_id, includes.service)?
-        .ok_or_else(|| AppError::not_found(format!("Artist not found: {}", id)))?;
+    let viewer = catalog::Viewer::user(db, principal.clone())?;
+    let artist_db_id = visible_artist(db, &viewer, &id)?;
+    let detail = artist_service::get_details(db, &viewer, artist_db_id, includes.service)?
+        .ok_or_else(|| AppError::not_found(format!("Artist not found: {id}")))?;
 
-    let mut responses = artist_responses(db, principal, vec![detail], includes)?;
+    let mut responses = artist_responses(
+        db,
+        principal,
+        &viewer,
+        &ArtistFilter::default(),
+        vec![detail],
+        includes,
+    )?;
     Ok(responses.remove(0))
 }
 
@@ -586,14 +431,8 @@ async fn search_artist_covers(
 
     {
         let db = STATE.db.read().await;
-        let artist_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &id)?
-            .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
-        if !access::artist_accessible(&db, &principal, artist_db_id)? {
-            return Err(AppError::not_found(format!("Artist not found: {id}")));
-        }
-        if lyra_db::artists::get_by_id(&db, artist_db_id)?.is_none() {
-            return Err(AppError::not_found(format!("Artist not found: {}", id)));
-        }
+        let viewer = catalog::Viewer::user(&*db, principal.clone())?;
+        visible_artist(&db, &viewer, &id)?;
     }
 
     let found = covers::search_artist_cover_candidates(
@@ -614,14 +453,14 @@ async fn search_artist_covers(
 #[cfg(feature = "docgen")]
 fn list_artists_docs(op: TransformOperation) -> TransformOperation {
     op.summary("List artists").description(
-        "Returns artists as `{ items, total, offset }`, where `total` counts every artist the filters keep. Supported query parameters: `inc`, `query`, `library_id`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `available`, `limit`, `offset`, `seed`. `available=true` keeps the artists whose `available` field is true, counting only their tracks that can play; `available=false` keeps the artists credited on a track that can't play, or on a release holding one, partly playable ones included, counting only such tracks. `min_rating` and `max_rating` filter artists by the authenticated user's inclusive personal rating range; either bound excludes unrated artists. `rated=true` keeps only artists the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only artists the user has favorited and `favorite=false` the rest. `listened=true` keeps only artists with at least one listened track among their credited tracks or releases and `listened=false` the rest. `library_id` scopes results to artists credited by releases or tracks belonging to that public library ID, and the `release_count`, `track_count`, `total_duration`, `listen_count` and `last_played_at` sort keys to the releases in it and their tracks. `sort_by` supports `sort_name`, `name`, `date_created`, `last_played_at`, `listen_count`, `release_count`, `track_count`, `total_duration`, `rating` (the authenticated user's personal rating; unrated artists sort last in both directions), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the artist), `random`, and `id`; `sort_order` supports `ascending` and `descending`. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. `query` matches artist names and sort names, and the names of duplicates merged into the artist; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. Use `inc` to include releases, tracks, relations, and/or covers. When `inc=covers`, artist cover metadata includes a public image URL. When `inc=relations`, add `relation_covers` to include public image metadata for related artists. When `inc=releases`, use `release_artists`, `release_covers`, and/or `artist_covers` to hydrate those nested release fields. The `credit` field is not present on artist-level responses; it only appears when artists are included via track or release endpoints.",
+        "Returns artists as `{ items, total, offset }`, where `total` counts every artist the filters keep. Supported query parameters: `inc`, `query`, `library_id`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `available`, `limit`, `offset`, `seed`. `available=true` keeps the artists whose `available` field is true, counting only their tracks that can play; `available=false` keeps the artists credited on a track that can't play, or on a release holding one, partly playable ones included, counting only such tracks. `min_rating` and `max_rating` filter artists by the authenticated user's inclusive personal rating range; either bound excludes unrated artists. `rated=true` keeps only artists the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only artists the user has favorited and `favorite=false` the rest. `listened=true` keeps only artists with at least one listened track among their credited tracks or releases and `listened=false` the rest. `library_id` scopes results to artists credited by releases or tracks belonging to that public library ID, and the `release_count`, `track_count`, `total_duration`, `listen_count` and `last_played_at` sort keys and the `release_count`, `track_count` and `total_duration_ms` fields to the releases in it and their tracks. `sort_by` supports `sort_name`, `name`, `date_created`, `last_played_at`, `listen_count`, `release_count`, `track_count`, `total_duration`, `rating` (the authenticated user's personal rating; unrated artists sort last in both directions), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the artist), `random`, and `id`; `sort_order` supports `ascending` and `descending`. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. `query` matches artist names and sort names, and the names of duplicates merged into the artist; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. Use `inc` to include relations and/or covers. When `inc=covers`, artist cover metadata includes a public image URL. When `inc=relations`, each artist carries its relations to artists the caller can see; add `relation_covers` to include public image metadata for related artists. An artist's tracks and releases are the track and release lists filtered by `artist_id`. The `credit` field is not present on artist-level responses; it only appears when artists are included via track or release endpoints.",
     )
 }
 
 #[cfg(feature = "docgen")]
 fn get_artist_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get artist by ID").description(
-        "Returns a single artist. 404 if not found. Use `inc` to include releases, tracks, relations, and/or covers. When `inc=covers`, artist cover metadata includes a public image URL. When `inc=relations`, add `relation_covers` to include public image metadata for related artists. When `inc=releases`, use `release_artists`, `release_covers`, and/or `artist_covers` to hydrate those nested release fields. The `credit` field is not present on artist-level responses; it only appears when artists are included via track or release endpoints.",
+        "Returns a single artist. 404 if not found. Use `inc` to include relations and/or covers. When `inc=covers`, artist cover metadata includes a public image URL. When `inc=relations`, each artist carries its relations to artists the caller can see; add `relation_covers` to include public image metadata for related artists. An artist's tracks and releases are the track and release lists filtered by `artist_id`. The `credit` field is not present on artist-level responses; it only appears when artists are included via track or release endpoints.",
     )
 }
 
@@ -829,78 +668,155 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn parse_inc_accepts_covers() {
-        let parsed = match parse_inc(Some(vec![
-            "releases,covers,relation_covers,artist_covers".to_string(),
-        ])) {
-            Ok(parsed) => parsed,
-            Err(_) => panic!("covers inc should parse"),
-        };
-
-        assert!(parsed.service.releases);
-        assert!(!parsed.service.tracks);
-        assert!(!parsed.service.relations);
-        assert!(parsed.covers);
-        assert!(parsed.relation_covers);
-        assert!(!parsed.release_artists);
-        assert!(!parsed.release_covers);
-        assert!(parsed.artist_covers);
+    fn set_duration(db: &mut DbAny, track: DbId, duration_ms: u64) -> anyhow::Result<()> {
+        let mut stored = lyra_db::tracks::get_by_id(db, track)?
+            .ok_or_else(|| anyhow::anyhow!("track missing"))?;
+        stored.duration_ms = Some(duration_ms);
+        lyra_db::tracks::update(db, &stored)?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn get_artist_response_keeps_cover_includes_separate() -> anyhow::Result<()> {
+    async fn artist_totals_follow_visibility_and_library() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
-        let artist_public_id = {
+        let (artist_id, first_library_id, second_library_id) = {
+            let mut db = STATE.db.write().await;
+            let first = insert_library(&mut db, "Totals First", "/tmp/lyra-totals-first")?;
+            let second = insert_library(&mut db, "Totals Second", "/tmp/lyra-totals-second")?;
+            let hidden = insert_library(&mut db, "Totals Hidden", "/tmp/lyra-totals-hidden")?;
+            let artist = insert_artist(&mut db, "Totalled Artist")?;
+            let mut release_with = |library, title: &str, credited, durations: &[u64]| {
+                let release = insert_release(&mut db, title)?;
+                connect(&mut db, library, release)?;
+                if credited {
+                    connect_artist(&mut db, release, artist)?;
+                }
+                let mut tracks = Vec::new();
+                for (index, duration) in durations.iter().enumerate() {
+                    let track = insert_track(&mut db, &format!("{title} {index}"))?;
+                    lyra_db::fixtures::link_track(&mut db, release, track)?;
+                    set_duration(&mut db, track, *duration)?;
+                    tracks.push(track);
+                }
+                anyhow::Ok(tracks)
+            };
+            release_with(first, "First Own", true, &[1_000, 2_000])?;
+            let featured = release_with(first, "First Featured", false, &[500, 700])?;
+            release_with(second, "Second Own", true, &[3_000])?;
+            release_with(hidden, "Hidden Own", true, &[9_000])?;
+            connect_artist(&mut db, featured[0], artist)?;
+
+            let public_id = |library| -> anyhow::Result<String> {
+                Ok(lyra_db::libraries::get_by_id(&db, library)?
+                    .ok_or_else(|| anyhow::anyhow!("library missing"))?
+                    .id)
+            };
+            let artist_id = lyra_db::artists::get_by_id(&db, artist)?
+                .ok_or_else(|| anyhow::anyhow!("artist missing"))?
+                .id;
+            (artist_id, public_id(first)?, public_id(second)?)
+        };
+        let principal =
+            user_principal(HashSet::from([first_library_id.clone(), second_library_id])).await;
+        let totals = |artist: &ArtistResponse| {
+            (
+                artist.release_count,
+                artist.track_count,
+                artist.total_duration_ms,
+            )
+        };
+
+        let everywhere = list_artist_responses(&principal, list_options(None, None))
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(
+            totals(&everywhere.items[0]),
+            (Some(2), Some(4), Some(6_500))
+        );
+
+        let admin = admin_principal(HashSet::from([first_library_id.clone()])).await;
+        let in_first = list_artist_responses(
+            &admin,
+            ArtistListOptions {
+                library_id: Some(first_library_id),
+                ..list_options(None, None)
+            },
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(totals(&in_first.items[0]), (Some(1), Some(3), Some(3_500)));
+
+        let artist = get_artist_response(&principal, artist_id, None)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(totals(&artist), (Some(2), Some(4), Some(6_500)));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_inc_accepts_covers_and_relations_only() {
+        let parsed = match parse_inc(Some(vec!["covers,relation_covers".to_string()])) {
+            Ok(parsed) => parsed,
+            Err(_) => panic!("covers inc should parse"),
+        };
+        assert!(!parsed.service.relations);
+        assert!(parsed.covers);
+        assert!(parsed.relation_covers);
+
+        for removed in [
+            "releases",
+            "tracks",
+            "release_artists",
+            "release_covers",
+            "artist_covers",
+        ] {
+            assert!(
+                parse_inc(Some(vec![removed.to_string()])).is_err(),
+                "inc={removed} should be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_artist_response_includes_its_cover_when_asked() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        let _test_dir = initialize_test_runtime().await?;
+
+        let (artist_public_id, cover_id) = {
             let mut db = STATE.db.write().await;
             let release_id = insert_release(&mut db, "Covered Release")?;
             let artist_id = insert_artist(&mut db, "Release Artist")?;
             connect_artist(&mut db, release_id, artist_id)?;
             insert_cover_for(&mut db, release_id)?;
-
-            lyra_db::artists::get_by_id(&db, artist_id)?
+            let cover_id = insert_cover_for(&mut db, artist_id)?.id;
+            let artist_public_id = lyra_db::artists::get_by_id(&db, artist_id)?
                 .ok_or_else(|| anyhow::anyhow!("artist should exist"))?
-                .id
+                .id;
+            (artist_public_id, cover_id)
         };
         let principal = admin_principal(HashSet::new()).await;
 
-        let shallow = get_artist_response(
-            &principal,
-            artist_public_id.clone(),
-            Some(vec!["releases,covers".to_string()]),
-        )
-        .await
-        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
-        assert!(matches!(shallow.cover, Some(None)));
+        let shallow = get_artist_response(&principal, artist_public_id.clone(), None)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert!(shallow.cover.is_none());
+        assert!(shallow.relations.is_none());
 
-        let shallow_releases = shallow.releases.expect("releases included");
-        assert_eq!(shallow_releases.len(), 1);
-        assert!(shallow_releases[0].artists.is_none());
-        assert!(shallow_releases[0].cover.is_none());
-
-        let hydrated = get_artist_response(
+        let covered = get_artist_response(
             &principal,
             artist_public_id,
-            Some(vec!["releases,release_artists,release_covers".to_string()]),
+            Some(vec!["covers".to_string()]),
         )
         .await
         .map_err(|err| anyhow::anyhow!("{err:?}"))?;
-        assert!(hydrated.cover.is_none());
-
-        let hydrated_releases = hydrated.releases.expect("releases included");
-        assert_eq!(hydrated_releases.len(), 1);
-        let release = &hydrated_releases[0];
-        let artists = release.artists.as_ref().expect("release artists included");
-        assert_eq!(artists.len(), 1);
-        assert_eq!(artists[0].name, "Release Artist");
-        let cover = release
+        let cover = covered
             .cover
             .as_ref()
             .and_then(Option::as_ref)
-            .expect("release cover included");
-        assert_eq!(cover.mime_type, "image/jpeg");
+            .expect("artist cover included");
+        assert_eq!(cover.id, cover_id);
         Ok(())
     }
 
@@ -953,7 +869,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_artist_response_filters_includes_by_library_access() -> anyhow::Result<()> {
+    async fn get_artist_response_keeps_relations_to_visible_artists() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
@@ -970,30 +886,26 @@ mod tests {
                 "/tmp/lyra-hidden-artist-inc",
             )?;
             let artist = insert_artist(&mut db, "Shared Artist")?;
+            let visible_relation = insert_artist(&mut db, "Visible Relation")?;
             let hidden_relation = insert_artist(&mut db, "Hidden Relation")?;
 
             let visible_release = insert_release(&mut db, "Visible Release")?;
             let hidden_release = insert_release(&mut db, "Hidden Release")?;
-            let visible_track = insert_track(&mut db, "Visible Track")?;
-            let hidden_track = insert_track(&mut db, "Hidden Track")?;
-
             connect(&mut db, visible_library, visible_release)?;
-            lyra_db::fixtures::link_track(&mut db, visible_release, visible_track)?;
             connect_artist(&mut db, visible_release, artist)?;
-            connect_artist(&mut db, visible_track, artist)?;
-
+            connect_artist(&mut db, visible_release, visible_relation)?;
             connect(&mut db, hidden_library, hidden_release)?;
-            lyra_db::fixtures::link_track(&mut db, hidden_release, hidden_track)?;
             connect_artist(&mut db, hidden_release, artist)?;
-            connect_artist(&mut db, hidden_track, artist)?;
             connect_artist(&mut db, hidden_release, hidden_relation)?;
-            lyra_db::artists::relations::link(
-                &mut db,
-                artist,
-                hidden_relation,
-                lyra_db::ArtistRelationType::MemberOf,
-                None,
-            )?;
+            for related in [visible_relation, hidden_relation] {
+                lyra_db::artists::relations::link(
+                    &mut db,
+                    artist,
+                    related,
+                    lyra_db::ArtistRelationType::MemberOf,
+                    None,
+                )?;
+            }
 
             let artist_public_id = lyra_db::artists::get_by_id(&db, artist)?
                 .ok_or_else(|| anyhow::anyhow!("artist missing"))?
@@ -1008,25 +920,18 @@ mod tests {
         let artist = get_artist_response(
             &principal,
             artist_public_id,
-            Some(vec!["releases,tracks,relations".to_string()]),
+            Some(vec!["relations".to_string()]),
         )
         .await
         .map_err(|err| anyhow::anyhow!("{err:?}"))?;
 
-        let releases = artist.releases.expect("releases included");
-        let release_titles: Vec<String> =
-            releases.into_iter().map(|release| release.title).collect();
-        assert_eq!(release_titles, vec!["Visible Release"]);
-
-        let tracks = artist.tracks.expect("tracks included");
-        let track_titles: Vec<String> = tracks.into_iter().map(|track| track.title).collect();
-        assert_eq!(track_titles, vec!["Visible Track"]);
-
-        let relations = artist.relations.expect("relations included");
-        assert!(
-            relations.is_empty(),
-            "hidden relation peers must not be included in artist responses",
-        );
+        let related = artist
+            .relations
+            .expect("relations included")
+            .into_iter()
+            .map(|relation| relation.artist.name)
+            .collect::<Vec<_>>();
+        assert_eq!(related, ["Visible Relation"]);
         Ok(())
     }
 
