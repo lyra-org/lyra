@@ -91,7 +91,7 @@ struct TrackQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated or repeated values: releases, artists, entries, release_covers, artist_covers."
+            description = "Comma-separated values: releases, artists, entries, release_covers, artist_covers."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
@@ -104,7 +104,7 @@ struct TrackListQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated or repeated values: releases, artists, entries, release_covers, artist_covers."
+            description = "Comma-separated values: releases, artists, entries, release_covers, artist_covers."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
@@ -131,7 +131,7 @@ struct TrackListQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated or repeated values: name, sort_name, date_created, year, duration, disc, track, release_title, artist_name, release_artist_name, listen_count, last_played_at, rating, rated_at, favorited_at, bookmarked_at, relevance (with query), random, id."
+            description = "Comma-separated values: name, sort_name, date_created, year, duration, disc, track, release_title, artist_name, release_artist_name, listen_count, last_played_at, rating, rated_at, favorited_at, bookmarked_at, relevance (with query), random, id."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]

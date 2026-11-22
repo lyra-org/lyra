@@ -60,7 +60,7 @@ struct LabelReleaseSummary {
 struct LabelQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Comma-separated or repeated values: releases.")
+        schemars(description = "Comma-separated values: releases.")
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     inc: Option<Vec<String>>,

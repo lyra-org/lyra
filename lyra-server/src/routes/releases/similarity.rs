@@ -46,7 +46,7 @@ pub(super) struct SimilarReleasesQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated or repeated values: artists, tracks, track_artists, entries, covers, artist_covers, genres."
+            description = "Comma-separated values: artists, tracks, track_artists, entries, covers, artist_covers, genres."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]

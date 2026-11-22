@@ -78,7 +78,7 @@ pub(super) struct MeListenQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated or repeated values: listen_count, count, last_played_at, last_played."
+            description = "Comma-separated values: listen_count, count, last_played_at, last_played."
         )
     )]
     #[serde(default, deserialize_with = "routes::deserialize_inc")]
@@ -115,7 +115,7 @@ struct ListenQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated or repeated values: listen_count, count, last_played_at, last_played, user_id."
+            description = "Comma-separated values: listen_count, count, last_played_at, last_played, user_id."
         )
     )]
     #[serde(default, deserialize_with = "routes::deserialize_inc")]

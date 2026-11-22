@@ -55,7 +55,7 @@ pub(crate) struct MixQueryParams {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated or repeated values: releases, artists, entries, release_covers, artist_covers."
+            description = "Comma-separated values: releases, artists, entries, release_covers, artist_covers."
         )
     )]
     #[serde(default, deserialize_with = "routes::deserialize_inc")]

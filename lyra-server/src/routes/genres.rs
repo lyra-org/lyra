@@ -84,7 +84,7 @@ struct GenreSummary {
 struct GenreListQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Comma-separated or repeated values: covers.")
+        schemars(description = "Comma-separated values: covers.")
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     inc: Option<Vec<String>>,
@@ -103,7 +103,7 @@ struct GenreListQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated or repeated values: name, date_created, release_count, track_count, total_duration, listen_count, last_played_at, relevance (with query), random, id."
+            description = "Comma-separated values: name, date_created, release_count, track_count, total_duration, listen_count, last_played_at, relevance (with query), random, id."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
@@ -126,7 +126,7 @@ struct GenreListQuery {
 struct GenreQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Comma-separated or repeated values: parents, children.")
+        schemars(description = "Comma-separated values: parents, children.")
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     inc: Option<Vec<String>>,

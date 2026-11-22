@@ -104,7 +104,7 @@ struct ArtistListQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated or repeated values: name, sort_name, date_created, release_count, track_count, total_duration, listen_count, last_played_at, rating, rated_at, favorited_at, relevance (with query), random, id."
+            description = "Comma-separated values: name, sort_name, date_created, release_count, track_count, total_duration, listen_count, last_played_at, rating, rated_at, favorited_at, relevance (with query), random, id."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]

@@ -1023,7 +1023,7 @@ struct RefreshPluginRepositoriesResponse {
 struct PluginRepositoryQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Comma-separated or repeated values: plugins.")
+        schemars(description = "Comma-separated values: plugins.")
     )]
     #[serde(default, deserialize_with = "crate::routes::deserialize_inc")]
     inc: Option<Vec<String>>,

@@ -84,7 +84,7 @@ pub(crate) struct ReleaseListQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated or repeated values: artists, tracks, track_artists, entries, covers, artist_covers, genres."
+            description = "Comma-separated values: artists, tracks, track_artists, entries, covers, artist_covers, genres."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
@@ -108,7 +108,7 @@ pub(crate) struct ReleaseListQuery {
     pub(crate) library_id: Option<String>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Comma-separated or repeated public genre IDs.")
+        schemars(description = "Comma-separated public genre IDs.")
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     pub(crate) genre_id: Option<Vec<String>>,
@@ -117,7 +117,7 @@ pub(crate) struct ReleaseListQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated or repeated values: name, sort_name, date_created, release_date, year, total_duration, track_count, artist_name, listen_count, last_played_at, rating, rated_at, favorited_at, relevance (with query), random, id."
+            description = "Comma-separated values: name, sort_name, date_created, release_date, year, total_duration, track_count, artist_name, listen_count, last_played_at, rating, rated_at, favorited_at, relevance (with query), random, id."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
@@ -143,7 +143,7 @@ pub(crate) struct ReleaseQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated or repeated values: artists, tracks, track_artists, entries, covers, artist_covers, genres."
+            description = "Comma-separated values: artists, tracks, track_artists, entries, covers, artist_covers, genres."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]

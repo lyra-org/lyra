@@ -176,9 +176,7 @@ struct PlaylistTrackResponse {
 struct PlaylistQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Comma-separated or repeated values: tracks, artists, releases, covers."
-        )
+        schemars(description = "Comma-separated values: tracks, artists, releases, covers.")
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     inc: Option<Vec<String>>,
@@ -189,9 +187,7 @@ struct PlaylistQuery {
 struct PlaylistListQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Comma-separated or repeated values: tracks, artists, releases, covers."
-        )
+        schemars(description = "Comma-separated values: tracks, artists, releases, covers.")
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     inc: Option<Vec<String>>,
@@ -205,7 +201,7 @@ struct PlaylistListQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated or repeated values: name, created_at, updated_at, track_count, total_duration, favorited_at, relevance, id."
+            description = "Comma-separated values: name, created_at, updated_at, track_count, total_duration, favorited_at, relevance, id."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]

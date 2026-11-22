@@ -313,7 +313,7 @@ struct CreateApiKeyRequest {
 struct MeQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Comma-separated or repeated values: permissions.")
+        schemars(description = "Comma-separated values: permissions.")
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     inc: Option<Vec<String>>,

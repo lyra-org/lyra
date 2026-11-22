@@ -50,7 +50,7 @@ use lyra_db::Permission;
 struct EntryQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Comma-separated or repeated values: tracks, releases, artists.")
+        schemars(description = "Comma-separated values: tracks, releases, artists.")
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     inc: Option<Vec<String>>,
