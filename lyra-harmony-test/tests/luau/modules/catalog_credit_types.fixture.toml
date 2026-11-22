@@ -1,0 +1,133 @@
+run_as = "listener"
+
+# On "Ada Album" (Rock), credited to Ada, "Own" credits Ada and "Inherited" credits no one. On
+# "Bea Album" (Jazz), credited to Bea, "Both" credits Ada as artist and producer, "Produced" credits
+# her as producer and "Composed" as composer. "Shared", credited to Bea, sits on "Shared Produced"
+# (Blues), which Ada produced, on "Shared Plain" (Folk), and on "Hidden Shared" (Secret), credited
+# to Ada as artist in a library the listener can't see.
+
+[[users]]
+key = "listener"
+
+[[libraries]]
+key = "music"
+name = "Music"
+users = ["listener"]
+
+[[libraries]]
+key = "closed"
+name = "Closed"
+
+[[artists]]
+key = "ada"
+name = "Ada"
+
+[[artists]]
+key = "bea"
+name = "Bea"
+
+[[genres]]
+key = "rock"
+name = "Rock"
+
+[[genres]]
+key = "jazz"
+name = "Jazz"
+
+[[genres]]
+key = "blues"
+name = "Blues"
+
+[[genres]]
+key = "folk"
+name = "Folk"
+
+[[genres]]
+key = "secret"
+name = "Secret"
+
+[[releases]]
+key = "ada_album"
+title = "Ada Album"
+library = "music"
+artists = ["ada"]
+genres = ["rock"]
+
+[[releases]]
+key = "bea_album"
+title = "Bea Album"
+library = "music"
+artists = ["bea"]
+genres = ["jazz"]
+
+[[releases]]
+key = "shared_produced"
+title = "Shared Produced"
+library = "music"
+credits = [{ artist = "ada", type = "producer" }]
+genres = ["blues"]
+
+[[releases]]
+key = "shared_plain"
+title = "Shared Plain"
+library = "music"
+artists = ["bea"]
+genres = ["folk"]
+
+[[releases]]
+key = "hidden_shared"
+title = "Hidden Shared"
+library = "closed"
+artists = ["ada"]
+genres = ["secret"]
+
+[[tracks]]
+key = "own"
+title = "Own"
+release = "ada_album"
+disc = 1
+track = 1
+artists = ["ada"]
+
+[[tracks]]
+key = "inherited"
+title = "Inherited"
+release = "ada_album"
+disc = 1
+track = 2
+
+[[tracks]]
+key = "both"
+title = "Both"
+release = "bea_album"
+disc = 1
+track = 1
+artists = ["ada"]
+credits = [{ artist = "ada", type = "producer" }]
+
+[[tracks]]
+key = "produced"
+title = "Produced"
+release = "bea_album"
+disc = 1
+track = 2
+artists = ["bea"]
+credits = [{ artist = "ada", type = "producer" }]
+
+[[tracks]]
+key = "composed"
+title = "Composed"
+release = "bea_album"
+disc = 1
+track = 3
+artists = ["bea"]
+credits = [{ artist = "ada", type = "composer" }]
+
+[[tracks]]
+key = "shared"
+title = "Shared"
+release = "shared_produced"
+also_on = ["shared_plain", "hidden_shared"]
+disc = 1
+track = 1
+artists = ["bea"]

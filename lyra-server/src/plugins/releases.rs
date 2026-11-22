@@ -493,6 +493,7 @@ fn release_type_aliases() -> Vec<TypeAliasDescriptor> {
             ),
         ),
         catalog::credit_role_alias(),
+        <crate::plugins::types::LuauCreditType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
     ]
     .into_iter()
     .chain(catalog::type_aliases::<ReleaseKey>(

@@ -26,10 +26,7 @@ use agdb::{
     DbId,
 };
 
-use crate::plugins::args::{
-    self,
-    UniqueIds,
-};
+use crate::plugins::args::UniqueIds;
 use crate::plugins::{
     catalog,
     ids,
@@ -63,7 +60,6 @@ use crate::{
 use lyra_db::Artist;
 use lyra_db::ArtistRelationType;
 use lyra_db::ArtistType;
-use lyra_db::CreditType;
 
 pub(crate) struct ArtistsModule;
 
@@ -287,19 +283,10 @@ fn read_filter(table: &luau::Table) -> luau::runtime::Result<ArtistFilter> {
             .transpose()
             .map_err(catalog::error)
     };
-    let credit_types = |key| -> luau::runtime::Result<Option<Vec<CreditType>>> {
-        Ok(
-            args::optional_string_enum_array::<crate::plugins::types::LuauCreditType>(
-                table, key, "query",
-            )?
-            .map(|types| types.into_iter().map(Into::into).collect()),
-        )
-    };
     Ok(ArtistFilter {
         credit_role: role("credit_role")?,
         exclude_credit_role: role("exclude_credit_role")?,
-        credit_types: credit_types("credit_types")?,
-        exclude_credit_types: credit_types("exclude_credit_types")?.unwrap_or_default(),
+        credit_types: catalog::read_credit_type_filter(table)?,
         artist_type: parse_optional_artist_type(table, "artist_type")?,
         personal: catalog::read_personal(table)?,
         ..ArtistFilter::default()

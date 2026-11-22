@@ -224,11 +224,12 @@ fn credited_artists(
     let tracks = tracks.resolve(&[], || Ok(Vec::new()))?;
 
     let allowed = |credit_type: CreditType| {
-        filter
-            .credit_types
+        let types = &filter.credit_types;
+        types
+            .only
             .as_ref()
-            .is_none_or(|types| types.contains(&credit_type))
-            && !filter.exclude_credit_types.contains(&credit_type)
+            .is_none_or(|only| only.contains(&credit_type))
+            && !types.excluding.contains(&credit_type)
     };
     let credited = |owners: &[DbId]| -> anyhow::Result<(HashSet<DbId>, Vec<DbId>)> {
         let mut artists = HashSet::new();

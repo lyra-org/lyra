@@ -557,7 +557,10 @@ pub(crate) fn render_luau_definition() -> std::result::Result<String, std::fmt::
             "GenrePage",
             "GenreSummary",
         ))
-        .chain([catalog::credit_role_alias()])
+        .chain([
+            catalog::credit_role_alias(),
+            <crate::plugins::types::LuauCreditType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
+        ])
         .collect::<Vec<_>>(),
         &[
             query,

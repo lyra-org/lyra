@@ -18,9 +18,9 @@ impl Old for Releases {
             filter.ids.as_deref(),
             &filter.genres,
         )?;
-        let reach = |artists: &[DbId], role| match role {
-            CreditRole::Track => releases_of_tracks(db, credited_owners::<Track>(db, artists)?),
-            _ => credited_owners::<Release>(db, artists),
+        let reach = |owners: HashSet<DbId>, role| match role {
+            CreditRole::Track => releases_of_tracks(db, owners),
+            _ => Ok(owners),
         };
         if let Some(credit) = &filter.artists {
             releases.restrict(credit.matching(db, reach)?);

@@ -291,7 +291,8 @@ impl PersonalFilterQuery {
     }
 }
 
-/// The `artist_id` filter of the track and release lists, with the credit roles it matches.
+/// The `artist_id` filter of the track and release lists, with the credit roles and types it
+/// matches.
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub(crate) struct ArtistCreditQuery {
@@ -317,6 +318,22 @@ pub(crate) struct ArtistCreditQuery {
         )
     )]
     exclude_credit_role: Option<String>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Comma-separated credit types, ignoring case: `artist_id` matches only credits of these types, in whichever role `credit_role` and `exclude_credit_role` read. Types: `artist`, `vocalist`, `instrumentalist`, `composer`, `lyricist`, `arranger`, `writer`, `producer`, `conductor`, `engineer`, `mixer`, `remixer`. Needs `artist_id`."
+        )
+    )]
+    #[serde(default, deserialize_with = "deserialize_inc")]
+    credit_type: Option<Vec<String>>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Comma-separated credit types, ignoring case, whose credits `artist_id` doesn't match, in either role. An item the artist also holds another credit on still matches through it: a track credited to them as `artist` and `producer` stays under `exclude_credit_type=producer`. Needs `artist_id`."
+        )
+    )]
+    #[serde(default, deserialize_with = "deserialize_inc")]
+    exclude_credit_type: Option<Vec<String>>,
 }
 
 impl ArtistCreditQuery {
@@ -327,7 +344,16 @@ impl ArtistCreditQuery {
                 .then(|| artist_ids.iter().map(|id| (*id).to_string()).collect()),
             credit_role: role.map(str::to_string),
             exclude_credit_role: excluding.map(str::to_string),
+            credit_type: None,
+            exclude_credit_type: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_types(mut self, types: Option<&str>, excluding: Option<&str>) -> Self {
+        self.credit_type = types.map(|types| vec![types.to_string()]);
+        self.exclude_credit_type = excluding.map(|types| vec![types.to_string()]);
+        self
     }
 
     /// The credit filter, its artists resolved for `viewer`, or `None` without `artist_id`. An
@@ -340,6 +366,7 @@ impl ArtistCreditQuery {
         use crate::services::catalog::{
             ArtistCredit,
             CreditRole,
+            CreditTypeFilter,
             artists::Artists,
         };
 
@@ -350,12 +377,35 @@ impl ArtistCreditQuery {
             })
             .transpose()
         };
+        let types = |name: &str, raw: Option<Vec<String>>| {
+            raw.map(|raw| {
+                let types = parse_id_list(Some(raw))
+                    .iter()
+                    .map(|raw| {
+                        lyra_db::CreditType::parse(&raw.to_ascii_lowercase())
+                            .map_err(|error| AppError::bad_request(error.to_string()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if types.is_empty() {
+                    return Err(AppError::bad_request(format!("{name} cannot be empty")));
+                }
+                Ok(types)
+            })
+            .transpose()
+        };
         let credit_role = role("credit_role", self.credit_role)?;
         let excluding = role("exclude_credit_role", self.exclude_credit_role)?;
+        let credit_types = types("credit_type", self.credit_type)?;
+        let exclude_credit_types = types("exclude_credit_type", self.exclude_credit_type)?;
         let Some(artist_id) = self.artist_id else {
-            if credit_role.is_some() || excluding.is_some() {
+            if credit_role.is_some()
+                || excluding.is_some()
+                || credit_types.is_some()
+                || exclude_credit_types.is_some()
+            {
                 return Err(AppError::bad_request(
-                    "credit_role and exclude_credit_role need artist_id",
+                    "credit_role, exclude_credit_role, credit_type and exclude_credit_type need \
+                     artist_id",
                 ));
             }
             return Ok(None);
@@ -369,6 +419,10 @@ impl ArtistCreditQuery {
             artists,
             role: credit_role.unwrap_or(CreditRole::Any),
             excluding,
+            credit_types: CreditTypeFilter {
+                only: credit_types,
+                excluding: exclude_credit_types.unwrap_or_default(),
+            },
         }))
     }
 }

@@ -30,6 +30,7 @@ pub(super) use super::{
     ArtistCredit,
     CatalogError,
     CreditRole,
+    CreditTypeFilter,
     Direction,
     PersonalFilter,
     SortSpec,
@@ -106,27 +107,57 @@ trait OldCredit {
     fn matching(
         &self,
         db: &DbAny,
-        reach: impl Fn(&[DbId], CreditRole) -> anyhow::Result<HashSet<DbId>>,
+        reach: impl Fn(HashSet<DbId>, CreditRole) -> anyhow::Result<HashSet<DbId>>,
     ) -> anyhow::Result<HashSet<DbId>>;
 }
 
 impl OldCredit for ArtistCredit {
-    /// The entities the filter keeps, given the entities each single role reaches from a set of
-    /// existing artists.
+    /// The entities the filter keeps, given the entities `reach` takes a single role's credited
+    /// owners to.
     fn matching(
         &self,
         db: &DbAny,
-        reach: impl Fn(&[DbId], CreditRole) -> anyhow::Result<HashSet<DbId>>,
+        reach: impl Fn(HashSet<DbId>, CreditRole) -> anyhow::Result<HashSet<DbId>>,
     ) -> anyhow::Result<HashSet<DbId>> {
         let artists = lyra_db::graph::existing_ids(db, &self.artists, "Artist")?;
+        let types = &self.credit_types;
+        let typed = if types.only.is_some() || !types.excluding.is_empty() {
+            let mut owners = HashSet::new();
+            for artist in &artists {
+                for link in lyra_db::credits::links_to_artist(db, *artist)? {
+                    let credit_type = link.credit.credit_type;
+                    if types
+                        .only
+                        .as_ref()
+                        .is_none_or(|only| only.contains(&credit_type))
+                        && !types.excluding.contains(&credit_type)
+                    {
+                        owners.insert(link.owner_id);
+                    }
+                }
+            }
+            Some(owners)
+        } else {
+            None
+        };
+        let owners = |role| -> anyhow::Result<HashSet<DbId>> {
+            let mut owners = match role {
+                CreditRole::Track => credited_owners::<Track>(db, &artists)?,
+                _ => credited_owners::<Release>(db, &artists)?,
+            };
+            if let Some(typed) = &typed {
+                owners.retain(|owner| typed.contains(owner));
+            }
+            Ok(owners)
+        };
         let reach_role = |role| -> anyhow::Result<HashSet<DbId>> {
             match role {
                 CreditRole::Any => {
-                    let mut reached = reach(&artists, CreditRole::Track)?;
-                    reached.extend(reach(&artists, CreditRole::Release)?);
+                    let mut reached = reach(owners(CreditRole::Track)?, CreditRole::Track)?;
+                    reached.extend(reach(owners(CreditRole::Release)?, CreditRole::Release)?);
                     Ok(reached)
                 }
-                role => reach(&artists, role),
+                role => reach(owners(role)?, role),
             }
         };
         let mut matching = reach_role(self.role)?;

@@ -90,27 +90,39 @@ impl CreditType {
         }
     }
 
+    /// The credit type `value` names, spelled as it serializes.
+    pub fn parse(value: &str) -> Result<Self, UnknownCreditType> {
+        Self::ALL
+            .into_iter()
+            .find(|credit_type| credit_type.as_db_str() == value)
+            .ok_or_else(|| UnknownCreditType(value.to_string()))
+    }
+
     pub(crate) fn from_db_str(value: &str) -> Result<Self, DbError> {
-        match value {
-            "artist" => Ok(Self::Artist),
-            "vocalist" => Ok(Self::Vocalist),
-            "instrumentalist" => Ok(Self::Instrumentalist),
-            "composer" => Ok(Self::Composer),
-            "lyricist" => Ok(Self::Lyricist),
-            "arranger" => Ok(Self::Arranger),
-            "writer" => Ok(Self::Writer),
-            "producer" => Ok(Self::Producer),
-            "conductor" => Ok(Self::Conductor),
-            "engineer" => Ok(Self::Engineer),
-            "mixer" => Ok(Self::Mixer),
-            "remixer" => Ok(Self::Remixer),
-            _ => Err(DbError::serialization(
-                agdb::DbErrorType::TypeError,
-                format!("invalid CreditType value '{value}'"),
-            )),
-        }
+        Self::parse(value).map_err(|error| {
+            DbError::serialization(agdb::DbErrorType::TypeError, error.to_string())
+        })
     }
 }
+
+/// A string naming no [`CreditType`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownCreditType(pub String);
+
+impl std::fmt::Display for UnknownCreditType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unsupported credit type: {}. Supported types: ", self.0)?;
+        for (index, credit_type) in CreditType::ALL.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(credit_type.as_db_str())?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for UnknownCreditType {}
 
 impl std::fmt::Display for CreditType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

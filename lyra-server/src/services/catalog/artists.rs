@@ -11,6 +11,7 @@ use agdb::{
 use super::{
     CatalogError,
     CreditRole,
+    CreditTypeFilter,
     Direction,
     PersonalData,
     PersonalFilter,
@@ -36,7 +37,6 @@ use super::{
 use lyra_db::{
     Artist,
     ArtistType,
-    CreditType,
     favorites::FavoriteKind,
 };
 
@@ -125,8 +125,7 @@ pub(crate) struct ArtistFilter {
     pub(crate) genres: Vec<DbId>,
     pub(crate) credit_role: Option<CreditRole>,
     pub(crate) exclude_credit_role: Option<CreditRole>,
-    pub(crate) credit_types: Option<Vec<CreditType>>,
-    pub(crate) exclude_credit_types: Vec<CreditType>,
+    pub(crate) credit_types: CreditTypeFilter,
     pub(crate) artist_type: Option<ArtistType>,
     /// `listened` keeps artists with at least one listened track among their credited tracks or
     /// releases.
@@ -139,8 +138,7 @@ impl ArtistFilter {
         self.tracks.is_none()
             && self.credit_role.is_none_or(|role| role == CreditRole::Any)
             && self.exclude_credit_role.is_none()
-            && self.credit_types.is_none()
-            && self.exclude_credit_types.is_empty()
+            && self.credit_types.is_unfiltered()
     }
 
     pub(crate) fn narrows_credits(&self) -> bool {
@@ -150,8 +148,7 @@ impl ArtistFilter {
             || !self.genres.is_empty()
             || self.credit_role.is_some_and(|role| role != CreditRole::Any)
             || self.exclude_credit_role.is_some()
-            || self.credit_types.is_some()
-            || !self.exclude_credit_types.is_empty()
+            || !self.credit_types.is_unfiltered()
     }
 }
 
@@ -398,13 +395,7 @@ fn credited_artists(cx: &Context<'_>, filter: &ArtistFilter) -> Bits {
         tracks.and(&index.tracks.slots(ids));
     }
 
-    let allowed = |credit_type: CreditType| {
-        filter
-            .credit_types
-            .as_ref()
-            .is_none_or(|types| types.contains(&credit_type))
-            && !filter.exclude_credit_types.contains(&credit_type)
-    };
+    let allowed = |credit_type| filter.credit_types.allows(credit_type);
     let mut by_track = Bits::empty(len);
     let mut uncredited_tracks = Vec::new();
     for track in tracks.iter() {

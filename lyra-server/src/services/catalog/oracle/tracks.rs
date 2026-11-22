@@ -63,17 +63,15 @@ impl Old for Tracks {
             (None, None) => {}
         }
         let visible = visible_releases(viewer, db)?;
-        let reach = |artists: &[DbId], role| match role {
+        let reach = |owners: HashSet<DbId>, role| match role {
             CreditRole::Release => tracks_of_releases(
                 db,
-                credited_owners::<lyra_db::Release>(db, artists)?
-                    .into_iter()
-                    .filter(|release| {
-                        seen(&visible, *release)
-                            && releases.ids().is_none_or(|ids| ids.contains(release))
-                    }),
+                owners.into_iter().filter(|release| {
+                    seen(&visible, *release)
+                        && releases.ids().is_none_or(|ids| ids.contains(release))
+                }),
             ),
-            _ => credited_owners::<Track>(db, artists),
+            _ => Ok(owners),
         };
         if let Some(credit) = &filter.artists {
             tracks.restrict(credit.matching(db, reach)?);

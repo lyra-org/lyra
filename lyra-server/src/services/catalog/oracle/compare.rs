@@ -396,12 +396,23 @@ const SEARCHES: &[&str] = &[
 /// Names each query is also checked with, without a search and with one.
 const NAMES: &[&str] = &["BLUE", "blue moon", "ac dc", "beyonce", "!!!", "'"];
 
+/// Which queries [`check`] runs for each filter.
+#[derive(Clone, Copy)]
+enum Queries {
+    /// Each sort, then each of [`SEARCHES`] and [`NAMES`].
+    Full,
+    /// Each sort alone.
+    Sorts,
+}
+
 fn check<C: Old>(
     fixture: &Fixture,
     kind: &str,
     filters: Vec<C::Filter>,
     sorts: &[SortSpec<C::Key>],
     count_keys: &[C::Key],
+    queries: Queries,
+    min_matched: usize,
 ) -> anyhow::Result<()>
 where
     C::Filter: Clone + std::fmt::Debug,
@@ -409,6 +420,10 @@ where
     let db = &fixture.db;
     // The catalog does not change while it is queried, so one snapshot serves every query.
     let index = Arc::new(Snapshot::build(db)?);
+    let (searches, names): (&[&str], &[&str]) = match queries {
+        Queries::Full => (SEARCHES, NAMES),
+        Queries::Sorts => (&[], &[]),
+    };
     let mut matched = 0;
     for (who, viewer) in fixture.viewers() {
         for filter in &filters {
@@ -421,12 +436,12 @@ where
             let queries = sorts
                 .iter()
                 .map(|sort| (None, None, sort, 7))
-                .chain(SEARCHES.iter().flat_map(|search| {
+                .chain(searches.iter().flat_map(|search| {
                     unsorted
                         .iter()
                         .map(move |sort| (None, Some(*search), sort, 0))
                 }))
-                .chain(NAMES.iter().flat_map(|name| {
+                .chain(names.iter().flat_map(|name| {
                     sorts
                         .iter()
                         .map(move |sort| (Some(*name), None, sort, 7))
@@ -513,7 +528,10 @@ where
             }
         }
     }
-    assert!(matched > 100, "{kind} queries found too little: {matched}");
+    assert!(
+        matched >= min_matched,
+        "{kind} queries found too little: {matched}"
+    );
     Ok(())
 }
 
@@ -546,14 +564,22 @@ fn sorts<K: SortKey>(keys: &[K]) -> Vec<SortSpec<K>> {
 
 const SEEDS: std::ops::Range<u64> = 1..3;
 
+/// Credits of the types in `only`, when given, and none in `excluding`.
+fn credit_types(only: Option<&[CreditType]>, excluding: &[CreditType]) -> CreditTypeFilter {
+    CreditTypeFilter {
+        only: only.map(<[CreditType]>::to_vec),
+        excluding: excluding.to_vec(),
+    }
+}
+
 #[test]
 fn tracks_match_the_scanning_pipeline() -> anyhow::Result<()> {
     for seed in SEEDS {
         let fixture = fixture(seed)?;
         let credit = |role, excluding| ArtistCredit {
-            artists: fixture.artists[..4].to_vec(),
             role,
             excluding,
+            ..ArtistCredit::any(fixture.artists[..4].to_vec())
         };
         let filters = vec![
             TrackFilter::default(),
@@ -672,6 +698,61 @@ fn tracks_match_the_scanning_pipeline() -> anyhow::Result<()> {
                 RatedAt,
                 FavoritedAt,
             ],
+            Queries::Full,
+            101,
+        )?;
+        // Credit filters change which items match, not how they order or match a name, so their
+        // sorts alone cover them.
+        check::<Tracks>(
+            &fixture,
+            "Track",
+            vec![
+                TrackFilter {
+                    artists: Some(ArtistCredit {
+                        credit_types: credit_types(
+                            Some(&[CreditType::Composer, CreditType::Producer]),
+                            &[],
+                        ),
+                        ..credit(CreditRole::Any, None)
+                    }),
+                    ..Default::default()
+                },
+                TrackFilter {
+                    releases: Some(fixture.releases[..6].to_vec()),
+                    artists: Some(ArtistCredit {
+                        credit_types: credit_types(None, &[CreditType::Artist]),
+                        ..credit(CreditRole::Release, None)
+                    }),
+                    ..Default::default()
+                },
+                TrackFilter {
+                    artists: Some(ArtistCredit {
+                        credit_types: credit_types(Some(&[CreditType::Producer]), &[]),
+                        ..credit(CreditRole::Track, Some(CreditRole::Release))
+                    }),
+                    exclude_artists: fixture.artists[5..7].to_vec(),
+                    ..Default::default()
+                },
+                TrackFilter {
+                    artists: Some(ArtistCredit {
+                        credit_types: credit_types(Some(&[]), &[]),
+                        ..credit(CreditRole::Any, None)
+                    }),
+                    ..Default::default()
+                },
+            ],
+            &sorts(&[Name, ArtistName, Id]),
+            &[
+                Duration,
+                Year,
+                ListenCount,
+                LastPlayedAt,
+                Rating,
+                RatedAt,
+                FavoritedAt,
+            ],
+            Queries::Sorts,
+            20,
         )?;
     }
     Ok(())
@@ -695,9 +776,8 @@ fn releases_match_the_scanning_pipeline() -> anyhow::Result<()> {
             },
             ReleaseFilter {
                 artists: Some(ArtistCredit {
-                    artists: fixture.artists[..5].to_vec(),
                     role: CreditRole::Track,
-                    excluding: None,
+                    ..ArtistCredit::any(fixture.artists[..5].to_vec())
                 }),
                 years: vec![1991],
                 ..Default::default()
@@ -762,6 +842,65 @@ fn releases_match_the_scanning_pipeline() -> anyhow::Result<()> {
                 RatedAt,
                 FavoritedAt,
             ],
+            Queries::Full,
+            101,
+        )?;
+        // Credit filters change which items match, not how they order or match a name, so their
+        // sorts alone cover them.
+        check::<Releases>(
+            &fixture,
+            "Release",
+            vec![
+                ReleaseFilter {
+                    artists: Some(ArtistCredit {
+                        credit_types: credit_types(Some(&[CreditType::Artist]), &[]),
+                        ..ArtistCredit::any(fixture.artists[..5].to_vec())
+                    }),
+                    ..Default::default()
+                },
+                ReleaseFilter {
+                    library: Some(fixture.libraries[0].0),
+                    artists: Some(ArtistCredit {
+                        role: CreditRole::Track,
+                        excluding: Some(CreditRole::Release),
+                        credit_types: credit_types(None, &[CreditType::Composer]),
+                        ..ArtistCredit::any(fixture.artists[..5].to_vec())
+                    }),
+                    ..Default::default()
+                },
+                ReleaseFilter {
+                    artists: Some(ArtistCredit {
+                        role: CreditRole::Release,
+                        credit_types: credit_types(
+                            Some(&[CreditType::Producer, CreditType::Composer]),
+                            &[CreditType::Composer],
+                        ),
+                        ..ArtistCredit::any(fixture.artists[..5].to_vec())
+                    }),
+                    exclude_artists: fixture.artists[6..8].to_vec(),
+                    ..Default::default()
+                },
+                ReleaseFilter {
+                    artists: Some(ArtistCredit {
+                        role: CreditRole::Track,
+                        credit_types: credit_types(Some(&[]), &[]),
+                        ..ArtistCredit::any(fixture.artists[..5].to_vec())
+                    }),
+                    ..Default::default()
+                },
+            ],
+            &sorts(&[Name, ArtistName, Id]),
+            &[
+                TrackCount,
+                TotalDuration,
+                ListenCount,
+                LastPlayedAt,
+                Rating,
+                RatedAt,
+                FavoritedAt,
+            ],
+            Queries::Sorts,
+            20,
         )?;
     }
     Ok(())
@@ -790,12 +929,12 @@ fn artists_match_the_scanning_pipeline() -> anyhow::Result<()> {
             },
             ArtistFilter {
                 tracks: Some(fixture.tracks[..30].to_vec()),
-                credit_types: Some(vec![CreditType::Artist, CreditType::Composer]),
+                credit_types: credit_types(Some(&[CreditType::Artist, CreditType::Composer]), &[]),
                 ..Default::default()
             },
             ArtistFilter {
                 genres: fixture.genres[..2].to_vec(),
-                exclude_credit_types: vec![CreditType::Producer],
+                credit_types: credit_types(None, &[CreditType::Producer]),
                 artist_type: Some(ArtistType::Group),
                 ..Default::default()
             },
@@ -864,6 +1003,8 @@ fn artists_match_the_scanning_pipeline() -> anyhow::Result<()> {
                 RatedAt,
                 FavoritedAt,
             ],
+            Queries::Full,
+            101,
         )?;
     }
     Ok(())
@@ -1006,6 +1147,8 @@ fn genres_match_the_scanning_pipeline() -> anyhow::Result<()> {
                 ListenCount,
                 LastPlayedAt,
             ],
+            Queries::Full,
+            101,
         )?;
     }
     Ok(())

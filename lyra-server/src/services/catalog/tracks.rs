@@ -271,18 +271,17 @@ impl Catalog for Tracks {
             (None, Some(releases)) => links.tracks_of_releases(releases),
             (None, None) => Bits::full(len),
         };
-        let reach = |artists: &Bits, role| match role {
+        let reach = |mut owners: Bits, role| match role {
             CreditRole::Release => {
-                let mut credited = links.releases_of_artists(artists);
                 if let Some(releases) = &releases {
-                    credited.and(releases);
+                    owners.and(releases);
                 }
-                links.tracks_of_releases(&credited)
+                links.tracks_of_releases(&owners)
             }
-            _ => links.tracks_of_artists(artists),
+            _ => owners,
         };
         if let Some(credit) = &filter.artists {
-            tracks.and(&credit.reach(index, reach));
+            tracks.and(&credit.reach(cx, reach));
         }
         if !filter.years.is_empty() {
             let years = filter
@@ -332,7 +331,7 @@ impl Catalog for Tracks {
 
         tracks.and_not(&index.tracks.slots(&filter.exclude_ids));
         if !filter.exclude_artists.is_empty() {
-            tracks.and_not(&ArtistCredit::any(filter.exclude_artists.clone()).reach(index, reach));
+            tracks.and_not(&ArtistCredit::any(filter.exclude_artists.clone()).reach(cx, reach));
         }
         Ok(tracks)
     }

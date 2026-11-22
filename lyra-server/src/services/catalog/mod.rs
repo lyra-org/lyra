@@ -30,6 +30,7 @@ use agdb::{
     DbAny,
     DbId,
 };
+use lyra_db::CreditType;
 
 use crate::services::auth::{
     AuthError,
@@ -401,39 +402,100 @@ impl CreditRole {
     }
 }
 
+/// The credit types a credit filter counts: those in `only`, when given, and none in `excluding`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CreditTypeFilter {
+    pub(crate) only: Option<Vec<CreditType>>,
+    pub(crate) excluding: Vec<CreditType>,
+}
+
+impl CreditTypeFilter {
+    pub(crate) fn allows(&self, credit_type: CreditType) -> bool {
+        self.only
+            .as_ref()
+            .is_none_or(|only| only.contains(&credit_type))
+            && !self.excluding.contains(&credit_type)
+    }
+
+    /// Whether every credit type counts.
+    pub(crate) fn is_unfiltered(&self) -> bool {
+        self.only.is_none() && self.excluding.is_empty()
+    }
+
+    /// Whether no credit type counts.
+    pub(crate) fn allows_none(&self) -> bool {
+        self.only.as_ref().is_some_and(|only| {
+            only.iter()
+                .all(|credit_type| self.excluding.contains(credit_type))
+        })
+    }
+}
+
 /// Entities credited to any of `artists` in `role`, less those credited to them in `excluding`.
+/// Only credits of a type `credit_types` allows count, in either role.
 #[derive(Clone, Debug)]
 pub(crate) struct ArtistCredit {
     pub(crate) artists: Vec<DbId>,
     pub(crate) role: CreditRole,
     pub(crate) excluding: Option<CreditRole>,
+    pub(crate) credit_types: CreditTypeFilter,
 }
 
 impl ArtistCredit {
-    /// Entities credited to any of `artists` in either role.
+    /// Entities credited to any of `artists` in either role, by credits of any type.
     pub(crate) fn any(artists: Vec<DbId>) -> Self {
         Self {
             artists,
             role: CreditRole::Any,
             excluding: None,
+            credit_types: CreditTypeFilter::default(),
         }
     }
 
-    /// The slots of `len` the filter keeps, given the slots each single role reaches from a set
-    /// of artist slots.
-    pub(crate) fn reach(
-        &self,
-        index: &Snapshot,
-        reach: impl Fn(&Bits, CreditRole) -> Bits,
-    ) -> Bits {
+    /// The slots the filter keeps, given the slots `reach` takes a single role's credited owners
+    /// to: track slots for [`CreditRole::Track`], release slots for [`CreditRole::Release`].
+    pub(crate) fn reach(&self, cx: &Context<'_>, reach: impl Fn(Bits, CreditRole) -> Bits) -> Bits {
+        let index = &cx.index;
+        let links = cx.links();
         let artists = index.artists.slots(&self.artists);
+        let types = &self.credit_types;
+        // The owners of the artists' credits in `role`, either a track or a release, reading
+        // each owner's credits only when a type is filtered.
+        let owners = |role| {
+            let len = match role {
+                CreditRole::Track => index.tracks.len(),
+                _ => index.releases.len(),
+            };
+            if types.allows_none() {
+                return Bits::empty(len);
+            }
+            let owners = match role {
+                CreditRole::Track => links.tracks_of_artists(&artists),
+                _ => links.releases_of_artists(&artists),
+            };
+            if types.is_unfiltered() {
+                return owners;
+            }
+            Bits::of(
+                len,
+                owners.iter().filter(|owner| {
+                    let credits = match role {
+                        CreditRole::Track => links.track_credits(*owner),
+                        _ => links.release_credits(*owner),
+                    };
+                    credits.iter().any(|credit| {
+                        artists.contains(credit.artist) && types.allows(credit.credit_type)
+                    })
+                }),
+            )
+        };
         let reach_role = |role| match role {
             CreditRole::Any => {
-                let mut reached = reach(&artists, CreditRole::Track);
-                reached.or(&reach(&artists, CreditRole::Release));
+                let mut reached = reach(owners(CreditRole::Track), CreditRole::Track);
+                reached.or(&reach(owners(CreditRole::Release), CreditRole::Release));
                 reached
             }
-            role => reach(&artists, role),
+            role => reach(owners(role), role),
         };
         let mut matching = reach_role(self.role);
         if let Some(excluding) = self.excluding {

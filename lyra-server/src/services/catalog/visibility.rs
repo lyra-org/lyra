@@ -16,6 +16,7 @@ use agdb::{
 use super::{
     ArtistCredit,
     CreditRole,
+    CreditTypeFilter,
     Direction,
     Query,
     Viewer,
@@ -139,9 +140,8 @@ fn tracks_by(credit: ArtistCredit) -> Query<Tracks> {
 
 fn credit(artist: DbId, role: CreditRole) -> ArtistCredit {
     ArtistCredit {
-        artists: vec![artist],
         role,
-        excluding: None,
+        ..ArtistCredit::any(vec![artist])
     }
 }
 
@@ -215,7 +215,10 @@ fn artist_filters_on_releases_and_release_scopes_on_artists_stay_visible() -> an
     // A track without credits of its own takes those of its releases.
     let on_a = ArtistFilter {
         tracks: Some(vec![split.a]),
-        credit_types: Some(vec![CreditType::Artist]),
+        credit_types: CreditTypeFilter {
+            only: Some(vec![CreditType::Artist]),
+            ..CreditTypeFilter::default()
+        },
         ..ArtistFilter::default()
     };
     for filter in [on_secret.clone(), on_a.clone()] {

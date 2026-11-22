@@ -757,7 +757,7 @@ async fn get_track(
 #[cfg(feature = "docgen")]
 fn list_tracks_docs(op: TransformOperation) -> TransformOperation {
     op.summary("List tracks").description(
-        "Returns tracks as `{ items, total, offset }`, where `total` counts every track the filters keep. Supported query parameters: `inc`, `query`, `library_id`, `release_id`, `genre_id`, `artist_id`, `credit_role`, `exclude_credit_role`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `tag`, `bookmarked`, `available`, `limit`, `offset`, `seed`. `available=true` keeps only tracks that can play and `available=false` only those whose files are all missing; tracks report it as `available`. `min_rating` and `max_rating` filter tracks by the authenticated user's inclusive personal rating range; either bound excludes unrated tracks. `rated=true` keeps only tracks the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only tracks the user has favorited and `favorite=false` the rest. `listened=true` keeps only tracks the user has listened to at least once and `listened=false` the rest. `tag` keeps only tracks the user has tagged with that tag name. `bookmarked=true` keeps only tracks the user has bookmarked and `bookmarked=false` the rest. `library_id` scopes results to tracks belonging to that public library ID. `release_id` scopes results to one public release ID and defaults ordering to album order: disc, track, sort name, id. `genre_id` keeps the tracks on a release in any of one or more public genre IDs. `artist_id` keeps the tracks credited to any of one or more public artist IDs, in the roles `credit_role` names: `track` for the track's own credits, `release` for tracks on a release credited to the artist, or `any`, the default; `exclude_credit_role` leaves out those credited to them in that role, so `credit_role=track&exclude_credit_role=release` lists the artist's tracks on releases not credited to them. An `artist_id` that doesn't name an artist the caller can see fails with 404; a blank `artist_id`, `credit_role` or `exclude_credit_role`, or a role without `artist_id`, fails with 400. Roles ignore case. `sort_by` supports `name`, `sort_name`, `date_created`, `year`, `duration`, `disc`, `track`, `release_title` (the title of the track's release), `artist_name` (the first credited artist), `release_artist_name` (the first artist credited on the track's release), `listen_count`, `last_played_at`, `rating` (the authenticated user's personal rating), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the track), `bookmarked_at` (when they last set their bookmark of the track), `relevance` (with `query`), `random`, and `id`. `random` moves the tracks of a chain as one, keeping them together and in chain order in either direction. `sort_order` supports `ascending` and `descending` and applies to every key. Tracks without a value for a key sort last in both directions, except missing disc and track numbers, which sort first. Ties fall back to sort name, name, then id. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. `query` matches track titles and sort titles, the tracks' artists, and the titles and artists of the releases holding them that the caller can see; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. A track in a chain carries `chain` with the chain's `id` and the track's 0-based `position` in it. Use `inc` to include releases, artists, and/or entries. When `inc=entries`, each track carries the files holding its audio that the caller can see, by name, `[]` when it can see none, and `full_path` is included only for authenticated users with ManageLibraries permission. When `inc=releases,release_covers`, nested release metadata includes a public cover image URL; `release_covers` without `releases` fails with 400. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata; `artist_covers` without `artists` fails with 400. An artist may appear multiple times with different credits. Artists without direct track credits inherit from the release (`source: release`).",
+        "Returns tracks as `{ items, total, offset }`, where `total` counts every track the filters keep. Supported query parameters: `inc`, `query`, `library_id`, `release_id`, `genre_id`, `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type`, `exclude_credit_type`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `tag`, `bookmarked`, `available`, `limit`, `offset`, `seed`. `available=true` keeps only tracks that can play and `available=false` only those whose files are all missing; tracks report it as `available`. `min_rating` and `max_rating` filter tracks by the authenticated user's inclusive personal rating range; either bound excludes unrated tracks. `rated=true` keeps only tracks the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only tracks the user has favorited and `favorite=false` the rest. `listened=true` keeps only tracks the user has listened to at least once and `listened=false` the rest. `tag` keeps only tracks the user has tagged with that tag name. `bookmarked=true` keeps only tracks the user has bookmarked and `bookmarked=false` the rest. `library_id` scopes results to tracks belonging to that public library ID. `release_id` scopes results to one public release ID and defaults ordering to album order: disc, track, sort name, id. `genre_id` keeps the tracks on a release in any of one or more public genre IDs. `artist_id` keeps the tracks credited to any of one or more public artist IDs, in the roles `credit_role` names: `track` for the track's own credits, `release` for tracks on a release credited to the artist, or `any`, the default; `exclude_credit_role` leaves out those credited to them in that role, so `credit_role=track&exclude_credit_role=release` lists the artist's tracks on releases not credited to them. `credit_type` and `exclude_credit_type` narrow the credits both roles read to those of the comma-separated credit types named, or to those of any other type: credits are filtered before roles, so an item the artist holds another credit on still matches through it, and `credit_role=track&exclude_credit_role=release&credit_type=producer` lists the tracks the artist produced on releases they didn't produce. An `artist_id` that doesn't name an artist the caller can see fails with 404; a blank `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type` or `exclude_credit_type`, or a role or type without `artist_id`, fails with 400. Roles and types ignore case. `sort_by` supports `name`, `sort_name`, `date_created`, `year`, `duration`, `disc`, `track`, `release_title` (the title of the track's release), `artist_name` (the first credited artist), `release_artist_name` (the first artist credited on the track's release), `listen_count`, `last_played_at`, `rating` (the authenticated user's personal rating), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the track), `bookmarked_at` (when they last set their bookmark of the track), `relevance` (with `query`), `random`, and `id`. `random` moves the tracks of a chain as one, keeping them together and in chain order in either direction. `sort_order` supports `ascending` and `descending` and applies to every key. Tracks without a value for a key sort last in both directions, except missing disc and track numbers, which sort first. Ties fall back to sort name, name, then id. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. `query` matches track titles and sort titles, the tracks' artists, and the titles and artists of the releases holding them that the caller can see; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. A track in a chain carries `chain` with the chain's `id` and the track's 0-based `position` in it. Use `inc` to include releases, artists, and/or entries. When `inc=entries`, each track carries the files holding its audio that the caller can see, by name, `[]` when it can see none, and `full_path` is included only for authenticated users with ManageLibraries permission. When `inc=releases,release_covers`, nested release metadata includes a public cover image URL; `release_covers` without `releases` fails with 400. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata; `artist_covers` without `artists` fails with 400. An artist may appear multiple times with different credits. Artists without direct track credits inherit from the release (`source: release`).",
     )
 }
 
@@ -1904,6 +1904,146 @@ mod tests {
         Ok(())
     }
 
+    /// Ada's credits of several types: a release she produced, and tracks on it and on another
+    /// release crediting her as artist, producer or composer. Returns a user who sees them all
+    /// and Ada's id.
+    async fn typed_credit_scene() -> anyhow::Result<(Principal, String)> {
+        use lyra_db::{
+            CreditType,
+            fixtures::connect_credit,
+        };
+
+        let mut db = STATE.db.write().await;
+        let library = insert_library(&mut db, "Typed Credits", "/tmp/lyra-typed-credits")?;
+        let ada = insert_artist(&mut db, "Ada")?;
+        let bea = insert_artist(&mut db, "Bea")?;
+        let produced = insert_release(&mut db, "Ada Produced")?;
+        let other = insert_release(&mut db, "Other Album")?;
+        for release in [produced, other] {
+            connect(&mut db, library, release)?;
+        }
+        connect_credit(&mut db, produced, ada, CreditType::Producer, None, 0)?;
+        connect_credit(&mut db, other, bea, CreditType::Artist, None, 0)?;
+        for (release, title, credits) in [
+            (
+                other,
+                "Both Credits",
+                &[CreditType::Artist, CreditType::Producer][..],
+            ),
+            (other, "Produced Only", &[CreditType::Producer]),
+            (other, "Composed", &[CreditType::Composer]),
+            (produced, "Produced On Hers", &[CreditType::Producer]),
+            (produced, "Inherited", &[]),
+        ] {
+            let track = insert_track(&mut db, title)?;
+            lyra_db::fixtures::link_track(&mut db, release, track)?;
+            for (order, credit_type) in credits.iter().enumerate() {
+                connect_credit(&mut db, track, ada, *credit_type, None, order as u64)?;
+            }
+        }
+        let user = lyra_db::test_db::insert_user(&mut db, &nanoid())?;
+        let library_id = lyra_db::libraries::get_by_id(&*db, library)?
+            .ok_or_else(|| anyhow::anyhow!("library missing"))?
+            .id;
+        let ada = lyra_db::lookup::find_id_by_db_id(&*db, ada)?
+            .ok_or_else(|| anyhow::anyhow!("public id missing"))?;
+        Ok((
+            Principal::for_user(&*db, user, Vec::new(), HashSet::from([library_id])),
+            ada,
+        ))
+    }
+
+    #[tokio::test]
+    async fn list_track_responses_filter_artist_credits_by_type() -> anyhow::Result<()> {
+        use axum::{
+            http::StatusCode,
+            response::IntoResponse,
+        };
+
+        use super::super::ArtistCreditQuery;
+
+        let _guard = runtime_test_lock().await;
+        setup_route_test().await?;
+        let (principal, ada) = typed_credit_scene().await?;
+        let ada = ada.as_str();
+
+        for (role, excluding, types, exclude_types, expected) in [
+            (
+                None,
+                None,
+                Some("producer"),
+                None,
+                vec![
+                    "Both Credits",
+                    "Inherited",
+                    "Produced On Hers",
+                    "Produced Only",
+                ],
+            ),
+            (
+                None,
+                None,
+                None,
+                Some("producer"),
+                vec!["Both Credits", "Composed"],
+            ),
+            (
+                Some("track"),
+                Some("release"),
+                Some("producer"),
+                None,
+                vec!["Both Credits", "Produced Only"],
+            ),
+            (
+                Some("track"),
+                None,
+                Some("PRODUCER, Composer"),
+                Some("composer"),
+                vec!["Both Credits", "Produced On Hers", "Produced Only"],
+            ),
+            (Some("release"), None, Some("artist"), None, vec![]),
+        ] {
+            let filter =
+                ArtistCreditQuery::new(&[ada], role, excluding).with_types(types, exclude_types);
+            let (titles, _) = credited_titles(&principal, filter).await?;
+            assert_eq!(
+                titles, expected,
+                "credit_role {role:?}, excluding {excluding:?}, types {types:?}, excluding types \
+                 {exclude_types:?}"
+            );
+        }
+
+        for (filter, case) in [
+            (
+                ArtistCreditQuery::new(&[], None, None).with_types(Some("producer"), None),
+                "credit_type without artist_id",
+            ),
+            (
+                ArtistCreditQuery::new(&[], None, None).with_types(None, Some("producer")),
+                "exclude_credit_type without artist_id",
+            ),
+            (
+                ArtistCreditQuery::new(&[ada], None, None).with_types(Some(" , "), None),
+                "a blank credit_type",
+            ),
+            (
+                ArtistCreditQuery::new(&[ada], None, None).with_types(None, Some("")),
+                "a blank exclude_credit_type",
+            ),
+            (
+                ArtistCreditQuery::new(&[ada], None, None).with_types(Some("drummer"), None),
+                "an unknown credit_type",
+            ),
+        ] {
+            let status = match credited_tracks(&principal, filter, 0).await {
+                Ok(_) => None,
+                Err(err) => Some(err.into_response().status()),
+            };
+            assert_eq!(status, Some(StatusCode::BAD_REQUEST), "{case}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_release_credit_outside_the_library_scope_credits_no_track_in_it()
     -> anyhow::Result<()> {
@@ -2137,6 +2277,22 @@ mod tests {
         assert_eq!(
             query.artists,
             super::super::ArtistCreditQuery::new(&["a,b"], Some("track"), Some("release"))
+        );
+    }
+
+    #[test]
+    fn track_list_query_reads_credit_types_from_the_query_string() {
+        let uri: axum::http::Uri =
+            "/?artist_id=a&credit_type=producer,composer&exclude_credit_type=artist"
+                .parse()
+                .expect("valid uri");
+        let query = Query::<TrackListQuery>::try_from_uri(&uri)
+            .expect("query parses")
+            .0;
+        assert_eq!(
+            query.artists,
+            super::super::ArtistCreditQuery::new(&["a"], None, None)
+                .with_types(Some("producer,composer"), Some("artist"))
         );
     }
 

@@ -175,12 +175,12 @@ impl Catalog for Releases {
         let mut releases =
             scoped_releases(cx, filter.library, filter.ids.as_deref(), &filter.genres)
                 .unwrap_or_else(|| Bits::full(len));
-        let reach = |artists: &Bits, role| match role {
-            CreditRole::Track => links.releases_of_tracks(&links.tracks_of_artists(artists)),
-            _ => links.releases_of_artists(artists),
+        let reach = |owners: Bits, role| match role {
+            CreditRole::Track => links.releases_of_tracks(&owners),
+            _ => owners,
         };
         if let Some(credit) = &filter.artists {
-            releases.and(&credit.reach(index, reach));
+            releases.and(&credit.reach(cx, reach));
         }
         if !filter.years.is_empty() {
             let years = filter
@@ -218,8 +218,7 @@ impl Catalog for Releases {
 
         releases.and_not(&index.releases.slots(&filter.exclude_ids));
         if !filter.exclude_artists.is_empty() {
-            releases
-                .and_not(&ArtistCredit::any(filter.exclude_artists.clone()).reach(index, reach));
+            releases.and_not(&ArtistCredit::any(filter.exclude_artists.clone()).reach(cx, reach));
         }
         Ok(releases)
     }

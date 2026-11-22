@@ -155,6 +155,7 @@ mod tests {
     use super::*;
     use crate::services::catalog::{
         self,
+        CreditTypeFilter,
         artists::{
             ArtistFilter,
             Artists,
@@ -509,8 +510,10 @@ mod tests {
             ArtistFilter {
                 releases: Some(vec![release_id]),
                 artist_type: Some(lyra_db::ArtistType::Person),
-                credit_types: None,
-                exclude_credit_types: vec![lyra_db::CreditType::Artist],
+                credit_types: CreditTypeFilter {
+                    only: None,
+                    excluding: vec![lyra_db::CreditType::Artist],
+                },
                 ..ArtistFilter::default()
             },
         )?;
@@ -546,8 +549,10 @@ mod tests {
             ArtistFilter {
                 tracks: Some(vec![track_id]),
                 artist_type: Some(lyra_db::ArtistType::Person),
-                credit_types: Some(vec![lyra_db::CreditType::Composer]),
-                exclude_credit_types: Vec::new(),
+                credit_types: CreditTypeFilter {
+                    only: Some(vec![lyra_db::CreditType::Composer]),
+                    excluding: Vec::new(),
+                },
                 ..ArtistFilter::default()
             },
         )?;
@@ -593,8 +598,10 @@ mod tests {
             ArtistFilter {
                 library: Some(library_id),
                 artist_type: Some(lyra_db::ArtistType::Person),
-                credit_types: Some(vec![lyra_db::CreditType::Composer]),
-                exclude_credit_types: Vec::new(),
+                credit_types: CreditTypeFilter {
+                    only: Some(vec![lyra_db::CreditType::Composer]),
+                    excluding: Vec::new(),
+                },
                 ..ArtistFilter::default()
             },
         )?;

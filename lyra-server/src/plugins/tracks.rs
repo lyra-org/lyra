@@ -313,6 +313,7 @@ fn track_type_aliases() -> Vec<TypeAliasDescriptor> {
             Some("The chain a track is in."),
         ),
         catalog::credit_role_alias(),
+        <crate::plugins::types::LuauCreditType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
     ]
     .into_iter()
     .chain(catalog::type_aliases::<TrackKey>(

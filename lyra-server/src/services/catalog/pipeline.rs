@@ -1415,9 +1415,8 @@ mod tests {
         ] {
             let mut query = Query::<Tracks>::new(TrackFilter {
                 artists: Some(ArtistCredit {
-                    artists: vec![bach],
                     role,
-                    excluding: None,
+                    ..ArtistCredit::any(vec![bach])
                 }),
                 ..TrackFilter::default()
             });

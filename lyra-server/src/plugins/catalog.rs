@@ -23,10 +23,13 @@ use harmony_luau::{
     LuauTypeInfo,
     TypeAliasDescriptor,
 };
-use lyra_db::ratings::{
-    InvalidRatingFilter,
-    RatingFilter,
-    RatingValue,
+use lyra_db::{
+    CreditType,
+    ratings::{
+        InvalidRatingFilter,
+        RatingFilter,
+        RatingValue,
+    },
 };
 use serde::Serialize;
 
@@ -43,6 +46,7 @@ use crate::{
             ArtistCredit,
             CatalogError,
             CreditRole,
+            CreditTypeFilter,
             Direction,
             Match,
             NameRange,
@@ -504,12 +508,13 @@ fn rating_filter_message(err: InvalidRatingFilter) -> &'static str {
     }
 }
 
-/// The `artist_ids` filter with its `credit_role` and `exclude_credit_role`, its ids resolved
-/// with the rest of the filter's.
+/// The `artist_ids` filter with its credit roles and types, its ids resolved with the rest of the
+/// filter's.
 struct CreditIds {
     artists: Vec<String>,
     role: CreditRole,
     excluding: Option<CreditRole>,
+    credit_types: CreditTypeFilter,
 }
 
 impl CreditIds {
@@ -518,8 +523,27 @@ impl CreditIds {
             artists: ids.among(self.artists)?,
             role: self.role,
             excluding: self.excluding,
+            credit_types: self.credit_types,
         })
     }
+}
+
+/// The `credit_types` and `exclude_credit_types` fields of a query.
+pub(crate) fn read_credit_type_filter(
+    table: &luau::Table,
+) -> luau::runtime::Result<CreditTypeFilter> {
+    let types = |key| -> luau::runtime::Result<Option<Vec<CreditType>>> {
+        Ok(
+            args::optional_string_enum_array::<crate::plugins::types::LuauCreditType>(
+                table, key, "query",
+            )?
+            .map(|types| types.into_iter().map(Into::into).collect()),
+        )
+    };
+    Ok(CreditTypeFilter {
+        only: types("credit_types")?,
+        excluding: types("exclude_credit_types")?.unwrap_or_default(),
+    })
 }
 
 fn read_artist_credit(table: &luau::Table) -> luau::runtime::Result<Option<CreditIds>> {
@@ -533,10 +557,12 @@ fn read_artist_credit(table: &luau::Table) -> luau::runtime::Result<Option<Credi
     };
     let role_filter = role("credit_role")?;
     let excluding = role("exclude_credit_role")?;
+    let credit_types = read_credit_type_filter(table)?;
     let Some(artists) = table.optional_table_field("artist_ids")? else {
-        if role_filter.is_some() || excluding.is_some() {
+        if role_filter.is_some() || excluding.is_some() || !credit_types.is_unfiltered() {
             return Err(crate::plugins::runtime_error(
-                "credit_role and exclude_credit_role need artist_ids",
+                "credit_role, exclude_credit_role, credit_types and exclude_credit_types need \
+                 artist_ids",
             ));
         }
         return Ok(None);
@@ -545,6 +571,7 @@ fn read_artist_credit(table: &luau::Table) -> luau::runtime::Result<Option<Credi
         artists: args::unique_ids(&artists)?,
         role: role_filter.unwrap_or(CreditRole::Any),
         excluding,
+        credit_types,
     }))
 }
 
@@ -798,6 +825,20 @@ pub(crate) fn credit_fields() -> Vec<FieldDescriptor> {
         field("artist_ids", Option::<Vec<String>>::luau_type()),
         field("credit_role", role.clone()),
         field("exclude_credit_role", role),
+        FieldDescriptor {
+            name: "credit_types",
+            ty: Option::<Vec<crate::plugins::types::LuauCreditType>>::luau_type(),
+            description: Some(
+                "Only credits of these types count toward `artist_ids`, in whichever role `credit_role` and `exclude_credit_role` read. Needs `artist_ids`.",
+            ),
+        },
+        FieldDescriptor {
+            name: "exclude_credit_types",
+            ty: Option::<Vec<crate::plugins::types::LuauCreditType>>::luau_type(),
+            description: Some(
+                "Credits of these types don't count toward `artist_ids`, in either role. An item the artist holds another credit on still matches through it. Needs `artist_ids`.",
+            ),
+        },
         FieldDescriptor {
             name: "exclude_artist_ids",
             ty: Option::<Vec<String>>::luau_type(),
