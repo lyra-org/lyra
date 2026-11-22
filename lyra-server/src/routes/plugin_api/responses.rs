@@ -5,6 +5,7 @@
 
 use axum::body::Bytes;
 use axum::http::header::{
+    AUTHORIZATION,
     CACHE_CONTROL,
     EXPIRES,
     PRAGMA,
@@ -26,6 +27,7 @@ use crate::plugins::executor::{
 };
 use crate::routes::AppError;
 use crate::routes::covers::serve_cover;
+use crate::routes::request::is_bearer;
 use crate::routes::settle_if_range;
 use crate::routes::streamed_body::streamed_body;
 use crate::services::auth::access::TrackPurpose;
@@ -47,9 +49,13 @@ const FRAMING_HEADERS: [HeaderName; 4] = [
 /// The headers of Lyra's error that a client acts on, which a fallback sent in its place keeps.
 const CARRIED_ERROR_HEADERS: [HeaderName; 1] = [RETRY_AFTER];
 
+/// The request's headers as its plugin handler gets them: without an `Authorization: Bearer`
+/// credential, which is Lyra's to authenticate, so it reaches the handler only as the request's
+/// `auth`.
 pub(super) fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .iter()
+        .filter(|(name, value)| *name != AUTHORIZATION || !is_bearer(value))
         .filter_map(|(name, value)| {
             Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
         })

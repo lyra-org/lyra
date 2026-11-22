@@ -1222,7 +1222,11 @@ fn support_interfaces() -> Vec<harmony_luau::InterfaceDescriptor> {
             [
                 field("method", String::luau_type()),
                 field("path", String::luau_type()),
-                field("headers", ApiHeaders::luau_type()),
+                described_field(
+                    "headers",
+                    ApiHeaders::luau_type(),
+                    "The request's headers, by lowercase name, without an `Authorization` header of the `Bearer` scheme: Lyra authenticates that credential itself, and the handler gets whom it names as `auth`. Credentials of other forms are left for the plugin.",
+                ),
                 described_field(
                     "base_url",
                     Option::<String>::luau_type(),

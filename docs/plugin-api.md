@@ -145,6 +145,12 @@ modules predate some of them.
   document a plugin serves therefore runs without scripts and in an origin of its own, never
   as the web UI's. A plugin may add a policy of its own, which can only narrow Lyra's, but
   cannot remove or loosen Lyra's.
+- A credential goes only to whoever authenticates it. Lyra authenticates the `Authorization:
+  Bearer` credential of every plugin route request itself, so handlers, WebSocket ones too, get
+  the caller it names as `ctx.auth` and never the credential: the header is left out of
+  `ctx.request.headers`, even when it names no one. Credentials in other forms, such as another
+  `Authorization` scheme, a header of the protocol's own or a query parameter, reach the plugin
+  untouched, for it to check through `@lyra/auth`.
 
 ## Arguments and Results
 

@@ -54,6 +54,14 @@ api.get("/document", function()
 	})
 end, { auth = "public" })
 
+api.get("/credentials", function(ctx)
+	return api.response.json(200, {
+		authorization = ctx.request.headers.authorization,
+		token = ctx.request.headers["x-emby-token"],
+		username = if ctx.auth then ctx.auth.principal.username else nil,
+	})
+end, { auth = "public" })
+
 api.get("/base-url", function(ctx)
 	return api.response.json(200, { base_url = ctx.request.base_url })
 end, { auth = "public" })
@@ -165,6 +173,7 @@ async fn serve() -> Result<Server> {
         "/ping",
         "/base-url",
         "/document",
+        "/credentials",
         "/stream/ok",
         "/stream/fail",
         "/stream/empty",
@@ -356,26 +365,9 @@ async fn a_document_a_plugin_serves_runs_sandboxed() -> Result<()> {
     let server = serve().await?;
     crate::plugins::STATE
         .publish_runtime(&crate::services::STATE.generation(), server.handle.clone());
-    let route = crate::plugins::api::RegisteredRoute {
-        key: crate::plugins::api::RouteKey::new("GET", "/document")?,
-        plugin_id: crate::services::plugin_scope::PluginId::new(PLUGIN_ID)?,
-        auth_mode: crate::plugins::api::RouteAuthMode::Public,
-        case_insensitive: false,
-        max_body_bytes: None,
-        handler: crate::plugins::api::tests::registered_handler("GET", "/document")
-            .await
-            .context("/document is registered")?,
-        kind: crate::plugins::api::RouteKind::Http,
-    };
-    let built = super::build_router(
-        vec![route],
-        crate::plugins::api::CaseInsensitiveRouter::new(),
-        None,
-    )
-    .await?;
+    let app = installed(&["/document"]).await?;
 
-    let response = built
-        .main
+    let response = app
         .oneshot(
             axum::http::Request::builder()
                 .uri("/document")
@@ -397,6 +389,77 @@ async fn a_document_a_plugin_serves_runs_sandboxed() -> Result<()> {
         .iter()
         .collect();
     assert_eq!(sniffing, ["nosniff"]);
+    Ok(())
+}
+
+/// The routes `paths` of the test plugin, installed as the server installs them.
+async fn installed(paths: &[&str]) -> Result<axum::Router> {
+    let mut routes = Vec::new();
+    for path in paths {
+        routes.push(crate::plugins::api::RegisteredRoute {
+            key: crate::plugins::api::RouteKey::new("GET", path)?,
+            plugin_id: crate::services::plugin_scope::PluginId::new(PLUGIN_ID)?,
+            auth_mode: crate::plugins::api::RouteAuthMode::Public,
+            case_insensitive: false,
+            max_body_bytes: None,
+            handler: crate::plugins::api::tests::registered_handler("GET", path)
+                .await
+                .with_context(|| format!("{path} is registered"))?,
+            kind: crate::plugins::api::RouteKind::Http,
+        });
+    }
+    let built = super::build_router(
+        routes,
+        crate::plugins::api::CaseInsensitiveRouter::new(),
+        None,
+    )
+    .await?;
+    Ok(built.main)
+}
+
+#[tokio::test]
+async fn a_handler_gets_the_bearer_credential_only_as_the_requests_auth() -> Result<()> {
+    use tower::ServiceExt;
+
+    let _guard = crate::services::testing::runtime_test_lock().await;
+    let server = serve().await?;
+    crate::plugins::STATE
+        .publish_runtime(&crate::services::STATE.generation(), server.handle.clone());
+    let user = {
+        let mut db = crate::services::STATE.db.write().await;
+        lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("caller")?)?
+    };
+    let token = crate::services::testing::create_session(user, Default::default())
+        .await?
+        .token;
+    let app = installed(&["/credentials"]).await?;
+
+    for (authorization, seen, username) in [
+        (format!("Bearer {token}"), None, Some("caller")),
+        ("bearer unknown".to_string(), None, None),
+        (
+            r#"MediaBrowser Token="theirs""#.to_string(),
+            Some(r#"MediaBrowser Token="theirs""#),
+            None,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/credentials")
+                    .header("authorization", &authorization)
+                    .header("x-emby-token", "kept")
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024).await?;
+        let json: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(json["authorization"].as_str(), seen, "{authorization}");
+        assert_eq!(json["token"], "kept", "{authorization}");
+        assert_eq!(json["username"].as_str(), username, "{authorization}");
+    }
     Ok(())
 }
 

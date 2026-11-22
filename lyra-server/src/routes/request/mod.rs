@@ -21,6 +21,7 @@ pub(crate) use body::watched_body;
 
 use axum::http::{
     HeaderMap,
+    HeaderValue,
     header::AUTHORIZATION,
 };
 
@@ -32,6 +33,17 @@ pub(crate) fn bearer_credential(headers: &HeaderMap) -> Option<&str> {
         return None;
     }
     Some(credential.trim()).filter(|credential| !credential.is_empty())
+}
+
+/// Whether `value`, an `Authorization` header's, uses the bearer scheme Lyra authenticates,
+/// however its credential is separated from the scheme.
+pub(crate) fn is_bearer(value: &HeaderValue) -> bool {
+    value
+        .as_bytes()
+        .trim_ascii_start()
+        .split(u8::is_ascii_whitespace)
+        .next()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"bearer"))
 }
 
 #[cfg(test)]
@@ -53,6 +65,22 @@ mod tests {
             "Bearer abc123".parse().expect("valid header"),
         );
         assert_eq!(bearer_credential(&headers), Some("abc123"));
+    }
+
+    #[test]
+    fn any_whitespace_after_the_scheme_marks_a_bearer_credential() {
+        for value in [
+            "Bearer abc",
+            "bearer\tabc",
+            "BEARER  abc",
+            " Bearer abc",
+            "Bearer",
+        ] {
+            assert!(is_bearer(&HeaderValue::from_static(value)), "{value:?}");
+        }
+        for value in ["Bearerabc", "MediaBrowser Token=\"abc\"", "Basic abc", ""] {
+            assert!(!is_bearer(&HeaderValue::from_static(value)), "{value:?}");
+        }
     }
 
     #[test]
