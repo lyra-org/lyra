@@ -30,6 +30,7 @@ pub(crate) struct TrackMetadata {
     pub(crate) sort_names: lyra_metadata::SortNames,
     pub(crate) media_formats: Vec<lyra_metadata::MediaFormat>,
     pub(crate) barcode: Option<String>,
+    pub(crate) release_types: lyra_metadata::ReleaseTypes,
     pub(crate) source_kind: Option<String>,
     pub(crate) source_key: String,
     pub(crate) segment_start_ms: Option<u64>,

@@ -710,6 +710,7 @@ pub(crate) fn embedded_track_metadata(
         sort_names: track.sort_names.map(normalize_unicode_nfc),
         media_formats: track.media_formats,
         barcode: track.barcode,
+        release_types: track.release_types,
         source_kind: Some(SOURCE_KIND_EMBEDDED_TAGS.to_string()),
         source_key: build_embedded_source_key(entry_public_id),
         segment_start_ms: None,

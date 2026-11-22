@@ -937,6 +937,14 @@ fn write_raw_tags_sections(
             let escaped = escape_toml_string(barcode);
             out.push_str(&format!("barcode = \"{escaped}\"\n"));
         }
+        if !raw.release_types.is_empty() {
+            let quoted: Vec<String> = raw
+                .release_types
+                .iter()
+                .map(|s| format!("\"{}\"", escape_toml_string(s)))
+                .collect();
+            out.push_str(&format!("release_types = [{}]\n", quoted.join(", ")));
+        }
         if let Some(disc) = raw.disc {
             out.push_str(&format!("disc = {disc}\n"));
         }
@@ -1405,6 +1413,7 @@ mod tests {
             "catalog_number": null,
             "media": "WEB",
             "barcode": "0199957588430",
+            "release_types": ["album", "mixtape/street"],
             "sort_names": {
                 "albums": [{"name": "Album", "sort_name": "Album, The"}],
                 "artists": [
@@ -1432,6 +1441,7 @@ mod tests {
             fixture.raw_tags[0].barcode.as_deref(),
             Some("0199957588430")
         );
+        assert_eq!(fixture.raw_tags[0].release_types, raw.release_types);
         assert_eq!(fixture.raw_tags[0].sort_names, raw.sort_names);
         Ok(())
     }

@@ -234,6 +234,7 @@ mod tests {
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             track_gain_db: None,
             album_gain_db: None,
         }

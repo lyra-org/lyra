@@ -10,6 +10,7 @@ mod filename;
 pub mod locale;
 mod loudness;
 mod path;
+mod release_type;
 mod sort;
 mod year;
 
@@ -46,6 +47,13 @@ pub use path::{
     extract_lookup_hints_from_file_path_with_library_root,
     extract_year_from_file_path_for_canonical,
     infer_lookup_hints_from_tracks,
+};
+pub use release_type::{
+    ReleaseType,
+    ReleaseTypes,
+    SecondaryReleaseType,
+    parse_release_types,
+    release_types,
 };
 pub use sort::{
     SortName,
@@ -91,6 +99,9 @@ pub struct RawTrackTags {
     pub media: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub barcode: Option<String>,
+    /// The release type tag's values, as written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release_types: Vec<String>,
     pub disc: Option<u32>,
     pub disc_total: Option<u32>,
     pub track: Option<u32>,
@@ -136,6 +147,8 @@ pub struct TrackMetadata {
     pub media_formats: Vec<MediaFormat>,
     #[serde(default)]
     pub barcode: Option<String>,
+    #[serde(default)]
+    pub release_types: ReleaseTypes,
     /// Gain in dB relative to the ReplayGain 2.0 reference (-18 LUFS).
     #[serde(default)]
     pub track_gain_db: Option<f64>,
@@ -294,6 +307,7 @@ pub fn process_raw_tags(raw_tags: Vec<RawTrackTags>) -> Vec<TrackMetadata> {
                 .map(parse_media_formats)
                 .unwrap_or_default(),
             barcode: raw.barcode.as_deref().and_then(normalize_barcode),
+            release_types: parse_release_types(&raw.release_types),
             track_gain_db: raw.gain.track_gain_db(),
             album_gain_db: raw.gain.album_gain_db(),
         };
@@ -524,6 +538,7 @@ mod tests {
             sort_names: Default::default(),
             media: None,
             barcode: None,
+            release_types: Default::default(),
             disc: Some(1),
             disc_total: Some(1),
             track: Some(1),
@@ -564,6 +579,7 @@ mod tests {
             sort_names: Default::default(),
             media: None,
             barcode: None,
+            release_types: Default::default(),
             disc: None,
             disc_total: None,
             track: None,
@@ -595,6 +611,7 @@ mod tests {
             sort_names: Default::default(),
             media: None,
             barcode: None,
+            release_types: Default::default(),
             disc: None,
             disc_total: None,
             track: None,
@@ -632,6 +649,7 @@ mod tests {
             sort_names: Default::default(),
             media: None,
             barcode: None,
+            release_types: Default::default(),
             disc: Some(1),
             disc_total: Some(1),
             track: Some(1),
@@ -668,6 +686,7 @@ mod tests {
             sort_names: Default::default(),
             media: None,
             barcode: None,
+            release_types: Default::default(),
             disc: Some(1),
             disc_total: Some(1),
             track: Some(1),
@@ -718,6 +737,7 @@ mod tests {
             sort_names: Default::default(),
             media: None,
             barcode: None,
+            release_types: Default::default(),
             disc: Some(1),
             disc_total: Some(1),
             track: Some(1),
@@ -782,6 +802,7 @@ mod tests {
             sort_names: Default::default(),
             media: None,
             barcode: None,
+            release_types: Default::default(),
             disc: Some(1),
             disc_total: Some(1),
             track: Some(1),
@@ -839,6 +860,7 @@ mod tests {
             sort_names: Default::default(),
             media: None,
             barcode: None,
+            release_types: Default::default(),
             disc: Some(1),
             disc_total: Some(1),
             track: Some(2),
@@ -881,6 +903,7 @@ mod tests {
             sort_names: Default::default(),
             media: None,
             barcode: None,
+            release_types: Default::default(),
             disc: Some(1),
             disc_total: Some(1),
             track: Some(1),
@@ -912,6 +935,7 @@ mod tests {
             sort_names: Default::default(),
             media: None,
             barcode: None,
+            release_types: Default::default(),
             disc: Some(1),
             disc_total: Some(1),
             track: Some(1),
@@ -944,6 +968,7 @@ mod tests {
             sort_names: Default::default(),
             media: None,
             barcode: None,
+            release_types: Default::default(),
             disc: Some(1),
             disc_total: Some(1),
             track: Some(1),
@@ -1125,6 +1150,7 @@ mod tests {
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             track_gain_db: None,
             album_gain_db: None,
         }

@@ -160,6 +160,10 @@ pub(crate) fn apply_mapping(
         },
         media: non_empty_string(tag, ItemKey::OriginalMediaType),
         barcode: non_empty_string(tag, ItemKey::Barcode),
+        release_types: tag
+            .get_strings(ItemKey::MusicBrainzReleaseType)
+            .map(str::to_string)
+            .collect(),
         disc: tag.disk(),
         disc_total: tag.disk_total(),
         track: tag.track(),
@@ -613,6 +617,16 @@ mod tests {
             );
             assert_eq!(raw.sort_names.artists, expected_artists, "{tag_type:?}");
         }
+    }
+
+    #[test]
+    fn release_type_values_are_read_as_tagged() {
+        let tag = format_tag(
+            lofty::tag::TagType::VorbisComments,
+            &[("RELEASETYPE", &["album", "compilation"])],
+        );
+        let raw = apply_mapping(&tag, &FileProperties::default(), "test", &default_config());
+        assert_eq!(raw.release_types, ["album", "compilation"]);
     }
 
     #[test]

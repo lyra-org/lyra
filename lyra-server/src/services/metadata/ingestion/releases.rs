@@ -45,6 +45,7 @@ use lyra_db::{
     labels::LabelInput,
     metadata::layers::{
         FieldInput,
+        FieldValue,
         edges::LayerRelationInput,
         field_value,
     },
@@ -417,6 +418,8 @@ pub(crate) fn persist_release(
     let media_formats = scanned_media_formats(&release_tracks);
     let barcode =
         lyra_metadata::release_barcode(release_tracks.iter().map(|t| t.meta.barcode.as_deref()));
+    let release_types =
+        lyra_metadata::release_types(release_tracks.iter().map(|t| &t.meta.release_types));
     let track_ids_for_release: Vec<DbId> = release_tracks
         .iter()
         .filter_map(|track| track.track_db_id)
@@ -536,6 +539,34 @@ pub(crate) fn persist_release(
             scanned_sort_title.map(Some)
         },
     );
+    // The primary and secondary types are one tag: a batch that tags either
+    // replaces both.
+    if release_types.is_empty() {
+        for field in [MetadataField::ReleaseType, MetadataField::SecondaryTypes] {
+            release_layer.supply_input(field, or_stored(field, None));
+        }
+    } else {
+        release_layer.supply_input(
+            MetadataField::ReleaseType,
+            Some(
+                release_types
+                    .primary
+                    .map(|primary| FieldInput::Value(FieldValue::ReleaseType(primary.into()))),
+            ),
+        );
+        release_layer.supply_input(
+            MetadataField::SecondaryTypes,
+            Some((!release_types.secondary.is_empty()).then(|| {
+                FieldInput::Value(FieldValue::SecondaryTypes(
+                    release_types
+                        .secondary
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                ))
+            })),
+        );
+    }
     release_layer.supply_input(
         MetadataField::Genres,
         or_stored(
@@ -599,6 +630,7 @@ pub(crate) fn persist_release(
             sort_names,
             media_formats: _,
             barcode: _,
+            release_types: _,
             source_kind,
             source_key,
             segment_start_ms,

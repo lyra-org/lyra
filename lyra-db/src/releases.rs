@@ -161,6 +161,38 @@ macro_rules! db_string_enum {
     };
 }
 
+impl From<lyra_metadata::ReleaseType> for ReleaseType {
+    fn from(value: lyra_metadata::ReleaseType) -> Self {
+        match value {
+            lyra_metadata::ReleaseType::Album => Self::Album,
+            lyra_metadata::ReleaseType::Single => Self::Single,
+            lyra_metadata::ReleaseType::EP => Self::EP,
+            lyra_metadata::ReleaseType::Broadcast => Self::Broadcast,
+            lyra_metadata::ReleaseType::Other => Self::Other,
+        }
+    }
+}
+
+impl From<lyra_metadata::SecondaryReleaseType> for SecondaryReleaseType {
+    fn from(value: lyra_metadata::SecondaryReleaseType) -> Self {
+        use lyra_metadata::SecondaryReleaseType as Scanned;
+        match value {
+            Scanned::Compilation => Self::Compilation,
+            Scanned::Soundtrack => Self::Soundtrack,
+            Scanned::Spokenword => Self::Spokenword,
+            Scanned::Interview => Self::Interview,
+            Scanned::Audiobook => Self::Audiobook,
+            Scanned::AudioDrama => Self::AudioDrama,
+            Scanned::Live => Self::Live,
+            Scanned::Remix => Self::Remix,
+            Scanned::DjMix => Self::DjMix,
+            Scanned::Mixtape => Self::Mixtape,
+            Scanned::Demo => Self::Demo,
+            Scanned::FieldRecording => Self::FieldRecording,
+        }
+    }
+}
+
 db_string_enum!(ReleaseType);
 db_string_enum!(SecondaryReleaseType);
 

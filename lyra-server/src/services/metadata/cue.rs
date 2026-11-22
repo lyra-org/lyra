@@ -676,6 +676,7 @@ pub(super) async fn parse_cue_metadata_for_entry(
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             source_kind: Some(SOURCE_KIND_CUE.to_string()),
             source_key: build_cue_source_key(&cue_entry.id, track.track_no),
             segment_start_ms: Some(start_ms),
@@ -1029,6 +1030,9 @@ pub(super) fn merge_embedded_into_cue_metadata(
     if !embedded.media_formats.is_empty() {
         cue.media_formats = embedded.media_formats.clone();
     }
+    if !embedded.release_types.is_empty() {
+        cue.release_types = embedded.release_types.clone();
+    }
     for relation in &embedded.artist_relations {
         if !cue
             .artist_relations
@@ -1106,6 +1110,7 @@ mod tests {
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             source_kind: None,
             source_key: format!("entry:{entry_id}:embedded"),
             segment_start_ms: None,
@@ -1237,6 +1242,17 @@ mod tests {
         assert_eq!(cue.genres, Some(vec!["Soundtrack".to_string()]));
         assert_eq!(cue.title.as_deref(), Some("Cue Track"));
         assert_eq!(cue.artists, Some(vec!["Cue Performer".to_string()]));
+    }
+
+    #[test]
+    fn merge_embedded_into_cue_keeps_the_embedded_release_types() {
+        let mut embedded = test_track(1);
+        embedded.release_types = lyra_metadata::parse_release_types(["album", "live"]);
+        for preserve_cue_track_identity in [false, true] {
+            let mut cue = test_track(1);
+            merge_embedded_into_cue_metadata(&mut cue, &embedded, preserve_cue_track_identity);
+            assert_eq!(cue.release_types, embedded.release_types);
+        }
     }
 
     #[test]

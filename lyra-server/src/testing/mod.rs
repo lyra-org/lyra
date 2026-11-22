@@ -942,6 +942,7 @@ mod tests {
             sort_names: Default::default(),
             media: None,
             barcode: None,
+            release_types: Default::default(),
             disc: Some(1),
             disc_total: None,
             track: Some(track),

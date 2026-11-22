@@ -457,6 +457,7 @@ mod tests {
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             source_kind: Some("embedded_tags".to_string()),
             source_key: format!("entry:{}:embedded", entry_db_id.0),
             segment_start_ms: None,
@@ -1105,6 +1106,7 @@ mod tests {
                 sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
+                release_types: Default::default(),
                 source_kind: Some("embedded_tags".to_string()),
                 source_key: format!("entry:{}:embedded", entry_db_id.0),
                 segment_start_ms: None,
@@ -1183,6 +1185,7 @@ mod tests {
                 sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
+                release_types: Default::default(),
                 source_kind: Some("embedded_tags".to_string()),
                 source_key: format!("entry:{}:embedded", entry_db_id.0),
                 segment_start_ms: None,
@@ -1626,6 +1629,7 @@ mod tests {
                 metadata.label = Some("Label".to_string());
                 metadata.catalog_number = Some("CAT-1".to_string());
                 metadata.barcode = Some("0123456789012".to_string());
+                metadata.release_types = lyra_metadata::parse_release_types(["album/live"]);
             }
             tracks.push(metadata);
         }
@@ -1633,7 +1637,14 @@ mod tests {
         Ok((library_id, tracks))
     }
 
-    type ReleaseScanFields = (Option<String>, Vec<String>, Vec<String>, Option<String>);
+    type ReleaseScanFields = (
+        Option<String>,
+        Vec<String>,
+        Vec<String>,
+        Option<String>,
+        Option<lyra_db::releases::ReleaseType>,
+        Option<Vec<lyra_db::releases::SecondaryReleaseType>>,
+    );
 
     fn release_scan_fields(db: &DbAny) -> anyhow::Result<ReleaseScanFields> {
         let release = select_releases(db)?
@@ -1649,7 +1660,14 @@ mod tests {
             .into_iter()
             .map(|label| format!("{} {:?}", label.label.name, label.catalog_number))
             .collect();
-        Ok((release.release_date, genres, labels, release.barcode))
+        Ok((
+            release.release_date,
+            genres,
+            labels,
+            release.barcode,
+            release.release_type,
+            release.secondary_types,
+        ))
     }
 
     #[test]
@@ -1661,6 +1679,11 @@ mod tests {
         assert_eq!(full.1, vec!["Rock"]);
         assert_eq!(full.2.len(), 1);
         assert!(full.3.is_some());
+        assert_eq!(full.4, Some(lyra_db::releases::ReleaseType::Album));
+        assert_eq!(
+            full.5,
+            Some(vec![lyra_db::releases::SecondaryReleaseType::Live])
+        );
 
         apply_whole_read(&mut db, library_id, vec![tracks[1].clone()])?;
 
@@ -1679,14 +1702,44 @@ mod tests {
             track.label = None;
             track.catalog_number = None;
             track.barcode = None;
+            track.release_types = Default::default();
         }
 
         apply_whole_read(&mut db, library_id, tracks)?;
 
         assert_eq!(
             release_scan_fields(&db)?,
-            (None, Vec::new(), Vec::new(), None)
+            (None, Vec::new(), Vec::new(), None, None, None)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_partial_rescan_tagging_release_types_replaces_both() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let (library_id, mut tracks) = two_disc_release(&mut db)?;
+        tracks[1].release_types = lyra_metadata::parse_release_types(["ep"]);
+
+        apply_whole_read(&mut db, library_id, vec![tracks[1].clone()])?;
+
+        let fields = release_scan_fields(&db)?;
+        assert_eq!(
+            (fields.4, fields.5),
+            (Some(lyra_db::releases::ReleaseType::EP), None)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tracks_that_disagree_on_release_types_leave_them_unset() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let (library_id, mut tracks) = two_disc_release(&mut db)?;
+        tracks[1].release_types = lyra_metadata::parse_release_types(["album", "compilation"]);
+
+        apply_whole_read(&mut db, library_id, tracks)?;
+
+        let fields = release_scan_fields(&db)?;
+        assert_eq!((fields.4, fields.5), (None, None));
         Ok(())
     }
 
@@ -2014,6 +2067,7 @@ mod tests {
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             source_kind: Some("embedded_tags".to_string()),
             source_key: format!("entry:{}:embedded", entry_db_id.0),
             segment_start_ms: None,
@@ -2232,6 +2286,7 @@ mod tests {
                 sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
+                release_types: Default::default(),
                 source_kind: Some("embedded_tags".to_string()),
                 source_key: format!("entry:{}:embedded", entry_id.0),
                 segment_start_ms: None,
@@ -2312,6 +2367,7 @@ mod tests {
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             source_kind: Some("embedded_tags".to_string()),
             source_key: format!("entry:{}:embedded", entry_id.0),
             segment_start_ms: None,
@@ -2391,6 +2447,7 @@ mod tests {
                 sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
+                release_types: Default::default(),
                 source_kind: Some("embedded_tags".to_string()),
                 source_key: format!("entry:{}:embedded", entry_id.0),
                 segment_start_ms: None,
@@ -2671,6 +2728,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
+                release_types: Default::default(),
                 source_kind: Some("embedded_tags".to_string()),
                 source_key: format!("entry:{}:embedded", entry_one.0),
                 segment_start_ms: None,
@@ -2705,6 +2763,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
+                release_types: Default::default(),
                 source_kind: Some("embedded_tags".to_string()),
                 source_key: format!("entry:{}:embedded", entry_two.0),
                 segment_start_ms: None,
@@ -2776,6 +2835,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
+                release_types: Default::default(),
                 source_kind: Some("embedded_tags".to_string()),
                 source_key: format!("entry:{}:embedded", entry_one.0),
                 segment_start_ms: None,
@@ -2810,6 +2870,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
+                release_types: Default::default(),
                 source_kind: Some("embedded_tags".to_string()),
                 source_key: format!("entry:{}:embedded", entry_two.0),
                 segment_start_ms: None,
@@ -2882,6 +2943,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
+                release_types: Default::default(),
                 source_kind: Some("embedded_tags".to_string()),
                 source_key: format!("entry:{}:embedded", entry_one.0),
                 segment_start_ms: None,
@@ -2916,6 +2978,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
+                release_types: Default::default(),
                 source_kind: Some("embedded_tags".to_string()),
                 source_key: format!("entry:{}:embedded", entry_two.0),
                 segment_start_ms: None,
@@ -2954,6 +3017,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
+                release_types: Default::default(),
                 source_kind: Some("embedded_tags".to_string()),
                 source_key: format!("entry:{}:embedded", entry_one.0),
                 segment_start_ms: None,
@@ -2988,6 +3052,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
+                release_types: Default::default(),
                 source_kind: Some("embedded_tags".to_string()),
                 source_key: format!("entry:{}:embedded", entry_two.0),
                 segment_start_ms: None,
@@ -3242,6 +3307,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             source_kind: Some("embedded_tags".to_string()),
             source_key: format!("entry:{}:embedded", entry_db_id.0),
             segment_start_ms: None,
@@ -3359,6 +3425,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             source_kind: Some("embedded_tags".to_string()),
             source_key: format!("entry:{}:embedded", entry_db_id.0),
             segment_start_ms: None,
@@ -3428,6 +3495,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             source_kind: Some("embedded_tags".to_string()),
             source_key: format!("entry:{}:embedded", entry_db_id.0),
             segment_start_ms: None,
@@ -3489,6 +3557,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             source_kind: Some("embedded_tags".to_string()),
             source_key: format!("entry:{}:embedded", entry_db_id.0),
             segment_start_ms: None,
@@ -3563,6 +3632,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             source_kind: Some("embedded_tags".to_string()),
             source_key: format!("entry:{}:embedded", entry_db_id.0),
             segment_start_ms: None,
@@ -3644,6 +3714,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             source_kind: Some("embedded_tags".to_string()),
             source_key: format!("entry:{}:embedded", entry_db_id.0),
             segment_start_ms: None,
@@ -3811,6 +3882,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             sort_names,
             media: None,
             barcode: None,
+            release_types: Default::default(),
             disc: Some(1),
             disc_total: None,
             track: None,
@@ -4336,6 +4408,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
+            release_types: Default::default(),
             source_kind: Some("embedded_tags".to_string()),
             source_key: format!("entry:{}:embedded", entry_db_id.0),
             segment_start_ms: None,
