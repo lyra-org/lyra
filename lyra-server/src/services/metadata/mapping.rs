@@ -16,6 +16,8 @@ use lofty::{
 use lyra_metadata::{
     RawGainTags,
     RawTrackTags,
+    SortName,
+    SortNames,
 };
 
 use lyra_db::metadata::mapping_config::{
@@ -59,6 +61,19 @@ pub(crate) const SOURCE_KEYS: &[(&str, ItemKey)] = &[
     ("Genre", ItemKey::Genre),
     ("Label", ItemKey::Label),
     ("CatalogNumber", ItemKey::CatalogNumber),
+];
+
+// Every name key lofty gives a sort key, paired with it, by the kind of name it holds.
+const TITLE_SORT_KEYS: &[(ItemKey, ItemKey)] =
+    &[(ItemKey::TrackTitle, ItemKey::TrackTitleSortOrder)];
+const ALBUM_SORT_KEYS: &[(ItemKey, ItemKey)] = &[
+    (ItemKey::AlbumTitle, ItemKey::AlbumTitleSortOrder),
+    (ItemKey::ShowName, ItemKey::ShowNameSortOrder),
+];
+const ARTIST_SORT_KEYS: &[(ItemKey, ItemKey)] = &[
+    (ItemKey::TrackArtist, ItemKey::TrackArtistSortOrder),
+    (ItemKey::AlbumArtist, ItemKey::AlbumArtistSortOrder),
+    (ItemKey::Composer, ItemKey::ComposerSortOrder),
 ];
 
 pub(crate) fn resolve_item_key(name: &str) -> Option<ItemKey> {
@@ -138,6 +153,11 @@ pub(crate) fn apply_mapping(
         genres,
         label,
         catalog_number,
+        sort_names: SortNames {
+            titles: sort_names(tag, TITLE_SORT_KEYS),
+            albums: sort_names(tag, ALBUM_SORT_KEYS),
+            artists: sort_names(tag, ARTIST_SORT_KEYS),
+        },
         media: non_empty_string(tag, ItemKey::OriginalMediaType),
         barcode: non_empty_string(tag, ItemKey::Barcode),
         disc: tag.disk(),
@@ -249,6 +269,16 @@ fn non_empty_string(tag: &Tag, key: ItemKey) -> Option<String> {
     tag.get_string(key)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+/// Sort values are read whatever the mapping does with their names: they
+/// apply only to names equal to the ones they sort.
+fn sort_names(tag: &Tag, keys: &[(ItemKey, ItemKey)]) -> Vec<SortName> {
+    keys.iter()
+        .flat_map(|&(name_key, sort_key)| {
+            lyra_metadata::pair_sort_names(tag.get_strings(name_key), tag.get_strings(sort_key))
+        })
+        .collect()
 }
 
 fn fill_scalar(slot: &mut Option<String>, tag: &Tag, key: ItemKey) {
@@ -410,6 +440,192 @@ mod tests {
             );
             assert_eq!(raw.genres, vec!["Stage & Screen"], "blank value {blank:?}");
         }
+    }
+
+    fn sort_name(name: &str, sort_name: &str) -> SortName {
+        SortName {
+            name: name.to_string(),
+            sort_name: sort_name.to_string(),
+        }
+    }
+
+    /// A tag read from `fields` as a file of `tag_type` stores them: each
+    /// Vorbis field, ID3v2 frame or MP4 atom by its own name, holding `values`.
+    fn format_tag(tag_type: lofty::tag::TagType, fields: &[(&str, &[&str])]) -> Tag {
+        use lofty::{
+            id3::v2::{
+                Frame,
+                FrameId,
+                Id3v2Tag,
+                TextInformationFrame,
+            },
+            mp4::{
+                Atom,
+                AtomData,
+                AtomIdent,
+                Ilst,
+            },
+            ogg::tag::VorbisComments,
+            tag::TagType,
+        };
+
+        match tag_type {
+            TagType::VorbisComments => {
+                let mut comments = VorbisComments::new();
+                for &(key, values) in fields {
+                    for value in values {
+                        comments.push(key.to_string(), value.to_string());
+                    }
+                }
+                comments.into()
+            }
+            TagType::Id3v2 => {
+                let mut id3 = Id3v2Tag::new();
+                for &(id, values) in fields {
+                    id3.insert(Frame::Text(TextInformationFrame::new(
+                        FrameId::new(id.to_string()).expect("frame id"),
+                        lofty::TextEncoding::UTF8,
+                        values.join("\0"),
+                    )));
+                }
+                id3.into()
+            }
+            TagType::Mp4Ilst => {
+                let mut ilst = Ilst::new();
+                for &(fourcc, values) in fields {
+                    let fourcc: [u8; 4] = fourcc
+                        .chars()
+                        .map(|ch| ch as u8)
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .expect("fourcc");
+                    ilst.insert(
+                        Atom::from_collection(
+                            AtomIdent::Fourcc(fourcc),
+                            values
+                                .iter()
+                                .map(|value| AtomData::UTF8(value.to_string()))
+                                .collect(),
+                        )
+                        .expect("atom"),
+                    );
+                }
+                ilst.into()
+            }
+            other => unreachable!("no fields for {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sort_tags_pair_with_the_names_they_sort_in_each_format() {
+        use lofty::tag::TagType;
+
+        let artists: &[&str] = &["鹿乃", "目黒将司"];
+        let artist_sorts: &[&str] = &["シカダイ", "Meguro, Shōji"];
+        /// A format's title, album, artist and album-artist keys, each followed by
+        /// its sort key, and its composer and composer sort keys.
+        type FormatKeys = (TagType, [&'static str; 8], Option<[&'static str; 2]>);
+        // lofty knows no composer sort key in Vorbis comments.
+        let formats: [FormatKeys; 3] = [
+            (
+                TagType::VorbisComments,
+                [
+                    "TITLE",
+                    "TITLESORT",
+                    "ALBUM",
+                    "ALBUMSORT",
+                    "ARTIST",
+                    "ARTISTSORT",
+                    "ALBUMARTIST",
+                    "ALBUMARTISTSORT",
+                ],
+                None,
+            ),
+            (
+                TagType::Id3v2,
+                [
+                    "TIT2", "TSOT", "TALB", "TSOA", "TPE1", "TSOP", "TPE2", "TSO2",
+                ],
+                Some(["TCOM", "TSOC"]),
+            ),
+            (
+                TagType::Mp4Ilst,
+                [
+                    "\u{a9}nam",
+                    "sonm",
+                    "\u{a9}alb",
+                    "soal",
+                    "\u{a9}ART",
+                    "soar",
+                    "aART",
+                    "soaa",
+                ],
+                Some(["\u{a9}wrt", "soco"]),
+            ),
+        ];
+        for (
+            tag_type,
+            [
+                title,
+                title_sort,
+                album,
+                album_sort,
+                artist,
+                artist_sort,
+                album_artist,
+                album_artist_sort,
+            ],
+            composer_keys,
+        ) in formats
+        {
+            let mut fields: Vec<(&str, &[&str])> = vec![
+                (title, &["夜に駆ける"]),
+                (title_sort, &["ヨルニカケル"]),
+                (album, &["THE BOOK"]),
+                (album_sort, &["BOOK, THE"]),
+                (artist, artists),
+                (artist_sort, artist_sorts),
+                (album_artist, &["YOASOBI"]),
+                (album_artist_sort, &["ＹＯＡＳＯＢＩ"]),
+            ];
+            let mut expected_artists = vec![
+                sort_name("鹿乃", "シカダイ"),
+                sort_name("目黒将司", "Meguro, Shōji"),
+                sort_name("YOASOBI", "ＹＯＡＳＯＢＩ"),
+            ];
+            if let Some([composer, composer_sort]) = composer_keys {
+                fields.push((composer, &["Ayase", "Iri"]));
+                fields.push((composer_sort, &["アヤセ", "イリ"]));
+                expected_artists.extend([sort_name("Ayase", "アヤセ"), sort_name("Iri", "イリ")]);
+            }
+            let tag = format_tag(tag_type, &fields);
+            let raw = apply_mapping(&tag, &FileProperties::default(), "test", &default_config());
+            assert_eq!(raw.artists, artists, "{tag_type:?}");
+            assert_eq!(
+                raw.sort_names.titles,
+                vec![sort_name("夜に駆ける", "ヨルニカケル")],
+                "{tag_type:?}"
+            );
+            assert_eq!(
+                raw.sort_names.albums,
+                vec![sort_name("THE BOOK", "BOOK, THE")],
+                "{tag_type:?}"
+            );
+            assert_eq!(raw.sort_names.artists, expected_artists, "{tag_type:?}");
+        }
+    }
+
+    #[test]
+    fn a_blank_title_value_keeps_the_sort_values_unpaired() {
+        let tag = format_tag(
+            lofty::tag::TagType::VorbisComments,
+            &[
+                ("TITLE", &[" ", "Night"]),
+                ("TITLESORT", &["Night reading"]),
+            ],
+        );
+        let raw = apply_mapping(&tag, &FileProperties::default(), "test", &default_config());
+        assert!(raw.sort_names.titles.is_empty());
     }
 
     /// Only FLAC fixtures exist, so other tag formats go unchecked here.

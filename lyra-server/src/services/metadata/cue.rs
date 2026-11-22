@@ -673,6 +673,7 @@ pub(super) async fn parse_cue_metadata_for_entry(
             genres,
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             source_kind: Some(SOURCE_KIND_CUE.to_string()),
@@ -1016,6 +1017,8 @@ pub(super) fn merge_embedded_into_cue_metadata(
 
     merge_opt(&mut cue.album, &embedded.album);
     merge_opt_vec(&mut cue.album_artists, &embedded.album_artists);
+    // Each sort value applies only to a name equal to the one it sorts.
+    cue.sort_names = embedded.sort_names.clone();
     if embedded.date.is_some() || embedded.year.is_some() {
         cue.date = embedded.date.clone();
         cue.year = embedded.year;
@@ -1100,6 +1103,7 @@ mod tests {
             genres: None,
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             source_kind: None,
@@ -1233,6 +1237,28 @@ mod tests {
         assert_eq!(cue.genres, Some(vec!["Soundtrack".to_string()]));
         assert_eq!(cue.title.as_deref(), Some("Cue Track"));
         assert_eq!(cue.artists, Some(vec!["Cue Performer".to_string()]));
+    }
+
+    #[test]
+    fn merge_embedded_into_cue_keeps_the_embedded_sort_tags() {
+        let mut embedded = test_track(1);
+        embedded.title = Some("Container Title".to_string());
+        embedded.sort_names.titles = vec![lyra_metadata::SortName {
+            name: "Container Title".to_string(),
+            sort_name: "Title, Container".to_string(),
+        }];
+        for preserve_cue_track_identity in [false, true] {
+            let mut cue = test_track(1);
+            cue.title = Some("Cue Track".to_string());
+            merge_embedded_into_cue_metadata(&mut cue, &embedded, preserve_cue_track_identity);
+            assert_eq!(cue.sort_names, embedded.sort_names);
+            // A sort value applies only to the title it sorts.
+            let title = cue.title.as_deref().unwrap_or_default();
+            assert_eq!(
+                cue.sort_names.title(title).is_some(),
+                !preserve_cue_track_identity
+            );
+        }
     }
 
     #[test]

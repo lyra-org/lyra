@@ -27,6 +27,7 @@ pub(crate) struct TrackMetadata {
     pub(crate) genres: Option<Vec<String>>,
     pub(crate) label: Option<String>,
     pub(crate) catalog_number: Option<String>,
+    pub(crate) sort_names: lyra_metadata::SortNames,
     pub(crate) media_formats: Vec<lyra_metadata::MediaFormat>,
     pub(crate) barcode: Option<String>,
     pub(crate) source_kind: Option<String>,

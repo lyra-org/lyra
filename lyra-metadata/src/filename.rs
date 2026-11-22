@@ -231,6 +231,7 @@ mod tests {
             genres: None,
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             track_gain_db: None,

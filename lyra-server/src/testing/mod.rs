@@ -939,6 +939,7 @@ mod tests {
             genres: Vec::new(),
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media: None,
             barcode: None,
             disc: Some(1),

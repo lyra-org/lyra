@@ -453,6 +453,7 @@ mod tests {
             genres: None,
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             source_kind: Some("embedded_tags".to_string()),
@@ -1100,6 +1101,7 @@ mod tests {
                 genres: Some(vec!["Jpop".to_string()]),
                 label: None,
                 catalog_number: None,
+                sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
                 source_kind: Some("embedded_tags".to_string()),
@@ -1177,6 +1179,7 @@ mod tests {
                 genres: None,
                 label: None,
                 catalog_number: None,
+                sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
                 source_kind: Some("embedded_tags".to_string()),
@@ -2007,6 +2010,7 @@ mod tests {
             genres: None,
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             source_kind: Some("embedded_tags".to_string()),
@@ -2224,6 +2228,7 @@ mod tests {
                 genres: None,
                 label: label.map(str::to_string),
                 catalog_number: cat.map(str::to_string),
+                sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
                 source_kind: Some("embedded_tags".to_string()),
@@ -2303,6 +2308,7 @@ mod tests {
             genres: None,
             label: Some("Blue Note".to_string()),
             catalog_number: cat.map(str::to_string),
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             source_kind: Some("embedded_tags".to_string()),
@@ -2381,6 +2387,7 @@ mod tests {
                 genres: None,
                 label: Some(label.to_string()),
                 catalog_number: cat.map(str::to_string),
+                sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
                 source_kind: Some("embedded_tags".to_string()),
@@ -2660,6 +2667,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 genres: None,
                 label: None,
                 catalog_number: None,
+                sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
                 source_kind: Some("embedded_tags".to_string()),
@@ -2693,6 +2701,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 genres: None,
                 label: None,
                 catalog_number: None,
+                sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
                 source_kind: Some("embedded_tags".to_string()),
@@ -2763,6 +2772,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 genres: None,
                 label: None,
                 catalog_number: None,
+                sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
                 source_kind: Some("embedded_tags".to_string()),
@@ -2796,6 +2806,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 genres: None,
                 label: None,
                 catalog_number: None,
+                sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
                 source_kind: Some("embedded_tags".to_string()),
@@ -2867,6 +2878,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 genres: None,
                 label: None,
                 catalog_number: None,
+                sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
                 source_kind: Some("embedded_tags".to_string()),
@@ -2900,6 +2912,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 genres: None,
                 label: None,
                 catalog_number: None,
+                sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
                 source_kind: Some("embedded_tags".to_string()),
@@ -2937,6 +2950,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 genres: None,
                 label: None,
                 catalog_number: None,
+                sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
                 source_kind: Some("embedded_tags".to_string()),
@@ -2970,6 +2984,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 genres: None,
                 label: None,
                 catalog_number: None,
+                sort_names: Default::default(),
                 media_formats: Vec::new(),
                 barcode: None,
                 source_kind: Some("embedded_tags".to_string()),
@@ -3223,6 +3238,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             genres: None,
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             source_kind: Some("embedded_tags".to_string()),
@@ -3339,6 +3355,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             genres: None,
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             source_kind: Some("embedded_tags".to_string()),
@@ -3407,6 +3424,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             genres: None,
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             source_kind: Some("embedded_tags".to_string()),
@@ -3467,6 +3485,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             genres: None,
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             source_kind: Some("embedded_tags".to_string()),
@@ -3540,6 +3559,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             genres: None,
             label: Some("Tag Label".to_string()),
             catalog_number: Some("TAG-001".to_string()),
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             source_kind: Some("embedded_tags".to_string()),
@@ -3620,6 +3640,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             genres: None,
             label: Some("Different Tag Label".to_string()),
             catalog_number: Some("TAG-999".to_string()),
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             source_kind: Some("embedded_tags".to_string()),
@@ -3746,6 +3767,336 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             !layer_fields.contains_key(&MetadataField::SortTitle),
             "an untagged field must stay absent instead of null"
         );
+        Ok(())
+    }
+
+    fn sort_names(pairs: &[(&str, &str)]) -> Vec<lyra_metadata::SortName> {
+        pairs
+            .iter()
+            .map(|(name, sort_name)| lyra_metadata::SortName {
+                name: name.to_string(),
+                sort_name: sort_name.to_string(),
+            })
+            .collect()
+    }
+
+    fn artist_sort_name(db: &DbAny, name: &str) -> anyhow::Result<Option<String>> {
+        let artist_db_id = artist_named(db, name)?.ok_or_else(|| anyhow!("{name} missing"))?;
+        Ok(lyra_db::artists::get_by_id(db, artist_db_id)?
+            .ok_or_else(|| anyhow!("{name} missing"))?
+            .sort_name)
+    }
+
+    fn raw_track(
+        path: &str,
+        album: &str,
+        album_artists: &[&str],
+        artists: &[&str],
+        title: &str,
+        sort_names: lyra_metadata::SortNames,
+    ) -> lyra_metadata::RawTrackTags {
+        let strings = |values: &[&str]| values.iter().map(ToString::to_string).collect();
+        lyra_metadata::RawTrackTags {
+            file_path: path.to_string(),
+            album: Some(album.to_string()),
+            album_artists: strings(album_artists),
+            artists: strings(artists),
+            title: Some(title.to_string()),
+            date: None,
+            copyright: None,
+            genres: Vec::new(),
+            label: None,
+            catalog_number: None,
+            sort_names,
+            media: None,
+            barcode: None,
+            disc: Some(1),
+            disc_total: None,
+            track: None,
+            track_total: None,
+            duration_ms: 1_000,
+            gain: Default::default(),
+            title_from_tags_only: false,
+            year_from_tags_only: false,
+        }
+    }
+
+    /// Reads `raw` as a scan does and connects a file entry for it to the library.
+    fn scanned_track(
+        db: &mut DbAny,
+        library_id: DbId,
+        raw: lyra_metadata::RawTrackTags,
+    ) -> anyhow::Result<TrackMetadata> {
+        let entry = insert_entry(db, &raw.file_path)?;
+        connect(db, library_id, entry)?;
+        let track = crate::services::metadata::mapping::process_tags(vec![raw])
+            .tracks
+            .pop()
+            .ok_or_else(|| anyhow!("track rejected"))?;
+        Ok(crate::services::metadata::embedded_track_metadata(
+            entry,
+            &format!("entry-{}", entry.0),
+            Default::default(),
+            track,
+        ))
+    }
+
+    #[test]
+    fn sort_tags_apply_to_the_names_they_sort() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = test_db::insert_test_library_node(&mut db, "Sorts", PathBuf::from("/m"))?;
+        let library_id = library.db_id.unwrap();
+        let joined = "陣内一真 & RADWIMPS";
+        let cv = "宮村伊澄(CV:内山昂輝)";
+        let featuring = "やなぎなぎ feat. DJみそしるとMCごはん";
+        let mut tracks = Vec::new();
+        for (number, artist, artist_sort, album_sort) in [
+            (1, joined, "RADWIMPS & 陣内一真", "オンガク"),
+            (2, cv, "Miyamura, Izumi(CV:Uchiyama, Kouki)", "オンガク"),
+            (
+                3,
+                featuring,
+                "Yanagi, Nagi feat. DJ misoshiru to MC gohan",
+                "ｵﾝｶﾞｸ",
+            ),
+        ] {
+            let title = format!("Track {number}");
+            let mut sorts = lyra_metadata::SortNames {
+                albums: sort_names(&[("音楽", album_sort)]),
+                artists: sort_names(&[("鹿乃", "シカダイ"), (artist, artist_sort)]),
+                ..Default::default()
+            };
+            sorts.titles = if number == 1 {
+                sort_names(&[(&title, "トラック 1")])
+            } else {
+                // A sort value for another title, as when tags hold one the track doesn't use.
+                sort_names(&[("Tagged", "Tagged reading")])
+            };
+            let raw = raw_track(
+                &format!("/m/音楽/{number:02}.flac"),
+                "音楽",
+                &["鹿乃"],
+                &[artist],
+                &title,
+                sorts,
+            );
+            tracks.push(scanned_track(&mut db, library_id, raw)?);
+        }
+        apply_whole_read(&mut db, library_id, tracks)?;
+
+        let release_db_id = only_release(&db)?;
+        let release = lyra_db::releases::get_by_id(&db, release_db_id)?
+            .ok_or_else(|| anyhow!("release missing"))?;
+        assert_eq!(release.sort_title.as_deref(), Some("オンガク"));
+        let titles: HashMap<String, (Option<String>, bool)> =
+            lyra_db::tracks::get(&db, release_db_id)?
+                .into_iter()
+                .map(|track| {
+                    let layer = local_layer(&db, track.db_id.unwrap().into())?;
+                    Ok((
+                        track.track_title,
+                        (
+                            track.sort_title,
+                            layer.fields.contains_key(&MetadataField::SortTitle),
+                        ),
+                    ))
+                })
+                .collect::<anyhow::Result<_>>()?;
+        assert_eq!(titles["Track 1"], (Some("トラック 1".to_string()), true));
+        assert_eq!(titles["Track 2"], (None, false));
+        assert_eq!(artist_sort_name(&db, "鹿乃")?.as_deref(), Some("シカダイ"));
+        // A joined credit stays one artist, which its sort value names exactly.
+        assert_eq!(
+            artist_sort_name(&db, joined)?.as_deref(),
+            Some("RADWIMPS & 陣内一真")
+        );
+        for unsorted in ["宮村伊澄", "内山昂輝", "やなぎなぎ", "DJみそしるとMCごはん"]
+        {
+            assert_eq!(artist_sort_name(&db, unsorted)?, None, "{unsorted}");
+            assert!(
+                !local_layer(&db, artist_named(&db, unsorted)?.unwrap())?
+                    .fields
+                    .contains_key(&MetadataField::SortName),
+                "{unsorted}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn album_artist_sort_tags_reach_only_the_releases_artists() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = test_db::insert_test_library_node(&mut db, "Sorts", PathBuf::from("/m"))?;
+        let library_id = library.db_id.unwrap();
+        let first = raw_track(
+            "/m/Album/01.flac",
+            "Album",
+            &["A"],
+            &["Character (CV. B)"],
+            "One",
+            lyra_metadata::SortNames {
+                artists: sort_names(&[("A", "A reading")]),
+                ..Default::default()
+            },
+        );
+        let second = raw_track(
+            "/m/Album/02.flac",
+            "Album",
+            &["B"],
+            &["C"],
+            "Two",
+            lyra_metadata::SortNames {
+                artists: sort_names(&[("B", "B reading")]),
+                ..Default::default()
+            },
+        );
+        let tracks = vec![
+            scanned_track(&mut db, library_id, first)?,
+            scanned_track(&mut db, library_id, second)?,
+        ];
+        apply_whole_read(&mut db, library_id, tracks)?;
+
+        let release_artists: Vec<String> = lyra_db::artists::get(&db, only_release(&db)?)?
+            .into_iter()
+            .map(|artist| artist.artist_name)
+            .collect();
+        assert_eq!(release_artists, ["A"]);
+        assert_eq!(
+            voice_actors_of(&db, artist_named(&db, "Character")?.unwrap())?,
+            ["B"]
+        );
+        assert_eq!(artist_sort_name(&db, "A")?.as_deref(), Some("A reading"));
+        assert_eq!(artist_sort_name(&db, "B")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_retitled_release_drops_the_stored_sort_title() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = test_db::insert_test_library_node(&mut db, "Sorts", PathBuf::from("/m"))?;
+        let library_id = library.db_id.unwrap();
+        let mut tracks = Vec::new();
+        for number in 1..=2 {
+            let entry = insert_entry(&mut db, &format!("/m/Album/{number:02}.flac"))?;
+            connect(&mut db, library_id, entry)?;
+            let mut meta = track_metadata(entry.0, "Old", "Artist", None, Some(1), number);
+            meta.sort_names.albums = sort_names(&[("Old", "Old reading")]);
+            tracks.push(meta);
+        }
+        apply_whole_read(&mut db, library_id, tracks.clone())?;
+        let release_db_id = only_release(&db)?;
+        let release = |db: &DbAny| -> anyhow::Result<Release> {
+            lyra_db::releases::get_by_id(db, release_db_id)?
+                .ok_or_else(|| anyhow!("release missing"))
+        };
+        assert_eq!(release(&db)?.sort_title.as_deref(), Some("Old reading"));
+
+        let mut retitled = tracks[1].clone();
+        retitled.album = Some("New".to_string());
+        retitled.sort_names = Default::default();
+        apply_whole_read(&mut db, library_id, vec![retitled])?;
+        let release = release(&db)?;
+        assert_eq!(release.release_title, "New");
+        assert_eq!(release.sort_title, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_release_sort_title_tie_goes_to_the_lowest_value() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = test_db::insert_test_library_node(&mut db, "Sorts", PathBuf::from("/m"))?;
+        let library_id = library.db_id.unwrap();
+        let mut tracks = Vec::new();
+        for (number, album_sort) in [(1, "YOASOBI B"), (2, "YOASOBI A"), (3, "")] {
+            let entry = insert_entry(&mut db, &format!("/m/Album/{number:02}.flac"))?;
+            connect(&mut db, library_id, entry)?;
+            let mut meta = track_metadata(entry.0, "Album", "YOASOBI", None, Some(1), number);
+            if !album_sort.is_empty() {
+                meta.sort_names.albums = sort_names(&[("Album", album_sort)]);
+            }
+            tracks.push(meta);
+        }
+        apply_whole_read(&mut db, library_id, tracks.clone())?;
+        let release_db_id = only_release(&db)?;
+        let sort_title = |db: &DbAny| -> anyhow::Result<Option<String>> {
+            Ok(lyra_db::releases::get_by_id(db, release_db_id)?
+                .ok_or_else(|| anyhow!("release missing"))?
+                .sort_title)
+        };
+        assert_eq!(sort_title(&db)?.as_deref(), Some("YOASOBI A"));
+
+        // A partial rescan of an untagged track keeps what the others gave.
+        apply_whole_read(&mut db, library_id, vec![tracks[2].clone()])?;
+        assert_eq!(sort_title(&db)?.as_deref(), Some("YOASOBI A"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_artist_takes_its_own_spellings_sort_name_over_an_aliases() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = test_db::insert_test_library_node(&mut db, "Sorts", PathBuf::from("/m"))?;
+        let library_id = library.db_id.unwrap();
+        let artist = insert_artist(&mut db, "Mr Children")?;
+        db.exec_mut(
+            QueryBuilder::insert()
+                .values_uniform([
+                    ("scan_aliases", vec!["Mr.Children".to_string()]).into(),
+                    (lyra_db::artists::SCAN_ALIAS_HOLDER, true).into(),
+                ])
+                .ids(artist)
+                .query(),
+        )?;
+        let mut entries = Vec::new();
+        for number in 1..=2 {
+            let entry = insert_entry(&mut db, &format!("/m/Album/{number:02}.flac"))?;
+            connect(&mut db, library_id, entry)?;
+            entries.push(entry);
+        }
+        let track = |number: usize, spelling: &str, sort_name: Option<&str>| {
+            let mut meta = track_metadata(
+                entries[number].0,
+                "Album",
+                spelling,
+                None,
+                Some(1),
+                1 + number as u32,
+            );
+            if let Some(sort_name) = sort_name {
+                meta.sort_names.artists = sort_names(&[(spelling, sort_name)]);
+            }
+            meta
+        };
+        let sort_name = |db: &DbAny| -> anyhow::Result<Option<String>> {
+            Ok(lyra_db::artists::get_by_id(db, artist)?
+                .ok_or_else(|| anyhow!("artist missing"))?
+                .sort_name)
+        };
+
+        apply_whole_read(
+            &mut db,
+            library_id,
+            vec![track(0, "Mr.Children", Some("Alias"))],
+        )?;
+        assert_eq!(sort_name(&db)?.as_deref(), Some("Alias"));
+
+        apply_whole_read(
+            &mut db,
+            library_id,
+            vec![
+                track(0, "Mr.Children", Some("Alias")),
+                track(1, "Mr Children", Some("Children, Mr")),
+            ],
+        )?;
+        assert_eq!(sort_name(&db)?.as_deref(), Some("Children, Mr"));
+
+        // An alias's sort name never replaces the stored one, and an untagged scan keeps it.
+        for tracks in [
+            vec![track(0, "Mr.Children", Some("Alias"))],
+            vec![track(0, "Mr.Children", None), track(1, "Mr Children", None)],
+        ] {
+            apply_whole_read(&mut db, library_id, tracks)?;
+            assert_eq!(sort_name(&db)?.as_deref(), Some("Children, Mr"));
+        }
         Ok(())
     }
 
@@ -3981,6 +4332,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             genres: None,
             label: Some("Curated Label".to_string()),
             catalog_number: Some("CUR-001".to_string()),
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             source_kind: Some("embedded_tags".to_string()),

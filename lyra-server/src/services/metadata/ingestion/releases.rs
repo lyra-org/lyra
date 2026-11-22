@@ -19,6 +19,7 @@ use agdb::{
     QueryBuilder,
 };
 use lyra_db::nanoid;
+use lyra_metadata::SortName;
 
 use super::super::{
     TrackMetadata,
@@ -251,19 +252,19 @@ fn collect_scanned_artist_relations(
     Ok(())
 }
 
-/// The name an artist's local layer supplies when a tag spelled it `scan_name`:
-/// that spelling when it is the artist's own scan name, or else, when it
-/// reached the artist through a scan alias, the name the layer already holds.
+/// The name an artist's local layer supplies when tags spelled it as
+/// `spellings`: its own scan name when one of them is, or else, when they
+/// reached the artist only through scan aliases, the name the layer already
+/// holds.
 fn scanned_artist_name(
-    db: &impl DbAccess,
-    artist_db_id: DbId,
+    scan_name: Option<&str>,
+    spellings: &[String],
     stored: Option<&MetadataLayer>,
-    scan_name: String,
 ) -> anyhow::Result<Option<String>> {
-    if lyra_db::artists::get_by_id(db, artist_db_id)?
-        .is_some_and(|artist| artist.scan_name == scan_name)
+    if let Some(scan_name) = scan_name
+        && spellings.iter().any(|spelling| spelling == scan_name)
     {
-        return Ok(Some(scan_name));
+        return Ok(Some(scan_name.to_string()));
     }
     stored.map_or(Ok(None), |layer| {
         field_value(&layer.fields, MetadataField::ArtistName)
@@ -320,6 +321,69 @@ fn scanned_release_labels(release_tracks: &[TrackIngest]) -> Option<Vec<LabelInp
     }])
 }
 
+/// The most common of `values`, ties going to the lowest value.
+fn most_common<'a>(values: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for value in values {
+        *counts.entry(value).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .max_by(|(left, left_count), (right, right_count)| {
+            left_count.cmp(right_count).then_with(|| right.cmp(left))
+        })
+        .map(|(value, _)| value.to_string())
+}
+
+/// The sort names a track's tags give the artists it names: those it credits,
+/// and the album artists it names but does not credit.
+fn artist_sort_names(track: &TrackMetadata) -> (Vec<SortName>, Vec<SortName>) {
+    let sort_names = |names: &[String]| -> Vec<SortName> {
+        names
+            .iter()
+            .filter_map(|name| {
+                track.sort_names.artist(name).map(|sort_name| SortName {
+                    name: name.clone(),
+                    sort_name: sort_name.to_string(),
+                })
+            })
+            .collect()
+    };
+    let credited = track.artists.as_deref().unwrap_or_default();
+    let album_artists: Vec<String> = track
+        .album_artists
+        .iter()
+        .flatten()
+        .filter(|name| !credited.contains(name))
+        .cloned()
+        .collect();
+    (sort_names(credited), sort_names(&album_artists))
+}
+
+/// The sort name an artist's local layer supplies after this scan, from the
+/// `(spelling, sort name)` pairs its credits' tags gave: the one its own
+/// spelling's tags give most, or else what earlier scans recorded, or else
+/// the one its aliases' tags give most.
+fn scanned_artist_sort_name(
+    scan_name: Option<&str>,
+    scanned: &[(&str, &str)],
+    stored: Option<&MetadataLayer>,
+) -> anyhow::Result<Option<String>> {
+    let spelled_own = |own: bool| {
+        scanned
+            .iter()
+            .filter(move |&&(spelling, _)| (Some(spelling) == scan_name) == own)
+            .map(|&(_, sort_name)| sort_name)
+    };
+    if let Some(own) = most_common(spelled_own(true)) {
+        return Ok(Some(own));
+    }
+    let stored = stored.map_or(Ok(None), |layer| {
+        field_value(&layer.fields, MetadataField::SortName)
+    })?;
+    Ok(stored.or_else(|| most_common(spelled_own(false))))
+}
+
 fn release_date_from_track(track: &TrackMetadata) -> Option<String> {
     track
         .date
@@ -341,6 +405,15 @@ pub(crate) fn persist_release(
         .iter()
         .filter_map(|track| release_date_from_track(&track.meta))
         .max();
+    let release_sort_title = most_common(
+        release_tracks
+            .iter()
+            .filter_map(|track| track.meta.sort_names.album(release_title)),
+    );
+    let (credited_sort_names, album_artist_sort_names): (Vec<_>, Vec<_>) = release_tracks
+        .iter()
+        .map(|track| artist_sort_names(&track.meta))
+        .unzip();
     let media_formats = scanned_media_formats(&release_tracks);
     let barcode =
         lyra_metadata::release_barcode(release_tracks.iter().map(|t| t.meta.barcode.as_deref()));
@@ -448,6 +521,19 @@ pub(crate) fn persist_release(
             release_date.map(|date| FieldInput::Value(date.into())),
         ),
     );
+    // A stored sort title sorts the title it was scanned with.
+    let scanned_sort_title =
+        release_sort_title.map(|sort_title| FieldInput::Value(sort_title.into()));
+    let stored_release_title: Option<String> =
+        field_value(&stored_release_fields, MetadataField::ReleaseTitle)?;
+    release_layer.supply_input(
+        MetadataField::SortTitle,
+        if stored_release_title.as_deref() == Some(release_title) {
+            or_stored(MetadataField::SortTitle, scanned_sort_title)
+        } else {
+            scanned_sort_title.map(Some)
+        },
+    );
     release_layer.supply_input(
         MetadataField::Genres,
         or_stored(
@@ -467,12 +553,9 @@ pub(crate) fn persist_release(
             scanned_release_labels(&release_tracks).map(FieldInput::Labels),
         ),
     );
-    release_layer.supply_artists(&release_artist_ids(
-        db,
-        &other_track_ids,
-        &release_tracks,
-        &mut artist_cache,
-    )?);
+    let release_artists =
+        release_artist_ids(db, &other_track_ids, &release_tracks, &mut artist_cache)?;
+    release_layer.supply_artists(&release_artists);
     release_layer.save(db, release_db_id)?;
 
     // Infer across the whole release, not just this batch: an incremental scan
@@ -511,6 +594,7 @@ pub(crate) fn persist_release(
             genres: _,
             label: _,
             catalog_number: _,
+            sort_names,
             media_formats: _,
             barcode: _,
             source_kind,
@@ -591,6 +675,13 @@ pub(crate) fn persist_release(
         let track_artist_ids = resolve_artist_ids(db, &track_artist_names, &mut artist_cache)?;
         let mut track_layer = LocalLayer::default();
         track_layer.supply_artists(&track_artist_ids);
+        track_layer.supply(
+            MetadataField::SortTitle,
+            title
+                .as_deref()
+                .and_then(|title| sort_names.title(title))
+                .map(str::to_string),
+        );
         track_layer.supply(MetadataField::TrackTitle, title);
         track_layer.supply(MetadataField::Year, year);
         track_layer.supply(MetadataField::Disc, disc);
@@ -677,12 +768,51 @@ pub(crate) fn persist_release(
         }
     }
 
-    for (scan_name, artist_db_id) in artist_cache {
+    // A track's sort names reach the artists it credits, and its album
+    // artists' reach the artists the release credits.
+    let mut scanned_sort_names: HashMap<DbId, Vec<(&str, &str)>> = HashMap::new();
+    let observed = credited_sort_names
+        .iter()
+        .flatten()
+        .map(|pair| (pair, true))
+        .chain(
+            album_artist_sort_names
+                .iter()
+                .flatten()
+                .map(|pair| (pair, false)),
+        );
+    for (pair, credited) in observed {
+        if let Some(&artist_db_id) = artist_cache.get(&pair.name)
+            && (credited || release_artists.contains(&artist_db_id))
+        {
+            scanned_sort_names
+                .entry(artist_db_id)
+                .or_default()
+                .push((&pair.name, &pair.sort_name));
+        }
+    }
+    let mut spellings: BTreeMap<DbId, Vec<String>> = BTreeMap::new();
+    for (spelling, artist_db_id) in artist_cache {
+        spellings.entry(artist_db_id).or_default().push(spelling);
+    }
+    for (artist_db_id, spellings) in spellings {
+        let scan_name =
+            lyra_db::artists::get_by_id(db, artist_db_id)?.map(|artist| artist.scan_name);
         let stored = stored_local_layer(db, artist_db_id)?;
         let mut artist_layer = LocalLayer::default();
         artist_layer.supply(
             MetadataField::ArtistName,
-            scanned_artist_name(db, artist_db_id, stored.as_ref(), scan_name)?,
+            scanned_artist_name(scan_name.as_deref(), &spellings, stored.as_ref())?,
+        );
+        artist_layer.supply(
+            MetadataField::SortName,
+            scanned_artist_sort_name(
+                scan_name.as_deref(),
+                scanned_sort_names
+                    .get(&artist_db_id)
+                    .map_or(&[], Vec::as_slice),
+                stored.as_ref(),
+            )?,
         );
         artist_layer.supply(
             MetadataField::ArtistType,

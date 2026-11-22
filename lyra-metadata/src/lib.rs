@@ -10,6 +10,7 @@ mod filename;
 pub mod locale;
 mod loudness;
 mod path;
+mod sort;
 mod year;
 
 pub use artists::{
@@ -46,6 +47,11 @@ pub use path::{
     extract_year_from_file_path_for_canonical,
     infer_lookup_hints_from_tracks,
 };
+pub use sort::{
+    SortName,
+    SortNames,
+    pair_sort_names,
+};
 pub use year::{
     extract_year,
     find_year_in,
@@ -79,6 +85,8 @@ pub struct RawTrackTags {
     pub genres: Vec<String>,
     pub label: Option<String>,
     pub catalog_number: Option<String>,
+    #[serde(default, skip_serializing_if = "SortNames::is_empty")]
+    pub sort_names: SortNames,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +130,8 @@ pub struct TrackMetadata {
     pub genres: Option<Vec<String>>,
     pub label: Option<String>,
     pub catalog_number: Option<String>,
+    #[serde(default)]
+    pub sort_names: SortNames,
     #[serde(default)]
     pub media_formats: Vec<MediaFormat>,
     #[serde(default)]
@@ -277,6 +287,7 @@ pub fn process_raw_tags(raw_tags: Vec<RawTrackTags>) -> Vec<TrackMetadata> {
                     Some(t.to_string())
                 }
             }),
+            sort_names: raw.sort_names.cleaned(),
             media_formats: raw
                 .media
                 .as_deref()
@@ -510,6 +521,7 @@ mod tests {
             genres: Vec::new(),
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media: None,
             barcode: None,
             disc: Some(1),
@@ -549,6 +561,7 @@ mod tests {
             genres: Vec::new(),
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media: None,
             barcode: None,
             disc: None,
@@ -579,6 +592,7 @@ mod tests {
             genres: Vec::new(),
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media: None,
             barcode: None,
             disc: None,
@@ -615,6 +629,7 @@ mod tests {
             genres: Vec::new(),
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media: None,
             barcode: None,
             disc: Some(1),
@@ -650,6 +665,7 @@ mod tests {
             genres: Vec::new(),
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media: None,
             barcode: None,
             disc: Some(1),
@@ -699,6 +715,7 @@ mod tests {
             genres: Vec::new(),
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media: None,
             barcode: None,
             disc: Some(1),
@@ -762,6 +779,7 @@ mod tests {
             genres: Vec::new(),
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media: None,
             barcode: None,
             disc: Some(1),
@@ -818,6 +836,7 @@ mod tests {
             genres: Vec::new(),
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media: None,
             barcode: None,
             disc: Some(1),
@@ -859,6 +878,7 @@ mod tests {
             genres: Vec::new(),
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media: None,
             barcode: None,
             disc: Some(1),
@@ -889,6 +909,7 @@ mod tests {
             genres: Vec::new(),
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media: None,
             barcode: None,
             disc: Some(1),
@@ -920,6 +941,7 @@ mod tests {
             genres: Vec::new(),
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media: None,
             barcode: None,
             disc: Some(1),
@@ -1100,6 +1122,7 @@ mod tests {
             genres: None,
             label: None,
             catalog_number: None,
+            sort_names: Default::default(),
             media_formats: Vec::new(),
             barcode: None,
             track_gain_db: None,
