@@ -338,25 +338,6 @@ fn install_entity_constants(
     install_string_table(
         vm,
         root,
-        "CreditType",
-        &[
-            ("Artist", "artist"),
-            ("Vocalist", "vocalist"),
-            ("Instrumentalist", "instrumentalist"),
-            ("Composer", "composer"),
-            ("Lyricist", "lyricist"),
-            ("Arranger", "arranger"),
-            ("Writer", "writer"),
-            ("Producer", "producer"),
-            ("Conductor", "conductor"),
-            ("Engineer", "engineer"),
-            ("Mixer", "mixer"),
-            ("Remixer", "remixer"),
-        ],
-    )?;
-    install_string_table(
-        vm,
-        root,
         "ArtistCreditSource",
         &[("Track", "track"), ("Release", "release")],
     )
@@ -457,24 +438,7 @@ fn artist_type() -> LuauType {
 #[cfg(feature = "docgen")]
 fn entity_type_aliases() -> Vec<TypeAliasDescriptor> {
     vec![
-        TypeAliasDescriptor::new(
-            "CreditType",
-            string_enum([
-                "artist",
-                "vocalist",
-                "instrumentalist",
-                "composer",
-                "lyricist",
-                "arranger",
-                "writer",
-                "producer",
-                "conductor",
-                "engineer",
-                "mixer",
-                "remixer",
-            ]),
-            None,
-        ),
+        <crate::plugins::types::LuauCreditType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
         TypeAliasDescriptor::new(
             "ArtistCreditSource",
             string_enum(["track", "release"]),
@@ -549,18 +513,6 @@ fn entity_interfaces() -> Vec<harmony_luau::InterfaceDescriptor> {
 #[cfg(feature = "docgen")]
 fn describe_module(descriptor: &mut ModuleDescriptor) {
     descriptor.fields = [
-        (vec!["CreditType", "Artist"], "artist"),
-        (vec!["CreditType", "Vocalist"], "vocalist"),
-        (vec!["CreditType", "Instrumentalist"], "instrumentalist"),
-        (vec!["CreditType", "Composer"], "composer"),
-        (vec!["CreditType", "Lyricist"], "lyricist"),
-        (vec!["CreditType", "Arranger"], "arranger"),
-        (vec!["CreditType", "Writer"], "writer"),
-        (vec!["CreditType", "Producer"], "producer"),
-        (vec!["CreditType", "Conductor"], "conductor"),
-        (vec!["CreditType", "Engineer"], "engineer"),
-        (vec!["CreditType", "Mixer"], "mixer"),
-        (vec!["CreditType", "Remixer"], "remixer"),
         (vec!["ArtistCreditSource", "Track"], "track"),
         (vec!["ArtistCreditSource", "Release"], "release"),
     ]

@@ -167,12 +167,12 @@ end
 local function narrow_to_album_artists_or_others(built: artists.ArtistQuery): boolean
 	local others: { artists.CreditType } = {}
 	for _, credit_type in built.credit_types or {} do
-		if credit_type ~= artists.CreditType.Artist then
+		if credit_type ~= "artist" then
 			table.insert(others, credit_type)
 		end
 	end
 	local matching: { [string]: boolean } = {}
-	credited_artist_ids(built, { artists.CreditType.Artist }, "release", matching)
+	credited_artist_ids(built, { "artist" }, "release", matching)
 	credited_artist_ids(built, others, nil, matching)
 
 	local ids: { string } = {}

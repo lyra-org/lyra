@@ -125,8 +125,7 @@ impl LuauTypeInfo for ArtistPage {
     docs_feature = "docgen",
     userdata(
         crate::plugins::types::LuauArtistType,
-        crate::plugins::types::LuauArtistRelationType,
-        crate::plugins::types::LuauCreditType
+        crate::plugins::types::LuauArtistRelationType
     )
 )]
 impl ArtistsModule {
@@ -288,12 +287,19 @@ fn read_filter(table: &luau::Table) -> luau::runtime::Result<ArtistFilter> {
             .transpose()
             .map_err(catalog::error)
     };
+    let credit_types = |key| -> luau::runtime::Result<Option<Vec<CreditType>>> {
+        Ok(
+            args::optional_string_enum_array::<crate::plugins::types::LuauCreditType>(
+                table, key, "query",
+            )?
+            .map(|types| types.into_iter().map(Into::into).collect()),
+        )
+    };
     Ok(ArtistFilter {
         credit_role: role("credit_role")?,
         exclude_credit_role: role("exclude_credit_role")?,
-        credit_types: parse_optional_credit_types(table, "credit_types")?,
-        exclude_credit_types: parse_optional_credit_types(table, "exclude_credit_types")?
-            .unwrap_or_default(),
+        credit_types: credit_types("credit_types")?,
+        exclude_credit_types: credit_types("exclude_credit_types")?.unwrap_or_default(),
         artist_type: parse_optional_artist_type(table, "artist_type")?,
         personal: catalog::read_personal(table)?,
         ..ArtistFilter::default()
@@ -311,28 +317,6 @@ fn parse_optional_artist_type(
     crate::plugins::types::LuauArtistType::class()
         .read_value(key, value)
         .map(|value| Some(value.into()))
-}
-
-fn parse_optional_credit_types(
-    table: &luau::Table,
-    key: &str,
-) -> luau::runtime::Result<Option<Vec<CreditType>>> {
-    match table.get(key)? {
-        luau::Value::Nil => Ok(None),
-        luau::Value::Table(table) => args::array_values(&table)?
-            .into_iter()
-            .map(|(_, value)| {
-                crate::plugins::types::LuauCreditType::class()
-                    .read_value(key, value)
-                    .map(Into::into)
-            })
-            .collect::<luau::runtime::Result<Vec<_>>>()
-            .map(Some),
-        other => Err(crate::plugins::runtime_error(format!(
-            "{key} must be an array of CreditType values, got {}",
-            other.type_name()
-        ))),
-    }
 }
 
 #[cfg(feature = "docgen")]
@@ -392,6 +376,7 @@ fn artist_type() -> LuauType {
 fn artist_type_aliases() -> Vec<TypeAliasDescriptor> {
     vec![
         TypeAliasDescriptor::new("Artist", artist_type(), None),
+        <crate::plugins::types::LuauCreditType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
         TypeAliasDescriptor::new(
             "ArtistSummary",
             LuauType::intersection(vec![
@@ -517,7 +502,6 @@ pub(crate) fn render_luau_definition() -> std::result::Result<String, std::fmt::
         &[
             <crate::plugins::types::LuauArtistType as harmony_luau::DescribeUserData>::class_descriptor(),
             <crate::plugins::types::LuauArtistRelationType as harmony_luau::DescribeUserData>::class_descriptor(),
-            <crate::plugins::types::LuauCreditType as harmony_luau::DescribeUserData>::class_descriptor(),
         ],
     )
 }

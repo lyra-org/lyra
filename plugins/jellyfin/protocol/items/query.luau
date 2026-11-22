@@ -601,18 +601,18 @@ end
 
 -- The credit types behind each person type, the reverse of `catalog.person_type_for_credit`.
 local CREDIT_TYPES_BY_PERSON_TYPE: { [string]: { CreditType } } = {
-	Artist = { artists.CreditType.Artist },
-	AlbumArtist = { artists.CreditType.Artist },
-	Actor = { artists.CreditType.Vocalist, artists.CreditType.Instrumentalist },
-	Composer = { artists.CreditType.Composer },
-	Lyricist = { artists.CreditType.Lyricist },
-	Arranger = { artists.CreditType.Arranger },
-	Writer = { artists.CreditType.Writer },
-	Producer = { artists.CreditType.Producer },
-	Conductor = { artists.CreditType.Conductor },
-	Engineer = { artists.CreditType.Engineer },
-	Mixer = { artists.CreditType.Mixer },
-	Remixer = { artists.CreditType.Remixer },
+	Artist = { "artist" },
+	AlbumArtist = { "artist" },
+	Actor = { "vocalist", "instrumentalist" },
+	Composer = { "composer" },
+	Lyricist = { "lyricist" },
+	Arranger = { "arranger" },
+	Writer = { "writer" },
+	Producer = { "producer" },
+	Conductor = { "conductor" },
+	Engineer = { "engineer" },
+	Mixer = { "mixer" },
+	Remixer = { "remixer" },
 }
 
 local ANY_CREDIT_TYPES: { CreditType } = {}

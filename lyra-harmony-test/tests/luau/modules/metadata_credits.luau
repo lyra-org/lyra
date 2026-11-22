@@ -17,7 +17,7 @@ local function save_credits(credits: { metadata.LayerCreditInput }?)
 	local layer = provider:layer(song)
 	layer:set_field("track_title", "Song")
 	if credits then
-		layer:set_credits(metadata.CreditType.Artist, credits)
+		layer:set_credits("artist", credits)
 	end
 	layer:save()
 end
@@ -37,7 +37,7 @@ assert(#credited() == 0, "an empty set clears the role")
 
 local function rejects(credits: any, message: string)
 	local ok, err = pcall(function()
-		provider:layer(song):set_credits(metadata.CreditType.Artist, credits)
+		provider:layer(song):set_credits("artist", credits)
 	end)
 	assert(not ok)
 	assert(string.find(tostring(err), message, 1, true), tostring(err))
@@ -46,3 +46,10 @@ end
 rejects({ { artist_id = 1 } }, "expected a string")
 rejects({ { name = "Artist" } }, "artist_id")
 rejects({ { artist_id = fixture.ids.first, join_phrase = " & " } }, "join_phrase")
+
+local ok, err = pcall(function()
+	provider:layer(song):set_credits("drummer" :: any, {})
+end)
+assert(not ok, "an unknown credit type fails")
+assert(string.find(tostring(err), '"drummer"', 1, true), tostring(err))
+assert(string.find(tostring(err), '"remixer"', 1, true), tostring(err))

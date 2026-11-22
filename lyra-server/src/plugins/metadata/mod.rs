@@ -106,7 +106,6 @@ impl LuauTypeInfo for EntityRefreshRecord {
     userdata(
         crate::plugins::types::LuauEntityType,
         crate::plugins::types::LuauArtistType,
-        crate::plugins::types::LuauCreditType,
         crate::plugins::types::LuauArtistRelationType,
         MetadataProvider,
         MetadataLayer

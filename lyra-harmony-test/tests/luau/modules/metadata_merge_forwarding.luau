@@ -83,7 +83,7 @@ end)
 catalog:merge(ids.credit_winner, ids.credit_loser)
 local credit_layer = provider:layer(ids.song)
 credit_layer:set_field("track_title", "Song")
-credit_layer:set_credits(metadata.CreditType.Artist, {
+credit_layer:set_credits("artist", {
 	{ artist_id = ids.credit_loser },
 	{ artist_id = ids.credit_winner },
 })
@@ -93,7 +93,7 @@ assert(#credited == 1 and credited[1].artist_name == "Credit Winner", "the credi
 
 -- A credited artist truly gone stays a plain failure.
 local gone_credit = provider:layer(ids.song)
-gone_credit:set_credits(metadata.CreditType.Artist, { { artist_id = "no-such-artist" } })
+gone_credit:set_credits("artist", { { artist_id = "no-such-artist" } })
 local ok, err = pcall(function()
 	gone_credit:save()
 end)

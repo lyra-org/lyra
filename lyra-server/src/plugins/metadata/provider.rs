@@ -714,7 +714,7 @@ mod tests {
                 gone:save()
             elseif context.release_title == "Artist Gone" then
                 local credited = provider:layer(context.id)
-                credited:set_credits(metadata.CreditType.Artist, { { artist_id = "no-such-artist" } })
+                credited:set_credits("artist", { { artist_id = "no-such-artist" } })
                 credited:save()
             end
             return nil

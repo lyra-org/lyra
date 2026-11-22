@@ -15,7 +15,7 @@ local function rejects(build: (metadata.Layer) -> (), node_id: string, message: 
 end
 
 local function credits(layer: metadata.Layer, artist_id: string)
-	layer:set_credits(metadata.CreditType.Artist, { { artist_id = artist_id } })
+	layer:set_credits("artist", { { artist_id = artist_id } })
 end
 
 rejects(function(layer)

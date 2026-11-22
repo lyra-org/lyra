@@ -152,21 +152,6 @@ mirror_userdata_enum!(LuauArtistRelationType for lyra_db::ArtistRelationType, "A
     VoiceActor, MemberOf,
 ]);
 
-mirror_userdata_enum!(LuauCreditType for lyra_db::CreditType, "CreditType", [
-    Artist,
-    Vocalist,
-    Instrumentalist,
-    Composer,
-    Lyricist,
-    Arranger,
-    Writer,
-    Producer,
-    Conductor,
-    Engineer,
-    Mixer,
-    Remixer,
-]);
-
 /// [`lyra_db::releases::ReleaseType`] as described to Luau.
 #[cfg(feature = "docgen")]
 pub(crate) struct LuauReleaseType;
@@ -188,6 +173,21 @@ impl LuauTypeInfo for LuauSecondaryReleaseType {
         LuauType::literal("SecondaryReleaseType")
     }
 }
+
+mirror_string_enum!(LuauCreditType for lyra_db::CreditType, "CreditType", [
+    Artist,
+    Vocalist,
+    Instrumentalist,
+    Composer,
+    Lyricist,
+    Arranger,
+    Writer,
+    Producer,
+    Conductor,
+    Engineer,
+    Mixer,
+    Remixer,
+]);
 
 mirror_string_enum!(LuauPlaybackState for lyra_db::PlaybackState, "PlaybackState", [
     Playing, Paused, Stopped, Buffering, Completed,
@@ -620,6 +620,7 @@ mod tests {
 
     #[test]
     fn string_enum_mirrors_match_their_serialized_spelling() {
+        assert_spelled_as_serialized::<LuauCreditType, lyra_db::CreditType>();
         assert_spelled_as_serialized::<LuauPlaybackState, lyra_db::PlaybackState>();
         assert_spelled_as_serialized::<
             LuauPlaybackEvent,

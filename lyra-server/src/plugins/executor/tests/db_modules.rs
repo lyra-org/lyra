@@ -58,8 +58,7 @@ fn plugin_executor_exposes_db_backed_lyra_entities_module() -> Result<()> {
                     many[track_id].entity.track_title,
                     many["missing"] == nil,
                     entities.get_type(track_id),
-                    entities.get_type("missing") == nil,
-                    entities.CreditType.Artist
+                    entities.get_type("missing") == nil
             "#,
         )
         .into_bytes(),
@@ -74,7 +73,6 @@ fn plugin_executor_exposes_db_backed_lyra_entities_module() -> Result<()> {
             luau::Value::Boolean(true),
             luau::Value::String(b"Track".to_vec()),
             luau::Value::Boolean(true),
-            luau::Value::String(b"artist".to_vec()),
         ]
     );
     Ok(())
@@ -483,12 +481,11 @@ fn plugin_executor_exposes_db_backed_lyra_artists_module() -> Result<()> {
                 local credited = artists.query({{
                     release_ids = {{ release_id }},
                     artist_type = artists.ArtistType.Person,
-                    credit_types = {{ artists.CreditType.Artist }},
+                    credit_types = {{ "artist" }},
                 }})
 
                 return artists.ArtistType.Person,
                     artists.ArtistRelationType.VoiceActor,
-                    artists.CreditType.Artist,
                     fetched[artist_id].artist_name,
                     by_library.items[1].artist_name,
                     many[release_id][1].artist_name,
@@ -509,8 +506,6 @@ fn plugin_executor_exposes_db_backed_lyra_artists_module() -> Result<()> {
         .read_value("artist_type", values.remove(0))?;
     let relation_type = crate::plugins::types::LuauArtistRelationType::class()
         .read_value("relation_type", values.remove(0))?;
-    let credit_type = crate::plugins::types::LuauCreditType::class()
-        .read_value("credit_type", values.remove(0))?;
     assert_eq!(
         lyra_db::ArtistType::from(artist_type),
         lyra_db::ArtistType::Person
@@ -518,10 +513,6 @@ fn plugin_executor_exposes_db_backed_lyra_artists_module() -> Result<()> {
     assert_eq!(
         lyra_db::ArtistRelationType::from(relation_type),
         lyra_db::ArtistRelationType::VoiceActor
-    );
-    assert_eq!(
-        lyra_db::CreditType::from(credit_type),
-        lyra_db::CreditType::Artist
     );
     assert_eq!(
         values,

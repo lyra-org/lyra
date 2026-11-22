@@ -19,8 +19,8 @@ end
 local function save_composers(credits: { metadata.LayerCreditInput })
 	local layer = provider:layer(song)
 	layer:set_field("track_title", "Song")
-	layer:set_credits(metadata.CreditType.Artist, { { artist_id = fixture.ids.credited } })
-	layer:set_credits(metadata.CreditType.Composer, credits)
+	layer:set_credits("artist", { { artist_id = fixture.ids.credited } })
+	layer:set_credits("composer", credits)
 	layer:save()
 end
 

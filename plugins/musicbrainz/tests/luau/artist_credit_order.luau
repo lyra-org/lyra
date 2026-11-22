@@ -1,6 +1,5 @@
 local apply = require("../../resolution/apply")
 local local_release = require("../../resolution/local_release")
-local metadata = require("@lyra/metadata")
 
 local release_credits: { any }? = nil
 local read_ids: { string } = {}
@@ -10,7 +9,7 @@ apply.set_provider(setmetatable({
 	layer = function(_self: any, node_id: string): any
 		return setmetatable({
 			set_credits = function(_layer: any, role: any, credits: { any })
-				if node_id == "release" and role == metadata.CreditType.Artist then
+				if node_id == "release" and role == "artist" then
 					release_credits = credits
 				end
 			end,

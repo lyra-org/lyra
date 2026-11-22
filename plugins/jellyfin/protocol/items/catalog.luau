@@ -61,7 +61,6 @@ type CreditedArtistProjectionInfo = entities.CreditedArtistProjectionInfo
 type CreditType = entities.CreditType
 type ArtistCreditSource = entities.ArtistCreditSource
 
-local CreditType = entities.CreditType
 local ArtistCreditSource = entities.ArtistCreditSource
 type ArtistRelationInfo = artists_module.ArtistRelationInfo
 type Track = tracks.Track
@@ -670,30 +669,32 @@ function helpers.album_gain_db(track_items: { Track }): number?
 end
 
 function helpers.person_type_for_credit(credit_type: CreditType, source: ArtistCreditSource): PersonType
-	if credit_type == CreditType.Artist then
+	if credit_type == "artist" then
 		return if source == ArtistCreditSource.Release then "AlbumArtist" else "Artist"
-	elseif credit_type == CreditType.Vocalist or credit_type == CreditType.Instrumentalist then
+	elseif credit_type == "vocalist" or credit_type == "instrumentalist" then
 		return "Actor"
-	elseif credit_type == CreditType.Composer then
+	elseif credit_type == "composer" then
 		return "Composer"
-	elseif credit_type == CreditType.Lyricist then
+	elseif credit_type == "lyricist" then
 		return "Lyricist"
-	elseif credit_type == CreditType.Arranger then
+	elseif credit_type == "arranger" then
 		return "Arranger"
-	elseif credit_type == CreditType.Writer then
+	elseif credit_type == "writer" then
 		return "Writer"
-	elseif credit_type == CreditType.Producer then
+	elseif credit_type == "producer" then
 		return "Producer"
-	elseif credit_type == CreditType.Conductor then
+	elseif credit_type == "conductor" then
 		return "Conductor"
-	elseif credit_type == CreditType.Engineer then
+	elseif credit_type == "engineer" then
 		return "Engineer"
-	elseif credit_type == CreditType.Mixer then
+	elseif credit_type == "mixer" then
 		return "Mixer"
-	elseif credit_type == CreditType.Remixer then
+	elseif credit_type == "remixer" then
 		return "Remixer"
+	else
+		local _: never = credit_type
+		return "Unknown"
 	end
-	return "Unknown"
 end
 
 function helpers.people_from_credits(credits: { CreditedArtistProjectionInfo }?): { PersonItem }
@@ -895,7 +896,7 @@ function helpers.collect_artist_projection(
 	local seen: { [string]: boolean } = {}
 	for _, credited_artist: CreditedArtistProjectionInfo in credits do
 		local credit = credited_artist.credit
-		if credit.type ~= CreditType.Artist then
+		if credit.type ~= "artist" then
 			continue
 		end
 		local artist = credited_artist.artist

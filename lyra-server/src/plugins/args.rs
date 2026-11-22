@@ -268,6 +268,36 @@ pub(crate) fn optional_string_enum<T: harmony_luau::StringEnum>(
     }
 }
 
+/// The array of `T` values at `key`, or `None` when it is absent; `owner` names the table in
+/// errors.
+pub(crate) fn optional_string_enum_array<T: harmony_luau::StringEnum>(
+    table: &luau::Table,
+    key: &str,
+    owner: &str,
+) -> luau::runtime::Result<Option<Vec<T>>> {
+    match table.get(key)? {
+        luau::Value::Nil => Ok(None),
+        luau::Value::Table(values) => array_values(&values)?
+            .into_iter()
+            .map(|(index, value)| match value {
+                luau::Value::String(value) => {
+                    string_enum_value(&value, &format!("{owner}.{key}[{index}]"))
+                }
+                other => Err(crate::plugins::runtime_error(format!(
+                    "{owner}.{key}[{index}] must be a string, got {}",
+                    other.type_name()
+                ))),
+            })
+            .collect::<luau::runtime::Result<Vec<_>>>()
+            .map(Some),
+        other => Err(crate::plugins::runtime_error(format!(
+            "{owner}.{key} must be an array of {} values, got {}",
+            T::NAME,
+            other.type_name()
+        ))),
+    }
+}
+
 /// The `covers` and `bypass_cover_cache` fields of a refresh or sync options table; `owner`
 /// names the table in errors.
 pub(crate) fn cover_sync_options(

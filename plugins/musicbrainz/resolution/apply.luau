@@ -427,7 +427,6 @@ local function fetch_recording_result(recording_id: string): RecordingResult?
 end
 
 type CreditType = metadata.CreditType
-local CreditType = metadata.CreditType
 
 local MB_RELATION_TO_CREDIT: { [string]: { role: string, detail: string? }? } = {
 	-- performance
@@ -457,20 +456,20 @@ local MB_RELATION_TO_CREDIT: { [string]: { role: string, detail: string? }? } = 
 	["dj-mixer"] = { role = "mixer", detail = "DJ mix" },
 }
 
--- Every credit role, by the name credit lists are gathered under.
-local CREDIT_ROLES: { { name: string, role: CreditType } } = {
-	{ name = "artist", role = CreditType.Artist },
-	{ name = "vocalist", role = CreditType.Vocalist },
-	{ name = "instrumentalist", role = CreditType.Instrumentalist },
-	{ name = "composer", role = CreditType.Composer },
-	{ name = "lyricist", role = CreditType.Lyricist },
-	{ name = "arranger", role = CreditType.Arranger },
-	{ name = "writer", role = CreditType.Writer },
-	{ name = "producer", role = CreditType.Producer },
-	{ name = "conductor", role = CreditType.Conductor },
-	{ name = "engineer", role = CreditType.Engineer },
-	{ name = "mixer", role = CreditType.Mixer },
-	{ name = "remixer", role = CreditType.Remixer },
+-- Every credit role, each the name its credit list is gathered under.
+local CREDIT_ROLES: { CreditType } = {
+	"artist",
+	"vocalist",
+	"instrumentalist",
+	"composer",
+	"lyricist",
+	"arranger",
+	"writer",
+	"producer",
+	"conductor",
+	"engineer",
+	"mixer",
+	"remixer",
 }
 
 type LayerCreditInput = metadata.LayerCreditInput
@@ -494,9 +493,9 @@ end
 
 -- Sets each role named in `roles` on the layer; one without credits clears.
 local function set_credit_roles(layer: metadata.Layer, sets: CreditSets, roles: { [string]: boolean })
-	for _, entry in CREDIT_ROLES do
-		if roles[entry.name] then
-			layer:set_credits(entry.role, sets[entry.name] or {})
+	for _, role in CREDIT_ROLES do
+		if roles[role] then
+			layer:set_credits(role, sets[role] or {})
 		end
 	end
 end
