@@ -32,7 +32,7 @@ local function edition(
 		date = "2020-01-01",
 		["text-representation"] = { language = language },
 		["artist-credit"] = CREDIT,
-		["release-group"] = { id = refresh.GROUP, ["primary-type"] = "Album" },
+		["release-group"] = { id = refresh.GROUP, ["primary-type"] = "Album", ["secondary-types"] = {} },
 		media = { { position = 1, ["track-count"] = #tracks, tracks = tracks } },
 	}
 end
@@ -179,7 +179,7 @@ assert(applied and applied.release_id == "e1", "the later search's match applies
 local function single_of(id: string, recording: string, length: number, group: string): any
 	local release = single(id, recording)
 	release.media[1].tracks[1].length = length
-	release["release-group"] = { id = group }
+	release["release-group"] = { id = group, ["primary-type"] = "Album", ["secondary-types"] = {} }
 	return release
 end
 local long_take = single_of("long-take", "long", 240000, "long-group")

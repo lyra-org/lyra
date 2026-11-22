@@ -57,6 +57,7 @@ export type ReleaseGroup = {
 	id: string?,
 	["first-release-date"]: string?,
 	["primary-type"]: string?,
+	["secondary-types"]: { string }?,
 }
 
 export type ReleaseTextRepresentation = {

@@ -28,6 +28,8 @@ module.events = {} :: { string }
 -- Each saved node's ids, fields and credits by role, as of its last save.
 module.saved_ids = {} :: { [string]: { [string]: string } }
 module.saved_fields = {} :: { [string]: { [string]: any } }
+-- Each saved node's supplied fields, including those it clears.
+module.saved_supplied = {} :: { [string]: { [string]: boolean } }
 module.saved_credits = {} :: { [string]: { [any]: { any } } }
 module.unmatched = {} :: { [string]: boolean }
 -- Each request's `timeout_ms`, by URL.
@@ -64,6 +66,7 @@ local provider = setmetatable({
 	layer = function(_self: any, node_id: string): any
 		local ids: { [string]: string } = {}
 		local fields: { [string]: any } = {}
+		local supplied: { [string]: boolean } = {}
 		local credits: { [any]: { any } } = {}
 		return setmetatable({
 			set_id = function(_layer: any, id_type: string, value: string)
@@ -71,6 +74,7 @@ local provider = setmetatable({
 			end,
 			set_field = function(_layer: any, field: string, value: any)
 				fields[field] = value
+				supplied[field] = true
 			end,
 			set_credits = function(_layer: any, role: any, role_credits: { any })
 				credits[role] = role_credits
@@ -79,6 +83,7 @@ local provider = setmetatable({
 				table.insert(module.events, `save {node_id}`)
 				module.saved_ids[node_id] = table.clone(ids)
 				module.saved_fields[node_id] = table.clone(fields)
+				module.saved_supplied[node_id] = table.clone(supplied)
 				module.saved_credits[node_id] = table.clone(credits)
 			end,
 		}, {
@@ -135,6 +140,7 @@ function module.refresh(ctx: any)
 	table.clear(module.events)
 	table.clear(module.saved_ids)
 	table.clear(module.saved_fields)
+	table.clear(module.saved_supplied)
 	table.clear(module.saved_credits)
 	table.clear(module.unmatched)
 	table.clear(module.timeouts)
@@ -229,7 +235,7 @@ function module.release(id: string, titles: { string }, options: ReleaseOptions?
 				artist = { id = module.DECO27, name = "DECO*27", type = resolved.artist_type or "Person" },
 			},
 		},
-		["release-group"] = { id = module.GROUP, ["primary-type"] = "Single" },
+		["release-group"] = { id = module.GROUP, ["primary-type"] = "Single", ["secondary-types"] = {} },
 		media = { { position = 1, ["track-count"] = #tracks, tracks = tracks } },
 	}
 end

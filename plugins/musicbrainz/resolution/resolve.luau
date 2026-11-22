@@ -225,6 +225,8 @@ function module.try_release_group(
 				best_rg_info = {
 					id = best_rg_info.id or (candidate_rg and candidate_rg.id),
 					["first-release-date"] = candidate_rg["first-release-date"],
+					["primary-type"] = best_rg_info["primary-type"],
+					["secondary-types"] = best_rg_info["secondary-types"],
 				}
 				break
 			end

@@ -153,6 +153,21 @@ local function normalize_release_genres(raw_genres: { JsonValue }?): { ReleaseGe
 	return genres
 end
 
+-- A release group's secondary types, or nil when the response leaves them out.
+local function secondary_types(raw_group: JsonObject?): { string }?
+	local raw_types = json_array_field(raw_group, "secondary-types")
+	if raw_types == nil then
+		return nil
+	end
+	local types: { string } = {}
+	for _, raw_type in raw_types do
+		if type(raw_type) == "string" then
+			table.insert(types, raw_type)
+		end
+	end
+	return types
+end
+
 local function normalize_release_group(raw_group: JsonObject?): ReleaseGroup?
 	if raw_group == nil then
 		return nil
@@ -161,6 +176,7 @@ local function normalize_release_group(raw_group: JsonObject?): ReleaseGroup?
 		id = json_string_field(raw_group, "id"),
 		["first-release-date"] = json_string_field(raw_group, "first-release-date"),
 		["primary-type"] = json_string_field(raw_group, "primary-type"),
+		["secondary-types"] = secondary_types(raw_group),
 	}
 end
 
@@ -653,6 +669,7 @@ module.json_number_field = json_number_field
 module.json_object_field = json_object_field
 module.json_array_field = json_array_field
 module.normalize_release_artist = normalize_release_artist
+module.secondary_types = secondary_types
 module.normalize_release = normalize_release
 module.normalize_artist_search_result = normalize_artist_search_result
 module.normalize_release_search_result = normalize_release_search_result

@@ -44,6 +44,7 @@ local enrichment_get = musicbrainz_api.enrichment_get
 local mb_get = musicbrainz_api.mb_get
 local json_string_field = musicbrainz_api.json_string_field
 local json_array_field = musicbrainz_api.json_array_field
+local group_secondary_types = musicbrainz_api.secondary_types
 local normalize_release_artist = musicbrainz_api.normalize_release_artist
 local normalize_recording_result = musicbrainz_api.normalize_recording_result
 local normalize_relations = musicbrainz_api.normalize_relations
@@ -57,6 +58,57 @@ local created_before = track_helpers.created_before
 
 local provider: Provider? = nil
 local read_artists: ArtistReader = artists.get
+
+-- MusicBrainz's primary release group types, lowercased as layers spell them.
+local PRIMARY_TYPES: { [string]: true } = {
+	album = true,
+	single = true,
+	ep = true,
+	broadcast = true,
+	other = true,
+}
+
+-- A primary release group type as layers spell it, or nil for one this plugin doesn't know.
+local function primary_type_value(name: string?): string?
+	local lowered = if name then string.lower(name) else nil
+	return if lowered and PRIMARY_TYPES[lowered] then lowered else nil
+end
+
+-- MusicBrainz's secondary release group types, as layers spell them.
+local SECONDARY_TYPES: { [string]: string } = {
+	["Compilation"] = "compilation",
+	["Soundtrack"] = "soundtrack",
+	["Spokenword"] = "spokenword",
+	["Interview"] = "interview",
+	["Audiobook"] = "audiobook",
+	["Audio drama"] = "audio_drama",
+	["Live"] = "live",
+	["Remix"] = "remix",
+	["DJ-mix"] = "dj_mix",
+	["Mixtape/Street"] = "mixtape",
+	["Demo"] = "demo",
+	["Field recording"] = "field_recording",
+}
+
+-- Sets a release layer's secondary types to the release group's, clearing
+-- them when it has none. Types this plugin doesn't know are left out, and a
+-- group listing only those leaves the field unset.
+local function set_secondary_types(release_layer: metadata.Layer, names: { string })
+	if #names == 0 then
+		release_layer:set_field("secondary_types", nil)
+		return
+	end
+	local types: { JsonValue } = {}
+	for _, name in names do
+		local secondary_type = SECONDARY_TYPES[name]
+		if secondary_type and not table.find(types, secondary_type) then
+			table.insert(types, secondary_type)
+		end
+	end
+	if #types > 0 then
+		release_layer:set_field("secondary_types", types)
+	end
+end
 
 local module = {}
 
@@ -731,9 +783,17 @@ local function process_release(
 		release_layer:set_field("genres", genre_names)
 	end
 
-	local primary_type: string? = if rg_info then rg_info["primary-type"] else nil
+	-- A group passed in may carry only some of its fields; the edition's own has them all.
+	local edition_group = release["release-group"]
+	local primary_type = primary_type_value(rg_info and rg_info["primary-type"])
+		or primary_type_value(edition_group and edition_group["primary-type"])
 	if primary_type then
-		release_layer:set_field("release_type", string.lower(primary_type))
+		release_layer:set_field("release_type", primary_type)
+	end
+	local secondary_types: { string }? = (rg_info and rg_info["secondary-types"])
+		or (edition_group and edition_group["secondary-types"])
+	if secondary_types then
+		set_secondary_types(release_layer, secondary_types)
 	end
 
 	release_layer:set_id("release_id", release_id)
@@ -741,7 +801,7 @@ local function process_release(
 	if rg_id then
 		release_layer:set_id("release_group_id", rg_id)
 	end
-	if rg_id and not date_str then
+	if rg_id and (not date_str or not primary_type or not secondary_types) then
 		local resolved_rg_id = rg_id
 		table.insert(enrichments, function()
 			local rg_url_data = enrichment_get(`/release-group/{resolved_rg_id}?inc=url-rels`)
@@ -749,12 +809,16 @@ local function process_release(
 				return
 			end
 			local rg_date = json_string_field(rg_url_data, "first-release-date")
-			if rg_date then
+			if not date_str and rg_date then
 				release_layer:set_field("release_date", rg_date)
 			end
-			local rg_primary_type = json_string_field(rg_url_data, "primary-type")
+			local rg_primary_type = primary_type_value(json_string_field(rg_url_data, "primary-type"))
 			if not primary_type and rg_primary_type then
-				release_layer:set_field("release_type", string.lower(rg_primary_type))
+				release_layer:set_field("release_type", rg_primary_type)
+			end
+			local rg_secondary_types = group_secondary_types(rg_url_data)
+			if not secondary_types and rg_secondary_types then
+				set_secondary_types(release_layer, rg_secondary_types)
 			end
 			release_layer:save()
 		end)
