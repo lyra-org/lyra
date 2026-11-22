@@ -46,6 +46,14 @@ api.get("/ping", function()
 	return api.response.text(200, "pong")
 end, { auth = "public" })
 
+api.get("/document", function()
+	return api.response.text(200, "<script>parent.postMessage(1, '*')</script>", {
+		["content-type"] = "text/html",
+		["content-security-policy"] = "default-src 'self'",
+		["x-content-type-options"] = "sniff",
+	})
+end, { auth = "public" })
+
 api.get("/base-url", function(ctx)
 	return api.response.json(200, { base_url = ctx.request.base_url })
 end, { auth = "public" })
@@ -156,6 +164,7 @@ async fn serve() -> Result<Server> {
         "/count",
         "/ping",
         "/base-url",
+        "/document",
         "/stream/ok",
         "/stream/fail",
         "/stream/empty",
@@ -332,6 +341,62 @@ async fn a_route_handler_gets_the_callers_base_url() -> Result<()> {
         let json: serde_json::Value = serde_json::from_slice(&body)?;
         assert_eq!(json["base_url"], expected, "{case}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_document_a_plugin_serves_runs_sandboxed() -> Result<()> {
+    use axum::http::header::{
+        CONTENT_SECURITY_POLICY,
+        X_CONTENT_TYPE_OPTIONS,
+    };
+    use tower::ServiceExt;
+
+    let _guard = crate::services::testing::runtime_test_lock().await;
+    let server = serve().await?;
+    crate::plugins::STATE
+        .publish_runtime(&crate::services::STATE.generation(), server.handle.clone());
+    let route = crate::plugins::api::RegisteredRoute {
+        key: crate::plugins::api::RouteKey::new("GET", "/document")?,
+        plugin_id: crate::services::plugin_scope::PluginId::new(PLUGIN_ID)?,
+        auth_mode: crate::plugins::api::RouteAuthMode::Public,
+        case_insensitive: false,
+        max_body_bytes: None,
+        handler: crate::plugins::api::tests::registered_handler("GET", "/document")
+            .await
+            .context("/document is registered")?,
+        kind: crate::plugins::api::RouteKind::Http,
+    };
+    let built = super::build_router(
+        vec![route],
+        crate::plugins::api::CaseInsensitiveRouter::new(),
+        None,
+    )
+    .await?;
+
+    let response = built
+        .main
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/document")
+                .body(axum::body::Body::empty())?,
+        )
+        .await?;
+
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let policies: Vec<_> = response
+        .headers()
+        .get_all(CONTENT_SECURITY_POLICY)
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .collect();
+    assert_eq!(policies, ["default-src 'self'", "sandbox allow-downloads"]);
+    let sniffing: Vec<_> = response
+        .headers()
+        .get_all(X_CONTENT_TYPE_OPTIONS)
+        .iter()
+        .collect();
+    assert_eq!(sniffing, ["nosniff"]);
     Ok(())
 }
 

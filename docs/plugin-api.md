@@ -139,6 +139,12 @@ modules predate some of them.
   directory, a directory with everything under it. A route whose pattern could match one of
   them, such as `/{name}` or `/{*rest}`, fails the plugin's load, a case-insensitive route
   judged by the lowercase path. The static entries are read once, at startup.
+- Every HTTP response on a plugin route, whether the plugin built it, Lyra served it for the
+  plugin (a cover, track, playlist or fallback), or Lyra refused the request, carries
+  `Content-Security-Policy: sandbox allow-downloads` and `X-Content-Type-Options: nosniff`. A
+  document a plugin serves therefore runs without scripts and in an origin of its own, never
+  as the web UI's. A plugin may add a policy of its own, which can only narrow Lyra's, but
+  cannot remove or loosen Lyra's.
 
 ## Arguments and Results
 

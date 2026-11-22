@@ -54,9 +54,11 @@ use axum::{
             ACCEPT_RANGES,
             CONTENT_LENGTH,
             CONTENT_RANGE,
+            CONTENT_SECURITY_POLICY,
             CONTENT_TYPE,
             HeaderName,
             HeaderValue,
+            X_CONTENT_TYPE_OPTIONS,
         },
     },
     response::{
@@ -382,11 +384,13 @@ pub(super) async fn fallback(mut request: Request) -> Response {
     // replaced the plugin. The routers it picks from may differ from these, so the URI stays as
     // sent until the final routers rewrite it.
     if !wait_for_route_owners(request.method().clone(), request.uri().clone()).await {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "plugin runtime is not ready",
-        )
-            .into_response();
+        return sandboxed(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "plugin runtime is not ready",
+            )
+                .into_response(),
+        );
     }
     let routers = { INSTALLED_ROUTERS.read().await.clone() };
     if let Some(new_uri) = case_insensitive_uri(&routers, request.uri()) {
@@ -526,6 +530,9 @@ fn build_registered_router(
             RouteKind::Http => build_http_method_router(route, PublicBodyBudget::server())?,
             RouteKind::WebSocket => build_websocket_method_router(route),
         };
+        let method_router = method_router.layer(axum::middleware::map_response(
+            |response: Response| async move { sandboxed(response) },
+        ));
         router = router.route(path.as_ref(), method_router);
     }
     Ok(BuiltRouters {
@@ -534,6 +541,19 @@ fn build_registered_router(
         limiter_matcher,
         owners,
     })
+}
+
+/// `response`, from a plugin route, kept from acting as one of Lyra's own pages: a document runs
+/// in a sandbox with an origin of its own and no scripts, and no body is read as a type it doesn't
+/// declare. A policy the plugin set stays, as a second policy only narrows the first.
+fn sandboxed(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.append(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox allow-downloads"),
+    );
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
 }
 
 fn describe_probe_conflict(
@@ -1047,6 +1067,68 @@ mod tests {
         crate::plugins::testing::init_default_test_state().unwrap();
         use_installed_routes().await;
         guard
+    }
+
+    fn is_sandboxed(response: &Response) -> bool {
+        response
+            .headers()
+            .get(CONTENT_SECURITY_POLICY)
+            .is_some_and(|policy| policy == "sandbox allow-downloads")
+            && response
+                .headers()
+                .get(X_CONTENT_TYPE_OPTIONS)
+                .is_some_and(|value| value == "nosniff")
+    }
+
+    async fn response_to(method: &str, path: &str) -> Response {
+        fallback(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lyras_own_answers_on_plugin_routes_are_sandboxed() {
+        let _guard = route_test_state().await;
+        let mut required = route_on("plugin", "GET", "/required", false);
+        required.auth_mode = RouteAuthMode::Required;
+        install_routes(
+            vec![
+                route_on("plugin", "GET", "/items", true),
+                route_on("held", "GET", "/held", false),
+                required,
+            ],
+            &["/items"],
+        )
+        .await;
+
+        for (method, path, status) in [
+            ("GET", "/items", StatusCode::SERVICE_UNAVAILABLE),
+            ("GET", "/ITEMS", StatusCode::SERVICE_UNAVAILABLE),
+            ("POST", "/items", StatusCode::METHOD_NOT_ALLOWED),
+            ("GET", "/required", StatusCode::UNAUTHORIZED),
+        ] {
+            let response = response_to(method, path).await;
+            assert_eq!(response.status(), status, "{method} {path}");
+            assert!(is_sandboxed(&response), "{method} {path}");
+        }
+
+        let generation = crate::services::STATE.generation();
+        let _transition = generation.begin_transition(crate::services::state::Transition::Plugin {
+            plugin: PluginId::new("held").unwrap(),
+            targets: Default::default(),
+        });
+        let held = response_to("GET", "/held").await;
+        assert_eq!(held.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(is_sandboxed(&held));
+
+        let unrouted = response_to("GET", "/nothing").await;
+        assert_eq!(unrouted.status(), StatusCode::NOT_FOUND);
+        assert!(unrouted.headers().get(CONTENT_SECURITY_POLICY).is_none());
     }
 
     #[tokio::test(start_paused = true)]
