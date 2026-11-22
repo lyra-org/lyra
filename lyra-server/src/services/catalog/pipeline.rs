@@ -720,6 +720,9 @@ pub(crate) fn numbers_in<C: Catalog>(
     let slots = available_candidates::<C>(cx, &ids, &C::prepare(cx, &ids)?)?
         .iter()
         .collect::<Vec<_>>();
+    if slots.is_empty() {
+        return Ok(HashMap::new());
+    }
     let prepared = C::prepare(cx, filter)?;
     let columns = keys
         .iter()
