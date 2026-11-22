@@ -103,13 +103,7 @@ impl LuauTypeInfo for EntityRefreshRecord {
 #[harmony_macros::module(
     id = "lyra/metadata",
     docs_feature = "docgen",
-    userdata(
-        crate::plugins::types::LuauEntityType,
-        crate::plugins::types::LuauArtistType,
-        crate::plugins::types::LuauArtistRelationType,
-        MetadataProvider,
-        MetadataLayer
-    )
+    userdata(crate::plugins::types::LuauEntityType, MetadataProvider, MetadataLayer)
 )]
 impl MetadataModule {
     #[harmony(

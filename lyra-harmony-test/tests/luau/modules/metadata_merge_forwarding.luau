@@ -7,7 +7,7 @@ local releases = require("@lyra/releases")
 local ids = fixture.ids
 local catalog = harness.catalog
 local provider = metadata.Provider.new("merge-forwarding-test")
-local VOICE_ACTOR = metadata.ArtistRelationType.VoiceActor
+local VOICE_ACTOR = "voice_actor"
 
 local function artist_description(id: string): string?
 	return artists.get({ id })[id].description

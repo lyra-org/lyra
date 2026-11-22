@@ -1,6 +1,5 @@
 local apply = require("../../resolution/apply")
 local local_release = require("../../resolution/local_release")
-local metadata = require("@lyra/metadata")
 
 local work_ids: { [string]: string } = {}
 local ensured: { [string]: any } = {}
@@ -76,4 +75,4 @@ local vocal =
 	{ ["target-type"] = "artist", type = "vocal", artist = { id = "singer", name = "Singer", type = "Person" } }
 applied_work_id({ performance, vocal })
 local singer = ensured.singer
-assert(singer and singer.artist_type == metadata.ArtistType.Person, "the credited artist keeps its type")
+assert(singer and singer.artist_type == "person", "the credited artist keeps its type")

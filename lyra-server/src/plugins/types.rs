@@ -144,14 +144,6 @@ mirror_userdata_enum!(LuauMixSeedType for crate::services::mix::MixSeedType, "Se
     Track, Release, Artist, Genre, Playlist,
 ]);
 
-mirror_userdata_enum!(LuauArtistType for lyra_db::ArtistType, "ArtistType", [
-    Person, Group, Character, Orchestra, Choir,
-]);
-
-mirror_userdata_enum!(LuauArtistRelationType for lyra_db::ArtistRelationType, "ArtistRelationType", [
-    VoiceActor, MemberOf,
-]);
-
 /// [`lyra_db::releases::ReleaseType`] as described to Luau.
 #[cfg(feature = "docgen")]
 pub(crate) struct LuauReleaseType;
@@ -173,6 +165,16 @@ impl LuauTypeInfo for LuauSecondaryReleaseType {
         LuauType::literal("SecondaryReleaseType")
     }
 }
+
+mirror_string_enum!(LuauArtistType for lyra_db::ArtistType, "ArtistType", [
+    Person, Group, Character, Orchestra, Choir,
+]);
+
+mirror_string_enum!(
+    LuauArtistRelationType for lyra_db::ArtistRelationType,
+    "ArtistRelationType",
+    [VoiceActor, MemberOf]
+);
 
 mirror_string_enum!(LuauCreditType for lyra_db::CreditType, "CreditType", [
     Artist,
@@ -627,6 +629,8 @@ mod tests {
 
     #[test]
     fn string_enum_mirrors_match_their_serialized_spelling() {
+        assert_spelled_as_serialized::<LuauArtistType, lyra_db::ArtistType>();
+        assert_spelled_as_serialized::<LuauArtistRelationType, lyra_db::ArtistRelationType>();
         assert_spelled_as_serialized::<LuauCreditType, lyra_db::CreditType>();
         for source in [
             crate::services::entities::ArtistCreditSource::Track,

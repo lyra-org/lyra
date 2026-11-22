@@ -411,11 +411,7 @@ fn entity_type_aliases() -> Vec<TypeAliasDescriptor> {
             string_enum(lyra_db::releases::SecondaryReleaseType::ALL.map(|value| value.as_str())),
             None,
         ),
-        TypeAliasDescriptor::new(
-            "ArtistType",
-            string_enum(["person", "group", "character", "orchestra", "choir"]),
-            None,
-        ),
+        <crate::plugins::types::LuauArtistType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
         TypeAliasDescriptor::new("Track", track_type(), None),
         TypeAliasDescriptor::new("Release", release_type(), None),
         TypeAliasDescriptor::new("Artist", artist_type(), None),

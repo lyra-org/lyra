@@ -2,7 +2,6 @@ local fixture = ...
 local artists = require("@lyra/artists")
 local metadata = require("@lyra/metadata")
 
-local ArtistType = metadata.ArtistType
 local provider = metadata.Provider.new("ensure-artist-test")
 provider:id({ id_type = "artist_id", entity = metadata.EntityType.Artist, scheme = "test:artist-id" })
 
@@ -15,7 +14,7 @@ local found = provider:ensure_artist({
 	id_type = "artist_id",
 	id_value = "amy",
 	artist_name = "Amy",
-	artist_type = ArtistType.Person,
+	artist_type = "person",
 })
 assert(found == fixture.ids.amy, `expected the seeded artist, got {found}`)
 
@@ -24,7 +23,7 @@ found = provider:ensure_artist({
 	id_type = "artist_id",
 	id_value = "amy",
 	artist_name = "Amy",
-	artist_type = ArtistType.Group,
+	artist_type = "group",
 })
 assert(found == fixture.ids.amy, `expected the same artist, got {found}`)
 assert(artist_type(found) == "group", `got {artist_type(found)}`)
@@ -34,7 +33,7 @@ found = provider:ensure_artist({
 	id_type = "artist_id",
 	id_value = "chara",
 	artist_name = "Chara",
-	artist_type = ArtistType.Person,
+	artist_type = "person",
 })
 assert(found ~= fixture.ids.chara, "a person does not match the scanned character")
 assert(artist_type(fixture.ids.chara) == "character", `got {artist_type(fixture.ids.chara)}`)
@@ -44,7 +43,7 @@ found = provider:ensure_artist({
 	id_type = "artist_id",
 	id_value = "manny",
 	artist_name = "Manny",
-	artist_type = ArtistType.Person,
+	artist_type = "person",
 })
 assert(found == fixture.ids.manny, `expected the manually typed artist, got {found}`)
 assert(artist_type(found) == "character", `got {artist_type(found)}`)
@@ -58,7 +57,7 @@ found = provider:ensure_artist({
 	id_type = "artist_id",
 	id_value = "otto",
 	artist_name = "Otto",
-	artist_type = ArtistType.Person,
+	artist_type = "person",
 })
 assert(found == fixture.ids.otto, `expected the artist another provider typed, got {found}`)
 
@@ -77,7 +76,7 @@ found = provider:ensure_artist({
 	id_value = "nina",
 	artist_name = "Nina",
 	sort_name = "Nina, The",
-	artist_type = ArtistType.Group,
+	artist_type = "group",
 })
 local nina = artists.get({ found })[found]
 assert(nina.sort_name == "Nina, The" and nina.artist_type == "group", `got {nina.sort_name}, {nina.artist_type}`)

@@ -22,7 +22,7 @@ local function save_relations(relations: { metadata.LayerRelationInput }?)
 	local layer = provider:layer(character)
 	layer:set_field("artist_name", "Character")
 	if relations then
-		layer:set_relations(metadata.ArtistRelationType.VoiceActor, relations)
+		layer:set_relations("voice_actor", relations)
 	end
 	layer:save()
 end
@@ -47,7 +47,7 @@ assert(next(voice_actors()) == nil, "an empty set clears the type")
 
 local function rejects(relations: any, message: string)
 	local ok, err = pcall(function()
-		provider:layer(character):set_relations(metadata.ArtistRelationType.VoiceActor, relations)
+		provider:layer(character):set_relations("voice_actor", relations)
 	end)
 	assert(not ok)
 	assert(string.find(tostring(err), message, 1, true), tostring(err))

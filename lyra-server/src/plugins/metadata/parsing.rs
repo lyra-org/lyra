@@ -279,13 +279,12 @@ pub(super) fn optional_artist_type(
     table: &luau::Table,
     key: &'static str,
 ) -> luau::runtime::Result<Option<lyra_db::ArtistType>> {
-    let value = table.get(key)?;
-    if matches!(value, luau::Value::Nil) {
-        return Ok(None);
-    }
-    crate::plugins::types::LuauArtistType::class()
-        .read_value(key, value)
-        .map(|value| Some(value.into()))
+    Ok(
+        crate::plugins::args::optional_string_enum::<crate::plugins::types::LuauArtistType>(
+            table, key, "request",
+        )?
+        .map(Into::into),
+    )
 }
 
 pub(super) fn string_array_from_table(table: &luau::Table) -> luau::runtime::Result<Vec<String>> {

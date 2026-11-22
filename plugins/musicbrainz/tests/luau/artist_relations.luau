@@ -1,4 +1,3 @@
-local metadata = require("@lyra/metadata")
 local musicbrainz_api = require("../../resolution/musicbrainz_api")
 local serde = require("@harmony/serde")
 
@@ -75,14 +74,11 @@ apply.refresh_artist_by_id("a10", "character")
 
 local sets = saved["a10"]
 assert(sets ~= nil, "the artist's layer was saved")
-local voice_actors = sets[metadata.ArtistRelationType.VoiceActor]
+local voice_actors = sets["voice_actor"]
 assert(#voice_actors == 2, "each related artist appears once")
 assert(voice_actors[1].artist_id == "a11" and voice_actors[1].attributes == "child, lead")
 assert(voice_actors[2].artist_id == "a12" and voice_actors[2].attributes == nil)
-assert(
-	#sets[metadata.ArtistRelationType.MemberOf] == 0,
-	"a forward relation belongs to the other artist's set, so this one clears"
-)
+assert(#sets["member_of"] == 0, "a forward relation belongs to the other artist's set, so this one clears")
 
 -- A relation that resolves to the artist itself is left out rather than
 -- failing the save.
@@ -96,12 +92,12 @@ response = {
 	},
 }
 apply.refresh_artist_by_id("a10", "character")
-voice_actors = saved["a10"][metadata.ArtistRelationType.VoiceActor]
+voice_actors = saved["a10"]["voice_actor"]
 assert(#voice_actors == 1 and voice_actors[1].artist_id == "a12", "the self-relation is left out")
 
 response = { id = "character", name = "Character", type = "Character", relations = {} }
 apply.refresh_artist_by_id("a10", "character")
-assert(#saved["a10"][metadata.ArtistRelationType.VoiceActor] == 0, "dropped relations clear")
+assert(#saved["a10"]["voice_actor"] == 0, "dropped relations clear")
 
 -- Related artists go in the order they were created, then by id; one without
 -- a creation time goes last. Their times are read once per response.
@@ -121,7 +117,7 @@ response = {
 }
 apply.refresh_artist_by_id("a10", "character")
 assert(reads == 1, "one read per response")
-voice_actors = saved["a10"][metadata.ArtistRelationType.VoiceActor]
+voice_actors = saved["a10"]["voice_actor"]
 assert(#voice_actors == 3)
 assert(voice_actors[1].artist_id == "a12", "the earliest created artist goes first")
 assert(voice_actors[2].artist_id == "a11")
@@ -129,5 +125,5 @@ assert(voice_actors[3].artist_id == "a15", "an artist without a creation time go
 
 created_at_ms = { a11 = 10, a12 = 10 }
 apply.refresh_artist_by_id("a10", "character")
-voice_actors = saved["a10"][metadata.ArtistRelationType.VoiceActor]
+voice_actors = saved["a10"]["voice_actor"]
 assert(voice_actors[1].artist_id == "a11" and voice_actors[2].artist_id == "a12", "artists created together go by id")

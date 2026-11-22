@@ -6,9 +6,9 @@ local modules: { [string]: any } = {
 }
 
 local removed = {
-	artists = { "CreditType" },
+	artists = { "CreditType", "ArtistType", "ArtistRelationType" },
 	entities = { "CreditType", "ArtistCreditSource" },
-	metadata = { "CreditType" },
+	metadata = { "CreditType", "ArtistType", "ArtistRelationType" },
 }
 
 for module, names in removed do

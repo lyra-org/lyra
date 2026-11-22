@@ -37,7 +37,7 @@ end, ids.singer, `node_id {ids.singer}`)
 
 rejects(function(layer)
 	layer:set_field("track_title", "Song")
-	layer:set_relations(metadata.ArtistRelationType.VoiceActor, { { artist_id = ids.singer } })
+	layer:set_relations("voice_actor", { { artist_id = ids.singer } })
 end, ids.song, `node_id {ids.song}`)
 
 -- A valid layer saves.

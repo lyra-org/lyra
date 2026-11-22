@@ -3,7 +3,6 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use harmony_core::UserDataBinding;
 use harmony_luau as luau;
 use harmony_luau::IntoLuauReturn;
 #[cfg(feature = "docgen")]
@@ -116,14 +115,7 @@ impl LuauTypeInfo for ArtistPage {
     }
 }
 
-#[harmony_macros::module(
-    id = "lyra/artists",
-    docs_feature = "docgen",
-    userdata(
-        crate::plugins::types::LuauArtistType,
-        crate::plugins::types::LuauArtistRelationType
-    )
-)]
+#[harmony_macros::module(id = "lyra/artists", docs_feature = "docgen")]
 impl ArtistsModule {
     #[harmony(
         description = "The artists with these ids that the caller can see, keyed by id.",
@@ -297,13 +289,12 @@ fn parse_optional_artist_type(
     table: &luau::Table,
     key: &str,
 ) -> luau::runtime::Result<Option<ArtistType>> {
-    let value = table.get(key)?;
-    if matches!(value, luau::Value::Nil) {
-        return Ok(None);
-    }
-    crate::plugins::types::LuauArtistType::class()
-        .read_value(key, value)
-        .map(|value| Some(value.into()))
+    Ok(
+        crate::plugins::args::optional_string_enum::<crate::plugins::types::LuauArtistType>(
+            table, key, "query",
+        )?
+        .map(Into::into),
+    )
 }
 
 #[cfg(feature = "docgen")]
@@ -363,6 +354,8 @@ fn artist_type() -> LuauType {
 fn artist_type_aliases() -> Vec<TypeAliasDescriptor> {
     vec![
         TypeAliasDescriptor::new("Artist", artist_type(), None),
+        <crate::plugins::types::LuauArtistType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
+        <crate::plugins::types::LuauArtistRelationType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
         <crate::plugins::types::LuauCreditType as harmony_luau::DescribeTypeAlias>::type_alias_descriptor(),
         TypeAliasDescriptor::new(
             "ArtistSummary",
@@ -403,7 +396,10 @@ fn artist_type_aliases() -> Vec<TypeAliasDescriptor> {
 fn artist_interfaces() -> Vec<InterfaceDescriptor> {
     let mut relation = InterfaceDescriptor::new("ArtistRelationInfo", None);
     relation.fields.extend([
-        field("relation_type", string_enum(["voice_actor", "member_of"])),
+        field(
+            "relation_type",
+            crate::plugins::types::LuauArtistRelationType::luau_type(),
+        ),
         field(
             "direction",
             LuauType::union(vec![
@@ -486,10 +482,7 @@ pub(crate) fn render_luau_definition() -> std::result::Result<String, std::fmt::
         &ArtistsModule::module_descriptor(),
         &artist_type_aliases(),
         &artist_interfaces(),
-        &[
-            <crate::plugins::types::LuauArtistType as harmony_luau::DescribeUserData>::class_descriptor(),
-            <crate::plugins::types::LuauArtistRelationType as harmony_luau::DescribeUserData>::class_descriptor(),
-        ],
+        &[],
     )
 }
 

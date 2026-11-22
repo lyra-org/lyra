@@ -37,9 +37,6 @@ type LayerRelationInput = metadata.LayerRelationInput
 -- One relation type's whole set of artists relating to a layer's artist.
 type RelationSet = { relation_type: ArtistRelationType, relations: { LayerRelationInput } }
 
-local ArtistType = metadata.ArtistType
-local ArtistRelationType = metadata.ArtistRelationType
-
 local enrichment_get = musicbrainz_api.enrichment_get
 local mb_get = musicbrainz_api.mb_get
 local json_string_field = musicbrainz_api.json_string_field
@@ -189,15 +186,15 @@ local function artist_type_for_musicbrainz(mb_artist_type: string?): ArtistType?
 
 	local normalized_type = string.lower(mb_artist_type)
 	if normalized_type == "person" then
-		return ArtistType.Person
+		return "person"
 	elseif normalized_type == "group" then
-		return ArtistType.Group
+		return "group"
 	elseif normalized_type == "character" then
-		return ArtistType.Character
+		return "character"
 	elseif normalized_type == "orchestra" then
-		return ArtistType.Orchestra
+		return "orchestra"
 	elseif normalized_type == "choir" then
-		return ArtistType.Choir
+		return "choir"
 	end
 
 	return nil
@@ -258,8 +255,8 @@ local function ensure_artist_entity(mb_artist: ReleaseArtist?): string?
 end
 
 local MB_ARTIST_RELATION_MAP: { [string]: ArtistRelationType? } = {
-	["voice actor"] = ArtistRelationType.VoiceActor,
-	["member of band"] = ArtistRelationType.MemberOf,
+	["voice actor"] = "voice_actor",
+	["member of band"] = "member_of",
 }
 local IMPORTED_RELATION_TYPES: { string } = { "voice actor", "member of band" }
 
