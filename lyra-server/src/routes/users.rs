@@ -347,7 +347,7 @@ impl From<api_keys::CreatedApiKey> for CreatedApiKeyResponse {
 }
 
 fn parse_me_includes(inc: Option<Vec<String>>) -> Result<bool, AppError> {
-    let values = super::parse_inc_values(inc, &["permissions"])?;
+    let values = super::parse_inc_values(inc, &[("permissions", &[])])?;
     Ok(values.iter().any(|value| value == "permissions"))
 }
 

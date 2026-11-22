@@ -1039,7 +1039,7 @@ struct PluginRepositoryQuery {
 }
 
 fn includes_plugins(inc: Option<Vec<String>>) -> Result<bool, AppError> {
-    let values = crate::routes::parse_inc_values(inc, &["plugins"])?;
+    let values = crate::routes::parse_inc_values(inc, &[("plugins", &[])])?;
     Ok(values.iter().any(|value| value == "plugins"))
 }
 

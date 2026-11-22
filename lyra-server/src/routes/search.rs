@@ -80,8 +80,8 @@ struct SearchQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Track `inc` values, as on `GET /api/tracks`. An unsupported value fails \
-        the whole search with 400."
+            description = "Track `inc` values, as on `GET /api/tracks`. An unsupported value, or one \
+        without a value it requires, fails the whole search with 400."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
@@ -89,8 +89,8 @@ struct SearchQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Artist `inc` values, as on `GET /api/artists`. An unsupported value fails \
-        the whole search with 400."
+            description = "Artist `inc` values, as on `GET /api/artists`. An unsupported value, or one \
+        without a value it requires, fails the whole search with 400."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
@@ -98,8 +98,8 @@ struct SearchQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Release `inc` values, as on `GET /api/releases`. An unsupported value fails \
-        the whole search with 400."
+            description = "Release `inc` values, as on `GET /api/releases`. An unsupported value, or one \
+        without a value it requires, fails the whole search with 400."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
@@ -188,7 +188,7 @@ fn search_docs(op: TransformOperation) -> TransformOperation {
         "Returns the first page of `GET /api/tracks`, `GET /api/artists` and `GET /api/releases` \
          for `query`, ranked by relevance, as `tracks`, `artists` and `releases`. Each branch has \
          the list endpoint's item shape; `track_inc`, `artist_inc` and `release_inc` take that \
-         endpoint's `inc` values. `limit` is the page size of each branch, defaulting to 20 and \
+         endpoint's `inc` values, with the same requirements between them. `limit` is the page size of each branch, defaulting to 20 and \
          capped at 50. `query` is 1-256 characters after trimming. Each of its words must start \
          a word of a display name or sort name, ignoring case, accents, apostrophes and \
          punctuation: `ac dc` and `acdc` find `AC/DC`. Tracks also match through their artists \
@@ -552,12 +552,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_rejects_an_empty_query_and_unknown_includes() -> anyhow::Result<()> {
+    async fn search_rejects_an_empty_query_and_invalid_includes() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup().await?;
         let principal = principal(true, HashSet::new()).await;
 
-        for query in ["query=%20%20", "query=blue&track_inc=covers"] {
+        for query in [
+            "query=%20%20",
+            "query=blue&track_inc=covers",
+            "query=blue&track_inc=artist_covers",
+            "query=blue&artist_inc=relation_covers",
+            "query=blue&release_inc=track_artists",
+        ] {
             let err = search_with(&principal, query)
                 .await
                 .err()

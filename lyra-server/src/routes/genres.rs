@@ -162,7 +162,7 @@ struct GenreInc {
 }
 
 fn parse_genre_inc(inc: Option<Vec<String>>) -> Result<GenreInc, AppError> {
-    let values = parse_inc_values(inc, &["parents", "children", "covers"])?;
+    let values = parse_inc_values(inc, &[("parents", &[]), ("children", &[]), ("covers", &[])])?;
     let mut result = GenreInc {
         parents: false,
         children: false,

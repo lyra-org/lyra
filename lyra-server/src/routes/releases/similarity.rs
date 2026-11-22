@@ -46,7 +46,7 @@ pub(super) struct SimilarReleasesQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated values: artists, tracks, track_artists, entries, covers, artist_covers, genres."
+            description = "Comma-separated values: artists, tracks, track_artists (requires tracks), entries, covers, artist_covers (requires artists or track_artists), genres."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
@@ -149,6 +149,6 @@ fn still_visible(
 #[cfg(feature = "docgen")]
 pub(super) fn get_similar_releases_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get similar releases").description(
-        "Returns an ordered JSON array of ordinary releases selected by enabled metadata providers. Providers are consulted in configured priority order; their external release references are resolved against the local library, access-filtered, deduplicated, and capped by `limit`. Returns 404 when the seed release is missing or inaccessible, and `[]` when no local matches are available. `limit` defaults to 20 and is capped at 100. Supported `inc` values: `artists`, `tracks`, `track_artists`, `entries`, `covers`, `artist_covers`, and `genres`.",
+        "Returns an ordered JSON array of ordinary releases selected by enabled metadata providers. Providers are consulted in configured priority order; their external release references are resolved against the local library, access-filtered, deduplicated, and capped by `limit`. Returns 404 when the seed release is missing or inaccessible, and `[]` when no local matches are available. `limit` defaults to 20 and is capped at 100. Supported `inc` values: `artists`, `tracks`, `track_artists`, `entries`, `covers`, `artist_covers`, and `genres`; `track_artists` without `tracks`, or `artist_covers` without `artists` or `track_artists`, fails with 400.",
     )
 }

@@ -71,7 +71,7 @@ struct LabelInc {
 }
 
 fn parse_label_inc(inc: Option<Vec<String>>) -> Result<LabelInc, AppError> {
-    let values = parse_inc_values(inc, &["releases"])?;
+    let values = parse_inc_values(inc, &[("releases", &[])])?;
     let mut result = LabelInc { releases: false };
     for value in values {
         if value == "releases" {

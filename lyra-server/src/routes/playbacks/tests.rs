@@ -231,6 +231,11 @@ fn controller_is_the_only_supported_include() {
             .unwrap()
             .controller
     );
+    assert!(
+        parse_inc(Some(vec![" Controller, controller".to_string()]))
+            .unwrap()
+            .controller
+    );
     assert!(parse_inc(Some(vec!["sessions".to_string()])).is_err());
 }
 

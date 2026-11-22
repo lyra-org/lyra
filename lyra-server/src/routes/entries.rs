@@ -57,7 +57,8 @@ struct EntryQuery {
 }
 
 fn parse_inc(inc: Option<Vec<String>>) -> Result<EntryIncludes, AppError> {
-    let values = super::parse_inc_values(inc, &["tracks", "releases", "artists"])?;
+    let values =
+        super::parse_inc_values(inc, &[("tracks", &[]), ("releases", &[]), ("artists", &[])])?;
     let mut result = EntryIncludes {
         tracks: false,
         releases: false,

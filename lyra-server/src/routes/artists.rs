@@ -74,7 +74,9 @@ use std::collections::HashMap;
 struct ArtistQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Comma-separated values: covers, relations, relation_covers.")
+        schemars(
+            description = "Comma-separated values: covers, relations, relation_covers (requires relations)."
+        )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     inc: Option<Vec<String>>,
@@ -85,7 +87,9 @@ struct ArtistQuery {
 struct ArtistListQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Comma-separated values: covers, relations, relation_covers.")
+        schemars(
+            description = "Comma-separated values: covers, relations, relation_covers (requires relations)."
+        )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     inc: Option<Vec<String>>,
@@ -174,7 +178,14 @@ struct ArtistRouteIncludes {
 }
 
 fn parse_inc(inc: Option<Vec<String>>) -> Result<ArtistRouteIncludes, AppError> {
-    let values = super::parse_inc_values(inc, &["covers", "relations", "relation_covers"])?;
+    let values = super::parse_inc_values(
+        inc,
+        &[
+            ("covers", &[]),
+            ("relations", &[]),
+            ("relation_covers", &["relations"]),
+        ],
+    )?;
     let mut result = ArtistRouteIncludes {
         service: artist_service::ArtistIncludes::default(),
         covers: false,
@@ -453,14 +464,14 @@ async fn search_artist_covers(
 #[cfg(feature = "docgen")]
 fn list_artists_docs(op: TransformOperation) -> TransformOperation {
     op.summary("List artists").description(
-        "Returns artists as `{ items, total, offset }`, where `total` counts every artist the filters keep. Supported query parameters: `inc`, `query`, `library_id`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `tag`, `available`, `limit`, `offset`, `seed`. `available=true` keeps the artists whose `available` field is true, counting only their tracks that can play; `available=false` keeps the artists credited on a track that can't play, or on a release holding one, partly playable ones included, counting only such tracks. `min_rating` and `max_rating` filter artists by the authenticated user's inclusive personal rating range; either bound excludes unrated artists. `rated=true` keeps only artists the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only artists the user has favorited and `favorite=false` the rest. `listened=true` keeps only artists with at least one listened track among their credited tracks or releases and `listened=false` the rest. `tag` keeps only artists the user has tagged with that tag name. `library_id` scopes results to artists credited by releases or tracks belonging to that public library ID, and the `release_count`, `track_count`, `total_duration`, `listen_count` and `last_played_at` sort keys and the `release_count`, `track_count` and `total_duration_ms` fields to the releases in it and their tracks. `sort_by` supports `sort_name`, `name`, `date_created`, `last_played_at`, `listen_count`, `release_count`, `track_count`, `total_duration`, `rating` (the authenticated user's personal rating; unrated artists sort last in both directions), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the artist), `random`, and `id`; `sort_order` supports `ascending` and `descending`. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. `query` matches artist names and sort names, and the names of duplicates merged into the artist; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. Use `inc` to include relations and/or covers. When `inc=covers`, artist cover metadata includes a public image URL. When `inc=relations`, each artist carries its relations to artists the caller can see; add `relation_covers` to include public image metadata for related artists. An artist's tracks and releases are the track and release lists filtered by `artist_id`. The `credit` field is not present on artist-level responses; it only appears when artists are included via track or release endpoints.",
+        "Returns artists as `{ items, total, offset }`, where `total` counts every artist the filters keep. Supported query parameters: `inc`, `query`, `library_id`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `tag`, `available`, `limit`, `offset`, `seed`. `available=true` keeps the artists whose `available` field is true, counting only their tracks that can play; `available=false` keeps the artists credited on a track that can't play, or on a release holding one, partly playable ones included, counting only such tracks. `min_rating` and `max_rating` filter artists by the authenticated user's inclusive personal rating range; either bound excludes unrated artists. `rated=true` keeps only artists the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only artists the user has favorited and `favorite=false` the rest. `listened=true` keeps only artists with at least one listened track among their credited tracks or releases and `listened=false` the rest. `tag` keeps only artists the user has tagged with that tag name. `library_id` scopes results to artists credited by releases or tracks belonging to that public library ID, and the `release_count`, `track_count`, `total_duration`, `listen_count` and `last_played_at` sort keys and the `release_count`, `track_count` and `total_duration_ms` fields to the releases in it and their tracks. `sort_by` supports `sort_name`, `name`, `date_created`, `last_played_at`, `listen_count`, `release_count`, `track_count`, `total_duration`, `rating` (the authenticated user's personal rating; unrated artists sort last in both directions), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the artist), `random`, and `id`; `sort_order` supports `ascending` and `descending`. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. `query` matches artist names and sort names, and the names of duplicates merged into the artist; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. Use `inc` to include relations and/or covers. When `inc=covers`, artist cover metadata includes a public image URL. When `inc=relations`, each artist carries its relations to artists the caller can see; add `relation_covers` to include public image metadata for related artists; `relation_covers` without `relations` fails with 400. An artist's tracks and releases are the track and release lists filtered by `artist_id`. The `credit` field is not present on artist-level responses; it only appears when artists are included via track or release endpoints.",
     )
 }
 
 #[cfg(feature = "docgen")]
 fn get_artist_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get artist by ID").description(
-        "Returns a single artist. 404 if not found. Use `inc` to include relations and/or covers. When `inc=covers`, artist cover metadata includes a public image URL. When `inc=relations`, each artist carries its relations to artists the caller can see; add `relation_covers` to include public image metadata for related artists. An artist's tracks and releases are the track and release lists filtered by `artist_id`. The `credit` field is not present on artist-level responses; it only appears when artists are included via track or release endpoints.",
+        "Returns a single artist. 404 if not found. Use `inc` to include relations and/or covers. When `inc=covers`, artist cover metadata includes a public image URL. When `inc=relations`, each artist carries its relations to artists the caller can see; add `relation_covers` to include public image metadata for related artists; `relation_covers` without `relations` fails with 400. An artist's tracks and releases are the track and release lists filtered by `artist_id`. The `credit` field is not present on artist-level responses; it only appears when artists are included via track or release endpoints.",
     )
 }
 
@@ -787,11 +798,11 @@ mod tests {
 
     #[test]
     fn parse_inc_accepts_covers_and_relations_only() {
-        let parsed = match parse_inc(Some(vec!["covers,relation_covers".to_string()])) {
+        let parsed = match parse_inc(Some(vec!["covers,relations,relation_covers".to_string()])) {
             Ok(parsed) => parsed,
             Err(_) => panic!("covers inc should parse"),
         };
-        assert!(!parsed.service.relations);
+        assert!(parsed.service.relations);
         assert!(parsed.covers);
         assert!(parsed.relation_covers);
 
@@ -807,6 +818,20 @@ mod tests {
                 "inc={removed} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn parse_inc_rejects_relation_covers_without_relations() {
+        let Err(err) = parse_inc(Some(vec!["covers,relation_covers".to_string()])) else {
+            panic!("relation_covers without relations should be rejected");
+        };
+        let message = format!("{err:?}");
+        let response = axum::response::IntoResponse::into_response(err);
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            message.contains("relation_covers requires relations"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

@@ -176,7 +176,9 @@ struct PlaylistTrackResponse {
 struct PlaylistQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Comma-separated values: tracks, artists, releases, covers.")
+        schemars(
+            description = "Comma-separated values: tracks, artists (requires tracks), releases (requires tracks), covers."
+        )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     inc: Option<Vec<String>>,
@@ -187,7 +189,9 @@ struct PlaylistQuery {
 struct PlaylistListQuery {
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Comma-separated values: tracks, artists, releases, covers.")
+        schemars(
+            description = "Comma-separated values: tracks, artists (requires tracks), releases (requires tracks), covers."
+        )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
     inc: Option<Vec<String>>,
@@ -249,7 +253,15 @@ impl PlaylistInc {
 }
 
 fn parse_inc(inc: Option<Vec<String>>) -> Result<PlaylistInc, AppError> {
-    let values = super::parse_inc_values(inc, &["tracks", "artists", "releases", "covers"])?;
+    let values = super::parse_inc_values(
+        inc,
+        &[
+            ("tracks", &[]),
+            ("artists", &["tracks"]),
+            ("releases", &["tracks"]),
+            ("covers", &[]),
+        ],
+    )?;
     let mut result = PlaylistInc {
         tracks: false,
         artists: false,
@@ -264,11 +276,6 @@ fn parse_inc(inc: Option<Vec<String>>) -> Result<PlaylistInc, AppError> {
             "covers" => result.covers = true,
             _ => {}
         }
-    }
-
-    // artists or releases imply tracks
-    if result.artists || result.releases {
-        result.tracks = true;
     }
 
     Ok(result)
@@ -860,13 +867,13 @@ fn create_playlist_docs(op: TransformOperation) -> TransformOperation {
 #[cfg(feature = "docgen")]
 fn list_playlists_docs(op: TransformOperation) -> TransformOperation {
     op.summary("List playlists")
-        .description("Returns the playlists the authenticated user can see, their own and every public playlist, as `{ items, total, offset }`. `offset` and `limit` page through the list as it is at each request; `limit` defaults to 100 and is capped at 500. `owner_id` keeps one user's playlists; pass the authenticated user's ID for their own. `favorite=true` keeps only playlists the user has favorited and `favorite=false` the rest. `sort_by` supports `name`, `created_at`, `updated_at`, `track_count`, `total_duration`, `favorited_at` (when the user first favorited the playlist; unfavorited playlists sort last in both directions), `relevance` (how well the name matches `query`, which it needs), and `id`. Without `sort_by`, a `query` ranks by relevance and anything else is by name. Track counts and durations are always included. Use `inc` to include tracks, artists, releases, covers.")
+        .description("Returns the playlists the authenticated user can see, their own and every public playlist, as `{ items, total, offset }`. `offset` and `limit` page through the list as it is at each request; `limit` defaults to 100 and is capped at 500. `owner_id` keeps one user's playlists; pass the authenticated user's ID for their own. `favorite=true` keeps only playlists the user has favorited and `favorite=false` the rest. `sort_by` supports `name`, `created_at`, `updated_at`, `track_count`, `total_duration`, `favorited_at` (when the user first favorited the playlist; unfavorited playlists sort last in both directions), `relevance` (how well the name matches `query`, which it needs), and `id`. Without `sort_by`, a `query` ranks by relevance and anything else is by name. Track counts and durations are always included. Use `inc` to include tracks, artists, releases, covers; `artists` or `releases` without `tracks` fails with 400.")
 }
 
 #[cfg(feature = "docgen")]
 fn get_playlist_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get playlist by ID")
-        .description("Returns a single playlist. Use `inc=tracks,artists,releases,covers` to include track or cover details. 404 if not found or not accessible.")
+        .description("Returns a single playlist. Use `inc=tracks,artists,releases,covers` to include track or cover details; `artists` or `releases` without `tracks` fails with 400. 404 if not found or not accessible.")
 }
 
 #[cfg(feature = "docgen")]
@@ -1403,15 +1410,27 @@ mod tests {
     }
 
     #[test]
-    fn parse_inc_accepts_covers_and_implies_tracks() -> anyhow::Result<()> {
+    fn parse_inc_requires_tracks_for_track_relations() -> anyhow::Result<()> {
         let inc = parse_inc(Some(vec!["covers".to_string()]))
             .map_err(|err| anyhow::anyhow!("{err:?}"))?;
         assert!(inc.covers);
         assert!(!inc.tracks);
 
-        let inc = parse_inc(Some(vec!["releases".to_string()]))
+        let inc = parse_inc(Some(vec!["tracks,artists,releases".to_string()]))
             .map_err(|err| anyhow::anyhow!("{err:?}"))?;
-        assert!(inc.tracks, "releases should imply tracks");
+        assert!(inc.tracks && inc.artists && inc.releases);
+
+        for (inc, message) in [
+            ("releases", "releases requires tracks"),
+            ("covers,artists", "artists requires tracks"),
+        ] {
+            let Err(err) = parse_inc(Some(vec![inc.to_string()])) else {
+                anyhow::bail!("inc={inc} should be rejected");
+            };
+            assert!(format!("{err:?}").contains(message), "{err:?}");
+            let response = axum::response::IntoResponse::into_response(err);
+            assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        }
 
         Ok(())
     }

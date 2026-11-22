@@ -481,24 +481,38 @@ where
         .map_err(|_| de::Error::custom("number is too large"))
 }
 
+/// A route's `inc` value and the values whose data it hangs off, any of which the request must
+/// include with it; none when it stands alone.
+pub(crate) type IncValue = (&'static str, &'static [&'static str]);
+
+/// The values of `inc`, lowercased and deduplicated, each among `values` and with a value it
+/// requires beside it.
 pub(crate) fn parse_inc_values(
     inc: Option<Vec<String>>,
-    supported: &[&str],
+    values: &[IncValue],
 ) -> Result<Vec<String>, AppError> {
-    let Some(values) = inc else {
+    debug_assert!(
+        values.iter().all(|(_, parents)| {
+            parents
+                .iter()
+                .all(|parent| values.iter().any(|(name, _)| name == parent))
+        }),
+        "inc requirements name unsupported values"
+    );
+    let Some(inc) = inc else {
         return Ok(Vec::new());
     };
 
-    let mut result = Vec::new();
+    let mut result: Vec<String> = Vec::new();
     let mut unknown = Vec::new();
-    for value in values {
+    for value in inc {
         for entry in value.split(',') {
             let entry = entry.trim();
             if entry.is_empty() {
                 continue;
             }
             let lowered = entry.to_ascii_lowercase();
-            if supported.contains(&lowered.as_str()) {
+            if values.iter().any(|(name, _)| *name == lowered) {
                 if !result.contains(&lowered) {
                     result.push(lowered);
                 }
@@ -509,11 +523,26 @@ pub(crate) fn parse_inc_values(
     }
 
     if !unknown.is_empty() {
+        let supported = values.iter().map(|(name, _)| *name).collect::<Vec<_>>();
         return Err(AppError::bad_request(format!(
             "Unsupported inc value(s): {}. Supported values: {}",
             unknown.join(", "),
             supported.join(", ")
         )));
+    }
+
+    for (name, parents) in values {
+        if !parents.is_empty()
+            && result.iter().any(|value| value == name)
+            && !parents
+                .iter()
+                .any(|parent| result.iter().any(|value| value == parent))
+        {
+            return Err(AppError::bad_request(format!(
+                "{name} requires {}",
+                parents.join(" or ")
+            )));
+        }
     }
 
     Ok(result)
@@ -560,5 +589,49 @@ mod tests {
         );
         assert!(parse_text_query(Some("   ".to_string())).is_none());
         assert!(parse_text_query(None).is_none());
+    }
+
+    const VALUES: &[IncValue] = &[("a", &[]), ("b", &[]), ("c", &["a"]), ("d", &["a", "b"])];
+
+    fn inc_error(inc: &str) -> String {
+        match parse_inc_values(Some(vec![inc.to_string()]), VALUES) {
+            Ok(values) => panic!("{inc} parsed as {values:?}"),
+            Err(err) => format!("{err:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_inc_values_accepts_a_value_with_any_value_it_requires() -> anyhow::Result<()> {
+        for (inc, expected) in [
+            ("A,c", vec!["a", "c"]),
+            ("c,a", vec!["c", "a"]),
+            ("b,d", vec!["b", "d"]),
+            ("d,a,d", vec!["d", "a"]),
+        ] {
+            let values = parse_inc_values(Some(vec![inc.to_string()]), VALUES)
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+            assert_eq!(values, expected, "{inc}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_inc_values_names_what_a_value_requires() {
+        let one = inc_error("b,c");
+        assert!(one.contains("c requires a"), "{one}");
+        let several = inc_error("d");
+        assert!(several.contains("d requires a or b"), "{several}");
+        let unknown = inc_error("a,e");
+        assert!(
+            unknown.contains("Unsupported inc value(s): e. Supported values: a, b, c, d"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "inc requirements name unsupported values")]
+    fn parse_inc_values_checks_requirements_against_supported_values() {
+        let _ = parse_inc_values(None, &[("a", &["b"])]);
     }
 }

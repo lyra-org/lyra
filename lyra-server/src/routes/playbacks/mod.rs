@@ -193,18 +193,10 @@ struct PlaybackInc {
 }
 
 fn parse_inc(inc: Option<Vec<String>>) -> Result<PlaybackInc, AppError> {
-    let mut parsed = PlaybackInc::default();
-    for value in inc.unwrap_or_default() {
-        match value.as_str() {
-            "controller" => parsed.controller = true,
-            _ => {
-                return Err(AppError::bad_request(format!(
-                    "unsupported inc value: {value}"
-                )));
-            }
-        }
-    }
-    Ok(parsed)
+    let values = routes::parse_inc_values(inc, &[("controller", &[])])?;
+    Ok(PlaybackInc {
+        controller: values.iter().any(|value| value == "controller"),
+    })
 }
 
 fn now_ms() -> Result<u64, AppError> {
