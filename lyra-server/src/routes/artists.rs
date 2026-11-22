@@ -755,6 +755,36 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn artist_responses_carry_the_artist_type() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        let _test_dir = initialize_test_runtime().await?;
+
+        let artist_id = {
+            let mut db = STATE.db.write().await;
+            let artist_db_id = insert_credited_artist(&mut db, "Typed Group")?;
+            let mut artist = lyra_db::artists::get_by_id(&db, artist_db_id)?
+                .ok_or_else(|| anyhow::anyhow!("artist missing"))?;
+            artist.set_artist_type(lyra_db::ArtistType::Group);
+            lyra_db::artists::update(&mut db, &artist)?;
+            artist.id
+        };
+        let principal = admin_principal(HashSet::new()).await;
+
+        let listed = list_artist_responses(&principal, list_options(None, None))
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(
+            listed.items[0].artist_type,
+            Some(lyra_db::ArtistType::Group)
+        );
+        let artist = get_artist_response(&principal, artist_id, None)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(artist.artist_type, Some(lyra_db::ArtistType::Group));
+        Ok(())
+    }
+
     #[test]
     fn parse_inc_accepts_covers_and_relations_only() {
         let parsed = match parse_inc(Some(vec!["covers,relation_covers".to_string()])) {

@@ -557,6 +557,8 @@ pub struct ArtistResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sort_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist_type: Option<lyra_db::ArtistType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[cfg_attr(
         feature = "docgen",
@@ -661,6 +663,7 @@ impl ArtistResponse {
             id: artist.id,
             name: artist.artist_name,
             sort_name: artist.sort_name,
+            artist_type: artist.artist_type,
             description: artist.description,
             release_count: None,
             track_count: None,
@@ -694,6 +697,7 @@ impl ArtistResponse {
             name: "unavailable".to_string(),
             available: None,
             sort_name: None,
+            artist_type: None,
             description: None,
             release_count: None,
             track_count: None,
