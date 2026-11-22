@@ -573,6 +573,16 @@ pub(crate) enum Risk {
     High,
 }
 
+impl std::fmt::Display for Risk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Standard => "standard",
+            Self::Elevated => "elevated",
+            Self::High => "high",
+        })
+    }
+}
+
 /// What raises a plugin's risk above standard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum RiskReason {
@@ -862,6 +872,18 @@ pub(crate) struct ScopeGain {
     pub(crate) previous_risk: Risk,
 }
 
+/// The risk of a plugin that reaches `reach`.
+pub(crate) fn reach_risk(reach: &EffectiveScopes) -> RiskAssessment {
+    let effects = effects_of(
+        reach
+            .scopes
+            .iter()
+            .map(|(scope, via)| (scope.as_str(), via)),
+        |_, _| ScopeDetail::default(),
+    );
+    RiskAssessment::of(effects.iter().map(|effect| &effect.effect))
+}
+
 /// What installing `candidate` among `plugins`, replacing the one with its
 /// id if any, lets each plugin newly reach, by [`scope_growth`]. `plugins`
 /// may already hold other updates; each plugin's previous risk is judged
@@ -881,23 +903,13 @@ pub(crate) fn scope_gains<P: ScopedPlugin>(
             plugins.iter().find(|plugin| plugin.id() == id)
         }
     };
-    let risk_of = |reach: &EffectiveScopes| {
-        let effects = effects_of(
-            reach
-                .scopes
-                .iter()
-                .map(|(scope, via)| (scope.as_str(), via)),
-            |_, _| ScopeDetail::default(),
-        );
-        RiskAssessment::of(effects.iter().map(|effect| &effect.effect))
-    };
     let host = plugin_host();
     scope_growth(&host, plugins, candidate)
         .into_iter()
         .filter_map(|(id, growth)| {
             let reach = EffectiveScopes::of(&host, after(&id)?, after);
             let previous_risk = installed_as(&id)
-                .map(|plugin| risk_of(&EffectiveScopes::of(&host, plugin, installed_as)).risk)
+                .map(|plugin| reach_risk(&EffectiveScopes::of(&host, plugin, installed_as)).risk)
                 .unwrap_or(Risk::Standard);
             let effects = effects_of(
                 growth
@@ -915,7 +927,7 @@ pub(crate) fn scope_gains<P: ScopedPlugin>(
                 ScopeGain {
                     growth,
                     effects,
-                    risk: risk_of(&reach),
+                    risk: reach_risk(&reach),
                     previous_risk,
                 },
             ))

@@ -35,6 +35,7 @@ use axum::{
     },
 };
 use harmony_repository::SourceRecord;
+use lyra_db::Permission;
 use serde::{
     Deserialize,
     Serialize,
@@ -69,9 +70,12 @@ use crate::{
     services::plugin_scope::PluginId,
     services::{
         auth::{
+            AuthCredential,
             Principal,
+            require_auth,
             require_authenticated,
             require_manage_plugins,
+            require_permission,
         },
         settings::plugins as settings_service,
     },
@@ -82,6 +86,11 @@ fn map_repository_error(error: repositories_service::PluginRepoError) -> AppErro
     match error {
         PluginRepoError::BadRequest(message) => AppError::bad_request(message),
         PluginRepoError::NotFound(message) => AppError::not_found(message),
+        // Only `approvable_risk`'s rule makes growth exceed what an approver may approve.
+        PluginRepoError::BeyondApproval(risk) => AppError::forbidden(format!(
+            "approving these releases leaves a plugin at {risk} risk, which needs the admin \
+             permission from a signed-in session, not an API key"
+        )),
         PluginRepoError::Conflict(message) => AppError::conflict(message),
         PluginRepoError::BadGateway(message) => AppError::bad_gateway(message),
         PluginRepoError::Unavailable {
@@ -1517,19 +1526,40 @@ async fn resolve_repository(
     Ok(Json(repository_preview_response(preview)))
 }
 
+/// The highest risk of growth the caller may approve, once it may manage plugins: any for an
+/// admin, below high for anyone else. API keys never approve high-risk growth, which takes a
+/// person signed in.
+async fn approvable_risk(headers: &HeaderMap) -> Result<Risk, AppError> {
+    let auth = require_auth(bearer_credential(headers)).await?;
+    require_permission(&auth.principal, Permission::ManagePlugins)?;
+    let admin = require_permission(&auth.principal, Permission::Admin).is_ok();
+    Ok(
+        if admin && !matches!(auth.credential, AuthCredential::ApiKey { .. }) {
+            Risk::High
+        } else {
+            Risk::Elevated
+        },
+    )
+}
+
 async fn install_plugins(
     headers: HeaderMap,
     Json(request): Json<InstallPluginsRequest>,
 ) -> Result<Json<InstallPluginsResponse>, AppError> {
-    let _principal = require_manage_plugins(bearer_credential(&headers)).await?;
+    let approvable = approvable_risk(&headers).await?;
     let plugins: Vec<_> = request
         .plugins
         .into_iter()
         .map(PreviewedPluginRequest::into_previewed)
         .collect();
-    let report = repositories_service::install(&request.url, request.git_ref.as_deref(), &plugins)
-        .await
-        .map_err(map_repository_error)?;
+    let report = repositories_service::install(
+        &request.url,
+        request.git_ref.as_deref(),
+        &plugins,
+        approvable,
+    )
+    .await
+    .map_err(map_repository_error)?;
     Ok(Json(install_report_response(report)))
 }
 
@@ -1538,15 +1568,16 @@ async fn install_repository_plugins(
     Path(repository_id): Path<String>,
     Json(request): Json<RepositoryInstallRequest>,
 ) -> Result<Json<InstallPluginsResponse>, AppError> {
-    let _principal = require_manage_plugins(bearer_credential(&headers)).await?;
+    let approvable = approvable_risk(&headers).await?;
     let plugins: Vec<_> = request
         .plugins
         .into_iter()
         .map(PreviewedPluginRequest::into_previewed)
         .collect();
-    let report = repositories_service::install_from_repository(&repository_id, &plugins)
-        .await
-        .map_err(map_repository_error)?;
+    let report =
+        repositories_service::install_from_repository(&repository_id, &plugins, approvable)
+            .await
+            .map_err(map_repository_error)?;
     Ok(Json(install_report_response(report)))
 }
 
@@ -1585,7 +1616,7 @@ async fn update_installed_plugins(
     headers: HeaderMap,
     Json(request): Json<UpdatePluginsRequest>,
 ) -> Result<Json<UpdatePluginsResponse>, AppError> {
-    let _principal = require_manage_plugins(bearer_credential(&headers)).await?;
+    let approvable = approvable_risk(&headers).await?;
     let approved: Option<Vec<_>> = request.plugins.map(|plugins| {
         plugins
             .into_iter()
@@ -1593,7 +1624,7 @@ async fn update_installed_plugins(
             .collect()
     });
     let selection = match &approved {
-        Some(plugins) => repositories_service::UpdateSelection::Approved(plugins),
+        Some(plugins) => repositories_service::UpdateSelection::Approved(plugins, approvable),
         None => repositories_service::UpdateSelection::All,
     };
     let report = repositories_service::update_plugins(selection)
@@ -1869,21 +1900,21 @@ fn resolve_repository_docs(op: TransformOperation) -> TransformOperation {
 #[cfg(feature = "docgen")]
 fn install_plugins_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Install plugins from URL").description(
-        "Resolves a Git repository URL, installs the selected plugins at the release its `versions.json` offers this server, and reloads the plugin runtime. Each plugin carries the `source`, `commit` and `manifest_digest` its preview showed; one that another repository holds now, whose offered release is at another commit now or is offered with another `plugin.json` at the same commit, or that is no longer offered, fails on its own, as does one whose downloaded `plugin.json` differs from the offered one; the request is rejected when the repository offers none of them. A plugin that is installed already is `held`, with the same `breaks_dependents`, `unmet_dependencies` and `dependency_cycle` reasons as updates, when its reinstall would leave a plugin unable to load, judged again after downloading against the plugins that downloaded. The plugins are written to disk together: when one cannot be, none is. An empty `plugins` list is rejected. Returns per-plugin results.",
+        "Resolves a Git repository URL, installs the selected plugins at the release its `versions.json` offers this server, and reloads the plugin runtime. Each plugin carries the `source`, `commit` and `manifest_digest` its preview showed; one that another repository holds now, whose offered release is at another commit now or is offered with another `plugin.json` at the same commit, or that is no longer offered, fails on its own, as does one whose downloaded `plugin.json` differs from the offered one; the request is rejected when the repository offers none of them. A plugin that is installed already is `held`, with the same `breaks_dependents`, `unmet_dependencies` and `dependency_cycle` reasons as updates, when its reinstall would leave a plugin unable to load, judged again after downloading against the plugins that downloaded. The plugins are written to disk together: when one cannot be, none is. An empty `plugins` list is rejected. Installing grants what the plugins reach; when that lets a plugin newly reach anything while its risk afterwards is `high`, judged for the selected plugins together and treating one installed from another origin as installed fresh, the request needs the `admin` permission from a signed-in session, not an API key, and is refused with 403 before anything is downloaded. The plugins that download are judged again before they are written, and fail together when they go beyond the caller. Returns per-plugin results.",
     )
 }
 
 #[cfg(feature = "docgen")]
 fn install_repository_plugins_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Install plugins from subscribed repository").description(
-        "Resolves a subscribed repository's origin and ref, installs the selected plugins at the release its `versions.json` offers this server, and reloads the plugin runtime. Each plugin carries the `source`, `commit` and `manifest_digest` its preview showed; one that another repository holds now, whose offered release is at another commit now or is offered with another `plugin.json` at the same commit, or that is no longer offered, fails on its own, as does one whose downloaded `plugin.json` differs from the offered one; the request is rejected when the repository offers none of them. A plugin that is installed already is `held`, with the same `breaks_dependents`, `unmet_dependencies` and `dependency_cycle` reasons as updates, when its reinstall would leave a plugin unable to load, judged again after downloading against the plugins that downloaded. The plugins are written to disk together: when one cannot be, none is. An empty `plugins` list is rejected. Returns per-plugin results.",
+        "Resolves a subscribed repository's origin and ref, installs the selected plugins at the release its `versions.json` offers this server, and reloads the plugin runtime. Each plugin carries the `source`, `commit` and `manifest_digest` its preview showed; one that another repository holds now, whose offered release is at another commit now or is offered with another `plugin.json` at the same commit, or that is no longer offered, fails on its own, as does one whose downloaded `plugin.json` differs from the offered one; the request is rejected when the repository offers none of them. A plugin that is installed already is `held`, with the same `breaks_dependents`, `unmet_dependencies` and `dependency_cycle` reasons as updates, when its reinstall would leave a plugin unable to load, judged again after downloading against the plugins that downloaded. The plugins are written to disk together: when one cannot be, none is. An empty `plugins` list is rejected. Installing grants what the plugins reach; when that lets a plugin newly reach anything while its risk afterwards is `high`, judged for the selected plugins together and treating one installed from another origin as installed fresh, the request needs the `admin` permission from a signed-in session, not an API key, and is refused with 403 before anything is downloaded. The plugins that download are judged again before they are written, and fail together when they go beyond the caller. Returns per-plugin results.",
     )
 }
 
 #[cfg(feature = "docgen")]
 fn update_installed_plugins_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Update installed plugins").description(
-        "Re-lists the recorded origin and ref of the selected plugins (or every repository-managed plugin when `plugins` is omitted) and reinstalls those it offers a newer release of that runs on this server. Each selected plugin names the `commit` and `manifest_digest` of the release its status offered; one offered at another commit now, or with another `plugin.json` at the same commit, fails on its own. A downloaded release whose `plugin.json` differs from the offered one fails on its own. A newer release that would let the plugin, or an installed plugin depending on it, reach scopes, HTTP hosts or unknown dependencies it could not before is `held` (`adds_reach`, with those `gains`) unless the request names it, which grants them; one outside a dependent's requirement is always `held` (`breaks_dependents`), as is one requiring a plugin that would be missing or at another version (`unmet_dependencies`) or one that would leave plugins depending on each other in a cycle (`dependency_cycle`). Holds are judged against the plugins as they would be after the update, and again after downloading, against the releases that downloaded: one needing a release that failed is `held` then. The updates are written to disk together: when one cannot be, none is. Pinned plugins are reported `up_to_date` without a forge call. Plugins no release of their repository runs on this server are reported `incompatible`, with the `requires` that excludes it, and nothing is downloaded for them. Each origin is listed once, only newer releases are downloaded, and the plugin runtime reloads once. Returns per-plugin results.",
+        "Re-lists the recorded origin and ref of the selected plugins (or every repository-managed plugin when `plugins` is omitted) and reinstalls those it offers a newer release of that runs on this server. Each selected plugin names the `commit` and `manifest_digest` of the release its status offered; one offered at another commit now, or with another `plugin.json` at the same commit, fails on its own. A downloaded release whose `plugin.json` differs from the offered one fails on its own. A newer release that would let the plugin, or an installed plugin depending on it, reach scopes, HTTP hosts or unknown dependencies it could not before is `held` (`adds_reach`, with those `gains`) unless the request names it, which grants them; one outside a dependent's requirement is always `held` (`breaks_dependents`), as is one requiring a plugin that would be missing or at another version (`unmet_dependencies`) or one that would leave plugins depending on each other in a cycle (`dependency_cycle`). Holds are judged against the plugins as they would be after the update, and again after downloading, against the releases that downloaded: one needing a release that failed is `held` then. The updates are written to disk together: when one cannot be, none is. Naming releases whose growth, judged together, leaves a plugin at `high` risk needs the `admin` permission from a signed-in session, not an API key; such a request is refused with 403 before anything is downloaded. The updates that download are judged again before they are written, and fail together when they go beyond the caller. Pinned plugins are reported `up_to_date` without a forge call. Plugins no release of their repository runs on this server are reported `incompatible`, with the `requires` that excludes it, and nothing is downloaded for them. Each origin is listed once, only newer releases are downloaded, and the plugin runtime reloads once. Returns per-plugin results.",
     )
 }
 
@@ -2985,40 +3016,95 @@ mod tests {
     }
 
     async fn manage_plugins_headers() -> anyhow::Result<HeaderMap> {
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user = User {
+        let user_db_id = user_with(vec![Permission::ManagePlugins]).await?;
+        session_headers(user_db_id).await
+    }
+
+    async fn user_with(permissions: Vec<Permission>) -> anyhow::Result<agdb::DbId> {
+        let mut db = STATE.db.write().await;
+        lyra_db::roles::ensure_builtin_roles(&mut db)?;
+        let user = User {
+            db_id: None,
+            id: nanoid(),
+            username: format!("plugin-route-test-{}", nanoid()),
+            password: "unused".to_string(),
+        };
+        let user_db_id = lyra_db::users::create(&mut db, &user)?;
+        let role_name = format!("plugin-route-test-{}", nanoid());
+        lyra_db::roles::create(
+            &mut db,
+            &Role {
                 db_id: None,
                 id: nanoid(),
-                username: format!("plugin-route-test-{}", nanoid()),
-                password: "unused".to_string(),
-            };
-            let user_db_id = lyra_db::users::create(&mut db, &user)?;
-            let role_name = format!("plugin-route-test-{}", nanoid());
-            lyra_db::roles::create(
-                &mut db,
-                &Role {
-                    db_id: None,
-                    id: nanoid(),
-                    name: role_name.clone(),
-                    permissions: vec![Permission::ManagePlugins],
-                },
-            )?;
-            lyra_db::roles::ensure_user_has_role(&mut db, user_db_id, &role_name)?;
-            user_db_id
-        };
+                name: role_name.clone(),
+                permissions,
+            },
+        )?;
+        lyra_db::roles::ensure_user_has_role(&mut db, user_db_id, &role_name)?;
+        Ok(user_db_id)
+    }
 
-        let session =
-            crate::services::testing::create_session(user_db_id, Default::default()).await?;
+    fn bearer_headers(token: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::AUTHORIZATION,
-            format!("Bearer {}", session.token)
+            format!("Bearer {token}")
                 .parse()
                 .expect("valid auth header"),
         );
-        Ok(headers)
+        headers
+    }
+
+    async fn session_headers(user_db_id: agdb::DbId) -> anyhow::Result<HeaderMap> {
+        let session =
+            crate::services::testing::create_session(user_db_id, Default::default()).await?;
+        Ok(bearer_headers(&session.token))
+    }
+
+    async fn api_key_headers(user_db_id: agdb::DbId) -> anyhow::Result<HeaderMap> {
+        let principal = crate::services::testing::user_principal(user_db_id).await?;
+        let key = crate::services::auth::api_keys::create_api_key(&principal, "plugins").await?;
+        Ok(bearer_headers(&key.key))
+    }
+
+    #[tokio::test]
+    async fn only_an_admin_signed_in_approves_growth_at_high_risk() -> anyhow::Result<()> {
+        let _registry_guard = REGISTRY_TEST_GUARD.lock().await;
+        let _runtime_guard = runtime_test_lock().await;
+        let _test_dir = initialize_auth_test_runtime().await?;
+        let admin = user_with(vec![Permission::Admin]).await?;
+        let manager = user_with(vec![Permission::ManagePlugins]).await?;
+
+        for (caller, headers, approvable) in [
+            ("admin session", session_headers(admin).await?, Risk::High),
+            (
+                "admin api key",
+                api_key_headers(admin).await?,
+                Risk::Elevated,
+            ),
+            (
+                "manager session",
+                session_headers(manager).await?,
+                Risk::Elevated,
+            ),
+            (
+                "manager api key",
+                api_key_headers(manager).await?,
+                Risk::Elevated,
+            ),
+        ] {
+            let risk = approvable_risk(&headers)
+                .await
+                .map_err(|error| anyhow::anyhow!("{caller}: {error:?}"))?;
+            assert_eq!(risk, approvable, "{caller}");
+        }
+
+        let listener = user_with(Vec::new()).await?;
+        let Err(error) = approvable_risk(&session_headers(listener).await?).await else {
+            panic!("a caller who may not manage plugins approves nothing");
+        };
+        assert_eq!(error.into_response().status(), StatusCode::FORBIDDEN);
+        Ok(())
     }
 
     #[test]

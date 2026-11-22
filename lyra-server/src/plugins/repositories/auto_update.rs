@@ -69,6 +69,7 @@ use super::{
     store_listed,
     take_outcome,
 };
+use crate::plugins::scopes::Risk;
 use crate::services::STATE;
 use lyra_db::plugin_repositories as repo_db;
 
@@ -396,6 +397,8 @@ pub(super) async fn check_subscription(
             pending,
             plugins_dir,
             InstalledBy::AutomaticUpdate,
+            // Approves nothing: whatever grows is held.
+            Risk::Standard,
             &mut report,
         );
     });

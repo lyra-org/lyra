@@ -22,6 +22,7 @@ use harmony_core::{
         PluginManifest,
     },
     scopes::{
+        EffectiveScopes,
         ScopeGrowth,
         ScopedPlugin,
     },
@@ -34,10 +35,12 @@ use harmony_repository::{
 use lyra_db::plugin_repositories as repo_db;
 
 use crate::plugins::scopes::{
+    Risk,
     ScopeDetail,
     ScopeGain,
     describe_hosts,
     host_entries,
+    reach_risk,
     scope_gains,
 };
 use semver::{
@@ -507,6 +510,37 @@ pub(super) fn holds(
         }
         held.extend(changed);
     }
+}
+
+/// The highest risk among the plugins that approving `releases` together
+/// lets newly reach anything, as their risk would be afterwards; standard
+/// when it lets none. What each plugin reaches over the `before` plugins is
+/// compared with what it reaches over them with every release installed,
+/// each replacing the plugin of its id.
+pub(super) fn approved_risk(
+    before: &[PluginManifest],
+    releases: &[(&str, &OfferedRelease)],
+) -> Risk {
+    let host = crate::plugins::plugin_host();
+    let before: Vec<Reach<'_>> = before.iter().map(Reach::Installed).collect();
+    let mut after = before.clone();
+    for (id, release) in releases {
+        after.retain(|plugin| plugin.id() != *id);
+        after.push(Reach::Release(id, release));
+    }
+    let in_before = |id: &str| before.iter().find(|plugin| plugin.id() == id);
+    let in_after = |id: &str| after.iter().find(|plugin| plugin.id() == id);
+    after
+        .iter()
+        .filter_map(|plugin| {
+            let previous = in_before(plugin.id())
+                .map(|previous| EffectiveScopes::of(&host, previous, in_before))
+                .unwrap_or_default();
+            let reach = EffectiveScopes::of(&host, plugin, in_after);
+            (!reach.added_since(&previous, &host).is_empty()).then(|| reach_risk(&reach).risk)
+        })
+        .max()
+        .unwrap_or(Risk::Standard)
 }
 
 /// The `current` plugins with every candidate but `candidate` that is not
@@ -1145,6 +1179,78 @@ mod tests {
             (gains["a"].previous_risk, gains["a"].risk.risk),
             (Risk::Elevated, Risk::Elevated),
             "installed a already sends favorites off the server through d"
+        );
+    }
+
+    #[test]
+    fn approved_risk_is_the_highest_among_the_plugins_reaching_more() {
+        let exposing = with_scopes(manifest("api", "1.0.0", &[]), &["lyra.api"]);
+        let mut api = release("1.0.0", &[]);
+        api.scopes = vec!["lyra.api".into()];
+        let mut tagging = release("1.0.0", &[]);
+        tagging.scopes = vec!["lyra.tags".into()];
+        let mut grown = release("1.1.0", &[]);
+        grown.scopes = vec!["lyra.api".into(), "lyra.tags".into()];
+
+        assert_eq!(approved_risk(&[], &[("api", &api)]), Risk::High);
+        assert_eq!(approved_risk(&[], &[("tags", &tagging)]), Risk::Standard);
+        assert_eq!(
+            approved_risk(std::slice::from_ref(&exposing), &[("api", &api)]),
+            Risk::Standard,
+            "a reinstall reaching nothing new grants nothing"
+        );
+        assert_eq!(
+            approved_risk(&[exposing], &[("api", &grown)]),
+            Risk::High,
+            "a plugin at high risk reaching more is approved at high risk"
+        );
+    }
+
+    #[test]
+    fn approved_risk_judges_the_releases_together() {
+        let installed = [
+            manifest(
+                "dependent",
+                "1.0.0",
+                &[("a", "^1"), ("b", "^1"), ("c", "^1"), ("d", "^1")],
+            ),
+            manifest("a", "1.0.0", &[]),
+            manifest("b", "1.0.0", &[]),
+            manifest("c", "1.0.0", &[]),
+            manifest("d", "1.0.0", &[]),
+        ];
+        let releasing = |scope: &str| {
+            let mut release = release("1.1.0", &[]);
+            release.scopes = vec![scope.into()];
+            release
+        };
+        let (sends, reads) = (releasing("harmony.http"), releasing("lyra.users"));
+        let releases = [("a", &sends), ("b", &sends), ("c", &reads), ("d", &reads)];
+
+        for release in releases {
+            assert_eq!(approved_risk(&installed, &[release]), Risk::Standard);
+        }
+        assert_eq!(
+            approved_risk(&installed, &releases),
+            Risk::High,
+            "the dependent sends every user's account details off the server"
+        );
+    }
+
+    #[test]
+    fn approved_risk_counts_what_a_plugin_reaches_through_another_approved_release() {
+        let installed = [manifest("helper", "1.0.0", &[])];
+        let mut helper = release("1.1.0", &[]);
+        helper.scopes = vec!["lyra.api".into()];
+        let caller = release("1.0.0", &[("helper", "^1")]);
+
+        assert_eq!(
+            approved_risk(&installed, &[("caller", &caller)]),
+            Risk::Standard
+        );
+        assert_eq!(
+            approved_risk(&installed, &[("caller", &caller), ("helper", &helper)]),
+            Risk::High
         );
     }
 

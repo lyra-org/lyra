@@ -63,6 +63,7 @@ use tokio::sync::{
 
 use crate::plugins::scopes::{
     PluginEffect,
+    Risk,
     RiskAssessment,
     ScopeDetail,
     ScopeGain,
@@ -91,6 +92,7 @@ use status::{
     Offered,
     Reach,
     Unoffered,
+    approved_risk,
     holds,
     listed_offer,
     stored_dependencies,
@@ -188,6 +190,12 @@ pub(crate) enum PluginRepoError {
     BadRequest(String),
     #[error("{0}")]
     NotFound(String),
+    /// Approving the releases leaves a plugin at this risk, which is more than the approver may
+    /// approve.
+    #[error(
+        "approving these releases leaves a plugin at {0} risk, more than the approver may approve"
+    )]
+    BeyondApproval(Risk),
     #[error("{0}")]
     Conflict(String),
     #[error("{0}")]
@@ -801,10 +809,12 @@ pub(crate) struct ApprovedUpdate {
 /// Which plugins an install takes from a repository.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Selection<'a> {
-    /// Every plugin, at the releases offered now.
+    /// Every plugin, at the releases offered now, approved by the host's
+    /// operator.
     All,
-    /// The previewed plugins, each only at the release its preview showed.
-    Previewed(&'a [PreviewedPlugin]),
+    /// The previewed plugins, each only at the release its preview showed,
+    /// approved by someone who may grant growth up to the given risk.
+    Previewed(&'a [PreviewedPlugin], Risk),
 }
 
 /// The selected plugins a repository offers, downloaded at their releases.
@@ -829,7 +839,7 @@ async fn resolve_selection(
     build: &BuildInfo,
     plugins_dir: &Path,
 ) -> Result<ResolvedSelection, PluginRepoError> {
-    if matches!(selection, Selection::Previewed(plugins) if plugins.is_empty()) {
+    if matches!(selection, Selection::Previewed(plugins, _) if plugins.is_empty()) {
         return Err(PluginRepoError::BadRequest(
             "no plugins selected to install".to_string(),
         ));
@@ -845,7 +855,7 @@ async fn resolve_selection(
     let mut changed = Vec::new();
     let ids = match selection {
         Selection::All => None,
-        Selection::Previewed(plugins) => {
+        Selection::Previewed(plugins, _) => {
             if !plugins
                 .iter()
                 .any(|previewed| listing.plugins.iter().any(|p| p.id == previewed.id))
@@ -897,6 +907,26 @@ async fn resolve_selection(
                 .collect(),
         )
     };
+    // Judged once the held reinstalls are left out, as only the rest proceed.
+    if let (Selection::Previewed(_, approvable), Some(ids)) = (selection, &ids) {
+        let offers: Vec<(&str, OfferedRelease, &str)> = ids
+            .iter()
+            .filter_map(|id| {
+                let listed = listing.plugins.iter().find(|plugin| plugin.id == *id)?;
+                let release = listed_offer(listed).ok()?;
+                Some((id.as_str(), release, listed.source.origin.as_str()))
+            })
+            .collect();
+        let releases: Vec<ApprovedRelease<'_>> = offers
+            .iter()
+            .map(|(id, release, origin)| ApprovedRelease {
+                id,
+                release,
+                origin,
+            })
+            .collect();
+        tokio::task::block_in_place(|| ensure_approvable(plugins_dir, &releases, approvable))?;
+    }
     let repository = resolve_listed(
         &client,
         listing,
@@ -920,6 +950,46 @@ async fn resolve_selection(
         changed,
         held,
     })
+}
+
+/// A release an approval grants, with the origin it comes from.
+struct ApprovedRelease<'a> {
+    id: &'a str,
+    release: &'a OfferedRelease,
+    origin: &'a str,
+}
+
+/// Fails when approving `releases` together over the plugins installed in
+/// `plugins_dir` leaves a plugin, by [`approved_risk`], above `approvable`.
+/// An installed plugin that a release from another origin replaces, or one
+/// without a source record, counts as absent: its replacement is new code
+/// from a publisher whose scopes nobody approved.
+fn ensure_approvable(
+    plugins_dir: &Path,
+    releases: &[ApprovedRelease<'_>],
+    approvable: Risk,
+) -> Result<(), PluginRepoError> {
+    let before: Vec<PluginManifest> = installed_manifests(plugins_dir)
+        .into_iter()
+        .filter(|manifest| {
+            let Some(replacing) = releases.iter().find(|release| release.id == manifest.id) else {
+                return true;
+            };
+            SourceRecord::load(&plugins_dir.join(&manifest.id))
+                .ok()
+                .flatten()
+                .is_some_and(|record| is_same_origin(&record.origin, replacing.origin))
+        })
+        .collect();
+    let releases: Vec<(&str, &OfferedRelease)> = releases
+        .iter()
+        .map(|release| (release.id, release.release))
+        .collect();
+    let risk = approved_risk(&before, &releases);
+    if risk > approvable {
+        return Err(PluginRepoError::BeyondApproval(risk));
+    }
+    Ok(())
 }
 
 /// Why the plugin `listed` offers now is not the one `previewed` showed:
@@ -999,9 +1069,14 @@ fn reinstall_holds(
 }
 
 /// Writes the resolved candidates into `plugins_dir` together, by
-/// [`install_together`], after the plugins that changed since the preview.
-/// The caller holds `MUTATION_LOCK`.
-fn install_selected(selection: ResolvedSelection, plugins_dir: &Path) -> InstallReport {
+/// [`install_together`], after the plugins that changed since the preview,
+/// approved by someone who may approve up to `approvable`. The caller holds
+/// `MUTATION_LOCK`.
+fn install_selected(
+    selection: ResolvedSelection,
+    plugins_dir: &Path,
+    approvable: Risk,
+) -> InstallReport {
     let resolved = &selection.repository;
     let mut report = InstallReport {
         installed: Vec::new(),
@@ -1017,7 +1092,7 @@ fn install_selected(selection: ResolvedSelection, plugins_dir: &Path) -> Install
             approved: true,
         })
         .collect();
-    let outcome = install_together(pending, plugins_dir, InstalledBy::Request);
+    let outcome = install_together(pending, plugins_dir, InstalledBy::Request, approvable);
     report.held.extend(outcome.held);
     report.failed.extend(outcome.failed);
     report.installed = outcome
@@ -1057,11 +1132,14 @@ struct TogetherOutcome<'a> {
 /// plugins and the new ones that staged, the reinstalls that staged: one
 /// counting on a release that failed to download, resolve or stage waits
 /// now. The rest are promoted together, so a failure among them leaves
-/// every plugin as it was. The caller holds `MUTATION_LOCK`.
+/// every plugin as it was, and fail together when approving them as they
+/// are, without what failed, would be above `approvable`. The caller holds
+/// `MUTATION_LOCK`.
 fn install_together<'a>(
     pending: Vec<PendingInstall<'a>>,
     plugins_dir: &Path,
     installed_by: InstalledBy,
+    approvable: Risk,
 ) -> TogetherOutcome<'a> {
     let mut outcome = TogetherOutcome::default();
     let installed_at = now_rfc3339();
@@ -1122,10 +1200,24 @@ fn install_together<'a>(
             }
         }
     }
-    match promote_together(promote) {
+    let releases: Vec<_> = promoting
+        .iter()
+        .map(|candidate| (candidate, candidate_release(candidate)))
+        .collect();
+    let approved: Vec<ApprovedRelease<'_>> = releases
+        .iter()
+        .map(|(candidate, release)| ApprovedRelease {
+            id: candidate.id(),
+            release,
+            origin: &candidate.source.origin,
+        })
+        .collect();
+    let promoted = ensure_approvable(plugins_dir, &approved, approvable)
+        .map_err(|error| error.to_string())
+        .and_then(|()| promote_together(promote).map_err(|error| error.to_string()));
+    match promoted {
         Ok(records) => outcome.installed = promoting.into_iter().zip(records).collect(),
         Err(error) => {
-            let error = error.to_string();
             outcome
                 .failed
                 .extend(promoting.into_iter().map(|candidate| FailedInstall {
@@ -1181,32 +1273,39 @@ pub(crate) async fn install_to_disk(
     build: &BuildInfo,
     plugins_dir: &Path,
 ) -> Result<InstallReport, PluginRepoError> {
+    let approvable = match selection {
+        Selection::All => Risk::High,
+        Selection::Previewed(_, approvable) => approvable,
+    };
     let selection = resolve_selection(url, git_ref, selection, build, plugins_dir).await?;
     let _guard = MUTATION_LOCK.lock().await;
     Ok(tokio::task::block_in_place(|| {
-        install_selected(selection, plugins_dir)
+        install_selected(selection, plugins_dir, approvable)
     }))
 }
 
-/// Installs previewed plugins and then reloads the plugin runtime so the new
-/// set goes live.
+/// Installs previewed plugins, approved by someone who may grant growth up
+/// to `approvable`, and then reloads the plugin runtime so the new set goes
+/// live.
 pub(crate) async fn install(
     url: &str,
     git_ref: Option<&str>,
     plugins: &[PreviewedPlugin],
+    approvable: Risk,
 ) -> Result<InstallReport, PluginRepoError> {
     let _check = CHECK_LOCK.lock().await;
     let plugins_dir = &STATE.boot.get().plugins_dir;
     let selection = resolve_selection(
         url,
         git_ref,
-        Selection::Previewed(plugins),
+        Selection::Previewed(plugins, approvable),
         &server_build(),
         plugins_dir,
     )
     .await?;
     let guard = MUTATION_LOCK.lock().await;
-    let report = tokio::task::block_in_place(|| install_selected(selection, plugins_dir));
+    let report =
+        tokio::task::block_in_place(|| install_selected(selection, plugins_dir, approvable));
     if !report.installed.is_empty() {
         reload_runtime(guard).await?;
     }
@@ -1217,9 +1316,16 @@ pub(crate) async fn install(
 pub(crate) async fn install_from_repository(
     repository_id: &str,
     plugins: &[PreviewedPlugin],
+    approvable: Risk,
 ) -> Result<InstallReport, PluginRepoError> {
     let record = load_repository(repository_id).await?;
-    install(&record.origin, record.git_ref.as_deref(), plugins).await
+    install(
+        &record.origin,
+        record.git_ref.as_deref(),
+        plugins,
+        approvable,
+    )
+    .await
 }
 
 #[derive(Debug, Clone)]
@@ -1270,8 +1376,9 @@ pub(crate) enum UpdateSelection<'a> {
     /// approval: one letting plugins reach new scopes or HTTP hosts is held.
     All,
     /// The named plugins, each only to the release its status showed,
-    /// granting the scopes that release lets plugins reach.
-    Approved(&'a [ApprovedUpdate]),
+    /// granting the scopes that release lets plugins reach, approved by
+    /// someone who may grant growth up to the given risk.
+    Approved(&'a [ApprovedUpdate], Risk),
 }
 
 /// Loads the source record of an installed, repository-managed plugin.
@@ -1387,7 +1494,7 @@ fn update_outcome(
 ) -> UpdateOutcome {
     let approved = match selection {
         UpdateSelection::All => None,
-        UpdateSelection::Approved(plugins) => plugins.iter().find(|plugin| plugin.id == id),
+        UpdateSelection::Approved(plugins, _) => plugins.iter().find(|plugin| plugin.id == id),
     };
     if let (Some(approved), Ok(release)) = (approved, &offered)
         && let Some(error) = approved.release.changed(
@@ -1570,12 +1677,12 @@ async fn update_plugins_in(
 ) -> Result<UpdateReport, PluginRepoError> {
     let ids: BTreeSet<String> = match selection {
         UpdateSelection::All => tokio::task::block_in_place(|| managed_plugin_ids(plugins_dir))?,
-        UpdateSelection::Approved([]) => {
+        UpdateSelection::Approved([], _) => {
             return Err(PluginRepoError::BadRequest(
                 "no plugins selected to update".to_string(),
             ));
         }
-        UpdateSelection::Approved(plugins) => {
+        UpdateSelection::Approved(plugins, _) => {
             plugins.iter().map(|plugin| plugin.id.clone()).collect()
         }
     };
@@ -1628,6 +1735,11 @@ async fn update_plugins_in(
             .map_err(|error| update_failure(error, &mut limited_hosts));
         listed.insert(key, result);
     }
+    // Updates that name no release approve nothing, so whatever grows is held.
+    let approvable = match selection {
+        UpdateSelection::All => Risk::Standard,
+        UpdateSelection::Approved(_, approvable) => approvable,
+    };
     if listed.values().any(Result::is_ok) {
         let mut db = STATE.db.write().await;
         for ((origin, git_ref), source) in &listed {
@@ -1641,6 +1753,21 @@ async fn update_plugins_in(
             }
         }
     }
+    let offered: HashMap<&str, (OfferedRelease, &str)> = records
+        .iter()
+        .filter_map(|(id, record)| {
+            let source = listed
+                .get(&(record.origin.clone(), record.git_ref.clone()))?
+                .as_ref()
+                .ok()?;
+            match source.outcomes.get(id)? {
+                UpdateOutcome::Newer { release, .. } => {
+                    Some((id.as_str(), (release.clone(), record.origin.as_str())))
+                }
+                _ => None,
+            }
+        })
+        .collect();
     settle_updates(
         listed
             .values_mut()
@@ -1648,6 +1775,26 @@ async fn update_plugins_in(
         &manifests,
         true,
     );
+    // Judged once holds are settled, over the newer releases that proceed.
+    if let UpdateSelection::Approved(..) = selection {
+        let proceeding = |id: &str| {
+            listed.values().any(|source| {
+                source.as_ref().is_ok_and(|source| {
+                    matches!(source.outcomes.get(id), Some(UpdateOutcome::Changed { .. }))
+                })
+            })
+        };
+        let releases: Vec<ApprovedRelease<'_>> = offered
+            .iter()
+            .filter(|(id, _)| proceeding(id))
+            .map(|(id, (release, origin))| ApprovedRelease {
+                id,
+                release,
+                origin,
+            })
+            .collect();
+        tokio::task::block_in_place(|| ensure_approvable(plugins_dir, &releases, approvable))?;
+    }
 
     // Every downloaded release stays on disk until the installs finish.
     let budget = UnpackBudget::new();
@@ -1678,7 +1825,13 @@ async fn update_plugins_in(
 
     let guard = MUTATION_LOCK.lock().await;
     tokio::task::block_in_place(|| {
-        install_updates(pending, plugins_dir, InstalledBy::Request, &mut report);
+        install_updates(
+            pending,
+            plugins_dir,
+            InstalledBy::Request,
+            approvable,
+            &mut report,
+        );
     });
     if !report.updated.is_empty() {
         reload_runtime(guard).await?;
@@ -1728,12 +1881,13 @@ fn take_outcome<'a>(
 }
 
 /// Reinstalls the `pending` plugins into `plugins_dir` together, by
-/// [`install_together`], recording who they were `installed_by`. The
-/// caller holds `MUTATION_LOCK`.
+/// [`install_together`], recording who they were `installed_by` and
+/// approved up to `approvable`. The caller holds `MUTATION_LOCK`.
 fn install_updates(
     pending: Vec<PendingInstall<'_>>,
     plugins_dir: &Path,
     installed_by: InstalledBy,
+    approvable: Risk,
     report: &mut UpdateReport,
 ) {
     let mut present = Vec::new();
@@ -1748,7 +1902,7 @@ fn install_updates(
             });
         }
     }
-    let outcome = install_together(present, plugins_dir, installed_by);
+    let outcome = install_together(present, plugins_dir, installed_by, approvable);
     report.held.extend(outcome.held);
     report.failed.extend(outcome.failed);
     report.updated.extend(
@@ -2404,8 +2558,11 @@ mod tests {
         );
 
         let stale = [approved("changed", "1", &scoped.to_string())];
-        let report =
-            update_plugins_in(plugins_dir.path(), UpdateSelection::Approved(&stale)).await?;
+        let report = update_plugins_in(
+            plugins_dir.path(),
+            UpdateSelection::Approved(&stale, Risk::High),
+        )
+        .await?;
         let [failed] = &report.failed[..] else {
             panic!("expected one failure: {report:?}");
         };
@@ -2415,8 +2572,11 @@ mod tests {
         );
 
         let edited = [approved("changed", "2", &changed_at(HOST_REQUIREMENT))];
-        let report =
-            update_plugins_in(plugins_dir.path(), UpdateSelection::Approved(&edited)).await?;
+        let report = update_plugins_in(
+            plugins_dir.path(),
+            UpdateSelection::Approved(&edited, Risk::High),
+        )
+        .await?;
         let [failed] = &report.failed[..] else {
             panic!("expected one failure: {report:?}");
         };
@@ -2430,11 +2590,185 @@ mod tests {
         assert!(report.updated.is_empty() && forge.downloads().is_empty());
 
         let approved = [approved("changed", "2", &scoped.to_string())];
-        let report =
-            update_plugins_in(plugins_dir.path(), UpdateSelection::Approved(&approved)).await?;
+        let report = update_plugins_in(
+            plugins_dir.path(),
+            UpdateSelection::Approved(&approved, Risk::High),
+        )
+        .await?;
         assert!(report.failed.is_empty(), "{report:?}");
         let updated: Vec<_> = report.updated.iter().map(|u| u.version.as_str()).collect();
         assert_eq!(updated, ["2.0.0"]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approving_an_update_to_high_risk_needs_an_approver_who_may_grant_it()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::plugins::testing::init_default_test_state()?;
+        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        let mut exposing: serde_json::Value = serde_json::from_str(&changed_at(HOST_REQUIREMENT))?;
+        exposing["scopes"] = serde_json::json!(["lyra.api"]);
+        let forge = catalog_forge(HOST_REQUIREMENT, HOST_REQUIREMENT, exposing.to_string()).await?;
+        let plugins_dir = tempfile::TempDir::new()?;
+        install_records(plugins_dir.path(), &forge.origin, &[("changed", "1.0.0")])?;
+        subscribe(&forge.origin, &[]).await?;
+        let approved = [approved("changed", "2", &exposing.to_string())];
+
+        let error = update_plugins_in(
+            plugins_dir.path(),
+            UpdateSelection::Approved(&approved, Risk::Elevated),
+        )
+        .await
+        .expect_err("growth to high risk is beyond the approver");
+        assert!(
+            matches!(error, PluginRepoError::BeyondApproval(Risk::High)),
+            "{error:?}"
+        );
+        assert!(forge.downloads().is_empty());
+
+        let report = update_plugins_in(
+            plugins_dir.path(),
+            UpdateSelection::Approved(&approved, Risk::High),
+        )
+        .await?;
+        let updated: Vec<_> = report.updated.iter().map(|u| u.version.as_str()).collect();
+        assert_eq!(updated, ["2.0.0"], "{report:?}");
+        Ok(())
+    }
+
+    /// `id`'s installed `plugin.json`, as `manifest` at `version`.
+    fn rewrite_installed(
+        plugins_dir: &Path,
+        id: &str,
+        version: &str,
+        manifest: &serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let mut manifest = manifest.clone();
+        manifest["version"] = version.into();
+        std::fs::write(
+            plugins_dir.join(id).join(PLUGIN_CONFIG_FILENAME),
+            manifest.to_string(),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approval_judges_only_the_updates_that_are_not_held() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::plugins::testing::init_default_test_state()?;
+        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        let mut exposing: serde_json::Value = serde_json::from_str(&changed_at(HOST_REQUIREMENT))?;
+        exposing["scopes"] = serde_json::json!(["lyra.api"]);
+        let same = manifest_json("same", "1.1.0", HOST_REQUIREMENT);
+        let forge = catalog_forge_with_same(same.clone(), exposing.to_string()).await?;
+        let plugins_dir = tempfile::TempDir::new()?;
+        install_records(
+            plugins_dir.path(),
+            &forge.origin,
+            &[("changed", "1.0.0"), ("same", "1.0.0")],
+        )?;
+        install_dependent(plugins_dir.path(), "^1")?;
+        subscribe(&forge.origin, &[]).await?;
+        let approved = [
+            approved("changed", "2", &exposing.to_string()),
+            approved("same", "2", &same),
+        ];
+
+        let report = update_plugins_in(
+            plugins_dir.path(),
+            UpdateSelection::Approved(&approved, Risk::Elevated),
+        )
+        .await?;
+
+        let [held] = &report.held[..] else {
+            panic!("expected one held plugin: {report:?}");
+        };
+        assert!(
+            held.id == "changed" && matches!(held.hold, Hold::BreaksDependents { .. }),
+            "{held:?}"
+        );
+        let updated: Vec<_> = report
+            .updated
+            .iter()
+            .map(|plugin| (plugin.id.as_str(), plugin.version.as_str()))
+            .collect();
+        assert_eq!(updated, [("same", "1.1.0")], "{report:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn updates_whose_partner_fails_to_stage_are_judged_again_without_it() -> anyhow::Result<()>
+    {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::plugins::testing::init_default_test_state()?;
+        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        // `changed` reaches `lyra.api` through `same`, whose update drops it, so the two
+        // together leave `changed` reaching `lyra.tags` alone.
+        let mut changed: serde_json::Value = serde_json::from_str(&with_dependencies(
+            &changed_at(HOST_REQUIREMENT),
+            &[("same", "^1")],
+        )?)?;
+        let installed_changed = changed.clone();
+        changed["scopes"] = serde_json::json!(["lyra.tags"]);
+        let same = manifest_json("same", "1.1.0", HOST_REQUIREMENT);
+        let mut installed_same: serde_json::Value = serde_json::from_str(&same)?;
+        installed_same["scopes"] = serde_json::json!(["lyra.api"]);
+        let forge = catalog_forge_with_same(same.clone(), changed.to_string()).await?;
+        let plugins_dir = tempfile::TempDir::new()?;
+        install_records(
+            plugins_dir.path(),
+            &forge.origin,
+            &[("changed", "1.0.0"), ("same", "1.0.0")],
+        )?;
+        rewrite_installed(plugins_dir.path(), "changed", "1.0.0", &installed_changed)?;
+        rewrite_installed(plugins_dir.path(), "same", "1.0.0", &installed_same)?;
+        // A directory differing from `same` only in case keeps its update from staging.
+        std::fs::create_dir(plugins_dir.path().join("SAME"))?;
+        subscribe(&forge.origin, &[]).await?;
+        let approved = [
+            approved("changed", "2", &changed.to_string()),
+            approved("same", "2", &same),
+        ];
+
+        let report = update_plugins_in(
+            plugins_dir.path(),
+            UpdateSelection::Approved(&approved, Risk::Elevated),
+        )
+        .await?;
+
+        assert!(report.updated.is_empty(), "{report:?}");
+        let failed: HashMap<&str, &str> = report
+            .failed
+            .iter()
+            .map(|failed| (failed.id.as_str(), failed.error.as_str()))
+            .collect();
+        assert_eq!(
+            failed.get("changed").copied(),
+            Some(
+                PluginRepoError::BeyondApproval(Risk::High)
+                    .to_string()
+                    .as_str()
+            ),
+            "{report:?}"
+        );
+        assert!(failed.contains_key("same"), "{report:?}");
+        let installed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+            plugins_dir
+                .path()
+                .join("changed")
+                .join(PLUGIN_CONFIG_FILENAME),
+        )?)?;
+        assert_eq!(installed["version"], "1.0.0");
+        let mut entries: Vec<_> = std::fs::read_dir(plugins_dir.path())?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<anyhow::Result<_>>()?;
+        entries.sort();
+        assert_eq!(
+            entries,
+            ["SAME", "changed", "same"],
+            "no staged copy is left"
+        );
         Ok(())
     }
 
@@ -2459,8 +2793,11 @@ mod tests {
             "4",
             &manifest_json("changed", "3.0.0", HOST_REQUIREMENT),
         )];
-        let report =
-            update_plugins_in(plugins_dir.path(), UpdateSelection::Approved(&approved)).await?;
+        let report = update_plugins_in(
+            plugins_dir.path(),
+            UpdateSelection::Approved(&approved, Risk::High),
+        )
+        .await?;
         let failed: Vec<_> = report
             .failed
             .iter()
@@ -2505,7 +2842,10 @@ mod tests {
         };
 
         let approved = [approved("changed", "2", &changed_at(HOST_REQUIREMENT))];
-        for selection in [UpdateSelection::All, UpdateSelection::Approved(&approved)] {
+        for selection in [
+            UpdateSelection::All,
+            UpdateSelection::Approved(&approved, Risk::High),
+        ] {
             let report = update_plugins_in(plugins_dir.path(), selection).await?;
             let held: Vec<_> = report
                 .held
@@ -2676,10 +3016,13 @@ mod tests {
         let report = install_to_disk(
             &forge.origin,
             None,
-            Selection::Previewed(&[
-                previewed("changed", "2", &changed_at(HOST_REQUIREMENT)),
-                previewed("same", "2", &same_manifest()),
-            ]),
+            Selection::Previewed(
+                &[
+                    previewed("changed", "2", &changed_at(HOST_REQUIREMENT)),
+                    previewed("same", "2", &same_manifest()),
+                ],
+                Risk::High,
+            ),
             &server_build(),
             plugins_dir.path(),
         )
@@ -2711,7 +3054,7 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state().expect("test state");
         assert!(matches!(
-            update_plugins(UpdateSelection::Approved(&[])).await,
+            update_plugins(UpdateSelection::Approved(&[], Risk::High)).await,
             Err(PluginRepoError::BadRequest(_))
         ));
     }
@@ -3322,6 +3665,7 @@ mod tests {
             }],
             plugins_dir.path(),
             InstalledBy::Request,
+            Risk::Standard,
         );
         let [held] = &outcome.held[..] else {
             panic!("expected the download to be held");
@@ -3378,10 +3722,13 @@ mod tests {
         let report = install_to_disk(
             &forge.origin,
             None,
-            Selection::Previewed(&[
-                previewed("same", "2", &same_manifest()),
-                previewed("changed", "2", &changed_at("0.1")),
-            ]),
+            Selection::Previewed(
+                &[
+                    previewed("same", "2", &same_manifest()),
+                    previewed("changed", "2", &changed_at("0.1")),
+                ],
+                Risk::High,
+            ),
             &BuildInfo::default(),
             plugins_dir.path(),
         )
@@ -3833,6 +4180,197 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn installing_a_plugin_at_high_risk_needs_an_approver_who_may_grant_it()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::plugins::testing::init_default_test_state()?;
+        let mut exposing: serde_json::Value = serde_json::from_str(&changed_at(HOST_REQUIREMENT))?;
+        exposing["scopes"] = serde_json::json!(["lyra.api"]);
+        let forge = catalog_forge(HOST_REQUIREMENT, HOST_REQUIREMENT, exposing.to_string()).await?;
+        let plugins_dir = tempfile::TempDir::new()?;
+        let install = async |plugins: &[PreviewedPlugin], approvable| {
+            install_to_disk(
+                &forge.origin,
+                None,
+                Selection::Previewed(plugins, approvable),
+                &BuildInfo::default(),
+                plugins_dir.path(),
+            )
+            .await
+        };
+        let installed = |report: &InstallReport| {
+            report
+                .installed
+                .iter()
+                .map(|plugin| plugin.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let both = [
+            previewed("same", "2", &same_manifest()),
+            previewed("changed", "2", &exposing.to_string()),
+        ];
+
+        let error = install(&both, Risk::Elevated)
+            .await
+            .expect_err("a plugin at high risk is beyond the approver");
+        assert!(
+            matches!(error, PluginRepoError::BeyondApproval(Risk::High)),
+            "{error:?}"
+        );
+        assert!(forge.downloads().is_empty());
+        assert!(!plugins_dir.path().join("same").exists());
+
+        let report = install(&both[..1], Risk::Elevated).await?;
+        assert_eq!(installed(&report), ["same"]);
+        let report = install(&both, Risk::High).await?;
+        assert_eq!(installed(&report), ["same", "changed"]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approval_judges_only_the_installs_that_are_not_held() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::plugins::testing::init_default_test_state()?;
+        let mut exposing: serde_json::Value = serde_json::from_str(&changed_at(HOST_REQUIREMENT))?;
+        exposing["scopes"] = serde_json::json!(["lyra.api"]);
+        let forge = catalog_forge(HOST_REQUIREMENT, HOST_REQUIREMENT, exposing.to_string()).await?;
+        let plugins_dir = tempfile::TempDir::new()?;
+        install_records(plugins_dir.path(), &forge.origin, &[("changed", "1.0.0")])?;
+        install_dependent(plugins_dir.path(), "^1")?;
+
+        let report = install_to_disk(
+            &forge.origin,
+            None,
+            Selection::Previewed(
+                &[
+                    previewed("changed", "2", &exposing.to_string()),
+                    previewed("same", "2", &same_manifest()),
+                ],
+                Risk::Elevated,
+            ),
+            &BuildInfo::default(),
+            plugins_dir.path(),
+        )
+        .await?;
+
+        let [held] = &report.held[..] else {
+            panic!("expected one held plugin: {report:?}");
+        };
+        assert!(
+            held.id == "changed" && matches!(held.hold, Hold::BreaksDependents { .. }),
+            "{held:?}"
+        );
+        let installed: Vec<_> = report.installed.iter().map(|plugin| &plugin.id).collect();
+        assert_eq!(installed, ["same"], "{report:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plugin_installed_from_another_origin_is_judged_as_installed_fresh()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::plugins::testing::init_default_test_state()?;
+        let mut exposing: serde_json::Value = serde_json::from_str(&changed_at(HOST_REQUIREMENT))?;
+        exposing["scopes"] = serde_json::json!(["lyra.api"]);
+        let forge = catalog_forge(HOST_REQUIREMENT, HOST_REQUIREMENT, exposing.to_string()).await?;
+        let plugins = [previewed("changed", "2", &exposing.to_string())];
+        let installed_from = |origin: &str| -> anyhow::Result<tempfile::TempDir> {
+            let plugins_dir = tempfile::TempDir::new()?;
+            install_records(plugins_dir.path(), origin, &[("changed", "1.0.0")])?;
+            let mut installed = exposing.clone();
+            installed["version"] = "1.0.0".into();
+            std::fs::write(
+                plugins_dir
+                    .path()
+                    .join("changed")
+                    .join(PLUGIN_CONFIG_FILENAME),
+                installed.to_string(),
+            )?;
+            Ok(plugins_dir)
+        };
+        let install = async |plugins_dir: &Path| {
+            install_to_disk(
+                &forge.origin,
+                None,
+                Selection::Previewed(&plugins, Risk::Elevated),
+                &BuildInfo::default(),
+                plugins_dir,
+            )
+            .await
+        };
+
+        let elsewhere = installed_from("https://git.example.org/someone/else")?;
+        let error = install(elsewhere.path())
+            .await
+            .expect_err("another publisher's code needs approving afresh");
+        assert!(
+            matches!(error, PluginRepoError::BeyondApproval(Risk::High)),
+            "{error:?}"
+        );
+
+        let same_origin = installed_from(&forge.origin)?;
+        let report = install(same_origin.path()).await?;
+        let installed: Vec<_> = report.installed.iter().map(|plugin| &plugin.id).collect();
+        assert_eq!(installed, ["changed"], "{report:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_releases_promoted_are_judged_again_against_the_approver() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::plugins::testing::init_default_test_state()?;
+        let mut exposing: serde_json::Value = serde_json::from_str(&changed_at(HOST_REQUIREMENT))?;
+        exposing["scopes"] = serde_json::json!(["lyra.api"]);
+        let forge = catalog_forge(HOST_REQUIREMENT, HOST_REQUIREMENT, exposing.to_string()).await?;
+        let plugins_dir = tempfile::TempDir::new()?;
+        let client = http_client(&BuildInfo::default())?;
+        let listing = list(&forge.origin, None, &BuildInfo::default()).await?;
+        let resolved = resolve_listed(
+            &client,
+            listing,
+            Some(&["changed".to_string()]),
+            &crate::plugins::plugin_host(),
+            &UnpackBudget::new(),
+        )
+        .await
+        .map_err(map_resolve_error)?;
+        let [candidate] = &resolved.candidates[..] else {
+            panic!("expected one downloaded candidate");
+        };
+        let pending = || {
+            vec![PendingInstall {
+                candidate,
+                approved: true,
+            }]
+        };
+
+        let refused = install_together(
+            pending(),
+            plugins_dir.path(),
+            InstalledBy::Request,
+            Risk::Elevated,
+        );
+        let [failed] = &refused.failed[..] else {
+            panic!("expected the install to fail: {:?}", refused.failed);
+        };
+        assert_eq!(
+            failed.error,
+            PluginRepoError::BeyondApproval(Risk::High).to_string()
+        );
+        assert!(refused.installed.is_empty());
+        assert!(!plugins_dir.path().join("changed").exists());
+
+        let promoted = install_together(
+            pending(),
+            plugins_dir.path(),
+            InstalledBy::Request,
+            Risk::High,
+        );
+        assert_eq!(promoted.installed.len(), 1, "{:?}", promoted.failed);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn installs_fail_plugins_whose_release_changed_or_went_since_the_preview()
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
@@ -3868,7 +4406,7 @@ mod tests {
             previewed("changed", "1", &changed_at(HOST_REQUIREMENT)),
             previewed("gone", "2", &same_manifest()),
         ];
-        let report = install(Selection::Previewed(&stale)).await?;
+        let report = install(Selection::Previewed(&stale, Risk::High)).await?;
         assert_eq!(installed(&report), [("same".into(), "1.0.0".into())]);
         let failed: Vec<_> = report
             .failed
@@ -3886,7 +4424,9 @@ mod tests {
         );
 
         let unlisted = [previewed("gone", "2", &same_manifest())];
-        let error = install(Selection::Previewed(&unlisted)).await.unwrap_err();
+        let error = install(Selection::Previewed(&unlisted, Risk::High))
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 error.downcast_ref::<PluginRepoError>(),
@@ -3923,7 +4463,7 @@ mod tests {
             install_to_disk(
                 &forge.origin,
                 None,
-                Selection::Previewed(plugins),
+                Selection::Previewed(plugins, Risk::High),
                 &BuildInfo::default(),
                 plugins_dir.path(),
             )
@@ -4017,7 +4557,7 @@ mod tests {
             install_to_disk(
                 &forge.origin,
                 None,
-                Selection::Previewed(plugins),
+                Selection::Previewed(plugins, Risk::High),
                 &BuildInfo::default(),
                 plugins_dir.path(),
             )
@@ -4064,7 +4604,7 @@ mod tests {
             install_to_disk(
                 "https://github.com/o/r",
                 None,
-                Selection::Previewed(&[]),
+                Selection::Previewed(&[], Risk::High),
                 &BuildInfo::default(),
                 Path::new("plugins"),
             )

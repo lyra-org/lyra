@@ -316,6 +316,25 @@ the scopes and hosts it lets plugins reach, while one with a dependency
 problem is not applied until the plugins involved change. Approving one
 release grants nothing another release would reach through it.
 
+No one grants more than they hold. Approving growth that leaves a plugin
+at `high` risk, by installing it or by naming an update, takes the `admin`
+permission from a signed-in session: the request is refused, before
+anything is downloaded, for anyone else, and for an API key even of an
+admin. Below `high`, the `manage_plugins` permission is enough, with
+either credential. The request is judged as a whole: what each plugin
+reaches over the installed plugins is compared with what it reaches with
+every release the request names installed, so releases that are harmless
+one at a time but not together count, as does a plugin reaching a
+high-risk dependency through the same request. A release of a plugin
+installed from another origin, or installed without a source record, is
+new code from another publisher, so the installed copy is left out of the
+comparison and the plugin counts as installed fresh. The releases that
+download are judged again right before they are written: when some failed
+and the rest go beyond the approver, the rest fail together. Installs from
+the command line run as the host's operator and are not judged. An update
+or reinstall that lets no plugin reach anything new grants nothing,
+whoever asks for it, and plugins already installed are not judged again.
+
 ### Automatic Updates
 
 The server checks each subscription about once a day, spread over a few
@@ -363,7 +382,8 @@ Removing a repository subscription keeps its installed plugins on disk.
 ## Managing Plugins
 
 Plugins and repositories are managed from the server, which requires the
-`manage_plugins` permission. The HTTP API is described by the OpenAPI
+`manage_plugins` permission, and an admin's session to approve what leaves
+a plugin at `high` risk. The HTTP API is described by the OpenAPI
 document, which `cargo run -p lyra-docgen -- print openapi` prints. The
 server keeps what each subscription offered at its last refresh, update
 check, or daily check, and shows subscribed repositories and their
