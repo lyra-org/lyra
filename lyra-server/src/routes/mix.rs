@@ -34,9 +34,11 @@ use crate::{
     },
     services::STATE,
     services::{
-        auth::{
-            Principal,
-            require_principal,
+        auth::require_principal,
+        catalog::{
+            Viewer,
+            lookups,
+            tracks::Tracks,
         },
         mix::{
             self,
@@ -97,8 +99,8 @@ async fn post_mix(
 
     // Hydrated under a guard of its own, so tracks deleted or hidden since the mix drop here.
     let db = &*STATE.db.read().await;
-    let tracks = filter_accessible_tracks(db, &principal, tracks)?;
-    let viewer = crate::services::catalog::Viewer::user(db, principal.clone())?;
+    let viewer = Viewer::user(db, principal.clone())?;
+    let tracks = filter_visible_tracks(db, &viewer, tracks)?;
     let details = track_service::list_details_for_tracks(db, &viewer, includes.service, tracks)?;
     let chains = TrackChains::of(db, details.iter().map(|detail| &detail.track))?;
     let responses = route_tracks::track_responses(db, &principal, details, includes, &chains)?;
@@ -113,20 +115,25 @@ async fn post_mix(
     ))
 }
 
-/// Keeps the mixer's tracks that still exist under their public id and that the principal can
-/// reach, checked under the guard that hydrates them.
-fn filter_accessible_tracks(
+/// Keeps the mixer's tracks that still exist under their public id and that the viewer sees,
+/// checked under the guard that hydrates them.
+fn filter_visible_tracks(
     db: &agdb::DbAny,
-    principal: &Principal,
+    viewer: &Viewer,
     tracks: Vec<lyra_db::Track>,
 ) -> anyhow::Result<Vec<lyra_db::Track>> {
+    let ids = tracks
+        .iter()
+        .filter_map(|track| track.db_id.clone().map(agdb::DbId::from))
+        .collect::<Vec<_>>();
+    let visible = lookups::visible::<Tracks>(db, viewer, &ids)?;
     let mut filtered = Vec::with_capacity(tracks.len());
     for track in tracks {
         let Some(track_db_id) = track.db_id.clone().map(agdb::DbId::from) else {
             continue;
         };
-        if lyra_db::lookup::find_node_id_by_id(db, &track.id)? == Some(track_db_id)
-            && crate::services::auth::access::entity_accessible(db, principal, track_db_id)?
+        if visible.contains(&track_db_id)
+            && lyra_db::lookup::find_node_id_by_id(db, &track.id)? == Some(track_db_id)
         {
             filtered.push(track);
         }

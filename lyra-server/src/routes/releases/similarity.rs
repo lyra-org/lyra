@@ -105,18 +105,7 @@ pub(super) async fn get_similar_releases(
     {
         return Err(AppError::not_found(format!("Release not found: {id}")));
     }
-    let mut accessible = Vec::with_capacity(found.len());
-    for release in found {
-        let Some(release_db_id) = release.db_id.clone().map(agdb::DbId::from) else {
-            continue;
-        };
-        if lyra_db::lookup::find_node_id_by_id(&*db, &release.id)? == Some(release_db_id)
-            && crate::services::auth::access::entity_accessible(&*db, &principal, release_db_id)?
-            && let Some(current) = lyra_db::releases::get_by_id(&*db, release_db_id)?
-        {
-            accessible.push(current);
-        }
-    }
+    let accessible = still_visible(&db, &viewer, found)?;
     let details = releases::list_details_for_releases(&db, &viewer, includes, accessible)?;
     let responses = super::release_responses(
         &db,
@@ -128,6 +117,33 @@ pub(super) async fn get_similar_releases(
         include_entry_paths,
     )?;
     Ok(Json(responses))
+}
+
+/// The current state of the releases of `found` that still exist under their public id and that
+/// the viewer sees, read under the guard that hydrates them.
+fn still_visible(
+    db: &agdb::DbAny,
+    viewer: &catalog::Viewer,
+    found: Vec<lyra_db::Release>,
+) -> anyhow::Result<Vec<lyra_db::Release>> {
+    let ids = found
+        .iter()
+        .filter_map(|release| release.db_id.clone().map(agdb::DbId::from))
+        .collect::<Vec<_>>();
+    let visible = catalog::lookups::visible::<catalog::releases::Releases>(db, viewer, &ids)?;
+    let mut kept = Vec::with_capacity(found.len());
+    for release in found {
+        let Some(release_db_id) = release.db_id.clone().map(agdb::DbId::from) else {
+            continue;
+        };
+        if visible.contains(&release_db_id)
+            && lyra_db::lookup::find_node_id_by_id(db, &release.id)? == Some(release_db_id)
+            && let Some(current) = lyra_db::releases::get_by_id(db, release_db_id)?
+        {
+            kept.push(current);
+        }
+    }
+    Ok(kept)
 }
 
 #[cfg(feature = "docgen")]

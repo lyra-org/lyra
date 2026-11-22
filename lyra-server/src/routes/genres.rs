@@ -181,35 +181,21 @@ fn genre_to_response(
     }
 }
 
-/// The genre `id` names, or `None` when it names no genre or only one on releases the principal
+/// The genre `id` names, or `None` when it names no genre or only one on releases the viewer
 /// cannot see, so a hidden genre answers like a missing one.
-pub(super) fn accessible_genre_db_id(
-    db: &impl lyra_db::DbAccess,
-    principal: &crate::services::auth::Principal,
+pub(super) fn visible_genre_db_id(
+    db: &agdb::DbAny,
+    viewer: &catalog::Viewer,
     id: &str,
-) -> anyhow::Result<Option<DbId>> {
+) -> Result<Option<DbId>, AppError> {
     let Some(genre_db_id) = lyra_db::lookup::find_node_id_by_id(db, id)? else {
         return Ok(None);
     };
-    if genres::get_by_id(db, genre_db_id)?.is_none()
-        || !genre_accessible_to_principal(db, principal, genre_db_id)?
-    {
-        return Ok(None);
-    }
-    Ok(Some(genre_db_id))
-}
-
-fn genre_accessible_to_principal(
-    db: &impl lyra_db::DbAccess,
-    principal: &crate::services::auth::Principal,
-    genre_db_id: DbId,
-) -> anyhow::Result<bool> {
-    for release_db_id in genres::get_releases(db, genre_db_id)? {
-        if crate::services::auth::access::entity_accessible(db, principal, release_db_id)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(
+        catalog::lookups::visible::<Genres>(db, viewer, &[genre_db_id])?
+            .contains(&genre_db_id)
+            .then_some(genre_db_id),
+    )
 }
 
 async fn list_genres(
@@ -285,7 +271,8 @@ async fn get_genre(
 
     let db = &*STATE.db.read().await;
     let not_found = || AppError::not_found(format!("Genre not found: {id}"));
-    let genre_db_id = accessible_genre_db_id(db, &principal, &id)?.ok_or_else(not_found)?;
+    let viewer = catalog::Viewer::user(db, principal.clone())?;
+    let genre_db_id = visible_genre_db_id(db, &viewer, &id)?.ok_or_else(not_found)?;
     let genre = genres::get_by_id(db, genre_db_id)?.ok_or_else(not_found)?;
 
     let parents = if inc.parents {

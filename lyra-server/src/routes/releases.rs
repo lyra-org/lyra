@@ -212,20 +212,6 @@ pub(crate) fn parse_release_includes(
     Ok((includes, parsed.covers, parsed.genres, parsed.artist_covers))
 }
 
-fn resolve_genre_id_filter(
-    db: &impl lyra_db::DbAccess,
-    principal: &Principal,
-    genre_ids: &[String],
-) -> Result<Vec<DbId>, AppError> {
-    genre_ids
-        .iter()
-        .map(|genre_id| {
-            super::genres::accessible_genre_db_id(db, principal, genre_id)?
-                .ok_or_else(|| AppError::not_found(format!("Genre not found: {genre_id}")))
-        })
-        .collect()
-}
-
 /// The covers the responses of `details` show: each release's own, and its artists' and track
 /// artists', as included.
 fn release_cover_targets(
@@ -431,7 +417,12 @@ pub(crate) fn release_page(
     )?;
 
     let viewer = catalog::Viewer::user(db, principal.clone())?;
-    let genres = resolve_genre_id_filter(db, principal, &super::parse_id_list(genre_id))?;
+    let genres = super::visible_db_ids::<catalog::genres::Genres>(
+        db,
+        &viewer,
+        &super::parse_id_list(genre_id),
+        "Genre",
+    )?;
     let artists = artists.resolve(db, &viewer)?;
     let mut query = catalog::Query::<Releases>::new(ReleaseFilter {
         library,
