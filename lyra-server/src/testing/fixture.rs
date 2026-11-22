@@ -195,6 +195,9 @@ struct Release {
     added: Option<u64>,
     /// The release date, `YYYY`, `YYYY-MM` or `YYYY-MM-DD`.
     date: Option<String>,
+    release_type: Option<lyra_db::releases::ReleaseType>,
+    #[serde(default)]
+    secondary_types: Vec<lyra_db::releases::SecondaryReleaseType>,
     #[serde(default)]
     artists: Vec<String>,
     #[serde(default)]
@@ -985,6 +988,11 @@ impl Fixture {
             layer.supply(MetadataField::ReleaseTitle, Some(release.title.as_str()));
             layer.supply(MetadataField::Description, release.description.as_deref());
             layer.supply(MetadataField::ReleaseDate, release.date.as_deref());
+            layer.supply(MetadataField::ReleaseType, release.release_type);
+            layer.supply(
+                MetadataField::SecondaryTypes,
+                (!release.secondary_types.is_empty()).then(|| release.secondary_types.clone()),
+            );
             layer.supply_input(
                 MetadataField::Genres,
                 (!genre_names.is_empty()).then_some(Some(FieldInput::Genres(genre_names))),

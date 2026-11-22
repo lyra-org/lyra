@@ -395,6 +395,12 @@ fn apply_to_release(
         MetadataField::ReleaseType,
     )?;
     changed |= assign(
+        &mut release.secondary_types,
+        merged,
+        scope,
+        MetadataField::SecondaryTypes,
+    )?;
+    changed |= assign(
         &mut release.release_date,
         merged,
         scope,
@@ -557,6 +563,7 @@ mod tests {
             release_title: "Stored Title".to_string(),
             sort_title: Some("Stored Sort".to_string()),
             release_type: Some(lyra_db::releases::ReleaseType::Album),
+            secondary_types: Some(vec![lyra_db::releases::SecondaryReleaseType::Live]),
             release_date: Some("1999".to_string()),
             media_formats: None,
             barcode: None,
@@ -575,6 +582,7 @@ mod tests {
         assert_eq!(release.release_title, "Layer");
         assert!(release.sort_title.is_none());
         assert!(release.release_type.is_none());
+        assert!(release.secondary_types.is_none());
         assert!(release.release_date.is_none());
         Ok(())
     }
@@ -587,6 +595,7 @@ mod tests {
             release_title: "Stored Title".to_string(),
             sort_title: None,
             release_type: None,
+            secondary_types: None,
             release_date: None,
             media_formats: None,
             barcode: None,

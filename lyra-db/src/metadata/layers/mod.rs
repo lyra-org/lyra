@@ -629,6 +629,9 @@ mod tests {
                     (MetadataField::ReleaseType, value) => {
                         Some(FieldInput::Value(FieldValue::ReleaseType(parse(value))))
                     }
+                    (MetadataField::SecondaryTypes, value) => {
+                        Some(FieldInput::Value(FieldValue::SecondaryTypes(parse(value))))
+                    }
                     (_, Value::String(text)) => Some(FieldInput::Value(FieldValue::Text(text))),
                     (_, value) => Some(FieldInput::Value(FieldValue::Number(parse(value)))),
                 };
@@ -879,7 +882,11 @@ mod tests {
             1,
         );
         upsert(&mut db, release_id, &first)?;
-        let replacement = layer("provider", json!({"release_type": "ep"}), 2);
+        let replacement = layer(
+            "provider",
+            json!({"release_type": "ep", "secondary_types": ["live", "remix"]}),
+            2,
+        );
         upsert(&mut db, release_id, &replacement)?;
 
         let keys = only_layer_keys(&db, release_id)?;
@@ -892,6 +899,7 @@ mod tests {
             assert!(!keys.contains(removed), "'{removed}' outlived its layer");
         }
         assert!(keys.contains("release_type"));
+        assert!(keys.contains("secondary_types"));
         assert_eq!(only_layer(&db, release_id)?, replacement);
         Ok(())
     }

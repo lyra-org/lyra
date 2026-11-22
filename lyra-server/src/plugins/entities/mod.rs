@@ -425,6 +425,10 @@ fn release_type() -> LuauType {
             "release_type",
             LuauType::optional(LuauType::named("ReleaseType")),
         ),
+        field(
+            "secondary_types",
+            LuauType::optional(LuauType::array(LuauType::named("SecondaryReleaseType"))),
+        ),
         field("release_date", Option::<String>::luau_type()),
         field("description", Option::<String>::luau_type()),
         field("locked", Option::<bool>::luau_type()),
@@ -478,18 +482,12 @@ fn entity_type_aliases() -> Vec<TypeAliasDescriptor> {
         ),
         TypeAliasDescriptor::new(
             "ReleaseType",
-            string_enum([
-                "album",
-                "single",
-                "ep",
-                "compilation",
-                "soundtrack",
-                "live",
-                "remix",
-                "broadcast",
-                "other",
-                "unknown",
-            ]),
+            string_enum(lyra_db::releases::ReleaseType::ALL.map(|value| value.as_str())),
+            None,
+        ),
+        TypeAliasDescriptor::new(
+            "SecondaryReleaseType",
+            string_enum(lyra_db::releases::SecondaryReleaseType::ALL.map(|value| value.as_str())),
             None,
         ),
         TypeAliasDescriptor::new(

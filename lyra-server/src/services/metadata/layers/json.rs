@@ -43,6 +43,7 @@ pub(crate) fn input_from_json(
         | MetadataField::Description
         | MetadataField::ReleaseDate => FieldValue::Text(decode(field, &value)?),
         MetadataField::ReleaseType => FieldValue::ReleaseType(decode(field, &value)?),
+        MetadataField::SecondaryTypes => FieldValue::SecondaryTypes(decode(field, &value)?),
         MetadataField::ArtistType => FieldValue::ArtistType(decode(field, &value)?),
         MetadataField::Year
         | MetadataField::Disc
@@ -70,6 +71,7 @@ pub(crate) fn value_json(db: &impl DbAccess, value: Option<&FieldValue>) -> anyh
         FieldValue::Text(text) => json!(text),
         FieldValue::Number(number) => json!(number),
         FieldValue::ReleaseType(release_type) => serde_json::to_value(release_type)?,
+        FieldValue::SecondaryTypes(types) => serde_json::to_value(types)?,
         FieldValue::ArtistType(artist_type) => serde_json::to_value(artist_type)?,
         FieldValue::Genres(genre_ids) => {
             let mut names = Vec::with_capacity(genre_ids.len());
@@ -213,7 +215,9 @@ mod tests {
             (MetadataField::ReleaseTitle, json!("  ")),
             (MetadataField::Disc, json!("1")),
             (MetadataField::Year, json!(-1)),
-            (MetadataField::ReleaseType, json!("mixtape")),
+            (MetadataField::ReleaseType, json!("compilation")),
+            (MetadataField::SecondaryTypes, json!("live")),
+            (MetadataField::SecondaryTypes, json!(["album"])),
             (MetadataField::ArtistType, json!("Person")),
             (MetadataField::ReleaseDate, json!("1999-13")),
             (MetadataField::Genres, json!("Jazz")),
@@ -239,6 +243,14 @@ mod tests {
                 lyra_db::releases::ReleaseType::EP
             )))
         ));
+        assert!(matches!(
+            parse(MetadataField::SecondaryTypes, json!(["live", "dj_mix", "live"]))?,
+            Some(FieldInput::Value(FieldValue::SecondaryTypes(types))) if types == [
+                lyra_db::releases::SecondaryReleaseType::Live,
+                lyra_db::releases::SecondaryReleaseType::DjMix,
+            ]
+        ));
+        assert!(parse(MetadataField::SecondaryTypes, json!([]))?.is_none());
         Ok(())
     }
 

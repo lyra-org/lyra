@@ -31,87 +31,138 @@ use super::roots::{
     Root,
 };
 
+/// MusicBrainz's primary release group type; `None` where unknown.
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, DbTypeMarker,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, DbTypeMarker)]
 #[serde(rename_all = "lowercase")]
 pub enum ReleaseType {
     Album,
     Single,
     #[serde(rename = "ep")]
     EP,
-    Compilation,
-    Soundtrack,
-    Live,
-    Remix,
     Broadcast,
     Other,
-    #[default]
-    Unknown,
 }
 
 impl ReleaseType {
-    fn as_db_str(self) -> &'static str {
+    pub const ALL: [Self; 5] = [
+        Self::Album,
+        Self::Single,
+        Self::EP,
+        Self::Broadcast,
+        Self::Other,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Album => "album",
             Self::Single => "single",
             Self::EP => "ep",
-            Self::Compilation => "compilation",
-            Self::Soundtrack => "soundtrack",
-            Self::Live => "live",
-            Self::Remix => "remix",
             Self::Broadcast => "broadcast",
             Self::Other => "other",
-            Self::Unknown => "unknown",
         }
     }
 
-    pub(crate) fn from_db_str(value: &str) -> Result<Self, DbError> {
-        match value {
-            "album" => Ok(Self::Album),
-            "single" => Ok(Self::Single),
-            "ep" => Ok(Self::EP),
-            "compilation" => Ok(Self::Compilation),
-            "soundtrack" => Ok(Self::Soundtrack),
-            "live" => Ok(Self::Live),
-            "remix" => Ok(Self::Remix),
-            "broadcast" => Ok(Self::Broadcast),
-            "other" => Ok(Self::Other),
-            "unknown" => Ok(Self::Unknown),
-            _ => Err(DbError::serialization(
-                agdb::DbErrorType::TypeError,
-                format!("invalid ReleaseType value '{value}'"),
-            )),
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|value| value.as_str() == name)
+    }
+}
+
+/// MusicBrainz's secondary release group types, which qualify the primary one.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, DbTypeMarker)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondaryReleaseType {
+    Compilation,
+    Soundtrack,
+    Spokenword,
+    Interview,
+    Audiobook,
+    AudioDrama,
+    Live,
+    Remix,
+    DjMix,
+    Mixtape,
+    Demo,
+    FieldRecording,
+}
+
+impl SecondaryReleaseType {
+    pub const ALL: [Self; 12] = [
+        Self::Compilation,
+        Self::Soundtrack,
+        Self::Spokenword,
+        Self::Interview,
+        Self::Audiobook,
+        Self::AudioDrama,
+        Self::Live,
+        Self::Remix,
+        Self::DjMix,
+        Self::Mixtape,
+        Self::Demo,
+        Self::FieldRecording,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compilation => "compilation",
+            Self::Soundtrack => "soundtrack",
+            Self::Spokenword => "spokenword",
+            Self::Interview => "interview",
+            Self::Audiobook => "audiobook",
+            Self::AudioDrama => "audio_drama",
+            Self::Live => "live",
+            Self::Remix => "remix",
+            Self::DjMix => "dj_mix",
+            Self::Mixtape => "mixtape",
+            Self::Demo => "demo",
+            Self::FieldRecording => "field_recording",
         }
     }
-}
 
-impl std::fmt::Display for ReleaseType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_db_str())
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|value| value.as_str() == name)
     }
 }
 
-impl From<ReleaseType> for DbValue {
-    fn from(value: ReleaseType) -> Self {
-        Self::from(value.as_db_str())
-    }
+macro_rules! db_string_enum {
+    ($type:ident) => {
+        impl std::fmt::Display for $type {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl From<$type> for DbValue {
+            fn from(value: $type) -> Self {
+                Self::from(value.as_str())
+            }
+        }
+
+        impl From<&$type> for DbValue {
+            fn from(value: &$type) -> Self {
+                (*value).into()
+            }
+        }
+
+        impl TryFrom<DbValue> for $type {
+            type Error = DbError;
+
+            fn try_from(value: DbValue) -> Result<Self, Self::Error> {
+                let name = value.string()?;
+                Self::from_name(name).ok_or_else(|| {
+                    DbError::serialization(
+                        agdb::DbErrorType::TypeError,
+                        format!(concat!("invalid ", stringify!($type), " value '{}'"), name),
+                    )
+                })
+            }
+        }
+    };
 }
 
-impl From<&ReleaseType> for DbValue {
-    fn from(value: &ReleaseType) -> Self {
-        (*value).into()
-    }
-}
-
-impl TryFrom<DbValue> for ReleaseType {
-    type Error = DbError;
-
-    fn try_from(value: DbValue) -> Result<Self, Self::Error> {
-        Self::from_db_str(value.string()?)
-    }
-}
+db_string_enum!(ReleaseType);
+db_string_enum!(SecondaryReleaseType);
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(DbElement, Serialize, Deserialize, Clone, Debug)]
@@ -122,6 +173,8 @@ pub struct Release {
     pub release_title: String,
     pub sort_title: Option<String>,
     pub release_type: Option<ReleaseType>,
+    /// Never empty: no secondary types is `None`.
+    pub secondary_types: Option<Vec<SecondaryReleaseType>>,
     pub release_date: Option<String>,
     /// Canonical `lyra_metadata::MediaFormat` names scanned from the tracks' tags.
     pub media_formats: Option<Vec<String>>,
@@ -493,6 +546,7 @@ pub fn update_in_transaction(
         [
             ("sort_title", release.sort_title.is_none()),
             ("release_type", release.release_type.is_none()),
+            ("secondary_types", release.secondary_types.is_none()),
             ("release_date", release.release_date.is_none()),
             ("media_formats", release.media_formats.is_none()),
             ("barcode", release.barcode.is_none()),
@@ -518,6 +572,19 @@ mod tests {
         connect_artist as link_artist,
         new_test_db,
     };
+
+    #[test]
+    fn type_names_match_their_serialized_names() {
+        for value in ReleaseType::ALL {
+            assert_eq!(serde_json::to_value(value).unwrap(), value.as_str());
+            assert_eq!(ReleaseType::from_name(value.as_str()), Some(value));
+        }
+        for value in SecondaryReleaseType::ALL {
+            assert_eq!(serde_json::to_value(value).unwrap(), value.as_str());
+            assert_eq!(SecondaryReleaseType::from_name(value.as_str()), Some(value));
+        }
+        assert_eq!(ReleaseType::from_name("compilation"), None);
+    }
 
     #[test]
     fn get_by_id_returns_none_for_missing_release() -> anyhow::Result<()> {
@@ -575,6 +642,7 @@ mod tests {
                 release_title: "Drift Guard".to_string(),
                 sort_title: Some("Drift".to_string()),
                 release_type: Some(ReleaseType::Album),
+                secondary_types: Some(vec![SecondaryReleaseType::Live]),
                 release_date: Some("1999-01-01".to_string()),
                 media_formats: None,
                 barcode: None,
@@ -593,6 +661,7 @@ mod tests {
                 release_title: "Drift Guard".to_string(),
                 sort_title: None,
                 release_type: None,
+                secondary_types: None,
                 release_date: None,
                 media_formats: None,
                 barcode: None,

@@ -23,6 +23,7 @@ use crate::{
     },
     releases::{
         ReleaseType,
+        SecondaryReleaseType,
         normalize_release_date,
     },
 };
@@ -33,6 +34,7 @@ pub enum FieldValue {
     Text(String),
     Number(u32),
     ReleaseType(ReleaseType),
+    SecondaryTypes(Vec<SecondaryReleaseType>),
     ArtistType(ArtistType),
     Genres(Vec<DbId>),
     Labels(Vec<LabelLinkInput>),
@@ -80,6 +82,7 @@ macro_rules! field_type {
 field_type!(String, Text);
 field_type!(u32, Number);
 field_type!(ReleaseType, ReleaseType);
+field_type!(Vec<SecondaryReleaseType>, SecondaryTypes);
 field_type!(ArtistType, ArtistType);
 field_type!(Vec<DbId>, Genres);
 field_type!(Vec<LabelLinkInput>, Labels);
@@ -107,8 +110,8 @@ pub fn field_value<T: FieldType>(
         .transpose()
 }
 
-/// Validates a layer value and returns its stored form. An empty genre or
-/// label list clears like `None`.
+/// Validates a layer value and returns its stored form. An empty genre, label,
+/// or secondary type list clears like `None`.
 pub fn normalize_value(
     field: MetadataField,
     value: Option<FieldValue>,
@@ -148,6 +151,17 @@ pub fn normalize_value(
             | MetadataField::TrackTotal,
             value @ FieldValue::Number(_),
         ) => value,
+        (MetadataField::SecondaryTypes, FieldValue::SecondaryTypes(types)) => {
+            let mut seen = HashSet::new();
+            let types: Vec<SecondaryReleaseType> = types
+                .into_iter()
+                .filter(|secondary_type| seen.insert(*secondary_type))
+                .collect();
+            if types.is_empty() {
+                return Ok(None);
+            }
+            FieldValue::SecondaryTypes(types)
+        }
         (MetadataField::Genres, FieldValue::Genres(genre_ids)) => {
             let mut seen = HashSet::new();
             let genre_ids: Vec<DbId> = genre_ids
@@ -256,6 +270,27 @@ mod tests {
         );
         assert_eq!(
             normalize_value(MetadataField::Genres, Some(FieldValue::Genres(Vec::new())))?,
+            None
+        );
+        assert_eq!(
+            normalize_value(
+                MetadataField::SecondaryTypes,
+                Some(FieldValue::SecondaryTypes(vec![
+                    SecondaryReleaseType::Live,
+                    SecondaryReleaseType::Compilation,
+                    SecondaryReleaseType::Live,
+                ]))
+            )?,
+            Some(FieldValue::SecondaryTypes(vec![
+                SecondaryReleaseType::Live,
+                SecondaryReleaseType::Compilation,
+            ]))
+        );
+        assert_eq!(
+            normalize_value(
+                MetadataField::SecondaryTypes,
+                Some(FieldValue::SecondaryTypes(Vec::new()))
+            )?,
             None
         );
         Ok(())

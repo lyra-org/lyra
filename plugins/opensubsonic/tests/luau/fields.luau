@@ -17,6 +17,13 @@ empty(album.releaseDate, "album releaseDate")
 assert(album.displayArtist == "" and album.sortName == "", "album strings")
 assert(album.created == "1970-01-01T00:05:00Z", `the earliest track's time, got {album.created}`)
 assert(album.userRating == nil and album.played == nil, "left out when absent")
+assert(album.isCompilation == false, "not a compilation without the secondary type")
+
+-- `releaseTypes` lists the primary type and then the secondary ones.
+local typed = call.ok("getAlbum", key, { id = ids.typed }).album
+local names = table.concat(typed.releaseTypes, ",")
+assert(names == "EP,Live,Compilation", `release types, got {names}`)
+assert(typed.isCompilation == true, "a compilation by its secondary type")
 
 local song = album.song[1]
 empty(song.genres, "song genres")

@@ -37,6 +37,7 @@ mod listen_totals;
 mod overlapping_libraries;
 mod reported_session_key;
 mod repository_entry_digest;
+mod secondary_release_types;
 mod track_source_key;
 mod track_sources_root;
 mod unreferenced;
@@ -56,6 +57,7 @@ pub(crate) const STEPS: &[Step] = &[
     track_sources_root::run,
     repository_entry_digest::run,
     overlapping_libraries::run,
+    secondary_release_types::run,
 ];
 
 const STAMP_ALIAS: &str = "server";

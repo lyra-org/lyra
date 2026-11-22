@@ -130,6 +130,10 @@ fn release_fields(
             optional_value(release.release_type)?,
         ),
         (
+            MetadataField::SecondaryTypes,
+            optional_value(release.secondary_types)?,
+        ),
+        (
             MetadataField::ReleaseDate,
             optional_value(release.release_date)?,
         ),

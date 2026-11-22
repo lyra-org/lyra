@@ -28,6 +28,7 @@ pub enum MetadataField {
     SortTitle,
     SortName,
     ReleaseType,
+    SecondaryTypes,
     ReleaseDate,
     Genres,
     Labels,
@@ -43,13 +44,14 @@ pub enum MetadataField {
 }
 
 impl MetadataField {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::ReleaseTitle,
         Self::TrackTitle,
         Self::ArtistName,
         Self::SortTitle,
         Self::SortName,
         Self::ReleaseType,
+        Self::SecondaryTypes,
         Self::ReleaseDate,
         Self::Genres,
         Self::Labels,
@@ -72,6 +74,7 @@ impl MetadataField {
             Self::SortTitle => "sort_title",
             Self::SortName => "sort_name",
             Self::ReleaseType => "release_type",
+            Self::SecondaryTypes => "secondary_types",
             Self::ReleaseDate => "release_date",
             Self::Genres => "genres",
             Self::Labels => "labels",
@@ -153,6 +156,7 @@ impl MetadataEntityType {
                 MetadataField::ReleaseTitle,
                 MetadataField::SortTitle,
                 MetadataField::ReleaseType,
+                MetadataField::SecondaryTypes,
                 MetadataField::ReleaseDate,
                 MetadataField::Description,
                 MetadataField::Genres,

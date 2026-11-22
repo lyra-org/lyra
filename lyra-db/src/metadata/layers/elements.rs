@@ -31,7 +31,10 @@ use crate::{
     credits::CreditType,
     entities::MetadataEntityType,
     labels::LabelLinkInput,
-    releases::ReleaseType,
+    releases::{
+        ReleaseType,
+        SecondaryReleaseType,
+    },
 };
 
 /// The [`LayerElement`] methods every element implements alike over its
@@ -96,6 +99,7 @@ pub(super) struct ReleaseLayer {
     release_title: Option<String>,
     sort_title: Option<String>,
     release_type: Option<ReleaseType>,
+    secondary_types: Option<Vec<SecondaryReleaseType>>,
     release_date: Option<String>,
     description: Option<String>,
 }
@@ -114,6 +118,7 @@ impl LayerElement for ReleaseLayer {
             release_title: field_value(fields, MetadataField::ReleaseTitle)?,
             sort_title: field_value(fields, MetadataField::SortTitle)?,
             release_type: field_value(fields, MetadataField::ReleaseType)?,
+            secondary_types: field_value(fields, MetadataField::SecondaryTypes)?,
             release_date: field_value(fields, MetadataField::ReleaseDate)?,
             description: field_value(fields, MetadataField::Description)?,
         })
@@ -127,6 +132,7 @@ impl LayerElement for ReleaseLayer {
                 (MetadataField::ReleaseTitle, stored(&self.release_title)),
                 (MetadataField::SortTitle, stored(&self.sort_title)),
                 (MetadataField::ReleaseType, stored(&self.release_type)),
+                (MetadataField::SecondaryTypes, stored(&self.secondary_types)),
                 (MetadataField::ReleaseDate, stored(&self.release_date)),
                 (MetadataField::Description, stored(&self.description)),
             ],
@@ -150,6 +156,7 @@ impl LayerElement for ReleaseLayer {
             ("release_title", self.release_title.is_none()),
             ("sort_title", self.sort_title.is_none()),
             ("release_type", self.release_type.is_none()),
+            ("secondary_types", self.secondary_types.is_none()),
             ("release_date", self.release_date.is_none()),
             ("description", self.description.is_none()),
         ]

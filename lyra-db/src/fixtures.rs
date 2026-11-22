@@ -48,6 +48,7 @@ pub fn insert_release(db: &mut DbAny, title: &str) -> anyhow::Result<DbId> {
         release_title: title.to_string(),
         sort_title: None,
         release_type: None,
+        secondary_types: None,
         release_date: None,
         media_formats: None,
         barcode: None,

@@ -20,6 +20,7 @@ local response = require("../protocol/response")
 type JsonObject = { [string]: any }
 type ReleaseSummary = releases.ReleaseSummary
 type ReleaseType = releases.ReleaseType
+type SecondaryReleaseType = releases.SecondaryReleaseType
 
 local module = {}
 
@@ -36,31 +37,64 @@ function module.genres(release_genres: { genres.GenreInfo }?): ({ any }?, string
 	return items, release_genres[1].name
 end
 
-local function release_type_name(release_type: ReleaseType?): string?
-	if release_type == nil or release_type == "unknown" then
-		return nil
-	elseif release_type == "album" then
+local function release_type_name(release_type: ReleaseType): string
+	if release_type == "album" then
 		return "Album"
 	elseif release_type == "single" then
 		return "Single"
 	elseif release_type == "ep" then
 		return "EP"
-	elseif release_type == "compilation" then
-		return "Compilation"
-	elseif release_type == "soundtrack" then
-		return "Soundtrack"
-	elseif release_type == "live" then
-		return "Live"
-	elseif release_type == "remix" then
-		return "Remix"
 	elseif release_type == "broadcast" then
 		return "Broadcast"
 	elseif release_type == "other" then
 		return "Other"
 	else
 		local _: never = release_type
-		return nil
+		return ""
 	end
+end
+
+local function secondary_type_name(secondary_type: SecondaryReleaseType): string
+	if secondary_type == "compilation" then
+		return "Compilation"
+	elseif secondary_type == "soundtrack" then
+		return "Soundtrack"
+	elseif secondary_type == "spokenword" then
+		return "Spokenword"
+	elseif secondary_type == "interview" then
+		return "Interview"
+	elseif secondary_type == "audiobook" then
+		return "Audiobook"
+	elseif secondary_type == "audio_drama" then
+		return "Audio drama"
+	elseif secondary_type == "live" then
+		return "Live"
+	elseif secondary_type == "remix" then
+		return "Remix"
+	elseif secondary_type == "dj_mix" then
+		return "DJ-mix"
+	elseif secondary_type == "mixtape" then
+		return "Mixtape/Street"
+	elseif secondary_type == "demo" then
+		return "Demo"
+	elseif secondary_type == "field_recording" then
+		return "Field recording"
+	else
+		local _: never = secondary_type
+		return ""
+	end
+end
+
+-- `releaseTypes`: the primary type, then the secondary ones.
+local function release_types(summary: ReleaseSummary): { string }
+	local names: { string } = {}
+	if summary.release_type then
+		table.insert(names, release_type_name(summary.release_type))
+	end
+	for _, secondary_type in summary.secondary_types or {} do
+		table.insert(names, secondary_type_name(secondary_type))
+	end
+	return names
 end
 
 -- Stands in for a creation time when neither the release nor any of its tracks has one.
@@ -121,7 +155,6 @@ function module.list(summaries: { ReleaseSummary }): { JsonObject }
 		local artists, display_artist = credits.artists(projections[id])
 		local genre_items, genre = module.genres(genres_by_release[id])
 		local stats = listen_stats[id]
-		local release_type = release_type_name(summary.release_type)
 		local item: JsonObject = {
 			id = id,
 			name = summary.release_title,
@@ -142,10 +175,10 @@ function module.list(summaries: { ReleaseSummary }): { JsonObject }
 			genres = genre_items or {},
 			artists = artists or {},
 			displayArtist = display_artist or "",
-			releaseTypes = if release_type then { release_type } else {},
+			releaseTypes = release_types(summary),
 			sortName = summary.sort_title or "",
 			releaseDate = dates.item_date(summary.release_date) or response.EMPTY_OBJECT,
-			isCompilation = summary.release_type == "compilation",
+			isCompilation = table.find(summary.secondary_types or {}, "compilation" :: SecondaryReleaseType) ~= nil,
 		}
 		table.insert(albums, item)
 	end

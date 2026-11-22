@@ -320,6 +320,16 @@ pub(super) fn normalized_set_value(
             let value: lyra_db::releases::ReleaseType = decode_value(value, field)?;
             Ok(serde_json::to_value(value)?)
         }
+        MetadataField::SecondaryTypes => {
+            let mut types: Vec<lyra_db::releases::SecondaryReleaseType> =
+                decode_value(value, field)?;
+            let mut seen = HashSet::new();
+            types.retain(|secondary_type| seen.insert(*secondary_type));
+            if types.is_empty() {
+                return Ok(Value::Null);
+            }
+            Ok(serde_json::to_value(types)?)
+        }
         MetadataField::ReleaseDate => {
             let value = normalize_nonempty_string(value, field)?;
             let normalized =

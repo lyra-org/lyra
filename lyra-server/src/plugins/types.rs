@@ -178,49 +178,16 @@ impl LuauTypeInfo for LuauReleaseType {
     }
 }
 
+/// [`lyra_db::releases::SecondaryReleaseType`] as described to Luau.
 #[cfg(feature = "docgen")]
-impl DescribeUserData for LuauReleaseType {
-    fn class_descriptor() -> ClassDescriptor {
-        let fields = [
-            "Album",
-            "Single",
-            "EP",
-            "Compilation",
-            "Soundtrack",
-            "Live",
-            "Remix",
-            "Broadcast",
-            "Other",
-            "Unknown",
-        ]
-        .into_iter()
-        .map(|name| FieldDescriptor {
-            name,
-            ty: Self::luau_type(),
-            description: None,
-        })
-        .collect();
-        ClassDescriptor {
-            name: "ReleaseType",
-            description: None,
-            fields,
-            methods: vec![],
-        }
+pub(crate) struct LuauSecondaryReleaseType;
+
+#[cfg(feature = "docgen")]
+impl LuauTypeInfo for LuauSecondaryReleaseType {
+    fn luau_type() -> LuauType {
+        LuauType::literal("SecondaryReleaseType")
     }
 }
-
-const _: fn(lyra_db::releases::ReleaseType) = |value| match value {
-    lyra_db::releases::ReleaseType::Album
-    | lyra_db::releases::ReleaseType::Single
-    | lyra_db::releases::ReleaseType::EP
-    | lyra_db::releases::ReleaseType::Compilation
-    | lyra_db::releases::ReleaseType::Soundtrack
-    | lyra_db::releases::ReleaseType::Live
-    | lyra_db::releases::ReleaseType::Remix
-    | lyra_db::releases::ReleaseType::Broadcast
-    | lyra_db::releases::ReleaseType::Other
-    | lyra_db::releases::ReleaseType::Unknown => {}
-};
 
 mirror_string_enum!(LuauPlaybackState for lyra_db::PlaybackState, "PlaybackState", [
     Playing, Paused, Stopped, Buffering, Completed,
@@ -330,6 +297,7 @@ describe_record!(
         release_title: String as "release_title",
         sort_title: Option<String> as "sort_title",
         release_type: Option<LuauReleaseType> as "release_type",
+        secondary_types: Option<Vec<LuauSecondaryReleaseType>> as "secondary_types",
         release_date: Option<String> as "release_date",
         media_formats: Option<Vec<String>> as "media_formats",
         barcode: Option<String> as "barcode",

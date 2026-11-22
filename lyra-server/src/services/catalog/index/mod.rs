@@ -1848,6 +1848,7 @@ mod tests {
                     release_title: "Rolled Back".to_string(),
                     sort_title: None,
                     release_type: None,
+                    secondary_types: None,
                     release_date: None,
                     media_formats: None,
                     barcode: None,

@@ -25,6 +25,13 @@ title = "Bare"
 library = "music"
 
 [[releases]]
+key = "typed"
+title = "Typed"
+library = "music"
+release_type = "ep"
+secondary_types = ["live", "compilation"]
+
+[[releases]]
 key = "empty"
 title = "Empty"
 library = "music"
