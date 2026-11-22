@@ -923,6 +923,12 @@ fn write_raw_tags_sections(
             let escaped = escape_toml_string(catalog_number);
             out.push_str(&format!("catalog_number = \"{escaped}\"\n"));
         }
+        if !raw.sort_names.is_empty() {
+            out.push_str(&format!(
+                "sort_names = {}\n",
+                sort_names_inline_table(&raw.sort_names)
+            ));
+        }
         if let Some(ref media) = raw.media {
             let escaped = escape_toml_string(media);
             out.push_str(&format!("media = \"{escaped}\"\n"));
@@ -958,6 +964,32 @@ fn write_raw_tags_sections(
     }
 
     Ok(())
+}
+
+/// `sort_names` as a TOML inline table of its non-empty lists.
+fn sort_names_inline_table(sort_names: &lyra_metadata::SortNames) -> String {
+    let lists: Vec<String> = [
+        ("titles", &sort_names.titles),
+        ("albums", &sort_names.albums),
+        ("artists", &sort_names.artists),
+    ]
+    .into_iter()
+    .filter(|(_, pairs)| !pairs.is_empty())
+    .map(|(key, pairs)| {
+        let pairs: Vec<String> = pairs
+            .iter()
+            .map(|pair| {
+                format!(
+                    "{{ name = \"{}\", sort_name = \"{}\" }}",
+                    escape_toml_string(&pair.name),
+                    escape_toml_string(&pair.sort_name)
+                )
+            })
+            .collect();
+        format!("{key} = [{}]", pairs.join(", "))
+    })
+    .collect();
+    format!("{{ {} }}", lists.join(", "))
 }
 
 fn generate_toml(
@@ -1373,6 +1405,13 @@ mod tests {
             "catalog_number": null,
             "media": "WEB",
             "barcode": "0199957588430",
+            "sort_names": {
+                "albums": [{"name": "Album", "sort_name": "Album, The"}],
+                "artists": [
+                    {"name": "鹿乃", "sort_name": "シカダイ"},
+                    {"name": "Quote \"Q\"", "sort_name": "Q"}
+                ]
+            },
             "disc": null,
             "disc_total": null,
             "track": null,
@@ -1381,7 +1420,7 @@ mod tests {
         }))?;
 
         let mut out = String::new();
-        super::write_raw_tags_sections(&mut out, &[raw], "/music")?;
+        super::write_raw_tags_sections(&mut out, std::slice::from_ref(&raw), "/music")?;
 
         #[derive(serde::Deserialize)]
         struct Fixture {
@@ -1393,6 +1432,7 @@ mod tests {
             fixture.raw_tags[0].barcode.as_deref(),
             Some("0199957588430")
         );
+        assert_eq!(fixture.raw_tags[0].sort_names, raw.sort_names);
         Ok(())
     }
 
