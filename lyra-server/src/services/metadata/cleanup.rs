@@ -25,7 +25,10 @@ use super::id_links::{
     LinkedIds,
     provider_ranks,
 };
-use super::layers::MANUAL_SOURCE_ID;
+use super::layers::{
+    LOCAL_SOURCE_ID,
+    MANUAL_SOURCE_ID,
+};
 use super::merge_journal::{
     Merge,
     MergeJournal,
@@ -415,16 +418,24 @@ pub(super) fn migrate_metadata(
         else {
             continue;
         };
+        let mut merged = winner_layer.clone();
+        // Both scans describe the same artist: the loser's fills what the winner's leaves out.
+        if layer.source_id == LOCAL_SOURCE_ID {
+            for (field, value) in &layer.fields {
+                merged.fields.entry(*field).or_insert_with(|| value.clone());
+            }
+        }
         let mut loser_relations = layer.relations.clone();
         for inputs in loser_relations.values_mut() {
             inputs.retain(|input| input.artist_id != winner);
         }
-        if loser_relations.is_empty() {
+        if !loser_relations.is_empty() {
+            merged.relations =
+                lyra_db::metadata::layers::union_relations(&merged.relations, loser_relations);
+        }
+        if merged == *winner_layer {
             continue;
         }
-        let relations =
-            lyra_db::metadata::layers::union_relations(&winner_layer.relations, loser_relations);
-        let mut merged = winner_layer.clone().with_relations(relations);
         merged.updated_at_ms = merged.updated_at_ms.max(layer.updated_at_ms);
         lyra_db::metadata::layers::upsert_inside_tx(db, winner, &merged)?;
     }
@@ -1268,6 +1279,48 @@ mod tests {
 
         crate::services::metadata::merging::apply_merged_metadata_to_entity(&mut db, winner)?;
         assert_eq!(voice_actors(&db)?, expected, "a later apply keeps both");
+        Ok(())
+    }
+
+    #[test]
+    fn the_losers_scanned_fields_fill_what_the_winners_scan_left_out() -> anyhow::Result<()> {
+        use lyra_db::metadata::layers;
+
+        let mut db = test_db::new_test_db()?;
+        let winner = lyra_db::fixtures::insert_artist(&mut db, "Mr Children")?;
+        let loser = lyra_db::fixtures::insert_artist(&mut db, "Mr.Children")?;
+        for (artist, fields) in [
+            (winner, serde_json::json!({"artist_name": "Mr Children"})),
+            (
+                loser,
+                serde_json::json!({
+                    "artist_name": "Mr.Children",
+                    "sort_name": "Children, Mr",
+                    "artist_type": "group",
+                }),
+            ),
+        ] {
+            layers::upsert(
+                &mut db,
+                artist,
+                &lyra_db::MetadataLayer::new(
+                    LOCAL_SOURCE_ID,
+                    crate::services::metadata::layers::json::fields_from_json(fields),
+                    1,
+                ),
+            )?;
+            crate::services::metadata::merging::apply_merged_metadata_to_entity(&mut db, artist)?;
+        }
+
+        db.transaction_mut(|t| {
+            migrate_metadata(t, winner, loser)?;
+            merge_artist_into(t, winner, loser)
+        })?;
+
+        let merged = lyra_db::artists::get_by_id(&db, winner)?.expect("winner exists");
+        assert_eq!(merged.artist_name, "Mr Children");
+        assert_eq!(merged.sort_name.as_deref(), Some("Children, Mr"));
+        assert_eq!(merged.artist_type, Some(lyra_db::ArtistType::Group));
         Ok(())
     }
 
