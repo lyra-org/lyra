@@ -70,7 +70,10 @@ A paged list endpoint takes `offset` and `limit` beside its filters and sort, an
 - Name order compares names first ignoring case, accents, apostrophes, and whether kana are
   hiragana, katakana or voiced, so `Édith` sorts among names starting with `e` and `バス` among
   names starting with `は`; names equal there keep a fixed order among themselves. Name ranges,
-  such as a plugin query's `sort_name_prefix`, compare at that first level alone.
+  such as a plugin query's `sort_name_prefix`, compare at that first level alone. An entity with
+  a sort name, an artist's `sort_name` or a release's or track's `sort_title`, is ordered by it in
+  place of its name. A library scan takes them from the files' sort tags, such as `ARTISTSORT`,
+  each applying only to the name it sorts.
 
 ## Previews
 
