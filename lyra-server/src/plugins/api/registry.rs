@@ -180,11 +180,11 @@ impl ApiRouteRegistries {
     }
 }
 
-/// How the routes of every runtime in a generation are served: the paths reserved for the server's
-/// own routes and the host that installs the rest.
+/// How the routes of every runtime in a generation are served: the paths the server serves itself
+/// and the host that installs the rest.
 #[derive(Default)]
 pub(crate) struct ApiRouteHost {
-    core_routes: crate::services::state::SwapHandle<Arc<HashSet<RouteKey>>>,
+    reserved: crate::services::state::SwapHandle<Arc<ReservedPaths>>,
     host: crate::services::state::SwapHandle<Option<Arc<dyn RouteHost>>>,
 }
 
@@ -290,10 +290,10 @@ impl ApiRouteRegistry {
                 route.plugin_id
             );
         }
-        let core_routes = crate::plugins::STATE.generation().api.core_routes.get();
-        if core_routes.contains(&route.key) {
+        let reserved = crate::plugins::STATE.generation().api.reserved.get();
+        if let Some(path) = reserved.overlap(route.key.path.as_ref(), route.case_insensitive) {
             bail!(
-                "plugin route conflicts with core route: {} {}",
+                "plugin route {} {} could serve {path}, which Lyra serves itself",
                 route.key.method,
                 route.key.path
             );
@@ -445,14 +445,11 @@ impl crate::services::plugin_scope::PluginScopedInner for ApiRouteRegistry {
     }
 }
 
-/// Starts an empty registry that rejects `core_routes`. `host` serves the
-/// routes; without one they are only recorded.
-pub(crate) async fn initialize_registry(
-    core_routes: HashSet<RouteKey>,
-    host: Option<Arc<dyn RouteHost>>,
-) {
+/// Starts an empty registry that refuses routes that could serve a `reserved` path. `host` serves
+/// the routes; without one they are only recorded.
+pub(crate) async fn initialize_registry(reserved: ReservedPaths, host: Option<Arc<dyn RouteHost>>) {
     let generation = crate::plugins::STATE.generation();
-    generation.api.core_routes.replace(Arc::new(core_routes));
+    generation.api.reserved.replace(Arc::new(reserved));
     generation.api.host.replace(host);
     api_route_registry().write_owned().await.reset();
 }

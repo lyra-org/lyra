@@ -290,7 +290,7 @@ fn dispatch_runtime(
 
 fn test_executor() -> Result<TestExecutor> {
     futures::executor::block_on(crate::plugins::api::initialize_registry(
-        std::collections::HashSet::new(),
+        Default::default(),
         None,
     ));
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -381,7 +381,7 @@ const NESTED_TIMEOUT: Duration = Duration::from_secs(120);
 impl StagedExecutor {
     fn new() -> Result<Self> {
         futures::executor::block_on(crate::plugins::api::initialize_registry(
-            std::collections::HashSet::new(),
+            Default::default(),
             None,
         ));
         let (started_tx, started) = async_mpsc::unbounded_channel();

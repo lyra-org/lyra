@@ -52,8 +52,8 @@ list of the same entities.
 
 - Handlers stay in their domain module (`routes/favorites.rs`, `routes/playbacks/`, ...).
   The module exposes `me_<domain>_routes()` and `me_<domain>_openapi_routes()`.
-- `routes/app.rs` composes `/api/me` from those routers, keeping the axum router, the
-  OpenAPI router, and `CORE_ROUTE_RESERVATIONS` in sync.
+- `routes/app.rs` composes `/api/me` from those routers, keeping the axum router and the
+  OpenAPI router in sync.
 - Each endpoint has one path. Moving an endpoint removes the old path rather than leaving
   an alias.
 

@@ -5,8 +5,6 @@
 
 mod socket;
 
-use std::collections::HashSet;
-
 use axum::{
     Router,
     extract::{
@@ -34,7 +32,6 @@ use crate::services::{
 
 use super::AppError;
 use super::request::origin;
-use crate::plugins::api::RouteKey;
 
 #[derive(Deserialize)]
 struct WsQuery {
@@ -142,10 +139,7 @@ fn ws_route() -> Router {
     Router::new().route("/ws", get(ws_upgrade))
 }
 
-pub(crate) fn install(app: Router) -> (Router, HashSet<RouteKey>) {
-    let app = app.merge(ws_route());
-    let reserved: HashSet<RouteKey> = [RouteKey::new("GET", "/ws").expect("core ws route key")]
-        .into_iter()
-        .collect();
-    (app, reserved)
+/// Serves the WebSocket API at `/ws`, which is returned as the path it reserves.
+pub(crate) fn install(app: Router) -> (Router, &'static str) {
+    (app.merge(ws_route()), "/ws")
 }

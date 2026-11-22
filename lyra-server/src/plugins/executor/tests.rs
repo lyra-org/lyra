@@ -262,7 +262,7 @@ impl TempPlugin {
 fn init_api_test_state() -> Result<()> {
     crate::plugins::testing::init_default_test_state()?;
     futures::executor::block_on(crate::plugins::api::initialize_registry(
-        std::collections::HashSet::new(),
+        Default::default(),
         None,
     ));
     Ok(())
@@ -450,6 +450,55 @@ fn plugin_executor_keeps_dispatch_auth_inside_coroutines() -> Result<()> {
         context,
     )?;
     assert_eq!(values, vec![luau::Value::String(b"raw-user".to_vec())]);
+    Ok(())
+}
+
+#[test]
+fn plugin_executor_refuses_routes_that_could_serve_a_reserved_path() -> Result<()> {
+    let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
+    crate::plugins::testing::init_default_test_state()?;
+    let mut reserved = crate::plugins::api::ReservedPaths::default();
+    reserved.subtree("/api");
+    reserved.exact("/index.html");
+    futures::executor::block_on(crate::plugins::api::initialize_registry(reserved, None));
+    let runtime = runtime_with_scopes(&["lyra.api"])?;
+
+    for (path, options, named) in [
+        ("/api/plugin", "{}", "'/api' and the paths below it"),
+        ("/{segment}", "{}", "'/api' and the paths below it"),
+        (
+            "/INDEX.html",
+            "{ case_insensitive = true }",
+            "'/index.html'",
+        ),
+    ] {
+        let error = runtime
+            .run_plugin_source(
+                "demo",
+                "init.luau",
+                format!(
+                    r#"
+                        local api = require("@lyra/api")
+                        api.get("{path}", function()
+                            return api.response.empty(204)
+                        end, {options})
+                    "#
+                )
+                .into_bytes(),
+            )
+            .expect_err("a reserved path must be refused");
+        assert!(format!("{error:#}").contains(named), "{path}: {error:#}");
+    }
+    runtime.run_plugin_source(
+        "demo",
+        "init.luau",
+        &br#"
+            local api = require("@lyra/api")
+            api.get("/plugin/{segment}", function()
+                return api.response.empty(204)
+            end)
+        "#[..],
+    )?;
     Ok(())
 }
 
@@ -1717,7 +1766,7 @@ async fn plugin_executor_binds_host_resolved_principal_to_api_responses() -> Res
         .await?
         .token;
 
-    crate::plugins::api::initialize_registry(std::collections::HashSet::new(), None).await;
+    crate::plugins::api::initialize_registry(Default::default(), None).await;
     let runtime = runtime_with_scopes(&["lyra.api", "lyra.auth"])?;
     runtime.run_plugin_source(
         "demo",
@@ -1806,7 +1855,7 @@ async fn plugin_executor_treats_expired_session_as_unauthenticated() -> Result<(
         (session.token, session_id)
     };
 
-    crate::plugins::api::initialize_registry(std::collections::HashSet::new(), None).await;
+    crate::plugins::api::initialize_registry(Default::default(), None).await;
     let runtime = runtime_with_scopes(&["lyra.api", "lyra.auth"])?;
     runtime.run_plugin_source(
         "demo",
@@ -1961,7 +2010,7 @@ fn next_websocket_frame(
 async fn websocket_spawned_work_acts_as_the_verified_socket_principal() -> Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
     crate::plugins::testing::init_default_test_state()?;
-    crate::plugins::api::initialize_registry(std::collections::HashSet::new(), None).await;
+    crate::plugins::api::initialize_registry(Default::default(), None).await;
     let user_db_id = {
         let mut db = crate::services::STATE.db.write().await;
         lyra_db::test_db::insert_user(&mut db, "socket-owner")?
@@ -3098,7 +3147,7 @@ fn cover_artwork_bindings_serve_anonymous_public_routes() -> Result<()> {
     let playlist = public_id(&database, playlist)?;
 
     futures::executor::block_on(crate::plugins::api::initialize_registry(
-        std::collections::HashSet::new(),
+        Default::default(),
         None,
     ));
     let runtime = PluginExecutor::with_database(
@@ -3208,7 +3257,7 @@ fn streamable_bindings_serve_anonymous_public_routes() -> Result<()> {
     let release = public_id(&database, release)?;
 
     futures::executor::block_on(crate::plugins::api::initialize_registry(
-        std::collections::HashSet::new(),
+        Default::default(),
         None,
     ));
     let runtime = PluginExecutor::with_database(

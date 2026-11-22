@@ -72,6 +72,11 @@ use axum::{
     },
 };
 use futures::future::BoxFuture;
+use percent_encoding::{
+    AsciiSet,
+    CONTROLS,
+    utf8_percent_encode,
+};
 use tower::ServiceExt;
 
 use crate::services::plugin_scope::PluginId;
@@ -89,9 +94,9 @@ use self::websocket::{
 use crate::plugins::api::{
     CaseInsensitiveRouter,
     RegisteredRoute,
+    ReservedPaths,
     RouteAuthMode,
     RouteHost,
-    RouteKey,
     RouteKind,
     initialize_registry,
     placeholder_offset,
@@ -126,16 +131,56 @@ pub(super) static INSTALLED_STATIC_DIR: LazyLock<Arc<tokio::sync::RwLock<Option<
 
 pub(super) const LYRA_STATIC_DIR_ENV: &str = "LYRA_STATIC_DIR";
 
-/// Serves registered plugin routes behind `app`'s own routes, with `app`'s
-/// routes reserved against plugin registration.
-pub(crate) async fn install(app: Router, reservations: HashSet<RouteKey>) -> Result<Router> {
+/// Serves registered plugin routes behind `app`'s own routes. No plugin route may serve a path
+/// `app` serves (`reserved`), the root, or a path the static directory serves.
+pub(crate) async fn install(app: Router, mut reserved: ReservedPaths) -> Result<Router> {
     let static_dir = find_static_dir()?;
     if let Some(ref dir) = static_dir {
         tracing::info!(static_dir = %dir.display(), "serving static directory");
     }
-    initialize_registry(reservations, Some(Arc::new(InstalledRoutes))).await;
+    reserved.extend(static_reservations(static_dir.as_deref())?);
+    initialize_registry(reserved, Some(Arc::new(InstalledRoutes))).await;
     initialize_router(static_dir).await;
     Ok(app.fallback(fallback))
+}
+
+/// The characters a browser percent-encodes in a path, beside non-ASCII ones.
+const PATH_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
+
+/// The root and each top-level entry of `static_dir`: a file reserves its own path, a directory
+/// every path below it too.
+fn static_reservations(static_dir: Option<&std::path::Path>) -> Result<ReservedPaths> {
+    let mut reserved = ReservedPaths::default();
+    reserved.exact("/");
+    let Some(static_dir) = static_dir else {
+        return Ok(reserved);
+    };
+    let entries = std::fs::read_dir(static_dir)
+        .with_context(|| format!("listing static directory '{}'", static_dir.display()))?;
+    for entry in entries {
+        let entry = entry
+            .with_context(|| format!("listing static directory '{}'", static_dir.display()))?;
+        let name = entry.file_name();
+        let path = format!(
+            "/{}",
+            utf8_percent_encode(&name.to_string_lossy(), PATH_ENCODE_SET)
+        );
+        if std::fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir()) {
+            reserved.subtree(path);
+        } else {
+            reserved.exact(path);
+        }
+    }
+    Ok(reserved)
 }
 
 struct InstalledRoutes;
@@ -447,12 +492,6 @@ fn build_registered_router(
         }
     }
     let mut plugin_by_path: HashMap<String, String> = HashMap::new();
-    for (reserved, owner) in [("/api", "core"), ("/api/{*path}", "core")] {
-        probe
-            .insert(reserved.to_string(), owner.to_string())
-            .with_context(|| format!("seeding reserved pattern '{reserved}'"))?;
-        plugin_by_path.insert(reserved.to_string(), owner.to_string());
-    }
     let mut seen_paths: HashSet<&str> = HashSet::new();
     for route in &routes {
         let path = route.key.path.as_ref();
@@ -744,7 +783,7 @@ async fn dispatch_registered_route(request: RegisteredRouteRequest) -> Response 
 /// Installs routes the way the server does, and serves them through what fronts them.
 #[cfg(test)]
 pub(crate) async fn use_installed_routes() {
-    initialize_registry(HashSet::new(), Some(Arc::new(InstalledRoutes))).await;
+    initialize_registry(ReservedPaths::default(), Some(Arc::new(InstalledRoutes))).await;
     initialize_router(None).await;
 }
 
@@ -787,6 +826,33 @@ pub(crate) async fn call_route(route: &RegisteredRoute) -> StatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::api::RouteKey;
+
+    #[test]
+    fn the_root_and_the_static_entries_are_reserved() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "frontend").unwrap();
+        std::fs::write(dir.path().join("my app.js"), "export {};").unwrap();
+        std::fs::create_dir(dir.path().join("assets")).unwrap();
+
+        let reserved = static_reservations(Some(dir.path())).unwrap();
+
+        for pattern in [
+            "/",
+            "/index.html",
+            "/my%20app.js",
+            "/assets",
+            "/assets/{*file}",
+        ] {
+            assert!(reserved.overlap(pattern, false).is_some(), "{pattern}");
+        }
+        for pattern in ["/plugin", "/my app.js", "/index.html/extra"] {
+            assert_eq!(reserved.overlap(pattern, false), None, "{pattern}");
+        }
+        let without_static_dir = static_reservations(None).unwrap();
+        assert!(without_static_dir.overlap("/", false).is_some());
+        assert_eq!(without_static_dir.overlap("/index.html", false), None);
+    }
 
     #[tokio::test]
     async fn only_static_html_requires_cache_revalidation() {

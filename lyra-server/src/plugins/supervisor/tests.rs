@@ -34,7 +34,7 @@ fn install_provider_plugin(plugins_dir: &Path) -> anyhow::Result<()> {
 async fn init_state(plugins_dir: &Path) -> anyhow::Result<()> {
     crate::plugins::testing::init_default_test_state()?;
     crate::plugins::testing::start_runtime().await?;
-    crate::plugins::api::initialize_registry(std::collections::HashSet::new(), None).await;
+    crate::plugins::api::initialize_registry(Default::default(), None).await;
     crate::plugins::settings::initialize_registry().await;
     use_plugins_dir(plugins_dir);
     Ok(())

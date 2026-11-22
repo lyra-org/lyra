@@ -3,8 +3,6 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use std::collections::HashSet;
-
 #[cfg(feature = "docgen")]
 use aide::openapi::{
     OpenApi,
@@ -21,16 +19,17 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    plugins::api::RouteKey,
+    plugins::api::ReservedPaths,
     services::settings::server::Config,
 };
 
 pub(crate) struct CoreApi {
     pub(crate) router: Router,
-    pub(crate) reservations: HashSet<RouteKey>,
+    /// The paths `router` serves, which plugin routes may not.
+    pub(crate) reserved: ReservedPaths,
 }
 
-pub(crate) fn build_core_api() -> Result<CoreApi> {
+pub(crate) fn build_core_api() -> CoreApi {
     let app = Router::new()
         .nest("/api/server", super::server_routes())
         .nest("/api/users", super::user_routes())
@@ -61,15 +60,16 @@ pub(crate) fn build_core_api() -> Result<CoreApi> {
         .nest("/api/sync", super::sync_routes())
         .nest("/api/search", super::search_routes());
 
-    let (app, ws_reserved) = super::install_websocket(app);
+    let (app, websocket) = super::install_websocket(app);
 
-    let mut reservations = collect_core_routes()?;
-    reservations.extend(ws_reserved);
+    let mut reserved = ReservedPaths::default();
+    reserved.subtree("/api");
+    reserved.exact(websocket);
 
-    Ok(CoreApi {
+    CoreApi {
         router: app,
-        reservations,
-    })
+        reserved,
+    }
 }
 
 #[cfg(feature = "docgen")]
@@ -232,13 +232,6 @@ async fn shutdown_signal() {
     tracing::info!("shutdown signal received, draining connections");
 }
 
-fn collect_core_routes() -> Result<HashSet<RouteKey>> {
-    CORE_ROUTE_RESERVATIONS
-        .iter()
-        .map(|(method, path)| RouteKey::new(*method, *path))
-        .collect()
-}
-
 #[cfg(feature = "docgen")]
 const BEARER_AUTH_SCHEME: &str = "bearerAuth";
 
@@ -332,199 +325,21 @@ fn is_public_rest_operation(method: &str, path: &str) -> bool {
     )
 }
 
-const CORE_ROUTE_RESERVATIONS: &[(&str, &str)] = &[
-    ("GET", "/api/server/public"),
-    ("GET", "/api/server/settings"),
-    ("PATCH", "/api/server/settings"),
-    ("DELETE", "/api/server/settings"),
-    ("GET", "/api/users/"),
-    ("POST", "/api/users/"),
-    ("DELETE", "/api/users/{user_id}"),
-    ("PUT", "/api/users/{user_id}/password"),
-    ("PUT", "/api/users/{user_id}/role"),
-    ("POST", "/api/users/login"),
-    ("POST", "/api/users/device-logins"),
-    ("POST", "/api/users/device-logins/claim"),
-    ("POST", "/api/users/device-logins/approve"),
-    ("POST", "/api/users/device-logins/approve/preview"),
-    ("GET", "/api/me/"),
-    ("PATCH", "/api/me/"),
-    ("GET", "/api/me/api-keys"),
-    ("POST", "/api/me/api-keys"),
-    ("DELETE", "/api/me/api-keys/{api_key_id}"),
-    ("GET", "/api/me/listens"),
-    ("POST", "/api/me/listens"),
-    ("POST", "/api/me/favorites/check"),
-    ("GET", "/api/me/favorites/{target_id}"),
-    ("PUT", "/api/me/favorites/{target_id}"),
-    ("DELETE", "/api/me/favorites/{target_id}"),
-    ("POST", "/api/me/ratings/check"),
-    ("GET", "/api/me/ratings/{target_id}"),
-    ("PUT", "/api/me/ratings/{target_id}"),
-    ("DELETE", "/api/me/ratings/{target_id}"),
-    ("POST", "/api/me/bookmarks/check"),
-    ("GET", "/api/me/bookmarks/{track_id}"),
-    ("PUT", "/api/me/bookmarks/{track_id}"),
-    ("DELETE", "/api/me/bookmarks/{track_id}"),
-    ("GET", "/api/me/tags/"),
-    ("POST", "/api/me/tags/"),
-    ("GET", "/api/me/tags/{id}"),
-    ("PATCH", "/api/me/tags/{id}"),
-    ("DELETE", "/api/me/tags/{id}"),
-    ("GET", "/api/me/tags/{id}/targets"),
-    ("GET", "/api/me/tags/{id}/targets/{target_id}"),
-    ("DELETE", "/api/me/tags/{id}/targets/{target_id}"),
-    ("GET", "/api/me/playbacks/"),
-    ("POST", "/api/me/playbacks/"),
-    ("GET", "/api/me/playbacks/{id}"),
-    ("DELETE", "/api/me/playbacks/{id}"),
-    ("GET", "/api/me/playbacks/{id}/queue"),
-    ("PUT", "/api/me/playbacks/{id}/queue"),
-    ("POST", "/api/me/playbacks/{id}/progress"),
-    ("GET", "/api/me/connections/"),
-    ("POST", "/api/me/connections/tickets"),
-    ("GET", "/api/me/plugins/settings"),
-    ("GET", "/api/me/plugins/{plugin_id}/settings"),
-    ("PATCH", "/api/me/plugins/{plugin_id}/settings"),
-    ("DELETE", "/api/me/plugins/{plugin_id}/settings"),
-    ("GET", "/api/roles/"),
-    ("POST", "/api/roles/"),
-    ("PATCH", "/api/roles/{role_id}"),
-    ("DELETE", "/api/roles/{role_id}"),
-    ("GET", "/api/libraries/"),
-    ("POST", "/api/libraries/"),
-    ("PATCH", "/api/libraries/{id}"),
-    ("DELETE", "/api/libraries/{id}"),
-    ("POST", "/api/libraries/{id}/refresh"),
-    ("POST", "/api/libraries/{id}/purge"),
-    ("GET", "/api/libraries/{id}/sync"),
-    ("POST", "/api/libraries/{id}/sync"),
-    ("GET", "/api/libraries/{id}/sync/runs"),
-    ("GET", "/api/libraries/{id}/access"),
-    ("POST", "/api/libraries/{id}/access"),
-    ("DELETE", "/api/libraries/{id}/access/{user_id}"),
-    ("GET", "/api/covers/{id}"),
-    ("GET", "/api/releases/"),
-    ("GET", "/api/releases/{id}"),
-    ("POST", "/api/releases/{id}/covers/search"),
-    ("GET", "/api/releases/{id}/covers/candidates"),
-    ("PUT", "/api/releases/{id}/covers/manual"),
-    ("DELETE", "/api/releases/{id}/covers/manual"),
-    ("PUT", "/api/releases/{id}/covers/provider"),
-    ("PUT", "/api/releases/{id}/covers/selection"),
-    ("DELETE", "/api/releases/{id}/covers/selection"),
-    ("GET", "/api/artists/"),
-    ("GET", "/api/artists/{id}"),
-    ("POST", "/api/artists/{id}/covers/search"),
-    ("GET", "/api/artists/{id}/covers/candidates"),
-    ("PUT", "/api/artists/{id}/covers/manual"),
-    ("DELETE", "/api/artists/{id}/covers/manual"),
-    ("PUT", "/api/artists/{id}/covers/provider"),
-    ("PUT", "/api/artists/{id}/covers/selection"),
-    ("DELETE", "/api/artists/{id}/covers/selection"),
-    ("GET", "/api/entries/"),
-    ("GET", "/api/entries/{id}"),
-    ("GET", "/api/genres/"),
-    ("GET", "/api/genres/{id}"),
-    ("GET", "/api/labels/"),
-    ("GET", "/api/labels/{id}"),
-    ("GET", "/api/metadata/mapping"),
-    ("PUT", "/api/metadata/mapping"),
-    ("POST", "/api/metadata/mapping/preview"),
-    ("POST", "/api/metadata/changes"),
-    ("POST", "/api/metadata/changes/preview"),
-    ("GET", "/api/tracks/"),
-    ("GET", "/api/tracks/{id}"),
-    ("POST", "/api/tracks/{id}/playback-url"),
-    ("POST", "/api/tracks/{id}/remap"),
-    ("GET", "/api/tracks/{id}/lyrics"),
-    ("GET", "/api/tracks/{id}/lyrics/candidates"),
-    ("PUT", "/api/tracks/{id}/lyrics/personal"),
-    ("DELETE", "/api/tracks/{id}/lyrics/personal"),
-    ("PUT", "/api/tracks/{id}/lyrics/shared"),
-    ("DELETE", "/api/tracks/{id}/lyrics/shared"),
-    ("POST", "/api/tracks/{id}/lyrics/refresh"),
-    ("GET", "/api/listens/"),
-    ("POST", "/api/ratings/averages"),
-    ("GET", "/api/playlists/"),
-    ("POST", "/api/playlists/"),
-    ("GET", "/api/playlists/{id}"),
-    ("PATCH", "/api/playlists/{id}"),
-    ("DELETE", "/api/playlists/{id}"),
-    ("POST", "/api/playlists/{id}/tracks"),
-    ("POST", "/api/playlists/{id}/tracks/remove"),
-    ("PATCH", "/api/playlists/{id}/tracks/{entry_id}"),
-    ("DELETE", "/api/playlists/{id}/tracks/{entry_id}"),
-    ("GET", "/api/playlists/{id}/covers/candidates"),
-    ("PUT", "/api/playlists/{id}/covers/manual"),
-    ("DELETE", "/api/playlists/{id}/covers/manual"),
-    ("GET", "/api/stream/{track_id}"),
-    ("GET", "/api/stream/{track_id}/hls.m3u8"),
-    ("GET", "/api/stream/hls/{session_id}/{segment}"),
-    ("GET", "/api/download/{track_id}"),
-    ("GET", "/api/providers/"),
-    ("POST", "/api/providers/{provider_id}/search"),
-    ("PATCH", "/api/providers/{provider_id}"),
-    ("POST", "/api/providers/{provider_id}/sync"),
-    ("POST", "/api/mix/"),
-    ("GET", "/api/mixers/"),
-    ("PATCH", "/api/mixers/{mixer_id}"),
-    ("GET", "/api/entities/{id}/external-ids"),
-    ("PUT", "/api/entities/{id}/lock"),
-    ("DELETE", "/api/entities/{id}/lock"),
-    ("POST", "/api/entities/{id}/refresh"),
-    ("GET", "/api/entities/{id}/metadata"),
-    ("GET", "/api/plugins/"),
-    ("GET", "/api/plugins/settings"),
-    ("POST", "/api/plugins/{plugin_id}/restart"),
-    ("GET", "/api/plugins/{plugin_id}/settings"),
-    ("PATCH", "/api/plugins/{plugin_id}/settings"),
-    ("DELETE", "/api/plugins/{plugin_id}/settings"),
-    ("GET", "/api/sync/events"),
-    ("GET", "/api/sync/runs/{run_id}"),
-    ("POST", "/api/sync/runs/{run_id}/cancel"),
-    ("GET", "/api/sync/runs/{run_id}/failures"),
-    ("GET", "/api/search/"),
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn core_api_builds_and_reserves_runtime_routes_without_docs_endpoints() {
-        let core_api = build_core_api().expect("build core API");
+    fn core_api_reserves_the_rest_api_and_the_websocket() {
+        let core_api = build_core_api();
 
-        assert!(
-            core_api
-                .reservations
-                .contains(&RouteKey::new("GET", "/ws").expect("ws route key"))
-        );
-        assert!(core_api.reservations.contains(
-            &RouteKey::new("POST", "/api/me/ratings/check").expect("ratings check route key")
-        ));
-        for (method, path) in [
-            ("PUT", "/api/releases/{id}/covers/manual"),
-            ("DELETE", "/api/artists/{id}/covers/selection"),
-            ("GET", "/api/playlists/{id}/covers/candidates"),
-        ] {
+        for pattern in ["/ws", "/api", "/api/me/ratings/check", "/api/unrouted"] {
             assert!(
-                core_api
-                    .reservations
-                    .contains(&RouteKey::new(method, path).expect("cover route key")),
-                "{method} {path}"
+                core_api.reserved.overlap(pattern, false).is_some(),
+                "{pattern}"
             );
         }
-        assert!(
-            !core_api
-                .reservations
-                .contains(&RouteKey::new("GET", "/api/openapi.json").expect("openapi route key"))
-        );
-        assert!(
-            !core_api
-                .reservations
-                .contains(&RouteKey::new("GET", "/api/asyncapi.json").expect("asyncapi route key"))
-        );
+        assert_eq!(core_api.reserved.overlap("/plugin", false), None);
     }
 
     #[cfg(feature = "docgen")]

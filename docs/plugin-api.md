@@ -132,6 +132,14 @@ modules predate some of them.
   module's, named for the action, such as `lyra.libraries.manage` for `libraries.sync` and
   `lyra.metadata.refresh` for `metadata.refresh`.
 
+## Routes
+
+- Plugins choose their own route paths, with no prefix imposed, but never a path Lyra serves
+  itself: `/`, `/ws`, anything under `/api`, and each top-level entry of the web UI's static
+  directory, a directory with everything under it. A route whose pattern could match one of
+  them, such as `/{name}` or `/{*rest}`, fails the plugin's load, a case-insensitive route
+  judged by the lowercase path. The static entries are read once, at startup.
+
 ## Arguments and Results
 
 - Optional arguments go in a trailing options table, with each field's default

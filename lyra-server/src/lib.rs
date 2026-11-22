@@ -169,9 +169,9 @@ async fn serve(
     // Capture runs end with the process, so only a serving server restarts a crashed runtime.
     let plugin_supervisor = plugins::supervisor::spawn(services::shutdown::token())?;
     services::catalog::index::warm();
-    let core_api = routes::build_core_api()?;
+    let core_api = routes::build_core_api();
 
-    let app = routes::plugin_api::install(core_api.router, core_api.reservations).await?;
+    let app = routes::plugin_api::install(core_api.router, core_api.reserved).await?;
     let app = app.layer(axum::middleware::from_fn(routes::reingest_request_gate));
 
     let shutdown = Arc::new(Notify::new());

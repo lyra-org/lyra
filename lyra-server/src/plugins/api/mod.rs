@@ -5,6 +5,7 @@
 
 pub(crate) mod options;
 mod registry;
+mod reserved;
 mod route_key;
 mod route_options;
 mod types;
@@ -26,6 +27,7 @@ pub(crate) use self::registry::{
     initialize_registry,
     registered_routes,
 };
+pub(crate) use self::reserved::ReservedPaths;
 use self::route_key::lowercase_literal_segments;
 pub(crate) use self::route_key::{
     RouteKey,
@@ -179,7 +181,7 @@ crate::plugins::limits::module_limits!(&[
 )]
 impl ApiModule {
     #[harmony(
-        description = "Registers a plugin API route.",
+        description = "Registers a plugin API route. A route that could serve a path Lyra serves itself, `/`, `/ws`, anything under `/api`, or a path of the web UI's static files, is refused.",
         args(method: ApiMethod, path: String, handler: ApiHandler, options: Option<ApiRouteOptions>)
     )]
     fn route(
@@ -348,7 +350,7 @@ impl ApiModule {
     }
 
     #[harmony(
-        description = "Registers a plugin WebSocket route.",
+        description = "Registers a plugin WebSocket route. Refused on the paths `route` refuses.",
         args(path: String, handler: ApiWebSocketHandler, options: Option<ApiWebSocketOptions>)
     )]
     fn websocket(

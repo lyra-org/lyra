@@ -123,7 +123,7 @@ fn server_info() -> crate::plugins::server::ServerInfo {
 
 async fn serve() -> Result<Server> {
     crate::plugins::testing::init_default_test_state()?;
-    crate::plugins::api::initialize_registry(std::collections::HashSet::new(), None).await;
+    crate::plugins::api::initialize_registry(Default::default(), None).await;
     let dir = tempfile::tempdir()?;
     let plugins_dir = dir.path().join("plugins");
     let plugin_dir = plugins_dir.join(PLUGIN_ID);
