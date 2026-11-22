@@ -3115,4 +3115,169 @@ mod benches {
             vec![(TrackKey::ListenCount, catalog::Direction::Descending)],
         );
     }
+
+    /// A catalog of `track_count` tracks and an artist credited on 2,000 more across 200 releases,
+    /// related to 25 artists the user sees and 25 it doesn't, for a user who sees one more library
+    /// than the catalog's.
+    fn artist_lists_fixture(track_count: usize) -> (DbAny, Principal, String) {
+        use lyra_db::{
+            fixtures::{
+                connect,
+                connect_credit,
+                insert_artist,
+                insert_release,
+            },
+            test_db::{
+                connect_artist,
+                insert_library,
+            },
+        };
+
+        let (mut db, mut principal) =
+            crate::services::catalog::benches::search_fixture(track_count, 1, false);
+        let library = insert_library(&mut db, "Prolific", "/bench/prolific").unwrap();
+        let elsewhere = insert_library(&mut db, "Elsewhere", "/bench/elsewhere").unwrap();
+        principal.accessible_library_ids.insert(
+            lyra_db::libraries::get_by_id(&db, library)
+                .unwrap()
+                .unwrap()
+                .id,
+        );
+        let quarantined = lyra_db::artists::find_by_scan_name(&db, "quarantined artist")
+            .unwrap()
+            .expect("the fixture's hidden artist");
+        let seen = lyra_db::roots::member_ids(&db, lyra_db::roots::Root::Artists)
+            .unwrap()
+            .into_iter()
+            .filter(|artist| *artist != quarantined)
+            .collect::<Vec<_>>();
+        let prolific = insert_artist(&mut db, "Prolific").unwrap();
+        for r in 0..200 {
+            let release = insert_release(&mut db, &format!("Prolific Release {r:03}")).unwrap();
+            connect(&mut db, library, release).unwrap();
+            connect_artist(&mut db, release, prolific).unwrap();
+            for t in 0..10 {
+                let track =
+                    insert_track(&mut db, &format!("Prolific {r:03} Track {t:02}")).unwrap();
+                connect(&mut db, release, track).unwrap();
+                connect_credit(
+                    &mut db,
+                    track,
+                    prolific,
+                    lyra_db::CreditType::Artist,
+                    None,
+                    0,
+                )
+                .unwrap();
+            }
+        }
+        for (r, seen) in seen.into_iter().take(25).enumerate() {
+            let release = insert_release(&mut db, &format!("Elsewhere Release {r:03}")).unwrap();
+            connect(&mut db, elsewhere, release).unwrap();
+            let unseen = insert_artist(&mut db, &format!("Elsewhere Artist {r:03}")).unwrap();
+            connect_artist(&mut db, release, unseen).unwrap();
+            for related in [seen, unseen] {
+                lyra_db::artists::relations::link(
+                    &mut db,
+                    prolific,
+                    related,
+                    lyra_db::ArtistRelationType::MemberOf,
+                    None,
+                )
+                .unwrap();
+            }
+        }
+        let prolific_id = lyra_db::artists::get_by_id(&db, prolific)
+            .unwrap()
+            .unwrap()
+            .id;
+        (db, principal, prolific_id)
+    }
+
+    /// A report of what an artist's pages cost: its tracks a page at a time, and the artist with
+    /// its relations. Run it with `cargo +nightly test --release -p lyra-server --features nightly
+    /// --lib -- routes::tracks::benches::artist_lists_report --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "a report for release builds"]
+    async fn artist_lists_report() {
+        use crate::services::catalog::benches::{
+            median,
+            ms,
+        };
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::plugins::testing::init_library_test_state(std::path::PathBuf::from("."))
+            .await
+            .unwrap();
+        let track_count = std::env::var("CATALOG_REPORT_TRACKS")
+            .ok()
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(100_000);
+        let (db, principal, artist_id) = artist_lists_fixture(track_count);
+        // The lookups read the catalog index, which only the server's database keeps between
+        // requests.
+        *STATE.db.write().await = db;
+        println!(
+            "{track_count} tracks and a 2,000-track artist, a user limited to their libraries"
+        );
+
+        for inc in [None, Some("relations"), Some("relations,relation_covers")] {
+            let inc = inc.map(|inc| vec![inc.to_string()]);
+            let mut times = Vec::new();
+            for _ in 0..9 {
+                let started = std::time::Instant::now();
+                let artist = crate::routes::artists::get_artist_response(
+                    &principal,
+                    artist_id.clone(),
+                    inc.clone(),
+                )
+                .await
+                .ok()
+                .unwrap();
+                times.push(started.elapsed());
+                // Only the 25 related artists the user sees are listed.
+                assert_eq!(
+                    artist.relations.map(|relations| relations.len()),
+                    inc.as_ref().map(|_| 25)
+                );
+            }
+            times.sort();
+            println!("  artist, inc={inc:?}: {}", ms(times[4]));
+        }
+
+        let db = STATE.db.read().await;
+        let page = |artist: Option<&str>, inc: &str| {
+            let options = TrackListOptions {
+                inc: Some(vec![inc.to_string()]),
+                query: None,
+                library_id: None,
+                release_id: None,
+                artists: crate::routes::ArtistCreditQuery::new(
+                    &artist.into_iter().collect::<Vec<_>>(),
+                    artist.map(|_| "track"),
+                    None,
+                ),
+                sort_by: None,
+                sort_order: None,
+                personal: catalog::PersonalFilter::default(),
+                bookmarked: None,
+                available: None,
+                page_request: crate::routes::PageRequest::first(100),
+            };
+            track_page(&db, &principal, options)
+                .ok()
+                .unwrap()
+                .items
+                .len() as u64
+        };
+        for (label, artist) in [("the artist's", Some(artist_id.as_str())), ("all", None)] {
+            for inc in ["releases", "releases,release_covers", "artists"] {
+                assert_eq!(page(artist, inc), 100);
+                println!(
+                    "  page of 100 of {label} tracks, inc={inc}: {}",
+                    ms(median(9, || page(artist, inc)))
+                );
+            }
+        }
+    }
 }
