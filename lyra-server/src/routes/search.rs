@@ -201,11 +201,11 @@ fn search_docs(op: TransformOperation) -> TransformOperation {
          authenticated user's personal ratings; either bound excludes unrated entities, and an \
          equal pair matches an exact rating. `rated=true` keeps only rated entities and \
          `rated=false` only unrated ones; `rated=false` cannot be combined with a bound. \
-         `favorite`, `listened` and `available` filter as on each list endpoint. \
+         `favorite`, `listened`, `tag` and `available` filter as on each list endpoint. \
          Each branch is `{ items, total, offset }`, with `total` counting every match and \
          `offset` 0. A branch with more matches than `limit` carries on at its list endpoint, \
-         with `offset` and the same `query`, `favorite`, `listened`, `available`, `rated`, \
-         `min_rating` and `max_rating` and no other filter or sort.",
+         with `offset` and the same `query`, `favorite`, `listened`, `tag`, `available`, \
+         `rated`, `min_rating` and `max_rating` and no other filter or sort.",
     )
 }
 
