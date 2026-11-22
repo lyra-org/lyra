@@ -902,6 +902,61 @@ fn releases_match_the_scanning_pipeline() -> anyhow::Result<()> {
             Queries::Sorts,
             20,
         )?;
+        // Availability narrows the tracks a release counts and which of their credits count, so
+        // these sort by the totals it changes.
+        check::<Releases>(
+            &fixture,
+            "Release",
+            vec![
+                ReleaseFilter {
+                    available: Some(true),
+                    artists: Some(ArtistCredit {
+                        role: CreditRole::Track,
+                        ..ArtistCredit::any(fixture.artists[..6].to_vec())
+                    }),
+                    ..Default::default()
+                },
+                ReleaseFilter {
+                    available: Some(true),
+                    artists: Some(ArtistCredit {
+                        role: CreditRole::Release,
+                        excluding: Some(CreditRole::Track),
+                        ..ArtistCredit::any(fixture.artists[..6].to_vec())
+                    }),
+                    ..Default::default()
+                },
+                ReleaseFilter {
+                    available: Some(false),
+                    artists: Some(ArtistCredit {
+                        role: CreditRole::Track,
+                        excluding: Some(CreditRole::Release),
+                        credit_types: credit_types(
+                            Some(&[CreditType::Artist, CreditType::Producer]),
+                            &[],
+                        ),
+                        ..ArtistCredit::any(fixture.artists[..6].to_vec())
+                    }),
+                    ..Default::default()
+                },
+                ReleaseFilter {
+                    available: Some(false),
+                    exclude_artists: fixture.artists[..4].to_vec(),
+                    ..Default::default()
+                },
+            ],
+            &sorts(&[Name, TrackCount, TotalDuration, ListenCount, Id]),
+            &[
+                TrackCount,
+                TotalDuration,
+                ListenCount,
+                LastPlayedAt,
+                Rating,
+                RatedAt,
+                FavoritedAt,
+            ],
+            Queries::Sorts,
+            20,
+        )?;
     }
     Ok(())
 }

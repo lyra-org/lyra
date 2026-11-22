@@ -18,8 +18,16 @@ impl Old for Releases {
             filter.ids.as_deref(),
             &filter.genres,
         )?;
+        let kept = kept(db, filter.available)?;
+        // Availability scopes tracks before credits are read, so a track credit counts only on a
+        // track the filter keeps.
         let reach = |owners: HashSet<DbId>, role| match role {
-            CreditRole::Track => releases_of_tracks(db, owners),
+            CreditRole::Track => releases_of_tracks(
+                db,
+                owners
+                    .into_iter()
+                    .filter(|track| kept.as_ref().is_none_or(|kept| kept.tracks.contains(track))),
+            ),
             _ => Ok(owners),
         };
         if let Some(credit) = &filter.artists {
@@ -55,8 +63,8 @@ impl Old for Releases {
             all_releases(db)
         })?;
         restrict_tags(db, viewer, &filter.personal.tags, "Release", &mut releases)?;
-        if let Some(kept) = kept(db, filter.available)? {
-            releases.restrict(kept.releases);
+        if let Some(kept) = &kept {
+            releases.restrict(kept.releases.iter().copied());
         }
 
         let mut excluded = filter.exclude_ids.clone();
@@ -69,7 +77,7 @@ impl Old for Releases {
     fn old_rows(
         db: &DbAny,
         viewer: &Viewer,
-        _filter: &ReleaseFilter,
+        filter: &ReleaseFilter,
         ids: Vec<DbId>,
         keys: &[ReleaseKey],
     ) -> Result<Vec<Row>, CatalogError> {
@@ -81,12 +89,17 @@ impl Old for Releases {
             ReleaseKey::ListenCount,
             ReleaseKey::LastPlayedAt,
         ]) {
+            // Asking for availability narrows a release to the tracks it keeps.
+            let kept = kept(db, filter.available)?;
             let mut tracks_by_release = HashMap::new();
             for id in &ids {
                 tracks_by_release.insert(
                     *id,
                     lyra_db::graph::neighbor_ids(db, *id, "Track")?
                         .into_iter()
+                        .filter(|track| {
+                            kept.as_ref().is_none_or(|kept| kept.tracks.contains(track))
+                        })
                         .collect::<HashSet<_>>(),
                 );
             }
