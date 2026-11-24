@@ -14,9 +14,10 @@ use agdb::{
 macro_rules! source_format_enum {
     ($(#[$meta:meta])* $name:ident { $($variant:ident => $value:literal,)+ }) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, DbTypeMarker)]
+        #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, DbTypeMarker, serde::Serialize)]
         pub enum $name {
-            $($variant,)+
+            $(#[serde(rename = $value)] $variant,)+
         }
 
         impl $name {

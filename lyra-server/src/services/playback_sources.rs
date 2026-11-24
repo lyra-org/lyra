@@ -109,6 +109,42 @@ pub(crate) fn candidates(
     Ok(candidates)
 }
 
+/// A source file's format, read from its contents when it was scanned; a field is absent when the
+/// scan couldn't tell.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SourceDescription {
+    /// The file format holding the audio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) container: Option<SourceContainer>,
+    /// The audio's encoding inside its container, named as FFmpeg names codecs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) codec: Option<SourceCodec>,
+    /// The file's overall bitrate: for a CUE segment, the average of the whole file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) bitrate_bps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sample_rate_hz: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) channels: Option<u32>,
+    /// The audio's bits per sample; absent for lossy codecs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) bit_depth: Option<u32>,
+}
+
+impl From<&SourceFormat> for SourceDescription {
+    fn from(format: &SourceFormat) -> Self {
+        Self {
+            container: format.container,
+            codec: format.codec,
+            bitrate_bps: format.bitrate_bps,
+            sample_rate_hz: format.sample_rate_hz,
+            channels: format.channel_count,
+            bit_depth: format.bit_depth,
+        }
+    }
+}
+
 /// The first of `candidates` whose file `roots` allow, pointed at that file. Blocks on the disk.
 pub(crate) fn first_allowed(
     candidates: Vec<PlaybackSource>,
@@ -197,5 +233,24 @@ pub(crate) fn transcoder_codec(codec: SourceCodec) -> Option<AudioCodec> {
         SourceCodec::PcmS24Le => Some(AudioCodec::PcmS24Le),
         SourceCodec::PcmS24Be => Some(AudioCodec::PcmS24Be),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_description_omits_what_the_scan_could_not_tell() {
+        let description = SourceDescription::from(&SourceFormat {
+            container: Some(SourceContainer::Mp3),
+            codec: Some(SourceCodec::Mp3),
+            bitrate_bps: Some(320_000),
+            ..Default::default()
+        });
+        assert_eq!(
+            serde_json::to_value(description).expect("serializes"),
+            serde_json::json!({ "container": "mp3", "codec": "mp3", "bitrate_bps": 320_000 })
+        );
     }
 }

@@ -6,7 +6,6 @@
 use lyra_db::track_sources::{
     SourceCodec,
     SourceContainer,
-    SourceFormat,
 };
 use lyra_ffmpeg::{
     AudioCodec,
@@ -21,6 +20,7 @@ use super::{
     ValidatedTrackSource,
     probe::OwnEncode,
 };
+use crate::services::playback_sources::SourceDescription;
 
 const DEFAULT_LOSSY_BITRATE_KBPS: u32 = 192;
 const DEFAULT_VBR_CHANNELS: u32 = 2;
@@ -736,31 +736,6 @@ pub(crate) struct DeliveryDescription {
     pub(crate) source: SourceDescription,
 }
 
-/// The source file a delivery reads, as it was scanned.
-#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct SourceDescription {
-    pub(crate) container: Option<&'static str>,
-    pub(crate) codec: Option<&'static str>,
-    pub(crate) bitrate_bps: Option<u32>,
-    pub(crate) sample_rate_hz: Option<u32>,
-    pub(crate) channels: Option<u32>,
-    pub(crate) bit_depth: Option<u32>,
-}
-
-impl From<&SourceFormat> for SourceDescription {
-    fn from(format: &SourceFormat) -> Self {
-        Self {
-            container: format.container.map(|container| container.as_str()),
-            codec: format.codec.map(|codec| codec.as_str()),
-            bitrate_bps: format.bitrate_bps,
-            sample_rate_hz: format.sample_rate_hz,
-            channels: format.channel_count,
-            bit_depth: format.bit_depth,
-        }
-    }
-}
-
 impl DeliveryDecision {
     pub(crate) fn describe(&self, source: &ValidatedTrackSource) -> DeliveryDescription {
         let format = &source.format;
@@ -770,7 +745,7 @@ impl DeliveryDecision {
                 transcode: false,
                 reasons: Vec::new(),
                 container: self.output_format.as_str(),
-                codec: source_description.codec,
+                codec: format.codec.map(SourceCodec::as_str),
                 content_type: self.content_type,
                 bitrate_bps: format.bitrate_bps,
                 vbr_quality: None,

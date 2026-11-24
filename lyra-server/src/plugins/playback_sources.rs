@@ -46,12 +46,18 @@ use crate::{
         delivery::{
             self,
             DeliveryError,
+        },
+        playback_sources::{
+            self as playback_source_service,
             SourceDescription,
         },
-        playback_sources as playback_source_service,
     },
 };
 
+use lyra_db::track_sources::{
+    SourceCodec,
+    SourceContainer,
+};
 use std::collections::HashMap;
 
 #[cfg(feature = "docgen")]
@@ -288,8 +294,8 @@ fn source_to_table(
     } = SourceDescription::from(&source.format);
 
     let mut table = luau::OwnedTable::with_capacity(0, 9);
-    table.set_field("container", container);
-    table.set_field("codec", codec);
+    table.set_field("container", container.map(SourceContainer::as_str));
+    table.set_field("codec", codec.map(SourceCodec::as_str));
     for (name, value) in [
         ("bitrate_bps", bitrate_bps),
         ("sample_rate_hz", sample_rate_hz),
