@@ -629,7 +629,7 @@ fn resolve_playback_transports(
     // checked against the real profile so an hls_url is only minted when the playlist
     // handler would answer the same way.
     let hls_request = delivery::validate_request(None, query.hls_codec.clone(), None)?;
-    delivery::resolve_hls_profile(&source, &hls_request, knobs)?;
+    delivery::resolve_hls_output(&source, &hls_request, knobs)?;
 
     Ok(PlaybackTransports {
         stream: stream.map(|decision| decision.describe(&source)),

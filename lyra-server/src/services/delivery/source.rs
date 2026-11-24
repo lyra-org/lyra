@@ -43,6 +43,15 @@ pub(crate) struct ValidatedTrackSource {
     pub(crate) format: lyra_db::track_sources::SourceFormat,
 }
 
+impl ValidatedTrackSource {
+    /// Whether only part of the file is delivered: a CUE segment or a request's start offset. A
+    /// trimmed source is never copied, since copying cuts at packet boundaries rather than at the
+    /// exact sample, so it is always re-encoded.
+    pub(crate) fn is_trimmed(&self) -> bool {
+        self.start_ms.is_some() || self.end_ms.is_some()
+    }
+}
+
 pub(crate) fn source_range_duration_ms(start_ms: Option<u64>, end_ms: Option<u64>) -> Option<u64> {
     match (start_ms, end_ms) {
         (Some(start_ms), Some(end_ms)) if end_ms > start_ms => Some(end_ms - start_ms),

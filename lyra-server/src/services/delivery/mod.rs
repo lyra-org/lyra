@@ -35,7 +35,7 @@ pub(crate) use hls::{
     HlsPlaylistOptions,
     HlsRendition,
     resolve_hls,
-    resolve_hls_profile,
+    resolve_hls_output,
 };
 pub(crate) use options::{
     ServeTrackOptions,

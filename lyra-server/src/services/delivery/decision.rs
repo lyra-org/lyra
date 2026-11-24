@@ -869,7 +869,7 @@ pub(crate) fn resolve_delivery(
     };
 
     let policy = apply_transcode_policy(knobs, transcode_codec, source.into())?;
-    let trimmed = source.start_ms.is_some() || source.end_ms.is_some();
+    let trimmed = source.is_trimmed();
     let reshaping = policy.bitrate_bps.is_some()
         || policy.sample_rate_hz.is_some()
         || policy.channels.is_some();

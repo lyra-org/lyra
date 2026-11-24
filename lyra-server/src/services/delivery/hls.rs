@@ -120,22 +120,7 @@ pub(crate) async fn resolve_hls(
         bit_depth: None,
         prefer_vbr,
     };
-    let profile = resolve_hls_profile(&source, &validated, knobs)?;
-    let policy = apply_transcode_policy(knobs, profile.codec, (&source).into())?;
-    // The encoder-side value, not the constraining cap: a cap dropped for asking at or
-    // above the source must still target the source rather than the HLS default.
-    let audio_bitrate_kbps = resolve_hls_audio_bitrate_kbps(profile, policy.encoder_bitrate_bps);
-    let output = if profile.is_copy {
-        HlsOutputConfig::new(profile, audio_bitrate_kbps, None, None, false)
-    } else {
-        HlsOutputConfig::new(
-            profile,
-            audio_bitrate_kbps,
-            policy.sample_rate_hz,
-            policy.channels,
-            policy.prefer_vbr,
-        )
-    };
+    let output = resolve_hls_output(&source, &validated, knobs)?;
     Ok(HlsRendition {
         source,
         duration_ms,
@@ -159,11 +144,11 @@ fn bitrate_kbps_from_bps(bitrate_bps: u32) -> u32 {
     bitrate_bps.saturating_add(999) / 1000
 }
 
-// Bare native HLS requests still default to AAC transcoding. Stream copy is only
-// considered when the request explicitly asks for copy or already targets the
-// source codec, and only if the remaining output limits do not require audio
-// changes.
-fn hls_copy_is_eligible_for_request(
+/// Whether the request takes the source's audio as it is, were the source not trimmed. Bare
+/// native HLS requests still default to AAC transcoding: the source's audio is only taken when
+/// the request explicitly asks for copy or already targets the source codec, and only if the
+/// remaining output limits do not require audio changes.
+fn request_takes_source_audio(
     source: &ValidatedTrackSource,
     copy_requested: bool,
     requested_codec: Option<AudioCodec>,
@@ -219,16 +204,17 @@ fn hls_copy_is_eligible_for_request(
     true
 }
 
-/// Picks the HLS codec profile for a request: stream copy when the source can be
-/// segmented untouched, otherwise the requested (or default AAC) encoder.
+/// Picks the HLS output for a request: stream copy when the source can be segmented untouched,
+/// the source's own codec when only its trimming rules copy out, and otherwise the requested (or
+/// default AAC) encoder.
 ///
 /// `POST /api/tracks/{id}/playback-url` calls this at mint time so an `hls_url`
 /// is only handed out when the same question answers the same way at GET time.
-pub(crate) fn resolve_hls_profile(
+pub(crate) fn resolve_hls_output(
     source: &ValidatedTrackSource,
     validated: &ValidatedRequest,
     knobs: TranscodeKnobs,
-) -> Result<HlsCodecProfile, DeliveryError> {
+) -> Result<HlsOutputConfig, DeliveryError> {
     let copy_requested = validated
         .preferred_codecs
         .iter()
@@ -239,23 +225,36 @@ pub(crate) fn resolve_hls_profile(
         .copied()
         .find(|codec| !matches!(codec, AudioCodec::Copy));
 
-    let profile = if hls_copy_is_eligible_for_request(
-        source,
-        copy_requested,
-        requested_hls_codec,
-        knobs.bitrate_bps,
-        knobs.sample_rate_hz,
-        knobs.channels,
-    ) {
-        HlsCodecProfile::for_copy_source(
-            source
-                .source_codec
-                .expect("copy eligibility requires an inferred source codec"),
+    let source_codec = source.source_codec.filter(|_| {
+        request_takes_source_audio(
+            source,
+            copy_requested,
+            requested_hls_codec,
+            knobs.bitrate_bps,
+            knobs.sample_rate_hz,
+            knobs.channels,
         )
-    } else {
-        HlsCodecProfile::from_requested_codecs(&validated.preferred_codecs)
-    };
-    profile.map_err(|err| DeliveryError::bad_request(err.to_string()))
+    });
+    let profile = match source_codec {
+        Some(codec) if source.is_trimmed() => HlsCodecProfile::from_requested(Some(codec)),
+        Some(codec) => HlsCodecProfile::for_copy_source(codec),
+        None => HlsCodecProfile::from_requested_codecs(&validated.preferred_codecs),
+    }
+    .map_err(|err| DeliveryError::bad_request(err.to_string()))?;
+    let policy = apply_transcode_policy(knobs, profile.codec, source.into())?;
+    if profile.is_copy {
+        return Ok(HlsOutputConfig::new(profile, None, None, None, false));
+    }
+    // The encoder-side value, not the constraining cap: a cap dropped for asking at or
+    // above the source must still target the source rather than the HLS default.
+    let audio_bitrate_kbps = resolve_hls_audio_bitrate_kbps(profile, policy.encoder_bitrate_bps);
+    Ok(HlsOutputConfig::new(
+        profile,
+        audio_bitrate_kbps,
+        policy.sample_rate_hz,
+        policy.channels,
+        policy.prefer_vbr,
+    ))
 }
 
 fn resolve_hls_audio_bitrate_kbps(
@@ -316,6 +315,67 @@ mod tests {
         // A stream-copy profile still carries no bitrate.
         let copy = HlsCodecProfile::for_copy_source(AudioCodec::Aac).expect("copy");
         assert_eq!(resolve_hls_audio_bitrate_kbps(copy, Some(96_000)), None);
+    }
+
+    fn source(codec: AudioCodec, start_ms: Option<u64>) -> ValidatedTrackSource {
+        let format = codec.preferred_format();
+        ValidatedTrackSource {
+            source_id: agdb::DbId(2),
+            source_public_id: "source-pub-2".to_string(),
+            version: crate::services::playback_sources::SourceVersion::fixed("source-pub-2"),
+            track_public_id: "track-pub-test".to_string(),
+            input_path: "track".to_string(),
+            entry_format: format,
+            source_codec: Some(codec),
+            full_path: std::path::PathBuf::from("track"),
+            duration_ms: Some(20_000),
+            start_ms,
+            end_ms: start_ms.map(|start_ms| start_ms + 10_000),
+            format: lyra_db::track_sources::SourceFormat {
+                sample_rate_hz: Some(44_100),
+                channel_count: Some(2),
+                bitrate_bps: Some(320_000),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn output(source: &ValidatedTrackSource, codec: &str) -> HlsOutputConfig {
+        let validated = validate_request(None, Some(codec.to_string()), None).expect("parses");
+        resolve_hls_output(source, &validated, TranscodeKnobs::default()).expect("resolves")
+    }
+
+    #[test]
+    fn hls_copies_an_untrimmed_source() {
+        let output = output(&source(AudioCodec::Mp3, None), "copy");
+        assert!(output.profile.is_copy);
+        assert_eq!(output.audio_bitrate_kbps, None);
+    }
+
+    #[test]
+    fn hls_reencodes_a_trimmed_source_in_its_own_codec() {
+        for codec in ["copy", "mp3"] {
+            let output = output(&source(AudioCodec::Mp3, Some(1_000)), codec);
+            assert!(!output.profile.is_copy, "{codec}");
+            assert_eq!(output.profile.codec, AudioCodec::Mp3, "{codec}");
+            assert_eq!(
+                output.audio_bitrate_kbps,
+                Some(HLS_AUDIO_BITRATE_KBPS),
+                "{codec}"
+            );
+        }
+
+        let flac = output(&source(AudioCodec::Flac, Some(1_000)), "copy");
+        assert!(!flac.profile.is_copy);
+        assert_eq!(flac.profile.codec, AudioCodec::Flac);
+        assert_eq!(flac.audio_bitrate_kbps, None);
+    }
+
+    #[test]
+    fn hls_follows_the_request_for_a_trimmed_source_it_does_not_take_as_it_is() {
+        let output = output(&source(AudioCodec::Mp3, Some(1_000)), "aac");
+        assert_eq!(output.profile.codec, AudioCodec::Aac);
+        assert_eq!(output.audio_bitrate_kbps, Some(HLS_AUDIO_BITRATE_KBPS));
     }
 
     #[test]
