@@ -585,12 +585,13 @@ struct PlaybackTransports {
     download: DeliveryDescription,
 }
 
-/// Resolves the request once against the source and reports what each transport
+/// Resolves the request once against `source`, with its start offset applied and
+/// probed by [`delivery::deliverable_source`], and reports what each transport
 /// would deliver.
 ///
 /// Request-level failures — unparseable or incompatible `format`/`codec`/
-/// `hls_codec`, a start offset past the source, a codec that cannot produce the
-/// requested container — fail the whole request. Only transport *capability*
+/// `hls_codec`, a codec that cannot produce the requested container — fail the
+/// whole request. Only transport *capability*
 /// outcomes, such as a container that cannot be streamed, remove a transport.
 fn resolve_playback_transports(
     query: &PlaybackUrlQuery,
@@ -601,7 +602,6 @@ fn resolve_playback_transports(
         query.codec.clone(),
         query.copy_profiles.clone(),
     )?;
-    let source = delivery::apply_request_start_offset(source, query.start_offset_ms)?;
     let knobs = playback_transcode_knobs(query);
 
     // The download resolution puts no streaming constraint on the container, so
@@ -655,6 +655,7 @@ async fn create_track_playback_url(
     )
     .await?;
     let version = source.version.clone();
+    let source = delivery::deliverable_source(source, query.start_offset_ms).await?;
     let transports = resolve_playback_transports(&query, source)?;
     let issue = |purpose, options| {
         issue_media_token(&id, purpose, holder.clone(), version.clone(), options)
@@ -905,7 +906,8 @@ fn create_track_playback_url_docs(op: TransformOperation) -> TransformOperation 
          anything: whether the source file is served as it is or transcoded and why, and the \
          delivered container, codec, content type, bitrate, sample rate, channels and bit depth. They describe \
          the URLs as minted: the start offset stays free per request for seeking, and an offset \
-         turns a source served as it is into a transcode of the rest of it.\n\n\
+         turns a source served as it is into a transcode of the rest of it, in the source's own \
+         format and codec where they can be encoded, and a lossy one at the source's bitrate.\n\n\
          The request is resolved once against the track's source, and a transport is omitted when \
          it cannot carry the result. `stream_url` is omitted when the request encodes into a container \
          that does not support streaming (caf); use `hls_url` or `download_url` instead. \
@@ -3265,6 +3267,7 @@ mod tests {
                 bitrate_bps: Some(900_000),
                 ..Default::default()
             },
+            own_encodes: Default::default(),
         }
     }
 

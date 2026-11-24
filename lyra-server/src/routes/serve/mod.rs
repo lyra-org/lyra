@@ -622,6 +622,7 @@ pub(crate) mod tests {
                 bitrate_bps: Some(900_000),
                 ..Default::default()
             },
+            own_encodes: Default::default(),
         };
 
         let offset_source =
@@ -650,6 +651,7 @@ pub(crate) mod tests {
                 bitrate_bps: Some(900_000),
                 ..Default::default()
             },
+            own_encodes: Default::default(),
         };
 
         let offset_source =
@@ -678,6 +680,7 @@ pub(crate) mod tests {
                 bitrate_bps: Some(900_000),
                 ..Default::default()
             },
+            own_encodes: Default::default(),
         };
 
         let err = AppError::from(

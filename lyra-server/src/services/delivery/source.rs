@@ -15,6 +15,10 @@ use super::{
     TrackAccess,
     access::require_live_principal,
     authorize_track_purpose,
+    probe::{
+        OwnEncodeProbes,
+        probe_own_encodes,
+    },
 };
 use crate::services::{
     STATE,
@@ -26,7 +30,7 @@ use crate::services::{
     },
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ValidatedTrackSource {
     pub(crate) source_id: DbId,
     pub(crate) source_public_id: String,
@@ -41,6 +45,10 @@ pub(crate) struct ValidatedTrackSource {
     pub(crate) end_ms: Option<u64>,
     /// The source file's format and audio properties, as scanned.
     pub(crate) format: lyra_db::track_sources::SourceFormat,
+    /// What the encoder takes of the source's own-codec encodes, once [`deliverable_source`]
+    /// probed them; until then, none, and a delivery doesn't re-encode the source in its own lossy
+    /// codec.
+    pub(crate) own_encodes: OwnEncodeProbes,
 }
 
 impl ValidatedTrackSource {
@@ -50,6 +58,15 @@ impl ValidatedTrackSource {
     pub(crate) fn is_trimmed(&self) -> bool {
         self.start_ms.is_some() || self.end_ms.is_some()
     }
+}
+
+/// `source` as a delivery reads it: with the request's start offset applied, and its own-codec
+/// encodes probed.
+pub(crate) async fn deliverable_source(
+    source: ValidatedTrackSource,
+    start_offset_ms: Option<u64>,
+) -> Result<ValidatedTrackSource, DeliveryError> {
+    probe_own_encodes(apply_request_start_offset(source, start_offset_ms)?).await
 }
 
 pub(crate) fn source_range_duration_ms(start_ms: Option<u64>, end_ms: Option<u64>) -> Option<u64> {
@@ -216,5 +233,6 @@ pub(crate) async fn validate_and_get_track_source(
         start_ms: source.start_ms,
         end_ms: source.end_ms,
         format: source.format,
+        own_encodes: OwnEncodeProbes::default(),
     })
 }
