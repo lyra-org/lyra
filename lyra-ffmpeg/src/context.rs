@@ -1421,7 +1421,13 @@ unsafe fn setup_encoder(
         for (key, value) in &output.audio_codec_opts {
             let key_c = to_cstring(key.as_str(), "codec option key")?;
             let value_c = to_cstring(value.as_str(), "codec option value")?;
-            let ret = av_opt_set(enc_ctx_ptr as *mut _, key_c.as_ptr(), value_c.as_ptr(), 0);
+            // Encoders keep options of their own, such as LAME's `abr`, in their private data.
+            let ret = av_opt_set(
+                enc_ctx_ptr as *mut _,
+                key_c.as_ptr(),
+                value_c.as_ptr(),
+                AV_OPT_SEARCH_CHILDREN,
+            );
             if ret < 0 {
                 return Err(ffmpeg_operation_error("set codec option", ret));
             }

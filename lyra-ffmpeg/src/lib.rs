@@ -163,6 +163,25 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "requires FFmpeg C APIs")]
+    fn encodes_mp3_at_an_average_bitrate() {
+        let output = Output::with_callback(|data: &[u8]| WriteResult::Wrote(data.len()))
+            .audio_format(AudioFormat::Mp3)
+            .codec(AudioCodec::Mp3)
+            .audio_abr_bitrate_kbps(96);
+
+        FfmpegContext::builder()
+            .input(TEST_INPUT)
+            .output(output)
+            .build()
+            .expect("an abr output builds")
+            .start()
+            .expect("the encode starts")
+            .wait()
+            .expect("the encoder takes its private abr option");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "requires FFmpeg C APIs")]
     fn reports_callback_error() {
         let output = Output::with_callback(|_| WriteResult::error("sink failed"))
             .audio_format(AudioFormat::Mp3)
