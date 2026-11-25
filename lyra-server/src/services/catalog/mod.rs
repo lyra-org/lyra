@@ -505,9 +505,11 @@ impl ArtistCredit {
     }
 }
 
-/// The release slots the viewer can see, narrowed to `library`, to `releases` and to releases in
-/// any of `genres` when each is given, or `None` for every release. Ids that name nothing are
-/// dropped.
+/// The release slots within the viewer's libraries, narrowed to `library`, to `releases` and to
+/// releases in any of `genres` when each is given, or `None` when nothing narrows them. Ids that
+/// name nothing are dropped. A viewer of every library gets `None` without those filters even
+/// when the query asks for availability, which callers apply through the scope, so the tracks on
+/// no release stay within reach.
 pub(crate) fn scoped_releases(
     cx: &Context<'_>,
     library: Option<DbId>,
@@ -516,7 +518,10 @@ pub(crate) fn scoped_releases(
 ) -> Option<Bits> {
     let index = &cx.index;
     let links = cx.links();
-    let mut scoped = cx.scope.restricted.then(|| cx.scope.releases.clone());
+    let mut scoped = cx
+        .scope
+        .limits_libraries()
+        .then(|| cx.scope.releases.clone());
     let mut restrict = |bits: Bits| match &mut scoped {
         Some(scoped) => scoped.and(&bits),
         None => scoped = Some(bits),

@@ -695,7 +695,8 @@ pub(crate) struct Scope {
     /// Whether the scope leaves anything out, unlike an admin's or the system's.
     pub(crate) restricted: bool,
     pub(crate) releases: Bits,
-    /// The tracks on the releases; unrestricted, every track.
+    /// The tracks on the releases when limited to some libraries, every track otherwise, either
+    /// narrowed to the availability kept.
     pub(crate) tracks: Bits,
     /// The credited artists credited on the releases or their tracks.
     pub(crate) artists: Bits,
@@ -716,6 +717,11 @@ type ScopeKey = (Option<Vec<u32>>, Option<bool>);
 impl Scope {
     fn key(&self) -> ScopeKey {
         (self.libraries.clone(), self.available)
+    }
+
+    /// Whether the scope is limited to granted libraries, and so to what is on their releases.
+    pub(crate) fn limits_libraries(&self) -> bool {
+        self.libraries.is_some()
     }
 
     fn memory(&self) -> usize {

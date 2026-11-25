@@ -597,6 +597,24 @@ fn tracks_match_the_scanning_pipeline() -> anyhow::Result<()> {
                 ..Default::default()
             },
             TrackFilter {
+                available: Some(true),
+                ..Default::default()
+            },
+            TrackFilter {
+                available: Some(false),
+                ..Default::default()
+            },
+            TrackFilter {
+                ids: Some(fixture.tracks[..30].to_vec()),
+                available: Some(true),
+                ..Default::default()
+            },
+            TrackFilter {
+                ids: Some(fixture.tracks[..30].to_vec()),
+                available: Some(false),
+                ..Default::default()
+            },
+            TrackFilter {
                 releases: Some(vec![fixture.releases[0]]),
                 ..Default::default()
             },
