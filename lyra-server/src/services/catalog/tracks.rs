@@ -50,7 +50,9 @@ pub(crate) enum TrackKey {
     Duration,
     Disc,
     Track,
-    /// The title of the track's release.
+    /// The title of the track's release, keeping releases that share a title apart by release
+    /// date, undated after dated in ascending order, then id. A track on several releases sorts,
+    /// in either direction, under the one of those the viewer sees that comes first ascending.
     ReleaseTitle,
     /// The first artist credited on the track.
     ArtistName,
@@ -385,9 +387,8 @@ impl Catalog for Tracks {
             TrackKey::Disc => Column::Fields(&index.track.disc),
             TrackKey::Track => Column::Fields(&index.track.track),
             TrackKey::ReleaseTitle => linked(&|| {
-                least_over_releases(&|release| {
-                    Some(u64::from(index.releases.name_rank[release as usize]))
-                })
+                let places = index.release_title_places();
+                least_over_releases(&|release| Some(u64::from(places[release as usize])))
             }),
             TrackKey::ArtistName => linked(&|| {
                 (0..tracks.len() as u32)
@@ -471,7 +472,135 @@ impl Catalog for Tracks {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+    use crate::services::{
+        auth::Principal,
+        catalog::{
+            Query,
+            Viewer,
+            order,
+            page,
+        },
+    };
+    use lyra_db::{
+        fixtures::{
+            connect,
+            insert_release,
+            insert_track,
+        },
+        test_db::{
+            insert_library,
+            insert_user,
+            new_test_db,
+        },
+    };
+
+    #[test]
+    fn release_title_keeps_releases_sharing_a_title_apart() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let shown = insert_library(&mut db, "Shown", "/release-title/shown")?;
+        let hidden = insert_library(&mut db, "Hidden", "/release-title/hidden")?;
+        let release = |db: &mut DbAny, title: &str, date: Option<&str>, library| {
+            let id = insert_release(db, title)?;
+            let mut release = lyra_db::releases::get_by_id(db, id)?.expect("release exists");
+            release.release_date = date.map(str::to_string);
+            lyra_db::releases::update(db, &release)?;
+            connect(db, library, id)?;
+            anyhow::Ok(id)
+        };
+        let track = |db: &mut DbAny, releases: &[DbId], number: u32| {
+            let id = insert_track(db, &format!("Track {number}"))?;
+            let mut track = lyra_db::tracks::get_by_id(db, id)?.expect("track exists");
+            (track.disc, track.track) = (Some(1), Some(number));
+            lyra_db::tracks::update(db, &track)?;
+            for release in releases {
+                lyra_db::releases::link_track(db, *release, id)?;
+            }
+            anyhow::Ok(id)
+        };
+        let undated = release(&mut db, "Same", None, shown)?;
+        let late = release(&mut db, "same", Some("2001-11-20"), shown)?;
+        let early = release(&mut db, "Same", Some("2001-03-01"), shown)?;
+        let twin = release(&mut db, "Same", Some("2001-03-01"), shown)?;
+        let older = release(&mut db, "Same", Some("1999"), hidden)?;
+        let partial = release(&mut db, "Same", Some("2001-03"), shown)?;
+        // An unreadable date counts as none.
+        let unreadable = release(&mut db, "Same", Some("someday"), shown)?;
+        let alpha = release(&mut db, "Alpha", Some("2020"), shown)?;
+        // The display title decides, not the sort title.
+        let mut stored = lyra_db::releases::get_by_id(&db, alpha)?.expect("release exists");
+        stored.sort_title = Some("Zulu".to_string());
+        lyra_db::releases::update(&mut db, &stored)?;
+
+        let u1 = track(&mut db, &[undated], 1)?;
+        let l1 = track(&mut db, &[late], 1)?;
+        let l2 = track(&mut db, &[late], 2)?;
+        let e1 = track(&mut db, &[early], 1)?;
+        let e2 = track(&mut db, &[early], 2)?;
+        // On both of the dated, visible releases; it sorts under the earlier.
+        let both = track(&mut db, &[late, early], 3)?;
+        let t1 = track(&mut db, &[twin], 1)?;
+        // On the hidden release too, which only an admin sees.
+        let hidden_too = track(&mut db, &[late, older], 3)?;
+        let a1 = track(&mut db, &[alpha], 1)?;
+        let p1 = track(&mut db, &[partial], 1)?;
+        let r1 = track(&mut db, &[unreadable], 1)?;
+        // On no release, so last in both directions.
+        let none = track(&mut db, &[], 1)?;
+
+        let shown_id = lyra_db::libraries::get_by_id(&db, shown)?
+            .expect("library exists")
+            .id;
+        let user = insert_user(&mut db, "listener")?;
+        let restricted = Viewer::user(
+            &db,
+            Principal::for_user(&db, user, Vec::new(), HashSet::from([shown_id])),
+        )?;
+        let admin = Viewer::user(
+            &db,
+            Principal::for_user(&db, user, vec![lyra_db::Permission::Admin], HashSet::new()),
+        )?;
+        let sorted = |viewer: &Viewer, direction| -> anyhow::Result<Vec<DbId>> {
+            let mut query = Query::<Tracks>::new(TrackFilter::default());
+            query.sort = vec![
+                (TrackKey::ReleaseTitle, direction),
+                (TrackKey::Disc, Direction::Ascending),
+                (TrackKey::Track, Direction::Ascending),
+            ];
+            let ids = order(&db, viewer, &query)?;
+            let mut paged = Vec::new();
+            for offset in (0..ids.len() as u64).step_by(2) {
+                paged.extend(
+                    page(&db, viewer, &query, offset, Some(2))?
+                        .items
+                        .into_iter()
+                        .filter_map(|track| track.item.db_id.map(DbId::from)),
+                );
+            }
+            assert_eq!(paged, ids, "pages follow the order");
+            Ok(ids)
+        };
+
+        assert_eq!(
+            sorted(&admin, Direction::Ascending)?,
+            [a1, hidden_too, p1, e1, e2, both, t1, l1, l2, u1, r1, none]
+        );
+        assert_eq!(
+            sorted(&restricted, Direction::Ascending)?,
+            [a1, p1, e1, e2, both, t1, l1, l2, hidden_too, u1, r1]
+        );
+        assert_eq!(
+            sorted(&admin, Direction::Descending)?,
+            [r1, u1, l1, l2, t1, e1, e2, both, p1, hidden_too, a1, none]
+        );
+        assert_eq!(
+            sorted(&restricted, Direction::Descending)?,
+            [r1, u1, l1, l2, hidden_too, t1, e1, e2, both, p1, a1]
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_year_range_keeps_dated_tracks_within_its_inclusive_bounds() -> anyhow::Result<()> {

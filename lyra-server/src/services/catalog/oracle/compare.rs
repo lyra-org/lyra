@@ -189,8 +189,17 @@ fn fixture(seed: u64) -> anyhow::Result<Fixture> {
     };
 
     let mut releases = Vec::new();
+    let mut release_titles: Vec<String> = Vec::new();
     for index in 0..14 {
-        let release_db_id = insert_release(&mut db, &title(&mut rng))?;
+        // The last few share the titles of the first, one in another case.
+        let generated = title(&mut rng);
+        let release_title = match index {
+            11 | 12 => release_titles[index - 11].clone(),
+            13 => release_titles[0].to_uppercase(),
+            _ => generated,
+        };
+        let release_db_id = insert_release(&mut db, &release_title)?;
+        release_titles.push(release_title);
         let mut release =
             lyra_db::releases::get_by_id(&db, release_db_id)?.expect("release exists");
         if rng.chance(25) {
@@ -684,6 +693,13 @@ fn tracks_match_the_scanning_pipeline() -> anyhow::Result<()> {
             (Year, Direction::Descending),
             (Random, Direction::Ascending),
         ]);
+        for direction in [Direction::Ascending, Direction::Descending] {
+            sort_specs.push(vec![
+                (ReleaseTitle, direction),
+                (Disc, Direction::Ascending),
+                (Track, Direction::Ascending),
+            ]);
+        }
         check::<Tracks>(
             &fixture,
             "Track",

@@ -195,7 +195,7 @@ fn release_fields(keys: &[ReleaseKey]) -> Vec<&'static str> {
 }
 
 /// `YYYY`, `YYYY-MM` or `YYYY-MM-DD` as `YYYYMMDD`, with missing parts as zero.
-fn date_order(date: &str) -> Option<u64> {
+pub(super) fn date_order(date: &str) -> Option<u64> {
     let mut parts = date.splitn(3, '-').map(str::parse::<u64>);
     let year = parts.next()?.ok()?;
     let month = parts.next().transpose().ok()?.unwrap_or(0);

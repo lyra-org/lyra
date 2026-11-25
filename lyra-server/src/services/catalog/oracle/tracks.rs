@@ -173,24 +173,14 @@ impl Old for Tracks {
             TrackReleases::default()
         };
         let release_artist_names = if keys.contains(&TrackKey::ReleaseArtistName) {
-            releases.least(&lyra_db::artists::first_credited_names(
-                db,
-                &releases.release_ids(),
-            )?)
+            let names = lyra_db::artists::first_credited_names(db, &releases.release_ids())?;
+            releases.least(|release| names.get(&release).map(|name| search::order_key(name)))
         } else {
             HashMap::new()
         };
         let release_titles = if keys.contains(&TrackKey::ReleaseTitle) {
-            let fields =
-                lyra_db::graph::select_fields(db, &releases.release_ids(), &["release_title"])?;
-            releases.least(
-                &fields
-                    .iter()
-                    .filter_map(|(id, release)| {
-                        Some((*id, release.text("release_title")?.to_string()))
-                    })
-                    .collect(),
-            )
+            let places = title_places(db, &releases.release_ids())?;
+            releases.least(|release| places.get(&release).copied())
         } else {
             HashMap::new()
         };
@@ -213,9 +203,9 @@ impl Old for Tracks {
                         TrackKey::Duration => number("duration_ms"),
                         TrackKey::Disc => number("disc"),
                         TrackKey::Track => number("track"),
-                        TrackKey::ReleaseTitle => release_titles
-                            .get(&id)
-                            .map(|title| SortValue::Text(title.clone())),
+                        TrackKey::ReleaseTitle => {
+                            release_titles.get(&id).copied().map(SortValue::Number)
+                        }
                         TrackKey::ArtistName => artist_names
                             .get(&id)
                             .map(|name| SortValue::Text(search::order_key(name))),
@@ -294,21 +284,44 @@ impl TrackReleases {
             .collect()
     }
 
-    /// The order key of each track's value from its releases; the least when a track is on
-    /// several.
-    fn least(&self, values: &HashMap<DbId, String>) -> HashMap<DbId, String> {
+    /// Each track's value from its releases; the least when a track is on several.
+    fn least<V: Ord>(&self, value: impl Fn(DbId) -> Option<V>) -> HashMap<DbId, V> {
         self.0
             .iter()
             .filter_map(|(track, releases)| {
-                let value = releases
-                    .iter()
-                    .filter_map(|release| values.get(release))
-                    .map(|value| search::order_key(value))
-                    .min()?;
-                Some((*track, value))
+                Some((
+                    *track,
+                    releases
+                        .iter()
+                        .filter_map(|release| value(*release))
+                        .min()?,
+                ))
             })
             .collect()
     }
+}
+
+/// Each of `releases`' place in title order: its title's order key, then its date, undated
+/// last, then its id.
+fn title_places(db: &DbAny, releases: &[DbId]) -> anyhow::Result<HashMap<DbId, u64>> {
+    let fields = lyra_db::graph::select_fields(db, releases, &["release_title", "release_date"])?;
+    let mut ordered = fields
+        .iter()
+        .filter_map(|(id, release)| {
+            let title = search::order_key(release.text("release_title")?);
+            let date = release
+                .text("release_date")
+                .and_then(super::releases::date_order)
+                .unwrap_or(u64::MAX);
+            Some((title, date, *id))
+        })
+        .collect::<Vec<_>>();
+    ordered.sort_unstable_by(|a, b| (&a.0, a.1, a.2.0).cmp(&(&b.0, b.1, b.2.0)));
+    Ok(ordered
+        .into_iter()
+        .enumerate()
+        .map(|(place, (_, _, id))| (id, place as u64))
+        .collect())
 }
 
 fn all_tracks(db: &DbAny) -> anyhow::Result<Vec<DbId>> {

@@ -823,6 +823,8 @@ pub(crate) struct Snapshot {
     /// order, and among several the first as the database orders credits.
     track_lead: Vec<Option<u32>>,
     release_lead: Vec<Option<u32>>,
+    /// Each release's place in title order, built on first use.
+    release_title_places: OnceLock<Box<[u32]>>,
     pub(crate) unavailable: Unavailable,
     scopes: Mutex<Scopes>,
 }
@@ -1149,8 +1151,29 @@ impl Snapshot {
             release_genres,
             track_lead,
             release_lead,
+            release_title_places: OnceLock::new(),
             scopes: Mutex::default(),
         }
+    }
+
+    /// Each release's place in title order: its title's order key, then its date, undated last,
+    /// then its id. Releases sharing a title keep places of their own.
+    pub(crate) fn release_title_places(&self) -> &[u32] {
+        self.release_title_places.get_or_init(|| {
+            let mut order = (0..self.releases.len()).collect::<Vec<_>>();
+            order.sort_unstable_by_key(|slot| {
+                (
+                    self.releases.name_rank[*slot],
+                    self.release.date[*slot],
+                    self.releases.ids[*slot].0,
+                )
+            });
+            let mut places = vec![0; order.len()];
+            for (place, slot) in order.into_iter().enumerate() {
+                places[slot] = place as u32;
+            }
+            places.into_boxed_slice()
+        })
     }
 
     pub(crate) fn library(&self, id: DbId) -> Option<u32> {
@@ -1341,6 +1364,10 @@ impl Snapshot {
             + self.genre_releases.memory()
             + self.release_genres.memory()
             + (self.track_lead.capacity() + self.release_lead.capacity()) * 8
+            + self
+                .release_title_places
+                .get()
+                .map_or(0, |places| places.len() * 4)
             + self.unavailable.memory()
     }
 
