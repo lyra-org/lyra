@@ -3,6 +3,7 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+mod lrc;
 pub(crate) mod payload;
 pub(crate) mod providers;
 pub(crate) mod scorer;

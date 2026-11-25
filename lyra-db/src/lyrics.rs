@@ -37,10 +37,10 @@ const LANGUAGE_UNKNOWN: &str = "und";
 
 // Size caps sized to cover typical LRC / USLT payloads ~10× over and block
 // pathological plugin input. Picked without corpus data; tune as it arrives.
-const MAX_PLAIN_TEXT_BYTES: usize = 64 * 1024;
-const MAX_LINE_TEXT_BYTES: usize = 2048;
-const MAX_LINES_PER_LYRIC: usize = 10_000;
-const MAX_WORDS_PER_LINE: usize = 500;
+pub const MAX_PLAIN_TEXT_BYTES: usize = 64 * 1024;
+pub const MAX_LINE_TEXT_BYTES: usize = 2048;
+pub const MAX_LINES_PER_LYRIC: usize = 10_000;
+pub const MAX_WORDS_PER_LINE: usize = 500;
 
 /// A stored language: blank or `und` as `und`, anything else as a validated ISO 639-3 code.
 pub fn normalize_language(raw: &str) -> anyhow::Result<String> {

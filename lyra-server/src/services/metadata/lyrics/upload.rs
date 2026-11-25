@@ -227,204 +227,19 @@ fn plain_text_to_input(contents: &str, language: String, now_ms: u64) -> LyricsI
     }
 }
 
-/// Parse LRC text into a `LyricsInput`. Handles the standard `[mm:ss.xx]` line
-/// timestamps plus Enhanced-LRC `<mm:ss.xx>` word cues, with per-`WordInput`
-/// offsets keyed to character positions in the cleaned line.
+/// Parse LRC text into a `LyricsInput`, as [`super::lrc::parse`] reads it.
 pub(crate) fn lrc_to_input(
     contents: &str,
     language: String,
     now_ms: u64,
 ) -> Result<LyricsInput, LyricsUploadError> {
-    let mut lines = Vec::new();
-
-    for (line_no, raw_line) in contents.lines().enumerate() {
-        let line_no = line_no + 1;
-        let raw_line = raw_line.trim_end_matches('\r');
-        if raw_line.trim().is_empty() {
-            continue;
-        }
-
-        let (timestamps, text) = parse_lrc_line(raw_line).map_err(|message| {
-            LyricsUploadError::BadRequest(format!("invalid LRC at line {line_no}: {message}"))
-        })?;
-        if timestamps.is_empty() {
-            continue;
-        }
-
-        let (cleaned_text, words) = parse_enhanced_lrc_words(text).map_err(|message| {
-            LyricsUploadError::BadRequest(format!(
-                "invalid LRC word cue at line {line_no}: {message}"
-            ))
-        })?;
-
-        for ts_ms in timestamps {
-            lines.push(LineInput {
-                ts_ms,
-                text: cleaned_text.clone(),
-                words: words.clone(),
-            });
-        }
-    }
-
-    if lines.is_empty() {
-        return Err(LyricsUploadError::BadRequest(
-            "LRC upload contains no timestamped lyric lines".to_string(),
-        ));
-    }
-
-    lines.sort_by_key(|line| line.ts_ms);
-    let plain_text = lines
-        .iter()
-        .map(|line| line.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-
+    let lines = super::lrc::parse(contents).map_err(LyricsUploadError::BadRequest)?;
     Ok(LyricsInput {
         language,
-        plain_text,
+        plain_text: super::lrc::plain_text(&lines),
         lines,
         last_checked_at_ms: now_ms,
     })
-}
-
-fn parse_lrc_line(raw_line: &str) -> Result<(Vec<u64>, &str), &'static str> {
-    let mut rest = raw_line;
-    let mut timestamps = Vec::new();
-
-    while let Some(tag) = rest.strip_prefix('[') {
-        let Some(close_idx) = tag.find(']') else {
-            return Err("missing closing bracket");
-        };
-        let value = &tag[..close_idx];
-        rest = &tag[close_idx + 1..];
-
-        if let Some(ts_ms) = parse_lrc_timestamp(value)? {
-            timestamps.push(ts_ms);
-        } else if !timestamps.is_empty() {
-            return Err("metadata tag cannot appear after timestamp tags");
-        }
-    }
-
-    if timestamps.is_empty() && !looks_like_lrc_metadata(raw_line) {
-        return Err("expected one or more timestamp tags");
-    }
-
-    Ok((timestamps, rest))
-}
-
-fn parse_lrc_timestamp(value: &str) -> Result<Option<u64>, &'static str> {
-    let Some((minutes, rest)) = value.split_once(':') else {
-        return Ok(None);
-    };
-    if minutes.is_empty() || !minutes.chars().all(|c| c.is_ascii_digit()) {
-        return Ok(None);
-    }
-
-    let (seconds, fraction) = rest.split_once('.').unwrap_or((rest, ""));
-    if seconds.len() != 2 || !seconds.chars().all(|c| c.is_ascii_digit()) {
-        return Ok(None);
-    }
-
-    let minutes: u64 = minutes.parse().map_err(|_| "timestamp minutes overflow")?;
-    let seconds: u64 = seconds.parse().map_err(|_| "timestamp seconds overflow")?;
-    if seconds >= 60 {
-        return Err("timestamp seconds must be less than 60");
-    }
-
-    let millis = match fraction.len() {
-        0 => 0,
-        2 if fraction.chars().all(|c| c.is_ascii_digit()) => {
-            fraction
-                .parse::<u64>()
-                .map_err(|_| "timestamp fraction overflow")?
-                * 10
-        }
-        3 if fraction.chars().all(|c| c.is_ascii_digit()) => fraction
-            .parse::<u64>()
-            .map_err(|_| "timestamp fraction overflow")?,
-        _ => return Err("timestamp fraction must be centiseconds or milliseconds"),
-    };
-
-    minutes
-        .checked_mul(60_000)
-        .and_then(|ms| ms.checked_add(seconds * 1000 + millis))
-        .map(Some)
-        .ok_or("timestamp overflow")
-}
-
-/// Strip Enhanced-LRC `<mm:ss.xx>` word cues and emit the corresponding
-/// [`WordInput`]s. Each cue marks the start time of the segment that follows;
-/// `char_start`/`char_end` are character offsets (not bytes) into the cleaned
-/// line text.
-fn parse_enhanced_lrc_words(text: &str) -> Result<(String, Vec<WordInput>), &'static str> {
-    let mut cleaned = String::new();
-    let mut words: Vec<WordInput> = Vec::new();
-    let mut rest = text;
-    let mut pending_ts: Option<u64> = None;
-
-    loop {
-        let Some(open_idx) = rest.find('<') else {
-            if let Some(ts_ms) = pending_ts.take() {
-                let char_start = cleaned.chars().count() as u32;
-                cleaned.push_str(rest);
-                let char_end = cleaned.chars().count() as u32;
-                words.push(WordInput {
-                    ts_ms,
-                    char_start,
-                    char_end,
-                });
-            } else {
-                cleaned.push_str(rest);
-            }
-            break;
-        };
-
-        let segment = &rest[..open_idx];
-        if let Some(ts_ms) = pending_ts.take() {
-            let char_start = cleaned.chars().count() as u32;
-            cleaned.push_str(segment);
-            let char_end = cleaned.chars().count() as u32;
-            // Emit even when char_start == char_end so consumers can derive
-            // the previous word's end-time from this cue's ts_ms.
-            words.push(WordInput {
-                ts_ms,
-                char_start,
-                char_end,
-            });
-        } else {
-            cleaned.push_str(segment);
-        }
-
-        rest = &rest[open_idx + 1..];
-        let Some(close_idx) = rest.find('>') else {
-            return Err("missing closing '>' for word cue");
-        };
-        let cue_value = &rest[..close_idx];
-        rest = &rest[close_idx + 1..];
-
-        match parse_lrc_timestamp(cue_value)? {
-            Some(ts_ms) => pending_ts = Some(ts_ms),
-            None => return Err("word cue must be a valid timestamp"),
-        }
-    }
-
-    Ok((cleaned, words))
-}
-
-fn looks_like_lrc_metadata(raw_line: &str) -> bool {
-    let Some(stripped) = raw_line.strip_prefix('[') else {
-        return false;
-    };
-    let Some(tag) = stripped.strip_suffix(']') else {
-        return false;
-    };
-    let Some((key, _value)) = tag.split_once(':') else {
-        return false;
-    };
-    !key.is_empty()
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphabetic() || c.is_ascii_digit() || c == '_')
 }
 
 #[cfg(test)]
@@ -439,27 +254,6 @@ mod tests {
             Vec::new(),
             Default::default(),
         ))
-    }
-
-    #[test]
-    fn parse_lrc_timestamp_accepts_centiseconds_and_milliseconds() {
-        assert_eq!(parse_lrc_timestamp("01:02.34").unwrap(), Some(62_340));
-        assert_eq!(parse_lrc_timestamp("01:02.345").unwrap(), Some(62_345));
-        assert_eq!(parse_lrc_timestamp("01:02").unwrap(), Some(62_000));
-    }
-
-    #[test]
-    fn parse_lrc_timestamp_rejects_overflowing_minutes() {
-        assert!(parse_lrc_timestamp("307445734561825860:00").is_err());
-        assert!(parse_enhanced_lrc_words("<10018446737095615:00>").is_err());
-    }
-
-    #[test]
-    fn parse_lrc_line_accepts_repeated_timestamps() {
-        let (timestamps, text) = parse_lrc_line("[00:01.00][00:02.50]hello").unwrap();
-
-        assert_eq!(timestamps, vec![1_000, 2_500]);
-        assert_eq!(text, "hello");
     }
 
     #[test]
@@ -490,54 +284,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_enhanced_lrc_words_passes_through_text_without_cues() {
-        let (cleaned, words) = parse_enhanced_lrc_words("hello world").unwrap();
-        assert_eq!(cleaned, "hello world");
-        assert!(words.is_empty());
-    }
-
-    #[test]
-    fn parse_enhanced_lrc_words_emits_words_for_each_cue() {
-        let (cleaned, words) =
-            parse_enhanced_lrc_words("<00:01.00>Hello <00:01.50>world<00:02.00>").unwrap();
-        assert_eq!(cleaned, "Hello world");
-        assert_eq!(words.len(), 3);
-        assert_eq!(words[0].ts_ms, 1_000);
-        assert_eq!(words[0].char_start, 0);
-        assert_eq!(words[0].char_end, 6);
-        assert_eq!(words[1].ts_ms, 1_500);
-        assert_eq!(words[1].char_start, 6);
-        assert_eq!(words[1].char_end, 11);
-        assert_eq!(words[2].ts_ms, 2_000);
-        assert_eq!(words[2].char_start, 11);
-        // Trailing zero-width word: lets consumers derive prev word's end-time.
-        assert_eq!(words[2].char_end, 11);
-    }
-
-    #[test]
-    fn parse_enhanced_lrc_words_uses_character_positions_not_bytes() {
-        // "héllo" is 5 chars / 6 bytes — assertions catch a byte-counting regression.
-        let (cleaned, words) = parse_enhanced_lrc_words("<00:01.00>héllo<00:02.00>").unwrap();
-        assert_eq!(cleaned, "héllo");
-        assert_eq!(words.len(), 2);
-        assert_eq!(words[0].char_start, 0);
-        assert_eq!(words[0].char_end, 5);
-    }
-
-    #[test]
-    fn parse_enhanced_lrc_words_rejects_unclosed_cue() {
-        let err = parse_enhanced_lrc_words("<00:01.00 hello").unwrap_err();
-        assert!(err.contains("closing"));
-    }
-
-    #[test]
-    fn parse_enhanced_lrc_words_rejects_invalid_timestamp() {
-        // `<i>`-style markup must not be silently swallowed as a cue.
-        let err = parse_enhanced_lrc_words("<i>hello<00:01.00>world").unwrap_err();
-        assert!(err.contains("valid timestamp"));
-    }
-
-    #[test]
     fn lrc_to_input_threads_word_cues_into_each_line() {
         let input = lrc_to_input(
             "[00:01.00]<00:01.00>Hello <00:01.50>world<00:02.00>",
@@ -550,11 +296,30 @@ mod tests {
         let line = &input.lines[0];
         assert_eq!(line.ts_ms, 1_000);
         assert_eq!(line.text, "Hello world");
-        assert_eq!(line.words.len(), 3);
+        assert_eq!(line.words.len(), 2);
         assert_eq!(line.words[0].ts_ms, 1_000);
         assert_eq!(line.words[1].ts_ms, 1_500);
-        assert_eq!(line.words[2].ts_ms, 2_000);
         assert_eq!(input.plain_text, "Hello world");
+    }
+
+    #[test]
+    fn an_upload_ending_in_a_word_cue_is_stored() -> anyhow::Result<()> {
+        let mut db = lyra_db::test_db::new_test_db()?;
+        let track_id = lyra_db::fixtures::insert_track(&mut db, "song")?;
+        let input = input_from_upload(
+            "application/lrc",
+            b"[00:01.00]<00:01.00>Hello <00:01.50>world<00:02.00>",
+            None,
+            1,
+        )
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+
+        let detail = lyra_db::lyrics::upsert_shared(&mut db, track_id, input, Some(10_000))
+            .and_then(|id| lyra_db::lyrics::get_detail(&db, id))?
+            .expect("stored");
+
+        assert_eq!(detail.lines[0].words.len(), 2);
+        Ok(())
     }
 
     #[test]
