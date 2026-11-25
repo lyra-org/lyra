@@ -5,13 +5,13 @@
 
 use lyra_ffmpeg::{
     AudioCodec,
-    AudioVbrMode,
     HlsSegmentType,
     Output,
 };
 use std::path::Path as FsPath;
 
 use super::HlsError;
+use crate::services::delivery::decision::RateControl;
 
 pub(crate) const HLS_SEGMENT_TIME_SECONDS: u32 = 6;
 pub(crate) const HLS_AUDIO_BITRATE_KBPS: u32 = 192;
@@ -29,26 +29,24 @@ pub(crate) struct HlsCodecProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct HlsOutputConfig {
     pub(crate) profile: HlsCodecProfile,
-    pub(crate) audio_bitrate_kbps: Option<u32>,
+    /// `None` for a copy and for lossless codecs.
+    pub(crate) rate_control: Option<RateControl>,
     pub(crate) sample_rate_hz: Option<u32>,
     pub(crate) channels: Option<u32>,
-    pub(crate) prefer_vbr: bool,
 }
 
 impl HlsOutputConfig {
     pub(crate) fn new(
         profile: HlsCodecProfile,
-        audio_bitrate_kbps: Option<u32>,
+        rate_control: Option<RateControl>,
         sample_rate_hz: Option<u32>,
         channels: Option<u32>,
-        prefer_vbr: bool,
     ) -> Self {
         Self {
             profile,
-            audio_bitrate_kbps,
+            rate_control,
             sample_rate_hz,
             channels,
-            prefer_vbr,
         }
     }
 }
@@ -120,26 +118,6 @@ impl HlsCodecProfile {
     }
 }
 
-fn apply_hls_rate_control(output: Output, config: HlsOutputConfig) -> Output {
-    let Some(audio_bitrate_kbps) = config.audio_bitrate_kbps else {
-        return output;
-    };
-
-    if config.prefer_vbr
-        && let Some(mode) = config.profile.codec.vbr_mode(
-            audio_bitrate_kbps.saturating_mul(1000),
-            config.channels.unwrap_or(2),
-        )
-    {
-        return match mode {
-            AudioVbrMode::Quality(quality) => output.audio_global_quality(quality),
-            AudioVbrMode::Abr => output.audio_abr_bitrate_kbps(audio_bitrate_kbps),
-        };
-    }
-
-    output.audio_bitrate_kbps(audio_bitrate_kbps)
-}
-
 pub(crate) fn build_hls_output(
     playlist_path: &FsPath,
     segment_pattern: &FsPath,
@@ -159,8 +137,10 @@ pub(crate) fn build_hls_output(
     )
     .codec(output_codec);
 
-    if !config.profile.is_copy {
-        output = apply_hls_rate_control(output, config);
+    if !config.profile.is_copy
+        && let Some(rate_control) = config.rate_control
+    {
+        output = rate_control.apply(output);
     }
 
     if let Some(sample_rate_hz) = config.sample_rate_hz {
@@ -254,7 +234,12 @@ mod tests {
             let output = build_hls_output(
                 &playlist,
                 &segments,
-                HlsOutputConfig::new(profile, Some(128), None, None, false),
+                HlsOutputConfig::new(
+                    profile,
+                    Some(RateControl::TargetBitrate { bitrate_kbps: 128 }),
+                    None,
+                    None,
+                ),
             );
             lyra_ffmpeg::FfmpegContext::builder()
                 .input(input)
@@ -315,7 +300,14 @@ mod tests {
         let output = build_hls_output(
             std::path::Path::new("index.m3u8"),
             std::path::Path::new("segment-%05d.ts"),
-            HlsOutputConfig::new(profile, Some(HLS_AUDIO_BITRATE_KBPS), None, None, false),
+            HlsOutputConfig::new(
+                profile,
+                Some(RateControl::TargetBitrate {
+                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
+                }),
+                None,
+                None,
+            ),
         );
 
         assert_eq!(output.configured_audio_bitrate_kbps(), Some(192));
@@ -328,7 +320,12 @@ mod tests {
         let output = build_hls_output(
             std::path::Path::new("index.m3u8"),
             std::path::Path::new("segment-%05d.ts"),
-            HlsOutputConfig::new(profile, Some(96), Some(44_100), Some(2), false),
+            HlsOutputConfig::new(
+                profile,
+                Some(RateControl::TargetBitrate { bitrate_kbps: 96 }),
+                Some(44_100),
+                Some(2),
+            ),
         );
 
         assert_eq!(output.configured_audio_bitrate_kbps(), Some(96));
@@ -355,7 +352,12 @@ mod tests {
         let output = build_hls_output(
             std::path::Path::new("index.m3u8"),
             std::path::Path::new("segment-%05d.ts"),
-            HlsOutputConfig::new(profile, Some(128), None, Some(2), true),
+            HlsOutputConfig::new(
+                profile,
+                Some(RateControl::resolve(AudioCodec::Aac, 128, Some(2), true)),
+                None,
+                Some(2),
+            ),
         );
 
         assert_eq!(output.configured_audio_global_quality(), Some(4));

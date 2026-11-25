@@ -494,6 +494,7 @@ mod tests {
     };
     use super::test_helpers::*;
     use super::*;
+    use crate::services::delivery::decision::RateControl;
     use lyra_ffmpeg::AudioCodec;
 
     #[tokio::test]
@@ -512,7 +513,14 @@ mod tests {
             crate::services::playback_sources::SourceVersion::fixed("source-pub-6011"),
             None,
             None,
-            HlsOutputConfig::new(profile, Some(HLS_AUDIO_BITRATE_KBPS), None, None, false),
+            HlsOutputConfig::new(
+                profile,
+                Some(RateControl::TargetBitrate {
+                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
+                }),
+                None,
+                None,
+            ),
         );
         {
             let mut jobs = HLS_JOBS.write().await;

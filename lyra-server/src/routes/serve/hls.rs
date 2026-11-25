@@ -325,7 +325,7 @@ pub(crate) async fn serve_hls_playlist_for_track(
         %session_id,
         codec = ?profile.codec,
         copy = profile.is_copy,
-        audio_bitrate_kbps = output.audio_bitrate_kbps,
+        rate_control = ?output.rate_control,
         sample_rate_hz = output.sample_rate_hz,
         channels = output.channels,
         duration_ms,
@@ -475,6 +475,7 @@ pub(crate) fn hls_openapi_routes() -> aide::axum::ApiRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::delivery::decision::RateControl;
 
     use crate::services::hls::codec::HlsOutputConfig;
     use crate::services::hls::state::{
@@ -585,10 +586,11 @@ mod tests {
             None,
             HlsOutputConfig::new(
                 profile,
-                Some(crate::services::hls::codec::HLS_AUDIO_BITRATE_KBPS),
+                Some(RateControl::TargetBitrate {
+                    bitrate_kbps: crate::services::hls::codec::HLS_AUDIO_BITRATE_KBPS,
+                }),
                 None,
                 None,
-                false,
             ),
         );
         let mut job = build_test_job(test_dir.clone(), test_dir.join("index.m3u8"));

@@ -233,6 +233,9 @@ pub(crate) struct TranscodePolicy {
     pub(crate) encoder_bitrate_bps: Option<u32>,
     pub(crate) sample_rate_hz: Option<u32>,
     pub(crate) channels: Option<u32>,
+    /// The channel count the encoder sees: the cap, else the source's. It sets no layout; rate
+    /// control reads it to judge a bitrate per channel.
+    pub(crate) encoder_channels: Option<u32>,
     /// The bit depth cap that constrains the delivery decision; `None` when the request asked for
     /// none, the source is no deeper, or the codec is lossy.
     pub(crate) bit_depth: Option<u32>,
@@ -528,6 +531,9 @@ pub(crate) fn apply_transcode_policy(
         encoder_bitrate_bps,
         sample_rate_hz,
         channels,
+        encoder_channels: channels
+            .or(source.channels)
+            .filter(|channels| *channels > 0),
         bit_depth,
         encoder_bit_depth,
         prefer_vbr: knobs.prefer_vbr.unwrap_or(false),
@@ -577,6 +583,31 @@ pub(crate) enum RateControl {
 }
 
 impl RateControl {
+    /// The rate control of a lossy `codec` encode targeting `bitrate_kbps` of audio with
+    /// `channels` channels: the codec's VBR mode for that bitrate when VBR is preferred and the
+    /// codec has one, else the bitrate as a target. File deliveries and HLS both resolve it here,
+    /// judging the bitrate in the kilobits per second the encoder receives.
+    pub(crate) fn resolve(
+        codec: AudioCodec,
+        bitrate_kbps: u32,
+        channels: Option<u32>,
+        prefer_vbr: bool,
+    ) -> Self {
+        let vbr_mode = prefer_vbr
+            .then(|| {
+                codec.vbr_mode(
+                    bitrate_kbps.saturating_mul(1000),
+                    channels.unwrap_or(DEFAULT_VBR_CHANNELS),
+                )
+            })
+            .flatten();
+        match vbr_mode {
+            Some(AudioVbrMode::Quality(quality)) => Self::Quality(quality),
+            Some(AudioVbrMode::Abr) => Self::Abr { bitrate_kbps },
+            None => Self::TargetBitrate { bitrate_kbps },
+        }
+    }
+
     /// `output` encoding under this rate control.
     pub(crate) fn apply(self, output: Output) -> Output {
         match self {
@@ -604,23 +635,12 @@ impl EncoderSettings {
     fn resolve(codec: AudioCodec, policy: &TranscodePolicy) -> Self {
         let rate_controlled = !matches!(codec, AudioCodec::Copy) && !codec.is_lossless();
         let rate_control = rate_controlled.then(|| {
-            let bitrate_kbps = encoder_bitrate_kbps(policy.encoder_bitrate_bps);
-            let vbr_mode = if policy.prefer_vbr {
-                codec.vbr_mode(
-                    policy
-                        .encoder_bitrate_bps
-                        .unwrap_or(bitrate_kbps.saturating_mul(1000)),
-                    policy.channels.unwrap_or(DEFAULT_VBR_CHANNELS),
-                )
-            } else {
-                None
-            };
-
-            match vbr_mode {
-                Some(AudioVbrMode::Quality(quality)) => RateControl::Quality(quality),
-                Some(AudioVbrMode::Abr) => RateControl::Abr { bitrate_kbps },
-                None => RateControl::TargetBitrate { bitrate_kbps },
-            }
+            RateControl::resolve(
+                codec,
+                encoder_bitrate_kbps(policy.encoder_bitrate_bps),
+                policy.encoder_channels.or(policy.channels),
+                policy.prefer_vbr,
+            )
         });
 
         Self {
@@ -801,18 +821,10 @@ fn source_codec_policy(
         && policy.bitrate_bps.is_none()
         && let Some(source_bps) = audio.bitrate_bps
     {
-        let channels = encoder_channels(&policy, source).unwrap_or(1);
+        let channels = policy.encoder_channels.unwrap_or(1);
         policy.encoder_bitrate_bps = Some(clamp_to_codec_maximum(codec, source_bps, channels));
     }
     Ok(policy)
-}
-
-/// The channel count the encoder sees under `policy`: the cap, else the source's.
-fn encoder_channels(policy: &TranscodePolicy, source: &ValidatedTrackSource) -> Option<u32> {
-    policy
-        .channels
-        .or(source.format.channel_count)
-        .filter(|channels| *channels > 0)
 }
 
 /// The encode of `source` in its lossy own codec, `codec`, under `policy`, as a probe of its encoder
@@ -823,10 +835,9 @@ pub(crate) fn own_encode(
     policy: &TranscodePolicy,
     source: &ValidatedTrackSource,
 ) -> Result<Option<OwnEncode>, DeliveryError> {
-    let (Some(source_hz), Some(channels @ 1..=2)) = (
-        source.format.sample_rate_hz,
-        encoder_channels(policy, source),
-    ) else {
+    let (Some(source_hz), Some(channels @ 1..=2)) =
+        (source.format.sample_rate_hz, policy.encoder_channels)
+    else {
         return Ok(None);
     };
     Ok(Some(OwnEncode {
@@ -1135,9 +1146,11 @@ mod tests {
         TranscodeKnobs,
         TranscodePolicy,
         apply_transcode_policy,
+        encoder_bitrate_kbps,
         resolve_codec,
         resolve_delivery,
         resolve_output_format,
+        source_codec_policy,
         validate_request,
     };
     use crate::services::delivery::{
@@ -1176,6 +1189,7 @@ mod tests {
             encoder_bitrate_bps: bitrate_bps,
             sample_rate_hz,
             channels,
+            encoder_channels: None,
             bit_depth: None,
             encoder_bit_depth: None,
             prefer_vbr: false,
@@ -1262,6 +1276,7 @@ mod tests {
                 encoder_bitrate_bps: Some(192_000),
                 sample_rate_hz: None,
                 channels: Some(2),
+                encoder_channels: None,
                 bit_depth: None,
                 encoder_bit_depth: None,
                 prefer_vbr: true,
@@ -1278,6 +1293,7 @@ mod tests {
             encoder_bitrate_bps: None,
             sample_rate_hz: None,
             channels: None,
+            encoder_channels: None,
             bit_depth: None,
             encoder_bit_depth: None,
             prefer_vbr: true,
@@ -1300,6 +1316,7 @@ mod tests {
             encoder_bitrate_bps: Some(64_000),
             sample_rate_hz: None,
             channels: Some(2),
+            encoder_channels: None,
             bit_depth: None,
             encoder_bit_depth: None,
             prefer_vbr: true,
@@ -1322,6 +1339,7 @@ mod tests {
             encoder_bitrate_bps: Some(128_000),
             sample_rate_hz: None,
             channels: Some(2),
+            encoder_channels: None,
             bit_depth: None,
             encoder_bit_depth: None,
             prefer_vbr: true,
@@ -1344,6 +1362,7 @@ mod tests {
             encoder_bitrate_bps: Some(96_000),
             sample_rate_hz: Some(48_000),
             channels: None,
+            encoder_channels: None,
             bit_depth: None,
             encoder_bit_depth: None,
             prefer_vbr: true,
@@ -1370,6 +1389,7 @@ mod tests {
             encoder_bitrate_bps: Some(96_000),
             sample_rate_hz: None,
             channels: None,
+            encoder_channels: None,
             bit_depth: None,
             encoder_bit_depth: None,
             prefer_vbr: true,
@@ -2306,6 +2326,27 @@ mod tests {
     }
 
     #[test]
+    fn resolve_delivery_judges_vbr_per_source_channel() {
+        let vbr = TranscodeKnobs {
+            prefer_vbr: Some(true),
+            ..TranscodeKnobs::default()
+        };
+        let mut mono = mp3_source(Some(1_000), Some(96_000));
+        mono.format.channel_count = Some(1);
+        assert_eq!(
+            stream_with(&mono, None, vbr).encoder.rate_control,
+            Some(RateControl::Quality(2))
+        );
+
+        let stereo = mp3_source(Some(1_000), Some(96_000));
+        assert_eq!(
+            stream_with(&stereo, None, vbr).encoder.rate_control,
+            Some(RateControl::Abr { bitrate_kbps: 96 })
+        );
+        assert_eq!(stream_with(&mono, None, vbr).encoder.channels, None);
+    }
+
+    #[test]
     fn resolve_delivery_converts_a_source_whose_own_codec_the_knobs_reshape() {
         let resample = TranscodeKnobs {
             sample_rate_hz: Some(32_000),
@@ -2377,6 +2418,36 @@ mod tests {
         )
         .expect("the request resolves");
         assert_eq!(decision.codec, AudioCodec::Opus);
+    }
+
+    #[test]
+    fn resolve_delivery_judges_vbr_in_the_kilobits_the_encoder_takes() {
+        let vbr = TranscodeKnobs {
+            prefer_vbr: Some(true),
+            ..TranscodeKnobs::default()
+        };
+        for (bitrate_bps, rate_control) in [
+            (244_000, RateControl::Quality(0)),
+            (244_999, RateControl::Abr { bitrate_kbps: 245 }),
+        ] {
+            let source = mp3_source(Some(1_000), Some(bitrate_bps));
+            assert_eq!(
+                stream_with(&source, None, vbr).encoder.rate_control,
+                Some(rate_control),
+                "{bitrate_bps}"
+            );
+            let policy = source_codec_policy(vbr, AudioCodec::Mp3, &source).expect("policy");
+            assert_eq!(
+                RateControl::resolve(
+                    AudioCodec::Mp3,
+                    encoder_bitrate_kbps(policy.encoder_bitrate_bps),
+                    policy.encoder_channels,
+                    true,
+                ),
+                rate_control,
+                "{bitrate_bps}"
+            );
+        }
     }
 
     #[test]

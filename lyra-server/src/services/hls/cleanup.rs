@@ -451,6 +451,7 @@ mod tests {
         test_helpers::*,
     };
     use super::*;
+    use crate::services::delivery::decision::RateControl;
     use lyra_ffmpeg::AudioCodec;
     use std::time::{
         Duration,
@@ -468,21 +469,42 @@ mod tests {
             crate::services::playback_sources::SourceVersion::fixed("source-pub-1001"),
             None,
             None,
-            HlsOutputConfig::new(profile, Some(HLS_AUDIO_BITRATE_KBPS), None, None, false),
+            HlsOutputConfig::new(
+                profile,
+                Some(RateControl::TargetBitrate {
+                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
+                }),
+                None,
+                None,
+            ),
         );
         let middle_key = HlsJobKey::new(
             "track-pub-2".to_string(),
             crate::services::playback_sources::SourceVersion::fixed("source-pub-1002"),
             None,
             None,
-            HlsOutputConfig::new(profile, Some(HLS_AUDIO_BITRATE_KBPS), None, None, false),
+            HlsOutputConfig::new(
+                profile,
+                Some(RateControl::TargetBitrate {
+                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
+                }),
+                None,
+                None,
+            ),
         );
         let newest_key = HlsJobKey::new(
             "track-pub-3".to_string(),
             crate::services::playback_sources::SourceVersion::fixed("source-pub-1003"),
             None,
             None,
-            HlsOutputConfig::new(profile, Some(HLS_AUDIO_BITRATE_KBPS), None, None, false),
+            HlsOutputConfig::new(
+                profile,
+                Some(RateControl::TargetBitrate {
+                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
+                }),
+                None,
+                None,
+            ),
         );
 
         let now = Instant::now();
@@ -535,7 +557,14 @@ mod tests {
             crate::services::playback_sources::SourceVersion::fixed("source-pub-3331"),
             None,
             None,
-            HlsOutputConfig::new(profile, Some(HLS_AUDIO_BITRATE_KBPS), None, None, false),
+            HlsOutputConfig::new(
+                profile,
+                Some(RateControl::TargetBitrate {
+                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
+                }),
+                None,
+                None,
+            ),
         );
         let mut job = build_test_job(test_dir.clone(), test_dir.join("index.m3u8"));
         job.session_ids.insert(session_id.clone());
@@ -605,14 +634,28 @@ mod tests {
             crate::services::playback_sources::SourceVersion::fixed("source-pub-9011"),
             None,
             None,
-            HlsOutputConfig::new(profile, Some(HLS_AUDIO_BITRATE_KBPS), None, None, false),
+            HlsOutputConfig::new(
+                profile,
+                Some(RateControl::TargetBitrate {
+                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
+                }),
+                None,
+                None,
+            ),
         );
         let newer_key = HlsJobKey::new(
             "track-pub-902".to_string(),
             crate::services::playback_sources::SourceVersion::fixed("source-pub-9021"),
             None,
             None,
-            HlsOutputConfig::new(profile, Some(HLS_AUDIO_BITRATE_KBPS), None, None, false),
+            HlsOutputConfig::new(
+                profile,
+                Some(RateControl::TargetBitrate {
+                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
+                }),
+                None,
+                None,
+            ),
         );
 
         let mut older_job = build_test_job(older_dir.clone(), older_dir.join("index.m3u8"));

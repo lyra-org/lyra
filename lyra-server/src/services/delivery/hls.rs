@@ -13,6 +13,7 @@ use super::{
     ValidatedTrackSource,
     apply_transcode_policy,
     decision::{
+        RateControl,
         SourceAudioChoice,
         TranscodePolicy,
         choose_source_audio,
@@ -233,7 +234,6 @@ pub(crate) fn resolve_hls_output(
                     None,
                     None,
                     None,
-                    false,
                 )),
             }
         }
@@ -251,27 +251,26 @@ pub(crate) fn resolve_hls_output(
 fn encoded(profile: HlsCodecProfile, policy: &TranscodePolicy) -> HlsOutputConfig {
     HlsOutputConfig::new(
         profile,
-        resolve_hls_audio_bitrate_kbps(profile, policy.encoder_bitrate_bps),
+        hls_rate_control(profile, policy),
         policy.sample_rate_hz,
         policy.channels,
-        policy.prefer_vbr,
     )
 }
 
-// The encoder-side value, not the constraining cap: a cap dropped for asking at or above the
-// source must still target the source rather than the HLS default.
-fn resolve_hls_audio_bitrate_kbps(
-    profile: HlsCodecProfile,
-    bitrate_bps: Option<u32>,
-) -> Option<u32> {
-    if profile.is_copy {
-        return None;
-    }
-
-    (!profile.codec.is_lossless()).then(|| {
-        bitrate_bps
-            .map(bitrate_kbps_from_bps)
-            .unwrap_or(HLS_AUDIO_BITRATE_KBPS)
+/// The rate control of an encode with `profile` under `policy`. The encoder-side bitrate, not the
+/// constraining cap: a cap dropped for asking at or above the source still targets the source
+/// rather than the HLS default.
+fn hls_rate_control(profile: HlsCodecProfile, policy: &TranscodePolicy) -> Option<RateControl> {
+    (!profile.is_copy && !profile.codec.is_lossless()).then(|| {
+        RateControl::resolve(
+            profile.codec,
+            policy
+                .encoder_bitrate_bps
+                .map(bitrate_kbps_from_bps)
+                .unwrap_or(HLS_AUDIO_BITRATE_KBPS),
+            policy.encoder_channels.or(policy.channels),
+            policy.prefer_vbr,
+        )
     })
 }
 
@@ -303,21 +302,23 @@ mod tests {
         .expect("policy");
         assert_eq!(policy.bitrate_bps, None);
         assert_eq!(
-            resolve_hls_audio_bitrate_kbps(profile, policy.encoder_bitrate_bps),
-            Some(96),
+            hls_rate_control(profile, &policy),
+            Some(RateControl::TargetBitrate { bitrate_kbps: 96 }),
         );
+
+        // A stream-copy profile still carries no bitrate.
+        let copy = HlsCodecProfile::for_copy_source(AudioCodec::Aac).expect("copy");
+        assert_eq!(hls_rate_control(copy, &policy), None);
 
         // With no cap at all the default still applies.
         let policy = apply_transcode_policy(TranscodeKnobs::default(), profile.codec, source)
             .expect("policy");
         assert_eq!(
-            resolve_hls_audio_bitrate_kbps(profile, policy.encoder_bitrate_bps),
-            Some(HLS_AUDIO_BITRATE_KBPS),
+            hls_rate_control(profile, &policy),
+            Some(RateControl::TargetBitrate {
+                bitrate_kbps: HLS_AUDIO_BITRATE_KBPS
+            }),
         );
-
-        // A stream-copy profile still carries no bitrate.
-        let copy = HlsCodecProfile::for_copy_source(AudioCodec::Aac).expect("copy");
-        assert_eq!(resolve_hls_audio_bitrate_kbps(copy, Some(96_000)), None);
     }
 
     fn source(codec: AudioCodec, start_ms: Option<u64>) -> ValidatedTrackSource {
@@ -358,11 +359,21 @@ mod tests {
         resolve_hls_output(&source, &validated, knobs).expect("resolves")
     }
 
+    /// The bitrate `output` targets, when it targets one.
+    fn kbps(output: &HlsOutputConfig) -> Option<u32> {
+        match output.rate_control? {
+            RateControl::TargetBitrate { bitrate_kbps } | RateControl::Abr { bitrate_kbps } => {
+                Some(bitrate_kbps)
+            }
+            RateControl::Quality(_) => None,
+        }
+    }
+
     #[test]
     fn hls_copies_an_untrimmed_source() {
         let output = output(&source(AudioCodec::Mp3, None), "copy");
         assert!(output.profile.is_copy);
-        assert_eq!(output.audio_bitrate_kbps, None);
+        assert_eq!(kbps(&output), None);
     }
 
     #[test]
@@ -371,20 +382,20 @@ mod tests {
             let output = output(&source(AudioCodec::Mp3, Some(1_000)), codec);
             assert!(!output.profile.is_copy, "{codec}");
             assert_eq!(output.profile.codec, AudioCodec::Mp3, "{codec}");
-            assert_eq!(output.audio_bitrate_kbps, Some(320), "{codec}");
+            assert_eq!(kbps(&output), Some(320), "{codec}");
         }
 
         let flac = output(&source(AudioCodec::Flac, Some(1_000)), "copy");
         assert!(!flac.profile.is_copy);
         assert_eq!(flac.profile.codec, AudioCodec::Flac);
-        assert_eq!(flac.audio_bitrate_kbps, None);
+        assert_eq!(kbps(&flac), None);
     }
 
     #[test]
     fn hls_follows_the_request_for_a_trimmed_source_it_does_not_take_as_it_is() {
         let output = output(&source(AudioCodec::Mp3, Some(1_000)), "aac");
         assert_eq!(output.profile.codec, AudioCodec::Aac);
-        assert_eq!(output.audio_bitrate_kbps, Some(HLS_AUDIO_BITRATE_KBPS));
+        assert_eq!(kbps(&output), Some(HLS_AUDIO_BITRATE_KBPS));
     }
 
     #[test]
@@ -402,16 +413,12 @@ mod tests {
             let converted = output(&source(AudioCodec::Mp3, None), codec);
             assert!(!converted.profile.is_copy, "{codec}");
             assert_eq!(converted.profile.codec, AudioCodec::Aac, "{codec}");
-            assert_eq!(
-                converted.audio_bitrate_kbps,
-                Some(HLS_AUDIO_BITRATE_KBPS),
-                "{codec}"
-            );
+            assert_eq!(kbps(&converted), Some(HLS_AUDIO_BITRATE_KBPS), "{codec}");
         }
 
         let trimmed = output(&source(AudioCodec::Mp3, Some(1_000)), "copy,aac");
         assert_eq!(trimmed.profile.codec, AudioCodec::Mp3);
-        assert_eq!(trimmed.audio_bitrate_kbps, Some(320));
+        assert_eq!(kbps(&trimmed), Some(320));
     }
 
     #[test]
@@ -457,7 +464,7 @@ mod tests {
             },
         );
         assert_eq!(output.profile.codec, AudioCodec::Opus);
-        assert_eq!(output.audio_bitrate_kbps, Some(128));
+        assert_eq!(kbps(&output), Some(128));
     }
 
     #[test]
@@ -504,7 +511,7 @@ mod tests {
         unknown.format.bitrate_bps = None;
         let output = output(&unknown, "copy");
         assert_eq!(output.profile.codec, AudioCodec::Mp3);
-        assert_eq!(output.audio_bitrate_kbps, Some(HLS_AUDIO_BITRATE_KBPS));
+        assert_eq!(kbps(&output), Some(HLS_AUDIO_BITRATE_KBPS));
     }
 
     #[test]
@@ -514,7 +521,7 @@ mod tests {
         opus.format.sample_rate_hz = Some(48_000);
         let output = output(&opus, "copy");
         assert_eq!(output.profile.codec, AudioCodec::Opus);
-        assert_eq!(output.audio_bitrate_kbps, Some(256));
+        assert_eq!(kbps(&output), Some(256));
     }
 
     #[test]
@@ -525,7 +532,48 @@ mod tests {
         let output = output(&source, "copy");
         assert!(!output.profile.is_copy);
         assert_eq!(output.profile.codec, AudioCodec::Mp3);
-        assert_eq!(output.audio_bitrate_kbps, Some(320));
+        assert_eq!(kbps(&output), Some(320));
+    }
+
+    #[test]
+    fn hls_judges_vbr_per_source_channel() {
+        let vbr = TranscodeKnobs {
+            prefer_vbr: Some(true),
+            ..TranscodeKnobs::default()
+        };
+        let mut mono = source(AudioCodec::Mp3, Some(1_000));
+        mono.format.channel_count = Some(1);
+        mono.format.bitrate_bps = Some(96_000);
+        let config = output_with(&mono, "copy", vbr);
+        assert_eq!(config.channels, None);
+        assert_eq!(config.rate_control, Some(RateControl::Quality(2)));
+
+        let mut stereo = source(AudioCodec::Mp3, Some(1_000));
+        stereo.format.bitrate_bps = Some(96_000);
+        assert_eq!(
+            output_with(&stereo, "copy", vbr).rate_control,
+            Some(RateControl::Abr { bitrate_kbps: 96 })
+        );
+    }
+
+    #[test]
+    fn hls_judges_vbr_in_the_kilobits_the_encoder_takes() {
+        let vbr = TranscodeKnobs {
+            prefer_vbr: Some(true),
+            ..TranscodeKnobs::default()
+        };
+        for (bitrate_bps, rate_control) in [
+            (244_000, RateControl::Quality(0)),
+            (244_999, RateControl::Abr { bitrate_kbps: 245 }),
+        ] {
+            let mut mp3 = source(AudioCodec::Mp3, Some(1_000));
+            mp3.format.bitrate_bps = Some(bitrate_bps);
+            assert_eq!(
+                output_with(&mp3, "copy", vbr).rate_control,
+                Some(rate_control),
+                "{bitrate_bps}"
+            );
+        }
     }
 
     #[test]
