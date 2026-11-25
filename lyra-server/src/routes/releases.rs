@@ -41,6 +41,7 @@ use crate::{
             PageResponse,
             ReleaseResponse,
             TrackChains,
+            TrackSourceResponse,
         },
     },
     services::STATE,
@@ -84,7 +85,7 @@ pub(crate) struct ReleaseListQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated values: artists, tracks, track_artists (requires tracks), entries, covers, artist_covers (requires artists or track_artists), genres."
+            description = "Comma-separated values: artists, tracks, track_artists (requires tracks), track_sources (requires tracks), entries, covers, artist_covers (requires artists or track_artists), genres."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
@@ -143,7 +144,7 @@ pub(crate) struct ReleaseQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated values: artists, tracks, track_artists (requires tracks), entries, covers, artist_covers (requires artists or track_artists), genres."
+            description = "Comma-separated values: artists, tracks, track_artists (requires tracks), track_sources (requires tracks), entries, covers, artist_covers (requires artists or track_artists), genres."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
@@ -155,6 +156,7 @@ pub(crate) struct ReleaseInc {
     pub(crate) artists: bool,
     pub(crate) tracks: bool,
     pub(crate) track_artists: bool,
+    pub(crate) track_sources: bool,
     pub(crate) entries: bool,
     pub(crate) covers: bool,
     pub(crate) artist_covers: bool,
@@ -168,6 +170,7 @@ pub(crate) fn parse_inc(inc: Option<Vec<String>>) -> Result<ReleaseInc, AppError
             ("artists", &[]),
             ("tracks", &[]),
             ("track_artists", &["tracks"]),
+            ("track_sources", &["tracks"]),
             ("entries", &[]),
             ("covers", &[]),
             ("artist_covers", &["artists", "track_artists"]),
@@ -178,6 +181,7 @@ pub(crate) fn parse_inc(inc: Option<Vec<String>>) -> Result<ReleaseInc, AppError
         artists: false,
         tracks: false,
         track_artists: false,
+        track_sources: false,
         entries: false,
         covers: false,
         artist_covers: false,
@@ -188,6 +192,7 @@ pub(crate) fn parse_inc(inc: Option<Vec<String>>) -> Result<ReleaseInc, AppError
             "artists" => result.artists = true,
             "tracks" => result.tracks = true,
             "track_artists" => result.track_artists = true,
+            "track_sources" => result.track_sources = true,
             "entries" => result.entries = true,
             "covers" => result.covers = true,
             "artist_covers" => result.artist_covers = true,
@@ -206,6 +211,7 @@ pub(crate) fn parse_release_includes(
         artists: parsed.artists,
         tracks: parsed.tracks,
         track_artists: parsed.track_artists,
+        track_sources: parsed.track_sources,
         entries: parsed.entries,
     };
 
@@ -327,8 +333,21 @@ fn detail_to_release_response(
                                 include_artist_covers,
                             ))
                         });
+                        let sources = detail.track_sources.as_ref().map(|by_track| {
+                            track
+                                .db_id
+                                .clone()
+                                .map(DbId::from)
+                                .and_then(|db_id| by_track.get(&db_id))
+                                .into_iter()
+                                .flatten()
+                                .cloned()
+                                .map(TrackSourceResponse::from)
+                                .collect()
+                        });
                         let mut resp = chains.response(track);
                         resp.artists = artists;
+                        resp.sources = sources;
                         resp
                     })
                     .collect())
@@ -571,14 +590,14 @@ async fn search_release_covers(
 #[cfg(feature = "docgen")]
 fn list_releases_docs(op: TransformOperation) -> TransformOperation {
     op.summary("List releases").description(
-        "Returns releases as `{ items, total, offset }`, where `total` counts every release the filters keep. Supported query parameters: `inc`, `query`, `year`, `library_id`, `genre_id`, `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type`, `exclude_credit_type`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `tag`, `available`, `limit`, `offset`, `seed`. `available=true` keeps the releases whose `available` field is true, counting only their tracks that can play; `available=false` keeps the releases holding a track that can't play, partly playable ones included, counting only such tracks. Either way, `artist_id` reads track credits only on the tracks counted, so with `credit_role=track` a release credited to the artist only on a track `available` leaves out isn't kept. `min_rating` and `max_rating` filter releases by the authenticated user's inclusive personal rating range; either bound excludes unrated releases. `rated=true` keeps only releases the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only releases the user has favorited and `favorite=false` the rest. `listened=true` keeps only releases whose every track the user has listened to and `listened=false` the rest. `tag` keeps only releases the user has tagged with that tag name. `library_id` scopes results to releases belonging to that public library ID. `genre_id` filters by one or more public genre IDs. `artist_id` keeps the releases credited to any of one or more public artist IDs, in the roles `credit_role` names: `release` for the release's own credits, `track` for releases holding a track credited to the artist, or `any`, the default; `exclude_credit_role` leaves out those credited to them in that role, so `credit_role=track&exclude_credit_role=release` lists the releases the artist only appears on. `credit_type` and `exclude_credit_type` narrow the credits both roles read to those of the comma-separated credit types named, or to those of any other type: credits are filtered before roles, so an item the artist holds another credit on still matches through it, and `credit_role=track&exclude_credit_role=release&credit_type=producer` lists the releases the artist produced a track on but not the release itself. An `artist_id` that doesn't name an artist the caller can see fails with 404; a blank `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type` or `exclude_credit_type`, or a role or type without `artist_id`, fails with 400. Roles and types ignore case. `query` matches release titles and sort titles and their artists' names; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. `sort_by` supports `sort_name`, `name`, `date_created`, `release_date`, `last_played_at`, `listen_count`, `total_duration`, `rating` (the authenticated user's personal rating; unrated releases sort last in both directions), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the release), `random`, and `id`; `sort_order` supports `ascending` and `descending`. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. Supported `inc` values: `artists`, `tracks`, `track_artists`, `entries`, `covers`, `artist_covers`, `genres`. When `inc=covers`, cover metadata includes a public image URL. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata, for the release's artists and, with `track_artists`, its tracks' artists; `artist_covers` without `artists` or `track_artists` fails with 400. An artist may appear multiple times with different credits (for example, artist and producer). When `inc=tracks,track_artists`, each track carries its artists; `track_artists` without `tracks` fails with 400. Track artists without direct credits inherit from the release (`source: release`). When `inc=entries`, `full_path` is included only for authenticated users with ManageLibraries permission.",
+        "Returns releases as `{ items, total, offset }`, where `total` counts every release the filters keep. Supported query parameters: `inc`, `query`, `year`, `library_id`, `genre_id`, `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type`, `exclude_credit_type`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `tag`, `available`, `limit`, `offset`, `seed`. `available=true` keeps the releases whose `available` field is true, counting only their tracks that can play; `available=false` keeps the releases holding a track that can't play, partly playable ones included, counting only such tracks. Either way, `artist_id` reads track credits only on the tracks counted, so with `credit_role=track` a release credited to the artist only on a track `available` leaves out isn't kept. `min_rating` and `max_rating` filter releases by the authenticated user's inclusive personal rating range; either bound excludes unrated releases. `rated=true` keeps only releases the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only releases the user has favorited and `favorite=false` the rest. `listened=true` keeps only releases whose every track the user has listened to and `listened=false` the rest. `tag` keeps only releases the user has tagged with that tag name. `library_id` scopes results to releases belonging to that public library ID. `genre_id` filters by one or more public genre IDs. `artist_id` keeps the releases credited to any of one or more public artist IDs, in the roles `credit_role` names: `release` for the release's own credits, `track` for releases holding a track credited to the artist, or `any`, the default; `exclude_credit_role` leaves out those credited to them in that role, so `credit_role=track&exclude_credit_role=release` lists the releases the artist only appears on. `credit_type` and `exclude_credit_type` narrow the credits both roles read to those of the comma-separated credit types named, or to those of any other type: credits are filtered before roles, so an item the artist holds another credit on still matches through it, and `credit_role=track&exclude_credit_role=release&credit_type=producer` lists the releases the artist produced a track on but not the release itself. An `artist_id` that doesn't name an artist the caller can see fails with 404; a blank `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type` or `exclude_credit_type`, or a role or type without `artist_id`, fails with 400. Roles and types ignore case. `query` matches release titles and sort titles and their artists' names; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. `sort_by` supports `sort_name`, `name`, `date_created`, `release_date`, `last_played_at`, `listen_count`, `total_duration`, `rating` (the authenticated user's personal rating; unrated releases sort last in both directions), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the release), `random`, and `id`; `sort_order` supports `ascending` and `descending`. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. Supported `inc` values: `artists`, `tracks`, `track_artists`, `track_sources`, `entries`, `covers`, `artist_covers`, `genres`. When `inc=covers`, cover metadata includes a public image URL. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata, for the release's artists and, with `track_artists`, its tracks' artists; `artist_covers` without `artists` or `track_artists` fails with 400. An artist may appear multiple times with different credits (for example, artist and producer). When `inc=tracks,track_artists`, each track carries its artists; `track_artists` without `tracks` fails with 400. When `inc=tracks,track_sources`, each track carries its `sources`, as `inc=sources` on `GET /api/tracks` gives them; `track_sources` without `tracks` fails with 400. Track artists without direct credits inherit from the release (`source: release`). When `inc=entries`, `full_path` is included only for authenticated users with ManageLibraries permission.",
     )
 }
 
 #[cfg(feature = "docgen")]
 fn get_release_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get release by ID").description(
-        "Returns a single release. 404 if not found. Use `inc` to include artists, tracks, track_artists, entries, covers, artist_covers, and/or genres. When `inc=covers`, cover metadata includes a public image URL. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata, for the release's artists and, with `track_artists`, its tracks' artists; `artist_covers` without `artists` or `track_artists` fails with 400. An artist may appear multiple times with different credits. When `inc=tracks,track_artists`, each track carries its artists; `track_artists` without `tracks` fails with 400. Track artists without direct credits inherit from the release (`source: release`). When `inc=entries`, `full_path` is included only for authenticated users with ManageLibraries permission.",
+        "Returns a single release. 404 if not found. Use `inc` to include artists, tracks, track_artists, track_sources, entries, covers, artist_covers, and/or genres. When `inc=covers`, cover metadata includes a public image URL. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata, for the release's artists and, with `track_artists`, its tracks' artists; `artist_covers` without `artists` or `track_artists` fails with 400. An artist may appear multiple times with different credits. When `inc=tracks,track_artists`, each track carries its artists; `track_artists` without `tracks` fails with 400. When `inc=tracks,track_sources`, each track carries its `sources`, as `inc=sources` on `GET /api/tracks` gives them; `track_sources` without `tracks` fails with 400. Track artists without direct credits inherit from the release (`source: release`). When `inc=entries`, `full_path` is included only for authenticated users with ManageLibraries permission.",
     )
 }
 
@@ -763,6 +782,7 @@ mod tests {
         for (inc, message) in [
             ("track_artists", "track_artists requires tracks"),
             ("artists,track_artists", "track_artists requires tracks"),
+            ("track_sources", "track_sources requires tracks"),
             (
                 "tracks,artist_covers",
                 "artist_covers requires artists or track_artists",
@@ -789,7 +809,7 @@ mod tests {
         let text = std::str::from_utf8(&body)?;
         assert!(
             text.contains(
-                "Supported values: artists, tracks, track_artists, entries, covers, artist_covers, genres"
+                "Supported values: artists, tracks, track_artists, track_sources, entries, covers, artist_covers, genres"
             )
         );
         Ok(())

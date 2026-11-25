@@ -1545,6 +1545,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn release_track_sources_match_the_track_include() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        let fixture = source_fixture().await?;
+
+        let track = get_track_json(&fixture.listener, &fixture.track, Some("sources")).await?;
+        let page = crate::routes::releases::list_release_responses(
+            &fixture.listener,
+            crate::routes::releases::ReleaseListOptions::for_query(
+                Some(vec!["tracks,track_sources".to_string()]),
+                "Source Release".to_string(),
+                catalog::PersonalFilter::default(),
+                None,
+                super::super::PageRequest::first(100),
+            ),
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let page = serde_json::to_value(page)?;
+        let releases = page["items"].as_array().expect("items are an array");
+        assert_eq!(releases.len(), 2, "both releases hold the track");
+        for release in releases {
+            let tracks = release["tracks"].as_array().expect("tracks are included");
+            let shared = tracks
+                .iter()
+                .find(|item| item["id"] == fixture.track.as_str())
+                .expect("the shared track is on the release");
+            assert_eq!(shared["sources"], track["sources"], "{}", release["title"]);
+            for item in tracks {
+                assert!(item["sources"].is_array(), "{}", item["title"]);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn list_track_responses_orders_query_matches_by_relevance() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;

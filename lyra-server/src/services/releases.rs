@@ -17,12 +17,16 @@ use lyra_db::{
 };
 
 use super::{
-    catalog::Viewer,
+    catalog::{
+        Viewer,
+        lookups,
+    },
     entities::{
         ResolvedCreditedArtist,
         relations,
     },
     entries as entry_service,
+    playback_sources::ListedSource,
 };
 
 pub(crate) mod chains;
@@ -41,6 +45,7 @@ pub(crate) struct ReleaseIncludes {
     pub(crate) artists: bool,
     pub(crate) tracks: bool,
     pub(crate) track_artists: bool,
+    pub(crate) track_sources: bool,
     pub(crate) entries: bool,
 }
 
@@ -50,6 +55,7 @@ pub(crate) struct ReleaseDetails {
     pub(crate) artists: Option<Vec<ResolvedCreditedArtist>>,
     pub(crate) tracks: Option<Vec<Track>>,
     pub(crate) track_artists: Option<HashMap<DbId, Vec<ResolvedCreditedArtist>>>,
+    pub(crate) track_sources: Option<HashMap<DbId, Vec<ListedSource>>>,
     pub(crate) entries: Option<Vec<Entry>>,
 }
 
@@ -60,7 +66,8 @@ pub(crate) fn list_details_for_releases(
     releases: Vec<Release>,
 ) -> anyhow::Result<Vec<ReleaseDetails>> {
     let release_ids = relations::db_ids_from_releases(&releases);
-    let needs_release_tracks = includes.tracks || includes.track_artists || includes.entries;
+    let needs_release_tracks =
+        includes.tracks || includes.track_artists || includes.track_sources || includes.entries;
     let needs_release_artists = includes.artists || includes.track_artists;
 
     let mut tracks_by_release = if needs_release_tracks {
@@ -73,6 +80,17 @@ pub(crate) fn list_details_for_releases(
             db,
             &release_ids,
         )?)
+    } else {
+        None
+    };
+    let sources_by_track = if includes.track_sources {
+        let mut track_ids = tracks_by_release
+            .values()
+            .flat_map(|tracks| relations::db_ids_from_tracks(tracks))
+            .collect::<Vec<_>>();
+        track_ids.sort_unstable();
+        track_ids.dedup();
+        Some(lookups::sources_by_track(db, viewer, &track_ids)?)
     } else {
         None
     };
@@ -105,6 +123,12 @@ pub(crate) fn list_details_for_releases(
         } else {
             None
         };
+        let track_sources = sources_by_track.as_ref().map(|sources_by_track| {
+            relations::db_ids_from_tracks(&release_tracks)
+                .into_iter()
+                .filter_map(|track| Some((track, sources_by_track.get(&track)?.clone())))
+                .collect()
+        });
         let entries = if includes.entries {
             Some(entry_service::visible(
                 db,
@@ -126,6 +150,7 @@ pub(crate) fn list_details_for_releases(
             artists,
             tracks,
             track_artists,
+            track_sources,
             entries,
         });
     }
@@ -346,6 +371,7 @@ mod tests {
             artists: true,
             tracks: true,
             track_artists: false,
+            track_sources: false,
             entries: false,
         };
         let details = get_details(&db, &catalog::Viewer::System, release_id, includes)?
@@ -377,6 +403,7 @@ mod tests {
             artists: false,
             tracks: false,
             track_artists: false,
+            track_sources: false,
             entries: false,
         };
         let details = get_details(&db, &catalog::Viewer::System, release_id, includes)?
