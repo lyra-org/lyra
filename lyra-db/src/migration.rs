@@ -33,6 +33,7 @@ use super::bootstrap::{
     DbKind,
 };
 
+mod album_artists_rule;
 mod listen_totals;
 mod overlapping_libraries;
 mod reported_session_key;
@@ -58,6 +59,7 @@ pub(crate) const STEPS: &[Step] = &[
     repository_entry_digest::run,
     overlapping_libraries::run,
     secondary_release_types::run,
+    album_artists_rule::run,
 ];
 
 const STAMP_ALIAS: &str = "server";

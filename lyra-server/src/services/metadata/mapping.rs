@@ -141,8 +141,6 @@ pub(crate) fn apply_mapping(
             FieldName::Artists => fill_multi(&mut artists, tag, key),
         }
     }
-    // A blank title takes the inference path a missing one does.
-    let title = title.filter(|value| !value.trim().is_empty());
 
     RawTrackTags {
         file_path: file_path.to_string(),
@@ -294,12 +292,13 @@ fn sort_names<'a>(
         .collect()
 }
 
+/// Blank values leave the slot to a later rule.
 fn fill_scalar(slot: &mut Option<String>, tag: &Tag, key: ItemKey) {
     if slot.is_some() {
         return;
     }
     if let Some(value) = tag.get_string(key)
-        && !value.is_empty()
+        && !value.trim().is_empty()
     {
         *slot = Some(value.to_string());
     }
@@ -312,13 +311,18 @@ fn fill_genres(slot: &mut Vec<String>, tag: &Tag, key: ItemKey) {
     }
 }
 
+/// Values naming no artist leave the slot to a later rule.
 fn fill_multi(slot: &mut Vec<String>, tag: &Tag, key: ItemKey) {
     if !slot.is_empty() {
         return;
     }
     let values: Vec<String> = tag
         .get_strings(key)
-        .filter(|s| !s.is_empty())
+        .filter(|value| {
+            !lyra_metadata::parse_artist_credits([value], None)
+                .artists
+                .is_empty()
+        })
         .map(|s| s.to_string())
         .collect();
     if !values.is_empty() {
@@ -338,6 +342,10 @@ pub(crate) fn default_config() -> MetadataMappingConfig {
             MappingRule {
                 source_key: "TrackTitle".to_string(),
                 destination: FieldName::Title,
+            },
+            MappingRule {
+                source_key: "AlbumArtists".to_string(),
+                destination: FieldName::AlbumArtists,
             },
             MappingRule {
                 source_key: "AlbumArtist".to_string(),
@@ -629,6 +637,24 @@ mod tests {
     }
 
     #[test]
+    fn multi_valued_artist_keys_come_first_and_blank_values_fall_through() {
+        use lofty::tag::TagType;
+
+        let tag = format_tag(
+            TagType::VorbisComments,
+            &[
+                ("ALBUMARTISTS", &["A", "B"]),
+                ("ALBUMARTIST", &["A & B"]),
+                ("ARTISTS", &[" ", "；"]),
+                ("ARTIST", &["C"]),
+            ],
+        );
+        let raw = apply_mapping(&tag, &FileProperties::default(), "test", &default_config());
+        assert_eq!(raw.album_artists, ["A", "B"]);
+        assert_eq!(raw.artists, ["C"]);
+    }
+
+    #[test]
     fn split_artist_values_pair_with_their_split_sort_values() {
         let tag = format_tag(
             lofty::tag::TagType::VorbisComments,
@@ -654,6 +680,37 @@ mod tests {
         );
         assert_eq!(track.sort_names.artist("とあ"), Some("とあ-sort"));
         assert_eq!(track.sort_names.artist("nameless"), None);
+    }
+
+    #[test]
+    fn blank_scalar_values_fall_through() {
+        let tag = format_tag(
+            lofty::tag::TagType::VorbisComments,
+            &[
+                ("TITLE", &[" "]),
+                ("DATE", &[" "]),
+                ("ORIGINALDATE", &["2001"]),
+            ],
+        );
+        let config = MetadataMappingConfig {
+            rules: vec![
+                MappingRule {
+                    source_key: "TrackTitle".to_string(),
+                    destination: FieldName::Title,
+                },
+                MappingRule {
+                    source_key: "RecordingDate".to_string(),
+                    destination: FieldName::Date,
+                },
+                MappingRule {
+                    source_key: "OriginalReleaseDate".to_string(),
+                    destination: FieldName::Date,
+                },
+            ],
+        };
+        let raw = apply_mapping(&tag, &FileProperties::default(), "test", &config);
+        assert_eq!(raw.title, None);
+        assert_eq!(raw.date.as_deref(), Some("2001"));
     }
 
     #[test]
