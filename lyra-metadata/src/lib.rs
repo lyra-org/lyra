@@ -7,6 +7,7 @@ mod artists;
 mod coalesce;
 mod edition;
 mod filename;
+mod lists;
 pub mod locale;
 mod loudness;
 mod path;
@@ -21,10 +22,7 @@ pub use artists::{
     ParsedArtistType,
     normalize_unicode_nfc,
     normalize_unicode_nfkc,
-    parse_cv_artist_credits,
-    split_artist_string,
-    split_delimited_string,
-    split_on_word,
+    parse_artist_credits,
 };
 pub use coalesce::{
     coalesce_release_groups,
@@ -223,9 +221,7 @@ pub fn split_genres<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> Optio
     let mut seen = HashSet::new();
     let mut genres = Vec::new();
     for value in values {
-        for genre in
-            artists::split_outside_parens(value.as_ref(), |ch| matches!(ch, ',' | '\u{3001}'))
-        {
+        for genre in lists::split_genre_value(value.as_ref()) {
             // `Folk, World, & Country` lists its last genre after a conjunction.
             let genre = genre.strip_prefix('&').map_or(genre, str::trim_start);
             if !genre.is_empty() && seen.insert(genre.to_string()) {
@@ -236,6 +232,10 @@ pub fn split_genres<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> Optio
     (!genres.is_empty()).then_some(genres)
 }
 
+fn non_empty(values: Vec<String>) -> Option<Vec<String>> {
+    (!values.is_empty()).then_some(values)
+}
+
 /// Process raw tags into sorted, processed `TrackMetadata`.
 /// Replicates the pure logic from `parse_metadata` without file I/O.
 pub fn process_raw_tags(raw_tags: Vec<RawTrackTags>) -> Vec<TrackMetadata> {
@@ -243,20 +243,9 @@ pub fn process_raw_tags(raw_tags: Vec<RawTrackTags>) -> Vec<TrackMetadata> {
     let mut processed: Vec<TrackMetadata> = Vec::new();
 
     for raw in raw_tags {
-        let album_artists_vec = split_artist_string(raw.album_artists);
-        let artists_vec = split_artist_string(raw.artists);
-
-        // If artists is still empty after split, leave as None
-        let album_artists = if album_artists_vec.is_empty() {
-            None
-        } else {
-            Some(album_artists_vec)
-        };
-        let artists = if artists_vec.is_empty() {
-            None
-        } else {
-            Some(artists_vec)
-        };
+        let album_credits = parse_artist_credits(&raw.album_artists, None);
+        let mut credits = parse_artist_credits(&raw.artists, None);
+        credits.add_relations(album_credits.relations);
 
         let date = raw.date.as_deref().and_then(year::normalize_release_date);
         let year = extract_year(raw.date.as_deref(), raw.copyright.as_deref()).or_else(|| {
@@ -272,12 +261,12 @@ pub fn process_raw_tags(raw_tags: Vec<RawTrackTags>) -> Vec<TrackMetadata> {
             id: 0,
             file_path: Some(raw.file_path.clone()),
             album: raw.album,
-            album_artists,
+            album_artists: non_empty(album_credits.artists),
             date,
             year,
             title: raw.title,
-            artists,
-            artist_relations: Vec::new(),
+            artists: non_empty(credits.artists),
+            artist_relations: credits.relations,
             disc: raw.disc,
             disc_total: raw.disc_total,
             track: raw.track,
@@ -338,38 +327,14 @@ pub fn process_raw_tags(raw_tags: Vec<RawTrackTags>) -> Vec<TrackMetadata> {
             fill_from_filename(meta, path, &known_artists, *stem_names_track);
         }
 
-        let title = meta.title.clone();
-        if let Some(artists) = meta.artists.as_mut() {
-            artists::enrich_artists_with_title_features(artists, title.as_deref());
-        }
-
-        let mut relations = Vec::new();
-        if let Some(album_artists) = meta.album_artists.take() {
-            let parsed = artists::parse_cv_artist_credits(album_artists);
-            relations.extend(parsed.relations);
-            meta.album_artists = if parsed.artists.is_empty() {
-                None
-            } else {
-                Some(parsed.artists)
+        if let Some(title) = meta.title.as_deref() {
+            let mut credits = ParsedArtistCredits {
+                artists: meta.artists.take().unwrap_or_default(),
+                relations: std::mem::take(&mut meta.artist_relations),
             };
-        }
-        if let Some(track_artists) = meta.artists.take() {
-            let parsed = artists::parse_cv_artist_credits(track_artists);
-            relations.extend(parsed.relations);
-            meta.artists = if parsed.artists.is_empty() {
-                None
-            } else {
-                Some(parsed.artists)
-            };
-        }
-        for relation in relations {
-            if !meta
-                .artist_relations
-                .iter()
-                .any(|existing| existing == &relation)
-            {
-                meta.artist_relations.push(relation);
-            }
+            credits.add_title_guests(title);
+            meta.artists = non_empty(credits.artists);
+            meta.artist_relations = credits.relations;
         }
     }
 
@@ -443,7 +408,6 @@ mod tests {
         infer_lookup_hints_from_tracks,
         process_raw_tags,
     };
-    use crate::artists::extract_featured_artists_from_title;
 
     #[test]
     fn genres_split_only_on_supported_delimiters_and_trim_values() {
@@ -504,25 +468,6 @@ mod tests {
     }
 
     #[test]
-    fn artist_splitting_still_splits_on_ampersands_and_conjunctions() {
-        assert_eq!(
-            crate::split_delimited_string(vec!["A & B and C feat. D、E (F, G)".to_string()]),
-            vec!["A", "B", "C", "D", "E (F, G)"]
-        );
-        assert_eq!(
-            crate::split_delimited_string(vec!["Solo ".to_string()]),
-            vec!["Solo "]
-        );
-    }
-
-    #[test]
-    fn extract_featured_artists_from_parenthesized_title() {
-        let featured =
-            extract_featured_artists_from_title("厭わない (feat. 富田美憂 & 市ノ瀬加那)");
-        assert_eq!(featured, vec!["富田美憂", "市ノ瀬加那"]);
-    }
-
-    #[test]
     fn process_raw_tags_enriches_single_artist_with_title_features() {
         let raw = RawTrackTags {
             file_path: "/tmp/test.flac".to_string(),
@@ -560,6 +505,65 @@ mod tests {
                 "富田美憂".to_string(),
                 "市ノ瀬加那".to_string()
             ]
+        );
+    }
+
+    fn tagged(file_path: &str, artists: &[&str], title: Option<&str>) -> RawTrackTags {
+        RawTrackTags {
+            file_path: file_path.to_string(),
+            album: Some("Album".to_string()),
+            album_artists: Vec::new(),
+            artists: artists.iter().map(|artist| artist.to_string()).collect(),
+            title: title.map(str::to_string),
+            date: None,
+            copyright: None,
+            genres: Vec::new(),
+            label: None,
+            catalog_number: None,
+            sort_names: Default::default(),
+            media: None,
+            barcode: None,
+            release_types: Default::default(),
+            disc: Some(1),
+            disc_total: None,
+            track: None,
+            track_total: None,
+            duration_ms: 1_000,
+            gain: Default::default(),
+            title_from_tags_only: false,
+            year_from_tags_only: false,
+        }
+    }
+
+    #[test]
+    fn process_raw_tags_splits_every_artist_value() {
+        let processed = process_raw_tags(vec![tagged(
+            "/music/Album/01 Song.flac",
+            &["nameless; とあ", "C"],
+            Some("Song"),
+        )]);
+        assert_eq!(
+            processed[0].artists,
+            Some(vec![
+                "nameless".to_string(),
+                "とあ".to_string(),
+                "C".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn process_raw_tags_matches_file_names_against_voiced_names() {
+        let processed = process_raw_tags(vec![
+            tagged("/music/Album/01 Song.flac", &["A (CV: B)"], Some("Song")),
+            tagged("/music/Album/02 A - Other (feat. C).flac", &[" "], None),
+        ]);
+        assert_eq!(processed[0].artists, Some(vec!["A".to_string()]));
+        assert_eq!(processed[0].artist_relations.len(), 1);
+        assert_eq!(processed[1].title.as_deref(), Some("Other (feat. C)"));
+        assert_eq!(
+            processed[1].artists,
+            Some(vec!["A".to_string(), "C".to_string()])
         );
     }
 
