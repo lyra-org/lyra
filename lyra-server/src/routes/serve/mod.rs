@@ -697,8 +697,16 @@ pub(crate) mod tests {
             .join("tests/assets/metadata/integration_track.flac");
         let fixture_dst = test_dir.join("integration_track.flac");
         tokio::fs::copy(&fixture_src, &fixture_dst).await?;
+        prepare_track_from(test_dir, fixture_dst.clone(), fixture_dst).await
+    }
 
-        let (tag, properties, _) = crate::services::metadata::read_audio_tags(fixture_dst.clone())?;
+    /// A track scanned from `fixture_dst`, a file in `test_dir`, with the tags of `tags_from`.
+    async fn prepare_track_from(
+        test_dir: &std::path::Path,
+        fixture_dst: PathBuf,
+        tags_from: PathBuf,
+    ) -> anyhow::Result<String> {
+        let (tag, properties, _) = crate::services::metadata::read_audio_tags(tags_from)?;
         let fixture_str = fixture_dst.to_string_lossy().to_string();
         let mapping_config = crate::services::metadata::mapping::default_config();
         let raw_tags = crate::services::metadata::mapping::apply_mapping(
@@ -751,6 +759,67 @@ pub(crate) mod tests {
             anyhow::anyhow!("download failed: {:?}", error.into_response().status())
         })?;
         assert_eq!(response.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(test_dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn download_copies_an_adts_file_as_aac() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        let test_dir = initialize_test_runtime().await?;
+        let flac = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/assets/metadata/integration_track.flac");
+        let adts = test_dir.join("track.aac");
+        lyra_ffmpeg::FfmpegContext::builder()
+            .input(flac.to_string_lossy())
+            .output(
+                lyra_ffmpeg::Output::new(&adts)
+                    .streaming()
+                    .audio_format(lyra_ffmpeg::AudioFormat::Aac)
+                    .codec(lyra_ffmpeg::AudioCodec::Aac)
+                    .audio_bitrate_kbps(128),
+            )
+            .build()?
+            .start()?
+            .wait()?;
+        let track_id = prepare_track_from(&test_dir, adts, flac).await?;
+        let headers =
+            create_user_with_permissions("adts-downloader", vec![Permission::Download]).await?;
+        let auth = crate::services::auth::require_auth(bearer_credential(&headers)).await?;
+
+        let response = super::track_response(
+            &Method::GET,
+            &HeaderMap::new(),
+            &track_id,
+            &crate::services::delivery::TrackAccess::Credential {
+                holder: auth.holder(),
+                purpose: TrackPurpose::Download,
+            },
+            ServeTrackOptions {
+                codec: Some("copy".to_string()),
+                ..ServeTrackOptions::default()
+            },
+            crate::services::delivery::DeliveryTarget::Download,
+            false,
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("download failed: {:?}", error.into_response().status())
+        })?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("audio/aac")
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        assert!(
+            body.len() > 2 && body[0] == 0xFF && body[1] & 0xF0 == 0xF0,
+            "the body starts with an ADTS sync word"
+        );
 
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())

@@ -1118,7 +1118,13 @@ pub(crate) fn resolve_delivery(
     let decision = DeliveryDecision {
         output_format,
         codec,
-        content_type: target.content_type(output_format),
+        // A file served as it is keeps its own framing: an `aac` source is ADTS, where a download
+        // encoded to `aac` is MP4.
+        content_type: if direct_passthrough {
+            output_format.mime_type(true)
+        } else {
+            target.content_type(output_format)
+        },
         direct_passthrough,
         encoder,
         sample_rate_hz,
@@ -2481,6 +2487,23 @@ mod tests {
             "Format 'caf' only copies its source, which can't be cut sample-accurately for a CUE \
              segment or a start offset"
         );
+    }
+
+    #[test]
+    fn resolve_delivery_serves_a_copied_adts_file_as_aac() {
+        let mut adts = mp3_source(None, Some(128_000));
+        adts.entry_format = Some(AudioFormat::Aac);
+        adts.source_codec = Some(AudioCodec::Aac);
+        adts.format.container = Some(SourceContainer::Aac);
+        adts.format.codec = Some(SourceCodec::Aac);
+
+        for target in [DeliveryTarget::Stream, DeliveryTarget::Download] {
+            let validated = validate_request(None, Some("copy".to_string()), None).expect("parses");
+            let decision = resolve_delivery(&validated, &adts, TranscodeKnobs::default(), target)
+                .expect("an adts file copies");
+            assert!(decision.direct_passthrough);
+            assert_eq!(decision.content_type, "audio/aac", "{target:?}");
+        }
     }
 
     #[test]
