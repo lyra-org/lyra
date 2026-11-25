@@ -38,6 +38,7 @@ mod listen_totals;
 mod overlapping_libraries;
 mod reported_session_key;
 mod repository_entry_digest;
+mod reread_audio_lyrics;
 mod reread_rejected_audio;
 mod secondary_release_types;
 mod sync_run_skipped_files;
@@ -64,6 +65,7 @@ pub(crate) const STEPS: &[Step] = &[
     album_artists_rule::run,
     sync_run_skipped_files::run,
     reread_rejected_audio::run,
+    reread_audio_lyrics::run,
 ];
 
 const STAMP_ALIAS: &str = "server";
