@@ -498,6 +498,55 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires FFmpeg C APIs")]
+    fn probe_encoder_reports_what_the_encoder_takes() {
+        let output = |format: AudioFormat, codec: AudioCodec, kbps: u32| {
+            crate::Output::with_callback(|_| 0)
+                .audio_format(format)
+                .codec(codec)
+                .audio_bitrate_kbps(kbps)
+        };
+        let probe = |output: crate::Output, rate: u32, channels: u32| {
+            output
+                .probe_encoder(rate, channels)
+                .expect("the probe runs")
+        };
+
+        let vorbis = |kbps| output(AudioFormat::Ogg, AudioCodec::Vorbis, kbps);
+        assert_eq!(
+            probe(vorbis(24), 8_000, 1),
+            Some(crate::EncoderProbe {
+                bitrate_bps: Some(24_000)
+            })
+        );
+        assert_eq!(probe(vorbis(45), 8_000, 1), None);
+        assert!(probe(vorbis(192), 44_100, 2).is_some());
+
+        assert_eq!(
+            probe(output(AudioFormat::M4a, AudioCodec::Aac, 64), 8_000, 1),
+            Some(crate::EncoderProbe {
+                bitrate_bps: Some(48_000)
+            }),
+            "FFmpeg's AAC encoder lowers what an 8 kHz mono frame can't hold"
+        );
+        assert_eq!(
+            probe(output(AudioFormat::Opus, AudioCodec::Opus, 256), 48_000, 2),
+            Some(crate::EncoderProbe {
+                bitrate_bps: Some(256_000)
+            })
+        );
+
+        let quality = crate::Output::with_callback(|_| 0)
+            .audio_format(AudioFormat::Mp3)
+            .codec(AudioCodec::Mp3)
+            .audio_global_quality(2);
+        assert_eq!(
+            probe(quality, 44_100, 2),
+            Some(crate::EncoderProbe { bitrate_bps: None })
+        );
+    }
+
+    #[test]
     fn vbr_mode_uses_codec_specific_mapping() {
         assert_eq!(
             AudioCodec::Aac.vbr_mode(128_000, 2),

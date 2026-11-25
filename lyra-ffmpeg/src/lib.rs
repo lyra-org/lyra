@@ -18,6 +18,7 @@ pub use audio::{
     SUPPORTED_FORMATS,
 };
 pub use context::{
+    EncoderProbe,
     FfmpegContext,
     FfmpegHandle,
     SUPPORTED_SAMPLE_RATES_HZ,

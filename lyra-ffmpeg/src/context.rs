@@ -1376,15 +1376,60 @@ unsafe fn setup_encoder(
         if !is_supported_sample_rate(input_sample_rate) {
             return Err(Error::UnsupportedInputSampleRate(input_sample_rate));
         }
+        configure_encoder(
+            enc_ctx_ptr,
+            encoder,
+            EncoderInput {
+                sample_rate: input_sample_rate,
+                ch_layout: &(*in_codecpar).ch_layout,
+                bit_depth: source_bit_depth(in_codecpar),
+            },
+            output,
+            ((*(*out_fmt_ctx).oformat).flags & AVFMT_GLOBALHEADER) != 0,
+        )?;
+
+        let ret = avcodec_open2(enc_ctx_ptr, encoder, null_mut());
+        if ret < 0 {
+            return Err(Error::OpenEncoder(av_error_string(ret)));
+        }
+
+        let ret = avcodec_parameters_from_context((*out_stream).codecpar, enc_ctx_ptr);
+        if ret < 0 {
+            return Err(ffmpeg_operation_error("copy encoder parameters", ret));
+        }
+
+        (*out_stream).time_base = (*enc_ctx_ptr).time_base;
+
+        Ok(enc_ctx)
+    }
+}
+
+/// The audio an encoder is set up for.
+struct EncoderInput<'a> {
+    sample_rate: i32,
+    ch_layout: &'a AVChannelLayout,
+    /// The source's bits per sample, for a lossless encoder without a depth of its own.
+    bit_depth: u32,
+}
+
+/// Sets `enc_ctx` up to encode `input` as `output` asks, as an encode and a probe of one both do:
+/// its sample rate, channel layout, sample format, codec options and rate control.
+unsafe fn configure_encoder(
+    enc_ctx_ptr: *mut AVCodecContext,
+    encoder: *const AVCodec,
+    input: EncoderInput<'_>,
+    output: &Output,
+    global_header: bool,
+) -> Result<()> {
+    unsafe {
         let output_sample_rate =
-            select_encoder_sample_rate(encoder, input_sample_rate, output.audio_sample_rate)?;
+            select_encoder_sample_rate(encoder, input.sample_rate, output.audio_sample_rate)?;
 
         (*enc_ctx_ptr).sample_rate = output_sample_rate;
         if let Some(channels) = output.audio_channels.filter(|&c| c > 0) {
             av_channel_layout_default(&mut (*enc_ctx_ptr).ch_layout, channels);
         } else {
-            let ret =
-                av_channel_layout_copy(&mut (*enc_ctx_ptr).ch_layout, &(*in_codecpar).ch_layout);
+            let ret = av_channel_layout_copy(&mut (*enc_ctx_ptr).ch_layout, input.ch_layout);
             if ret < 0 {
                 return Err(ffmpeg_operation_error("copy source channel layout", ret));
             }
@@ -1399,11 +1444,9 @@ unsafe fn setup_encoder(
         };
 
         let bit_depth = match output.audio_codec_kind {
-            Some(codec @ (AudioCodec::Flac | AudioCodec::Alac)) => codec.encoded_bit_depth(
-                output
-                    .audio_bit_depth
-                    .unwrap_or_else(|| source_bit_depth(in_codecpar)),
-            ),
+            Some(codec @ (AudioCodec::Flac | AudioCodec::Alac)) => {
+                codec.encoded_bit_depth(output.audio_bit_depth.unwrap_or(input.bit_depth))
+            }
             _ => None,
         };
         (*enc_ctx_ptr).sample_fmt = match bit_depth {
@@ -1438,23 +1481,71 @@ unsafe fn setup_encoder(
             (*enc_ctx_ptr).global_quality = quality * FF_QP2LAMBDA;
         }
 
-        if ((*(*out_fmt_ctx).oformat).flags & AVFMT_GLOBALHEADER) != 0 {
+        if global_header {
             (*enc_ctx_ptr).flags |= AV_CODEC_FLAG_GLOBAL_HEADER as i32;
         }
+        Ok(())
+    }
+}
 
-        let ret = avcodec_open2(enc_ctx_ptr, encoder, null_mut());
-        if ret < 0 {
-            return Err(Error::OpenEncoder(av_error_string(ret)));
+/// What an encoder set up for an output takes, once it opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EncoderProbe {
+    /// The bitrate the encoder targets, which some, such as FFmpeg's AAC encoder, lower from the
+    /// output's when its audio can't use it; `None` for an output without a target bitrate.
+    pub bitrate_bps: Option<u32>,
+}
+
+/// Opens `output`'s encoder as an encode of audio at `sample_rate` Hz with `channels` channels in
+/// their default layout would, without encoding anything. `None` when the encoder is missing or
+/// refuses the settings.
+pub(crate) fn probe_encoder(
+    output: &Output,
+    sample_rate: i32,
+    channels: i32,
+) -> Result<Option<EncoderProbe>> {
+    let codec_name = output.audio_codec.as_deref().unwrap_or("libmp3lame");
+    let codec_name_c = to_cstring(codec_name, "codec name")?;
+    let format_name = output.format.as_deref().unwrap_or("mp3");
+    let format_name_c = to_cstring(format_name, "format name")?;
+    // SAFETY: the names are valid C strings, the encoder and muxer FFmpeg returns are static, and
+    // the layout and context are freed before returning.
+    unsafe {
+        let encoder = avcodec_find_encoder_by_name(codec_name_c.as_ptr());
+        if encoder.is_null() {
+            return Ok(None);
         }
+        let muxer = av_guess_format(format_name_c.as_ptr(), null(), null());
+        let global_header = !muxer.is_null() && ((*muxer).flags & AVFMT_GLOBALHEADER) != 0;
+        let enc_ctx = CodecContext::new(encoder, "encoder context")?;
+        let enc_ctx_ptr = enc_ctx.as_mut_ptr();
+        let mut ch_layout = std::mem::zeroed::<AVChannelLayout>();
+        av_channel_layout_default(&mut ch_layout, channels);
+        let configured = configure_encoder(
+            enc_ctx_ptr,
+            encoder,
+            EncoderInput {
+                sample_rate,
+                ch_layout: &ch_layout,
+                bit_depth: 16,
+            },
+            output,
+            global_header,
+        );
+        av_channel_layout_uninit(&mut ch_layout);
+        configured?;
 
-        let ret = avcodec_parameters_from_context((*out_stream).codecpar, enc_ctx_ptr);
-        if ret < 0 {
-            return Err(ffmpeg_operation_error("copy encoder parameters", ret));
+        if avcodec_open2(enc_ctx_ptr, encoder, null_mut()) < 0 {
+            return Ok(None);
         }
-
-        (*out_stream).time_base = (*enc_ctx_ptr).time_base;
-
-        Ok(enc_ctx)
+        let targets_bitrate =
+            output.audio_bitrate_kbps.is_some() && output.audio_global_quality.is_none();
+        Ok(Some(EncoderProbe {
+            bitrate_bps: targets_bitrate
+                .then(|| u32::try_from((*enc_ctx_ptr).bit_rate).ok())
+                .flatten()
+                .filter(|bps| *bps > 0),
+        }))
     }
 }
 

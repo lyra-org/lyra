@@ -342,6 +342,26 @@ impl Output {
             .set_raw_format_opt("hls_segment_filename", path_to_string(segment_pattern))
     }
 
+    /// Opens this output's encoder as an encode of audio at `sample_rate_hz` with `channels`
+    /// channels in their default layout would, without encoding anything: what it takes, or `None`
+    /// when the encoder is missing or refuses these settings, as some, such as libvorbis, do for
+    /// bitrates outside a range that depends on the sample rate and channels.
+    pub fn probe_encoder(
+        &self,
+        sample_rate_hz: u32,
+        channels: u32,
+    ) -> crate::Result<Option<crate::EncoderProbe>> {
+        let int = |value: u32, what: &str| {
+            i32::try_from(value)
+                .map_err(|_| crate::Error::OpenEncoder(format!("{what} {value} is too large")))
+        };
+        crate::context::probe_encoder(
+            self,
+            int(sample_rate_hz, "sample rate")?,
+            int(channels, "channel count")?,
+        )
+    }
+
     pub fn hls_fmp4_init_filename(mut self, init_filename: impl Into<String>) -> Self {
         self.format_opts
             .insert("hls_fmp4_init_filename".to_string(), init_filename.into());
