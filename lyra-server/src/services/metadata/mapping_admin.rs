@@ -127,6 +127,7 @@ pub(crate) async fn dry_run_config(
 
         for record in parse_metadata(
             candidate,
+            &group.library_root,
             entries,
             &Default::default(),
             &Default::default(),

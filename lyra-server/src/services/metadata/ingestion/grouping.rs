@@ -42,7 +42,7 @@ pub(crate) struct SourceDirGroup {
 }
 
 /// The directory whose files make one album: the file's own, or the one holding its disc folder.
-fn source_dir_of(library_root: &Path, file: &Path) -> PathBuf {
+pub(crate) fn source_dir_of(library_root: &Path, file: &Path) -> PathBuf {
     let parent = file
         .parent()
         .map(Path::to_path_buf)
@@ -110,6 +110,7 @@ pub(crate) fn group_by_source_dir(library_root: &Path, entries: Vec<Entry>) -> V
 /// Entries parsed together, their releases coalescing only with one another.
 #[derive(Debug)]
 pub(crate) struct MetadataGroup {
+    pub(crate) library_root: PathBuf,
     pub(crate) source_dir: PathBuf,
     pub(crate) entries: Vec<Entry>,
     /// Source directories nested in folders that hold nothing else, by the folder they stand for.
@@ -267,6 +268,7 @@ pub(crate) fn album_groups(library_root: &Path, entries: Vec<Entry>) -> Vec<Meta
         .into_iter()
         .zip(roots.iter())
         .map(|(group, root)| MetadataGroup {
+            library_root: library_root.to_path_buf(),
             album_roots: (*root != group.source_dir)
                 .then(|| (group.source_dir.clone(), root.clone()))
                 .into_iter()

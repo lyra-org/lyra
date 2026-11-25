@@ -84,11 +84,13 @@ pub(super) async fn process_album_group(
         .await;
     let candidate_dirs = group.candidate_dirs();
     let files = GroupFiles::of(&group);
+    let library_root = group.library_root;
     let parse = async {
         #[cfg(test)]
         super::tests::before_parse(&source_dir).await;
         parse_metadata(
             mapping_config,
+            &library_root,
             group.entries,
             cue_links,
             &files.unread_sheets,
@@ -171,9 +173,26 @@ pub(super) async fn process_album_group(
         })
         .collect::<Vec<_>>();
 
-    // The synced files the read missed lose their stamps before anything settles, so a failed
-    // write settles nothing and leaves the group to read again.
-    if let Err(err) = unsync_missed(db, &plan.missed, &progress).await {
+    let batches = coalesce_group_tracks(&source_dir, &candidate_dirs, parsed.metadata)
+        .into_iter()
+        .filter(|batch| plan.selects(batch))
+        .collect::<Vec<_>>();
+    let batch_entries = batches
+        .iter()
+        .map(|batch| metadata_entry_ids(batch).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+
+    // The synced files the read missed, those it now rejects, and those it applies only as they're
+    // forced lose their stamps before anything is written, so a failed write leaves them to read
+    // again; the writes that settle or apply them stamp them again.
+    let unstamped = plan
+        .missed
+        .iter()
+        .chain(&plan.rejected)
+        .copied()
+        .chain(plan.forced_synced(&batch_entries))
+        .collect::<Vec<_>>();
+    if let Err(err) = unsync_missed(db, &unstamped, &progress).await {
         if err.downcast_ref::<SyncRunControlError>().is_some() {
             return Err(err);
         }
@@ -181,10 +200,6 @@ pub(super) async fn process_album_group(
         return Ok(Vec::new());
     }
 
-    let batches = coalesce_group_tracks(&source_dir, &candidate_dirs, parsed.metadata)
-        .into_iter()
-        .filter(|batch| plan.selects(batch))
-        .collect::<Vec<_>>();
     progress
         .add_stage_total(
             SyncStageKey::MetadataApply,
@@ -192,10 +207,6 @@ pub(super) async fn process_album_group(
             SyncTotalState::Estimated,
         )
         .await;
-    let batch_entries = batches
-        .iter()
-        .map(|batch| metadata_entry_ids(batch).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
     let linked = linked_sets(&batch_entries, &plan.sheet_links);
     // Each set's write takes its sheets' drops and settles the unyielding and held files that
     // wait on it; the last write settles those of no set.
@@ -466,12 +477,14 @@ struct GroupPlan {
     unread: HashSet<DbId>,
     /// The source keys the read yielded.
     yields: SourceYields,
-    /// The changed files the read yielded nothing of, and the sheets another one outbid.
+    /// The changed files the read yielded nothing of, the synced audio it now rejects, and the
+    /// sheets another one outbid.
     unyielding: Vec<DbId>,
     /// The audio files and cue sheets among the group's files, which can hold tracks.
     media: HashSet<DbId>,
     /// The files applied in this pass whatever their sync: audio a sheet's claim on moved or whose
-    /// sheet changed, and held files the read yields again.
+    /// sheet changed, held files the read yields again, and synced files it yields with no tracks
+    /// of their own.
     forced: HashSet<DbId>,
     /// The files each changed or outbid sheet plays, played or references, whose batches commit
     /// together.
@@ -482,6 +495,8 @@ struct GroupPlan {
     holding: Vec<DbId>,
     /// The synced files whose own read failed for now, which the next sync reads again.
     missed: Vec<DbId>,
+    /// The synced audio the read now rejects, whose tracks it holds.
+    rejected: Vec<DbId>,
 }
 
 impl GroupPlan {
@@ -538,7 +553,47 @@ impl GroupPlan {
             .chain(parsed.outbid.keys())
             .copied()
             .collect::<HashSet<_>>();
-        let stored = stored_cue_segments(&*db.read().await, &files.sheets)?;
+        // Whether a synced file's read yields tracks can turn on the other files of its folder,
+        // which can name its album. One the read now rejects that still has tracks, played by no
+        // sheet, yields nothing in place of them, as a changed one does; one that yields with no
+        // tracks of its own is applied, as a new one is.
+        let synced =
+            |entry_id: &&DbId| !files.unsynced.contains(*entry_id) && !unread.contains(*entry_id);
+        let (stored, rejected, unapplied) = {
+            let db = db.read().await;
+            let stored = stored_cue_segments(&*db, &files.sheets)?;
+            let segmented = stored
+                .iter()
+                .map(|segment| segment.audio)
+                .collect::<HashSet<_>>();
+            let has_tracks = |entry_id: DbId| -> anyhow::Result<bool> {
+                Ok(!lyra_db::track_sources::depending_on(&*db, entry_id)?.is_empty())
+            };
+            let mut rejected = Vec::new();
+            for record in &parsed.skipped {
+                let Some(&entry_id) = files.by_path.get(&record.path) else {
+                    continue;
+                };
+                if matches!(record.reason, SkipReason::RequiredFieldEmpty(_))
+                    && files.audio.contains(&entry_id)
+                    && synced(&&entry_id)
+                    && !read.contains(&entry_id)
+                    && !files.held.contains(&entry_id)
+                    && !segmented.contains(&entry_id)
+                    && has_tracks(entry_id)?
+                {
+                    rejected.push(entry_id);
+                }
+            }
+            let mut unapplied = Vec::new();
+            for &entry_id in read.iter().filter(synced) {
+                if !has_tracks(entry_id)? {
+                    unapplied.push(entry_id);
+                }
+            }
+            (stored, rejected, unapplied)
+        };
+        unyielding.extend(&rejected);
 
         // A changed sheet that references anything was reread: a segment it no longer references
         // for its audio moved, and the audio it left is applied; one it no longer references at
@@ -599,6 +654,7 @@ impl GroupPlan {
             .chain(reowned)
             .chain(freed)
             .chain(yielding_held)
+            .chain(unapplied)
             .collect();
         let drops = stale
             .iter()
@@ -638,6 +694,7 @@ impl GroupPlan {
             drops,
             holding,
             missed,
+            rejected,
         })
     }
 
@@ -645,6 +702,20 @@ impl GroupPlan {
     fn selects(&self, batch: &[TrackMetadata]) -> bool {
         metadata_entry_ids(batch)
             .any(|entry_id| self.unsynced.contains(&entry_id) || self.forced.contains(&entry_id))
+    }
+
+    /// The synced files of `batch_entries` read in full that are applied only as they're forced.
+    fn forced_synced(&self, batch_entries: &[Vec<DbId>]) -> HashSet<DbId> {
+        batch_entries
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|entry_id| {
+                self.forced.contains(entry_id)
+                    && !self.unsynced.contains(entry_id)
+                    && !self.unread.contains(entry_id)
+            })
+            .collect()
     }
 
     /// The entries among `entries` a committed write settles: those read in full.

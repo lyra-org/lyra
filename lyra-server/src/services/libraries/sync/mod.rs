@@ -3928,7 +3928,8 @@ FILE "../Two/two.flac" WAVE
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
         let (root, library) = empty_library("rejected-retag").await?;
-        let audio = album_track(&root.join("Album"), "Album")?;
+        // In the library root, a file that drops its album is rejected.
+        let audio = album_track(&root, "Album")?;
         sync(&library).await?;
         let tracks = snapshot(&library).await?[&audio].1.clone();
         assert_eq!(tracks.len(), 1);
@@ -4003,7 +4004,8 @@ FILE "../Two/two.flac" WAVE
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
         let (root, library) = empty_library("rejected-new").await?;
-        let audio = album_track(&root.join("Album"), "Album")?;
+        // In the library root, a file that drops its album is rejected.
+        let audio = album_track(&root, "Album")?;
         retag(&audio, drop_album)?;
         sync(&library).await?;
 
@@ -4284,7 +4286,8 @@ FILE "two.flac" WAVE
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
         let (root, library) = empty_library("settlement-fails").await?;
-        let audio = album_track(&root.join("Album"), "Album")?;
+        // In the library root, a file that drops its album is rejected.
+        let audio = album_track(&root, "Album")?;
         sync(&library).await?;
 
         retag(&audio, drop_album)?;
@@ -4322,7 +4325,8 @@ FILE "two.flac" WAVE
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
         let (root, library) = empty_library("cancel-in-settlement").await?;
-        let audio = album_track(&root.join("Album"), "Album")?;
+        // In the library root, a file that drops its album is rejected.
+        let audio = album_track(&root, "Album")?;
         sync(&library).await?;
 
         // The group holds only the rejected file, so the settling write is its only one.
@@ -6068,8 +6072,9 @@ FILE "a.flac" WAVE
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
         let (root, library) = empty_library("rejected-report").await?;
+        // In the library root, files that drop their album are rejected.
         let files = (1..=3)
-            .map(|track| root.join(format!("Album/{track:02}.flac")))
+            .map(|track| root.join(format!("{track:02}.flac")))
             .collect::<Vec<_>>();
         for (track, file) in (1..).zip(&files) {
             album_file(file, "Album", track)?;
@@ -6494,7 +6499,8 @@ FILE "a.flac" WAVE
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
         let (root, library) = empty_library("purge-held").await?;
-        let audio = album_track(&root.join("Album"), "Album")?;
+        // In the library root, a file that drops its album is rejected.
+        let audio = album_track(&root, "Album")?;
         sync(&library).await?;
         let track = track_of_file(&library, &audio).await?;
         retag(&audio, drop_album)?;
@@ -6555,7 +6561,8 @@ FILE "a.flac" WAVE
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
         let (root, library) = empty_library("purge-held-shared").await?;
-        let held = album_track(&root.join("Held"), "Held")?;
+        // In the library root, a file that drops its album is rejected.
+        let held = album_track(&root, "Held")?;
         let shared = album_track(&root.join("Shared"), "Shared")?;
         sync(&library).await?;
         let held_track = track_of_file(&library, &held).await?;
@@ -7833,6 +7840,292 @@ FILE "two.flac" WAVE
             "a skipped file waits for a change"
         );
         assert!(snapshot(&library).await?[&loose].1.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_untagged_artist_folder_becomes_a_release_with_its_cover() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("folder-album").await?;
+        let folder = root.join("星街すいせい Covers");
+        let files = [folder.join("01.flac"), folder.join("02.flac")];
+        for (track, file) in files.iter().enumerate() {
+            albumless_file(file, "星街すいせい", track as u32 + 1)?;
+        }
+        std::fs::write(folder.join("cover.png"), PNG_1X1)?;
+
+        let progress = super::super::orchestrator::begin_test_run(&library).await;
+        sync_with(Hooks::default().into(), &library, progress.clone()).await?;
+        let run = super::super::orchestrator::get_sync_run(progress.run_id())
+            .await?
+            .expect("run");
+        super::super::orchestrator::end_test_run(&progress).await;
+
+        assert_eq!(run.skipped_file_count, 0);
+        let release = sole_release_of(&library, &files[0]).await?;
+        assert_eq!(sole_release_of(&library, &files[1]).await?, release);
+        assert_eq!(
+            release_title_of(&library, &files[0]).await?,
+            "星街すいせい Covers"
+        );
+        assert_eq!(
+            local_cover_of(&library, &files[0]).await?,
+            Some(cover_path(&folder))
+        );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_album_joined_by_another_artist_holds_its_tracks() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("folder-album-mixed").await?;
+        let folder = root.join("Covers");
+        let first = folder.join("01.flac");
+        albumless_file(&first, "Ado", 1)?;
+        sync(&library).await?;
+        let track = track_of_file(&library, &first).await?;
+        assert!(track_plays(track).await?);
+
+        let stranger = folder.join("02.flac");
+        albumless_file(&stranger, "Eve", 2)?;
+        shift_mtime(&folder, 5)?;
+        sync(&library).await?;
+
+        let entry = entry_for(&library, &first).await?;
+        assert!(
+            entry.rejected_at_ms.is_some(),
+            "the folder's track isn't held"
+        );
+        assert!(!track_plays(track).await?, "a held track plays");
+        assert!(snapshot(&library).await?[&stranger].1.is_empty());
+
+        std::fs::remove_file(&stranger)?;
+        sync(&library).await?;
+        assert_eq!(entry_for(&library, &first).await?.rejected_at_ms, None);
+        assert!(track_plays(track).await?);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_album_joined_by_a_tagged_file_holds_its_tracks() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("folder-album-tagged").await?;
+        let first = root.join("Covers/01.flac");
+        albumless_file(&first, "Ado", 1)?;
+        sync(&library).await?;
+        let track = track_of_file(&library, &first).await?;
+
+        let tagged = root.join("Covers/02.flac");
+        album_file(&tagged, "Album", 2)?;
+        sync(&library).await?;
+
+        assert!(entry_for(&library, &first).await?.rejected_at_ms.is_some());
+        assert!(!track_plays(track).await?, "a held track plays");
+        assert_eq!(release_title_of(&library, &tagged).await?, "Album");
+
+        std::fs::remove_file(&tagged)?;
+        sync(&library).await?;
+        assert_eq!(entry_for(&library, &first).await?.rejected_at_ms, None);
+        assert!(track_plays(track).await?);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tagged_file_in_a_disc_folder_that_becomes_listable_holds_the_folder_album()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("folder-album-unlisted-disc").await?;
+        let first = root.join("Covers/01.flac");
+        albumless_file(&first, "Ado", 1)?;
+        let disc = root.join("Covers/CD2");
+        album_file(&disc.join("02.flac"), "Album", 2)?;
+        std::fs::set_permissions(&disc, std::fs::Permissions::from_mode(0o000))?;
+        if std::fs::read_dir(&disc).is_ok() {
+            std::fs::set_permissions(&disc, std::fs::Permissions::from_mode(0o755))?;
+            let _ = std::fs::remove_dir_all(root);
+            return Ok(());
+        }
+
+        sync(&library).await?;
+        assert_eq!(release_title_of(&library, &first).await?, "Covers");
+        let track = track_of_file(&library, &first).await?;
+        assert!(track_plays(track).await?);
+
+        std::fs::set_permissions(&disc, std::fs::Permissions::from_mode(0o755))?;
+        sync(&library).await?;
+        assert!(entry_for(&library, &first).await?.rejected_at_ms.is_some());
+        assert!(!track_plays(track).await?, "a held track plays");
+        assert_eq!(
+            release_title_of(&library, &disc.join("02.flac")).await?,
+            "Album"
+        );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_hold_of_a_folder_album_leaves_it_to_the_next_sync() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("folder-album-hold-fails").await?;
+        let first = root.join("Covers/01.flac");
+        albumless_file(&first, "Ado", 1)?;
+        sync(&library).await?;
+        let track = track_of_file(&library, &first).await?;
+
+        album_file(&root.join("Covers/02.flac"), "Album", 2)?;
+        let hooks = Hooks {
+            fail_settlement: true,
+            ..Hooks::default()
+        };
+        sync_with(
+            hooks.into(),
+            &library,
+            SyncRunProgress::unreported_for_test(),
+        )
+        .await?;
+        assert!(
+            !synced(&library, &first).await?,
+            "nothing reads the file again"
+        );
+
+        sync(&library).await?;
+        assert!(entry_for(&library, &first).await?.rejected_at_ms.is_some());
+        assert!(!track_plays(track).await?);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// Copies the fixture to `path` as an untracked file by `artist` without an album.
+    fn untracked_albumless_file(path: &Path, artist: &str) -> anyhow::Result<()> {
+        albumless_file(path, artist, 1)?;
+        retag(path, |tag| {
+            use lofty::prelude::*;
+
+            tag.remove_track();
+        })
+    }
+
+    fn credit(artist: &'static str) -> impl FnOnce(&mut lofty::tag::Tag) {
+        move |tag| {
+            use lofty::prelude::*;
+
+            tag.set_artist(artist.to_string());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disc_folders_that_come_to_share_an_artist_are_both_applied() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("folder-album-discs-join").await?;
+        let one = root.join("Covers/Disc 1/01.flac");
+        let two = root.join("Covers/Disc 2/01.flac");
+        untracked_albumless_file(&one, "Ado")?;
+        untracked_albumless_file(&two, "Eve")?;
+        // Discs of different years stay apart, each a batch of its own.
+        retag(&two, |tag| {
+            tag.insert_text(lofty::tag::ItemKey::RecordingDate, "2005".to_string());
+        })?;
+        sync(&library).await?;
+        assert!(snapshot(&library).await?[&one].1.is_empty());
+        assert!(synced(&library, &one).await?);
+
+        retag(&two, credit("Ado"))?;
+        sync(&library).await?;
+
+        assert_ne!(
+            sole_release_of(&library, &one).await?,
+            sole_release_of(&library, &two).await?
+        );
+        for file in [&one, &two] {
+            assert_eq!(
+                release_title_of(&library, file).await?,
+                "Covers",
+                "{}",
+                file.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_apply_leaves_a_forced_file_to_the_next_sync() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("folder-album-forced-fails").await?;
+        let one = root.join("Covers/Disc 1/01.flac");
+        let two = root.join("Covers/Disc 2/01.flac");
+        untracked_albumless_file(&one, "Ado")?;
+        untracked_albumless_file(&two, "Eve")?;
+        // Discs of different years stay apart, each a batch of its own.
+        retag(&two, |tag| {
+            tag.insert_text(lofty::tag::ItemKey::RecordingDate, "2005".to_string());
+        })?;
+        sync(&library).await?;
+        assert!(synced(&library, &one).await?);
+
+        retag(&two, credit("Ado"))?;
+        let hooks = Hooks {
+            reject_album: Some("Covers"),
+            ..Hooks::default()
+        };
+        sync_with(
+            hooks.into(),
+            &library,
+            SyncRunProgress::unreported_for_test(),
+        )
+        .await?;
+        assert!(
+            !synced(&library, &one).await?,
+            "nothing reads the file again"
+        );
+
+        sync(&library).await?;
+        assert_eq!(release_title_of(&library, &one).await?, "Covers");
+        assert!(synced(&library, &one).await?);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disc_folders_that_stop_sharing_an_artist_are_both_held() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("folder-album-discs-split").await?;
+        let one = root.join("Covers/Disc 1/01.flac");
+        let two = root.join("Covers/Disc 2/01.flac");
+        untracked_albumless_file(&one, "Ado")?;
+        untracked_albumless_file(&two, "Ado")?;
+        sync(&library).await?;
+        let tracks = [
+            track_of_file(&library, &one).await?,
+            track_of_file(&library, &two).await?,
+        ];
+
+        retag(&two, credit("Eve"))?;
+        sync(&library).await?;
+
+        for (file, track) in [&one, &two].into_iter().zip(tracks) {
+            let entry = entry_for(&library, file).await?;
+            assert!(
+                entry.rejected_at_ms.is_some(),
+                "{} isn't held",
+                file.display()
+            );
+            assert!(!track_plays(track).await?, "{} plays", file.display());
+        }
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }

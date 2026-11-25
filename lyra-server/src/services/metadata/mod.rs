@@ -309,7 +309,8 @@ pub(crate) struct ParseMetadataOutput {
     /// `(audio, source key)`, whether or not they yield.
     pub(crate) references: HashMap<DbId, Vec<(DbId, String)>>,
     /// The cue sheets and audio whose claims wait on a full read, as something linked to them
-    /// couldn't be read for now: the read yields nothing of them.
+    /// couldn't be read for now, and the audio without an album whose folder's name waits on one:
+    /// the read yields nothing of them.
     pub(crate) deferred: HashSet<DbId>,
 }
 
@@ -370,9 +371,13 @@ pub(crate) type CueLinks = HashMap<DbId, HashMap<u32, DbId>>;
 /// fails to read or parse, or yields nothing, is skipped as unreadable too, unless another sheet
 /// takes it, so its segments aren't replaced by the whole file. The sheets in `unread_sheets`,
 /// which the grouping couldn't read for now and grouped without the audio they name, read as
-/// sheets that can't be read for now.
+/// sheets that can't be read for now. Albums are named by album folder under `library_root` as
+/// [`mapping::process_tags`] names them, except in folders holding a cue sheet, audio a sheet
+/// plays or audio without tags; in a folder with a file the read missed for now, the files
+/// without an album wait for a full read.
 pub(crate) async fn parse_metadata(
     mapping_config: &MetadataMappingConfig,
+    library_root: &std::path::Path,
     entries: Vec<Entry>,
     cue_links: &CueLinks,
     unread_sheets: &HashSet<DbId>,
@@ -402,6 +407,14 @@ pub(crate) async fn parse_metadata(
     });
 
     let audio_lookup = build_audio_lookup(&audio_entries);
+    // The album folder of each audio file outside the library root.
+    let album_folder = |path: &std::path::Path| {
+        Some(ingestion::source_dir_of(library_root, path)).filter(|folder| folder != library_root)
+    };
+    let audio_folders = audio_entries
+        .iter()
+        .filter_map(|entry| Some((entry.db_id?, album_folder(&entry.full_path)?)))
+        .collect::<HashMap<_, _>>();
 
     let mut skipped: Vec<SkipRecord> = Vec::new();
     let mut sheets = Vec::new();
@@ -448,6 +461,7 @@ pub(crate) async fn parse_metadata(
     let mut failed = Vec::new();
     let mut unplayable = HashSet::new();
     let mut unread = HashSet::new();
+    let mut tagless = HashSet::new();
 
     for entry in audio_entries {
         let Some(entry_db_id) = entry.db_id else {
@@ -471,6 +485,8 @@ pub(crate) async fn parse_metadata(
                     unread.insert(entry_db_id);
                 } else if err.downcast_ref::<NoTags>().is_none() {
                     unplayable.insert(entry_db_id);
+                } else {
+                    tagless.insert(entry_db_id);
                 }
                 failed.push((entry_db_id, path, SkipReason::ReadFailed(error)));
                 continue;
@@ -501,7 +517,7 @@ pub(crate) async fn parse_metadata(
         tagged: &tagged,
         unplayable: &unplayable,
     };
-    let deferred = cue::deferred(&sheets, cue_links, &audio_lookup, &unread);
+    let mut deferred = cue::deferred(&sheets, cue_links, &audio_lookup, &unread);
     let claims = Claims::settle(
         sheets
             .into_iter()
@@ -523,10 +539,40 @@ pub(crate) async fn parse_metadata(
         skipped.push(SkipRecord { path, reason });
     }
 
+    let folders_of = |entries: &mut dyn Iterator<Item = &DbId>| {
+        entries
+            .filter_map(|entry_db_id| audio_folders.get(entry_db_id).cloned())
+            .collect::<HashSet<_>>()
+    };
+    let mut kept_folders = folders_of(
+        &mut claims
+            .claimed
+            .iter()
+            .chain(&claims.unreadable)
+            .chain(&tagless),
+    );
+    kept_folders.extend(
+        cue_entries
+            .iter()
+            .filter_map(|cue_entry| album_folder(&cue_entry.full_path)),
+    );
+    let mut undecided_folders = folders_of(&mut unread.iter().chain(&deferred));
+    undecided_folders.retain(|folder| !kept_folders.contains(folder));
+
     let mut entry_ids_by_path: HashMap<String, VecDeque<(DbId, String, SourceFormat)>> =
         HashMap::new();
     let mut raw_tags = Vec::with_capacity(reads.len());
     for (entry_db_id, path, entry_public_id, format, mut raw) in reads {
+        let undecided = raw
+            .album
+            .as_deref()
+            .is_none_or(|album| album.trim().is_empty())
+            && audio_folders
+                .get(&entry_db_id)
+                .is_some_and(|folder| undecided_folders.contains(folder));
+        if undecided {
+            deferred.insert(entry_db_id);
+        }
         if deferred.contains(&entry_db_id) {
             continue;
         }
@@ -548,7 +594,11 @@ pub(crate) async fn parse_metadata(
             .entry(raw.file_path.clone())
             .or_default()
             .push_back((entry_db_id, entry_public_id, format));
-        raw_tags.push(raw);
+        let folder = audio_folders
+            .get(&entry_db_id)
+            .filter(|folder| !kept_folders.contains(*folder))
+            .cloned();
+        raw_tags.push((raw, folder));
     }
 
     let processed = mapping::process_tags(raw_tags);
@@ -738,7 +788,10 @@ pub(crate) fn embedded_track_metadata(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{
+        collections::BTreeMap,
+        path::PathBuf,
+    };
 
     use lofty::{
         config::WriteOptions,
@@ -756,7 +809,20 @@ mod tests {
         let roots = Arc::new(MediaRoots::around(entries.iter().filter_map(|entry| {
             entry.full_path.parent().map(std::path::Path::to_path_buf)
         })));
-        parse_metadata(mapping_config, entries, cue_links, &HashSet::new(), &roots).await
+        let library_root = entries
+            .first()
+            .and_then(|entry| entry.full_path.parent())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default();
+        parse_metadata(
+            mapping_config,
+            &library_root,
+            entries,
+            cue_links,
+            &HashSet::new(),
+            &roots,
+        )
+        .await
     }
 
     /// Copies `fixture` to `path`, dropping the vorbis comments in `removed` and adding `added`.
@@ -848,28 +914,309 @@ mod tests {
         Ok(())
     }
 
+    /// [`parse_metadata`] of `files`, numbered from 1, in a library at `root`.
+    async fn parse_in(
+        root: &std::path::Path,
+        files: &[&std::path::Path],
+    ) -> anyhow::Result<ParseMetadataOutput> {
+        let roots = Arc::new(MediaRoots::around([root.to_path_buf()]));
+        let entries = files
+            .iter()
+            .enumerate()
+            .map(|(index, path)| file_entry(index as i64 + 1, path))
+            .collect();
+        parse_metadata(
+            &mapping::default_config(),
+            root,
+            entries,
+            &CueLinks::default(),
+            &HashSet::new(),
+            &roots,
+        )
+        .await
+    }
+
+    /// Copies the fixture to `path` without an album, credited to `artist`.
+    fn albumless(path: &std::path::Path, artist: &str) -> anyhow::Result<()> {
+        fixture_with_comments(
+            path,
+            "integration_track.flac",
+            &["ALBUM", "ARTIST"],
+            &[("ARTIST", artist)],
+        )
+    }
+
+    /// Each read track's album, by the number of its file.
+    fn albums_of(output: &ParseMetadataOutput) -> BTreeMap<i64, Option<String>> {
+        output
+            .metadata
+            .iter()
+            .map(|track| (track.entry_db_id.0, track.album.clone()))
+            .collect()
+    }
+
     #[tokio::test]
-    async fn parse_metadata_skips_a_folder_without_tagged_albums() -> anyhow::Result<()> {
+    async fn parse_metadata_names_an_untagged_album_after_its_folder() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let one = dir.path().join("Ado Covers/01.flac");
+        let two = dir.path().join("Ado Covers/02.flac");
+        albumless(&one, "Ado")?;
+        albumless(&two, "Ado")?;
+
+        let output = parse_in(dir.path(), &[&one, &two]).await?;
+
+        assert!(output.skipped.is_empty(), "{:?}", output.skipped);
+        assert_eq!(
+            albums_of(&output),
+            BTreeMap::from([
+                (1, Some("Ado Covers".to_string())),
+                (2, Some("Ado Covers".to_string())),
+            ])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parse_metadata_names_disc_folders_after_the_folder_holding_them() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let one = dir.path().join("Live Set/Disc 1/01.flac");
+        let two = dir.path().join("Live Set/CD2/01.flac");
+        albumless(&one, "Ado")?;
+        albumless(&two, "Ado")?;
+
+        let output = parse_in(dir.path(), &[&one, &two]).await?;
+
+        assert_eq!(
+            albums_of(&output),
+            BTreeMap::from([
+                (1, Some("Live Set".to_string())),
+                (2, Some("Live Set".to_string())),
+            ])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parse_metadata_names_a_folder_whose_files_share_a_featured_artist()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let one = dir.path().join("Covers/01.flac");
+        let two = dir.path().join("Covers/02.flac");
+        let three = dir.path().join("Covers/03.flac");
+        albumless(&one, "Ado")?;
+        albumless(&two, "Eve feat. Ado")?;
+        fixture_with_comments(
+            &three,
+            "integration_track.flac",
+            &["ALBUM", "ARTIST"],
+            &[("ARTIST", "Eve"), ("ALBUMARTIST", "ado")],
+        )?;
+
+        let output = parse_in(dir.path(), &[&one, &two, &three]).await?;
+
+        assert!(output.skipped.is_empty(), "{:?}", output.skipped);
+        assert!(
+            albums_of(&output)
+                .values()
+                .all(|album| album.as_deref() == Some("Covers"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parse_metadata_skips_untagged_files_in_the_library_root() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let paths = [
-            dir.path().join("Folder Album/01 - One.flac"),
-            dir.path().join("Folder Album/02 - Two.flac"),
+            dir.path().join("01 - One.flac"),
+            dir.path().join("Disc 2/02 - Two.flac"),
         ];
         for path in &paths {
-            fixture_with_comments(path, "integration_track.flac", &["ALBUM"], &[])?;
+            albumless(path, "Ado")?;
         }
 
-        let output = parse_beside(
-            &mapping::default_config(),
-            vec![file_entry(1, &paths[0]), file_entry(2, &paths[1])],
-            &CueLinks::default(),
-        )
-        .await?;
+        let output = parse_in(dir.path(), &[&paths[0], &paths[1]]).await?;
 
         assert!(output.metadata.is_empty());
         assert_eq!(
             skipped_for(&output),
             paths.map(|path| (path, vec![mapping::MissingRequiredField::Album])),
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parse_metadata_skips_an_untagged_file_beside_a_tagged_one() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tagged = dir.path().join("Album/Disc 1/01.flac");
+        let untagged = dir.path().join("Album/Disc 2/01.flac");
+        fixture_with_comments(&tagged, "integration_track.flac", &[], &[])?;
+        fixture_with_comments(&untagged, "integration_track.flac", &["ALBUM"], &[])?;
+
+        let output = parse_in(dir.path(), &[&tagged, &untagged]).await?;
+
+        assert_eq!(
+            albums_of(&output),
+            BTreeMap::from([(1, Some("Integration Album".to_string()))])
+        );
+        assert_eq!(
+            skipped_for(&output),
+            [(untagged, vec![mapping::MissingRequiredField::Album])],
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parse_metadata_skips_a_folder_whose_files_share_no_artist() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ado = dir.path().join("Singles/01.flac");
+        let eve = dir.path().join("Singles/02.flac");
+        let nobody = dir.path().join("Unknown/01.flac");
+        let named = dir.path().join("Unknown/02.flac");
+        albumless(&ado, "Ado")?;
+        albumless(&eve, "Eve")?;
+        fixture_with_comments(&nobody, "integration_track.flac", &["ALBUM", "ARTIST"], &[])?;
+        albumless(&named, "Ado")?;
+
+        let output = parse_in(dir.path(), &[&ado, &eve, &nobody, &named]).await?;
+
+        assert!(output.metadata.is_empty());
+        let album = mapping::MissingRequiredField::Album;
+        assert_eq!(
+            skipped_for(&output),
+            [
+                (ado, vec![album]),
+                (eve, vec![album]),
+                (
+                    nobody,
+                    vec![album, mapping::MissingRequiredField::ArtistKey]
+                ),
+                (named, vec![album]),
+            ],
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parse_metadata_leaves_a_cue_sheet_s_folder_to_its_tags() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sheet_audio = dir.path().join("Live/live.flac");
+        let loose = dir.path().join("Live/encore.flac");
+        let sheet = dir.path().join("Live/live.cue");
+        albumless(&sheet_audio, "Ado")?;
+        albumless(&loose, "Ado")?;
+        std::fs::write(
+            &sheet,
+            "TITLE \"Live\"\nFILE \"live.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n",
+        )?;
+
+        let output = parse_in(dir.path(), &[&sheet_audio, &loose, &sheet]).await?;
+
+        assert_eq!(
+            albums_of(&output),
+            BTreeMap::from([(1, Some("Live".to_string()))]),
+            "the sheet's track has its album, and the loose file none"
+        );
+        assert_eq!(
+            skipped_for(&output),
+            [(loose, vec![mapping::MissingRequiredField::Album])],
+            "the claimed audio is no skipped file"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parse_metadata_leaves_a_folder_with_audio_without_tags_to_its_tags()
+    -> anyhow::Result<()> {
+        use lofty::prelude::*;
+
+        let dir = tempfile::tempdir()?;
+        let credited = dir.path().join("Covers/01.flac");
+        let tagless = dir.path().join("Covers/02.flac");
+        albumless(&credited, "Ado")?;
+        albumless(&tagless, "Ado")?;
+        for tag in lofty::read_from_path(&tagless)?.tags() {
+            tag.tag_type()
+                .remove_from_path(&tagless, lofty::config::WriteOptions::default())?;
+        }
+
+        let output = parse_in(dir.path(), &[&credited, &tagless]).await?;
+
+        assert!(output.metadata.is_empty());
+        let reasons = output
+            .skipped
+            .iter()
+            .map(|record| (record.path.clone(), skip_reason_summary(&record.reason)))
+            .collect::<Vec<_>>();
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        assert!(reasons.contains(&(credited, "required_field_empty: 1 missing fields".into())));
+        assert!(
+            reasons
+                .iter()
+                .any(|(path, reason)| *path == tagless && reason.starts_with("read_failed")),
+            "{reasons:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parse_metadata_splits_each_artist_value_to_find_a_shared_artist() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let listed = dir.path().join("Covers/01.flac");
+        let single = dir.path().join("Covers/02.flac");
+        fixture_with_comments(
+            &listed,
+            "integration_track.flac",
+            &["ALBUM", "ARTIST"],
+            &[("ARTIST", "Eve feat. Ado"), ("ARTIST", "Kaf")],
+        )?;
+        albumless(&single, "Ado")?;
+
+        let output = parse_in(dir.path(), &[&listed, &single]).await?;
+
+        assert!(output.skipped.is_empty(), "{:?}", output.skipped);
+        assert!(
+            albums_of(&output)
+                .values()
+                .all(|album| album.as_deref() == Some("Covers"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parse_metadata_defers_an_untagged_folder_with_a_file_it_missed() -> anyhow::Result<()>
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let missed = dir.path().join("Covers/01.flac");
+        let untagged = dir.path().join("Covers/02.flac");
+        let missed_loose = dir.path().join("missed.flac");
+        let loose = dir.path().join("loose.flac");
+        for path in [&missed, &untagged, &missed_loose, &loose] {
+            albumless(path, "Ado")?;
+        }
+        for path in [&missed, &missed_loose] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000))?;
+        }
+        if std::fs::read(&missed).is_ok() {
+            return Ok(());
+        }
+
+        let output = parse_in(dir.path(), &[&missed, &untagged, &missed_loose, &loose]).await?;
+
+        assert!(output.metadata.is_empty());
+        assert_eq!(output.deferred, HashSet::from([DbId(2)]));
+        assert_eq!(
+            output
+                .skipped
+                .iter()
+                .filter(|record| !record.reason.is_transient())
+                .map(|record| record.path.clone())
+                .collect::<Vec<_>>(),
+            [loose],
+            "a missed file in the library root leaves the other files there to their tags"
         );
         Ok(())
     }

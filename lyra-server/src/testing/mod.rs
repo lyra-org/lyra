@@ -130,7 +130,22 @@ pub async fn prepare_fixture(
     let mut path_to_entry: HashMap<PathBuf, (DbId, String)> = HashMap::new();
     let mut tracks_by_entry: BTreeMap<DbId, Vec<services::metadata::TrackMetadata>> =
         BTreeMap::new();
-    let processed = services::metadata::mapping::process_tags(raw_tags);
+    // A fixture's file paths are relative to its library, or absolute under it.
+    let processed = services::metadata::mapping::process_tags(
+        raw_tags
+            .into_iter()
+            .map(|raw| {
+                let folder = services::metadata::ingestion::source_dir_of(
+                    &library.directory,
+                    &library.directory.join(&raw.file_path),
+                );
+                (
+                    raw,
+                    Some(folder).filter(|folder| *folder != library.directory),
+                )
+            })
+            .collect(),
+    );
     if !processed.rejected.is_empty() {
         let rejected = processed
             .rejected
@@ -1006,6 +1021,42 @@ mod tests {
         let separate = prepare_fixture(&config, vec![disc("A", 1), disc("B", 2)]).await;
         let err = separate.expect_err("folders under the library merged");
         assert!(err.to_string().contains("2 release groups"), "{err:#}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fixtures_name_untagged_albums_by_folder_the_way_a_scan_does() -> anyhow::Result<()> {
+        let library = tempfile::tempdir()?;
+        let config = LibraryFixtureConfig {
+            directory: library.path().to_path_buf(),
+            language: None,
+            country: None,
+        };
+        let albumless = |directory: &Path, track: u32| lyra_metadata::RawTrackTags {
+            album: None,
+            ..raw_track(directory, track, &["Alpha"])
+        };
+
+        let _guard = initialize_runtime(&config).await?;
+        let prepared = prepare_fixture(
+            &config,
+            vec![
+                albumless(Path::new("Covers"), 1),
+                albumless(Path::new("Covers"), 2),
+            ],
+        )
+        .await?;
+        let db = STATE.db.read().await;
+        let release =
+            lyra_db::releases::get_by_id(&*db, DbId(prepared.release_id))?.context("release")?;
+        assert_eq!(release.release_title, "Covers");
+        drop(db);
+        drop(_guard);
+
+        let _guard = initialize_runtime(&config).await?;
+        let loose = prepare_fixture(&config, vec![albumless(library.path(), 1)]).await;
+        let err = loose.expect_err("a file in the library root took a folder album");
+        assert!(err.to_string().contains("would skip"), "{err:#}");
         Ok(())
     }
 }

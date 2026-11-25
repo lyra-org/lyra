@@ -30,6 +30,7 @@ pub(crate) use self::grouping::{
     albums_left_by,
     group_by_source_dir,
     metadata_groups,
+    source_dir_of,
 };
 pub(crate) use self::tracks::{
     SourceYields,
@@ -573,6 +574,7 @@ mod tests {
             let (source_dir, entries) = (group.source_dir, group.entries);
             let parse_output = parse_metadata(
                 &mapping_config,
+                &group.library_root,
                 entries,
                 &Default::default(),
                 &Default::default(),
@@ -3902,7 +3904,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
     ) -> anyhow::Result<TrackMetadata> {
         let entry = insert_entry(db, &raw.file_path)?;
         connect(db, library_id, entry)?;
-        let track = crate::services::metadata::mapping::process_tags(vec![raw])
+        let track = crate::services::metadata::mapping::process_tags(vec![(raw, None)])
             .tracks
             .pop()
             .ok_or_else(|| anyhow!("track rejected"))?;

@@ -3,7 +3,13 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use std::collections::HashSet;
+use std::{
+    collections::{
+        BTreeMap,
+        HashSet,
+    },
+    path::PathBuf,
+};
 
 use lofty::{
     properties::FileProperties,
@@ -215,8 +221,8 @@ impl MissingRequiredField {
 }
 
 /// The album and artist key a track's mapped tags lack. Local inference
-/// may still supply its title, but folder and file names are not safe
-/// release keys.
+/// may still supply its title, and [`name_albums_by_folder`] its album, but
+/// file names are not safe release keys.
 pub(crate) fn missing_required_tags(raw: &RawTrackTags) -> Vec<MissingRequiredField> {
     let mut missing = Vec::new();
     if is_blank(raw.album.as_deref()) {
@@ -250,9 +256,11 @@ pub(crate) struct RejectedTags {
 }
 
 /// Processes a directory group's tags together, so filename artist matching
-/// spans the group. Rejects tracks missing a required tag, and tracks whose
-/// title may be inferred but wasn't.
-pub(crate) fn process_tags(raw_tags: Vec<RawTrackTags>) -> ProcessedTags {
+/// spans the group. Each file comes with the album folder that may name its
+/// album, as [`name_albums_by_folder`] names it, then tracks missing a required
+/// tag are rejected, and tracks whose title may be inferred but wasn't.
+pub(crate) fn process_tags(files: Vec<(RawTrackTags, Option<PathBuf>)>) -> ProcessedTags {
+    let raw_tags = name_albums_by_folder(files);
     let mut rejected = Vec::new();
     let mut accepted = Vec::with_capacity(raw_tags.len());
     for raw in raw_tags {
@@ -286,6 +294,59 @@ pub(crate) fn process_tags(raw_tags: Vec<RawTrackTags>) -> ProcessedTags {
         }
     }
     ProcessedTags { tracks, rejected }
+}
+
+/// Gives the files of each album folder the folder's name for their album when none of them has
+/// an album tag and every one credits an artist they all share, by the names their artist and
+/// album-artist tags split into. Files without a folder keep their tags.
+fn name_albums_by_folder(files: Vec<(RawTrackTags, Option<PathBuf>)>) -> Vec<RawTrackTags> {
+    let mut folders: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+    let mut raw_tags = Vec::with_capacity(files.len());
+    for (index, (raw, folder)) in files.into_iter().enumerate() {
+        if let Some(folder) = folder {
+            folders.entry(folder).or_default().push(index);
+        }
+        raw_tags.push(raw);
+    }
+    for (folder, files) in folders {
+        let Some(name) = folder.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if files
+            .iter()
+            .any(|&index| !is_blank(raw_tags[index].album.as_deref()))
+        {
+            continue;
+        }
+        let mut credited = files.iter().map(|&index| artist_names(&raw_tags[index]));
+        let shared = credited.next().map(|first| {
+            credited.fold(first, |shared, names| {
+                shared.intersection(&names).cloned().collect()
+            })
+        });
+        if shared.is_none_or(|shared| shared.is_empty()) {
+            continue;
+        }
+        for index in files {
+            raw_tags[index].album = Some(name.to_string());
+        }
+    }
+    raw_tags
+}
+
+/// Every artist name a file's artist and album-artist tags credit, parsed as scanning parses
+/// them, and compared without case.
+fn artist_names(raw: &RawTrackTags) -> HashSet<String> {
+    [&raw.artists, &raw.album_artists]
+        .into_iter()
+        .flat_map(|values| lyra_metadata::parse_artist_credits(values, None).artists)
+        .map(|name| {
+            lyra_metadata::normalize_unicode_nfc(&name)
+                .trim()
+                .to_lowercase()
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 fn is_blank(value: Option<&str>) -> bool {
