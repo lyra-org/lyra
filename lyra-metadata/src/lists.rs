@@ -144,6 +144,11 @@ pub(crate) fn split_tag_value(value: &str) -> Vec<&str> {
     non_empty_parts(value, Separators::TagValue)
 }
 
+/// [`split_tag_value`], keeping the empty slots between separators.
+pub(crate) fn tag_value_slots(value: &str) -> Vec<&str> {
+    parts(value, Separators::TagValue)
+}
+
 /// The names a prose list joins, such as a title's guests or a voice credit's characters.
 pub(crate) fn split_names(value: &str) -> Vec<&str> {
     non_empty_parts(value, Separators::Names)
@@ -164,5 +169,12 @@ mod tests {
             split_genre_value("Rock, Pop [Live, Remastered]、Jazz; Blues，Folk"),
             ["Rock", "Pop [Live, Remastered]", "Jazz; Blues", "Folk"]
         );
+    }
+
+    #[test]
+    fn tag_value_slots_keep_empty_slots() {
+        assert_eq!(tag_value_slots("A; ; C"), ["A", "", "C"]);
+        assert_eq!(tag_value_slots("; B"), ["", "B"]);
+        assert_eq!(tag_value_slots(""), [""]);
     }
 }

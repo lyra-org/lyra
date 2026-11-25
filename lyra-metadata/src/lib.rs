@@ -56,6 +56,7 @@ pub use release_type::{
 pub use sort::{
     SortName,
     SortNames,
+    pair_artist_sort_names,
     pair_sort_names,
 };
 pub use year::{

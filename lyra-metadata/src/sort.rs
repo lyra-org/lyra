@@ -8,7 +8,11 @@ use serde::{
     Serialize,
 };
 
-use crate::normalize_unicode_nfc;
+use crate::{
+    artists::credited_name,
+    lists::tag_value_slots,
+    normalize_unicode_nfc,
+};
 
 /// A sort value a track's tags give the name it sorts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +111,28 @@ pub fn pair_sort_names<'a>(
         .collect()
 }
 
+/// [`pair_sort_names`] for an artist key's credits: every value is split as
+/// [`parse_artist_credits`](crate::parse_artist_credits) splits it, keeping
+/// empty slots, and a credit naming one voiced character pairs by its name.
+pub fn pair_artist_sort_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    sort_names: impl IntoIterator<Item = &'a str>,
+) -> Vec<SortName> {
+    let credits = |values: Vec<&str>| -> Vec<String> {
+        values
+            .into_iter()
+            .flat_map(tag_value_slots)
+            .map(credited_name)
+            .collect()
+    };
+    let names = credits(names.into_iter().collect());
+    let sort_names = credits(sort_names.into_iter().collect());
+    pair_sort_names(
+        names.iter().map(String::as_str),
+        sort_names.iter().map(String::as_str),
+    )
+}
+
 /// The sort value the tags give `name`, compared trimmed; a name given two
 /// different ones has none.
 fn sort_name_for<'a>(pairs: &'a [SortName], name: &str) -> Option<&'a str> {
@@ -146,6 +172,56 @@ mod tests {
         );
         assert!(pair_sort_names(["A", "B"], ["a"]).is_empty());
         assert!(pair_sort_names(["A"], [] as [&str; 0]).is_empty());
+    }
+
+    #[test]
+    fn split_artist_values_pair_their_split_sort_values() {
+        assert_eq!(
+            pair_artist_sort_names(["nameless; とあ", "Iri"], ["nameless; とあ-sort", "イリ"]),
+            vec![pair("とあ", "とあ-sort"), pair("Iri", "イリ")]
+        );
+        assert_eq!(
+            pair_artist_sort_names(["A feat. B", "C"], ["a; b", "c"]),
+            vec![pair("A", "a"), pair("B", "b"), pair("C", "c")]
+        );
+        assert_eq!(
+            pair_artist_sort_names(["A; B"], ["a", "b"]),
+            vec![pair("A", "a"), pair("B", "b")]
+        );
+        assert!(pair_artist_sort_names(["A; B", "C"], ["a", "c"]).is_empty());
+        assert!(pair_artist_sort_names(["A; B"], ["a; b", "c"]).is_empty());
+        assert_eq!(
+            pair_sort_names(["A; B"], ["a; b"]),
+            vec![pair("A; B", "a; b")]
+        );
+    }
+
+    #[test]
+    fn empty_artist_slots_keep_their_positions() {
+        assert_eq!(
+            pair_artist_sort_names(["A; ; C"], ["; B-sort; C-sort"]),
+            vec![pair("C", "C-sort")]
+        );
+        assert_eq!(
+            pair_artist_sort_names(["A", "", "C"], ["a", "b", " "]),
+            vec![pair("A", "a")]
+        );
+    }
+
+    #[test]
+    fn a_lone_voiced_character_pairs_by_its_name() {
+        assert_eq!(
+            pair_artist_sort_names(["Character (CV: Actor)"], ["Character-sort"]),
+            vec![pair("Character", "Character-sort")]
+        );
+        assert_eq!(
+            pair_artist_sort_names(["A (CV: B)"], ["a (CV: b)"]),
+            vec![pair("A", "a")]
+        );
+        assert_eq!(
+            pair_artist_sort_names(["A、B (CV: X)"], ["ab"]),
+            vec![pair("A、B (CV: X)", "ab")]
+        );
     }
 
     #[test]

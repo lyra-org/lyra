@@ -207,6 +207,18 @@ fn title_guests(title: &str) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+/// The name a credit gives its one artist, or the credit itself when it names several.
+pub(crate) fn credited_name(credit: &str) -> String {
+    let mut parsed = ParsedArtistCredits::default();
+    if !credit.trim().is_empty() {
+        parsed.add_credit(credit);
+    }
+    match <[String; 1]>::try_from(parsed.artists) {
+        Ok([name]) => name,
+        Err(_) => credit.trim().to_string(),
+    }
+}
+
 fn contains_artist_case_insensitive(artists: &[String], candidate: &str) -> bool {
     let candidate_lower = candidate.to_lowercase();
     artists

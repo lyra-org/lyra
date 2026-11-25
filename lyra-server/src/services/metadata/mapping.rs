@@ -72,7 +72,9 @@ const ALBUM_SORT_KEYS: &[(ItemKey, ItemKey)] = &[
 ];
 const ARTIST_SORT_KEYS: &[(ItemKey, ItemKey)] = &[
     (ItemKey::TrackArtist, ItemKey::TrackArtistSortOrder),
+    (ItemKey::TrackArtists, ItemKey::TrackArtistSortOrder),
     (ItemKey::AlbumArtist, ItemKey::AlbumArtistSortOrder),
+    (ItemKey::AlbumArtists, ItemKey::AlbumArtistSortOrder),
     (ItemKey::Composer, ItemKey::ComposerSortOrder),
 ];
 
@@ -154,9 +156,9 @@ pub(crate) fn apply_mapping(
         label,
         catalog_number,
         sort_names: SortNames {
-            titles: sort_names(tag, TITLE_SORT_KEYS),
-            albums: sort_names(tag, ALBUM_SORT_KEYS),
-            artists: sort_names(tag, ARTIST_SORT_KEYS),
+            titles: sort_names(tag, TITLE_SORT_KEYS, lyra_metadata::pair_sort_names),
+            albums: sort_names(tag, ALBUM_SORT_KEYS, lyra_metadata::pair_sort_names),
+            artists: sort_names(tag, ARTIST_SORT_KEYS, lyra_metadata::pair_artist_sort_names),
         },
         media: non_empty_string(tag, ItemKey::OriginalMediaType),
         barcode: non_empty_string(tag, ItemKey::Barcode),
@@ -277,10 +279,17 @@ fn non_empty_string(tag: &Tag, key: ItemKey) -> Option<String> {
 
 /// Sort values are read whatever the mapping does with their names: they
 /// apply only to names equal to the ones they sort.
-fn sort_names(tag: &Tag, keys: &[(ItemKey, ItemKey)]) -> Vec<SortName> {
+fn sort_names<'a>(
+    tag: &'a Tag,
+    keys: &[(ItemKey, ItemKey)],
+    pair: fn(Vec<&'a str>, Vec<&'a str>) -> Vec<SortName>,
+) -> Vec<SortName> {
     keys.iter()
         .flat_map(|&(name_key, sort_key)| {
-            lyra_metadata::pair_sort_names(tag.get_strings(name_key), tag.get_strings(sort_key))
+            pair(
+                tag.get_strings(name_key).collect(),
+                tag.get_strings(sort_key).collect(),
+            )
         })
         .collect()
 }
@@ -617,6 +626,70 @@ mod tests {
             );
             assert_eq!(raw.sort_names.artists, expected_artists, "{tag_type:?}");
         }
+    }
+
+    #[test]
+    fn split_artist_values_pair_with_their_split_sort_values() {
+        let tag = format_tag(
+            lofty::tag::TagType::VorbisComments,
+            &[
+                ("TITLE", &["Song; Other"]),
+                ("TITLESORT", &["Song; Other-sort"]),
+                ("ARTIST", &["nameless; とあ"]),
+                ("ARTISTSORT", &["nameless; とあ-sort"]),
+                ("ALBUMARTIST", &["A; B"]),
+                ("ALBUMARTISTSORT", &["a"]),
+            ],
+        );
+        let raw = apply_mapping(&tag, &FileProperties::default(), "test", &default_config());
+        assert_eq!(raw.sort_names.artists, vec![sort_name("とあ", "とあ-sort")]);
+        assert_eq!(
+            raw.sort_names.titles,
+            vec![sort_name("Song; Other", "Song; Other-sort")]
+        );
+        let track = lyra_metadata::process_raw_tags(vec![raw]).remove(0);
+        assert_eq!(
+            track.artists,
+            Some(vec!["nameless".to_string(), "とあ".to_string()])
+        );
+        assert_eq!(track.sort_names.artist("とあ"), Some("とあ-sort"));
+        assert_eq!(track.sort_names.artist("nameless"), None);
+    }
+
+    #[test]
+    fn plural_artist_keys_pair_with_the_sort_values() {
+        use lofty::tag::TagType;
+
+        let sort_names = |fields: &[(&str, &[&str])]| {
+            let tag = format_tag(TagType::VorbisComments, fields);
+            apply_mapping(&tag, &FileProperties::default(), "test", &default_config()).sort_names
+        };
+
+        let plural = sort_names(&[("ARTISTS", &["A", "B"]), ("ARTISTSORT", &["a", "b"])]);
+        assert_eq!(
+            (plural.artist("A"), plural.artist("B")),
+            (Some("a"), Some("b"))
+        );
+
+        let both = sort_names(&[
+            ("ARTIST", &["A feat. B"]),
+            ("ARTISTS", &["A", "B"]),
+            ("ARTISTSORT", &["a feat. b"]),
+            ("ALBUMARTISTS", &["C", "D"]),
+            ("ALBUMARTISTSORT", &["c", "d"]),
+        ]);
+        assert_eq!((both.artist("A"), both.artist("B")), (Some("a"), Some("b")));
+        assert_eq!((both.artist("C"), both.artist("D")), (Some("c"), Some("d")));
+
+        let disagreeing = sort_names(&[
+            ("ARTIST", &["B; A"]),
+            ("ARTISTS", &["A", "B"]),
+            ("ARTISTSORT", &["b; a"]),
+        ]);
+        assert_eq!(
+            (disagreeing.artist("A"), disagreeing.artist("B")),
+            (None, None)
+        );
     }
 
     #[test]
