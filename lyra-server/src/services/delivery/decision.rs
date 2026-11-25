@@ -222,7 +222,7 @@ fn resolve_codec(
     Ok(output_format.default_codec())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct TranscodePolicy {
     /// The cap that constrains the delivery decision. `None` means the request
     /// asked for no reduction, so it must not force a re-encode.
@@ -244,7 +244,7 @@ pub(crate) struct TranscodePolicy {
 impl TranscodePolicy {
     /// Whether the policy changes the audio beyond its bit depth: a bitrate, sample rate or
     /// channel count below the source's.
-    pub(crate) fn reshapes(&self) -> bool {
+    fn reshapes(&self) -> bool {
         self.bitrate_bps.is_some() || self.sample_rate_hz.is_some() || self.channels.is_some()
     }
 }
@@ -790,7 +790,7 @@ fn source_encoding(source: &ValidatedTrackSource) -> Option<(AudioFormat, AudioC
 /// copied. A lossy encode the request sets no bitrate cap for targets the source's bitrate, within
 /// the codec's maximum, so it loses no more quality than the re-encode itself costs; one of unknown
 /// bitrate keeps the default.
-pub(crate) fn source_codec_policy(
+fn source_codec_policy(
     knobs: TranscodeKnobs,
     codec: AudioCodec,
     source: &ValidatedTrackSource,
@@ -862,29 +862,6 @@ pub(crate) fn own_encodes(source: &ValidatedTrackSource) -> Result<Vec<OwnEncode
     Ok(encodes)
 }
 
-/// `policy` for re-encoding `source` in its own codec, `codec`, as its encoder takes it: `None` when
-/// a probe found its lossy encoder refuses the source's audio, or none probed it. An encoder that
-/// lowers a target it can't use, as FFmpeg's AAC encoder does for low sample rates, encodes at
-/// what it reports, which the delivery then describes and keys.
-pub(crate) fn as_encoder_takes(
-    codec: AudioCodec,
-    mut policy: TranscodePolicy,
-    source: &ValidatedTrackSource,
-) -> Result<Option<TranscodePolicy>, DeliveryError> {
-    if codec.is_lossless() {
-        return Ok(Some(policy));
-    }
-    let Some(probe) =
-        own_encode(codec, &policy, source)?.and_then(|encode| source.own_encodes.probe(&encode))
-    else {
-        return Ok(None);
-    };
-    if let Some(bitrate_bps) = probe.bitrate_bps {
-        policy.encoder_bitrate_bps = Some(bitrate_bps);
-    }
-    Ok(Some(policy))
-}
-
 /// The kilobits per second an encoder targets for `bitrate_bps`, rounded up, or the default
 /// without one.
 fn encoder_bitrate_kbps(bitrate_bps: Option<u32>) -> u32 {
@@ -894,19 +871,95 @@ fn encoder_bitrate_kbps(bitrate_bps: Option<u32>) -> u32 {
         .unwrap_or(DEFAULT_LOSSY_BITRATE_KBPS)
 }
 
+/// How a request whose codec preferences take the source's audio as it is gets it.
+#[derive(Debug, Clone)]
+pub(crate) enum SourceAudioChoice {
+    /// The source is sent as it is.
+    Copy,
+    /// The source is re-encoded in its own codec under this policy: only trimming, or a bit depth
+    /// cap, rules copying out, and the encode changes nothing else about the audio.
+    OwnCodec(AudioCodec, TranscodePolicy),
+    /// Copying is ruled out, and the request's next preference converts the source.
+    Convert,
+}
+
+/// What a request whose preferences take `source`'s audio as it is gets: `own_codec` is the
+/// source's codec where the transcoder can re-encode it, and `fallback` the codec the preferences
+/// name next, where they name one. A trimmed source is never copied, nor is one the knobs reshape
+/// as either `fallback` or the source's codec would encode it. The source's codec then re-encodes
+/// it only when that encode changes nothing but trimming or a bit depth cap asks for, and, for a
+/// lossy codec, a probe found its encoder takes the source's audio. Streams and HLS both decide by
+/// it.
+pub(crate) fn choose_source_audio(
+    knobs: TranscodeKnobs,
+    source: &ValidatedTrackSource,
+    own_codec: Option<AudioCodec>,
+    fallback: Option<AudioCodec>,
+) -> Result<SourceAudioChoice, DeliveryError> {
+    let policy_of = |codec: Option<AudioCodec>| {
+        codec
+            .map(|codec| apply_transcode_policy(knobs, codec, source.into()))
+            .transpose()
+    };
+    let fallback_policy = policy_of(fallback)?;
+    let source_policy = policy_of(own_codec.or(source.source_codec))?;
+    let (reshaping, reference_depth) = match (&fallback_policy, &source_policy) {
+        (None, None) => {
+            let knobs = knobs.validate()?;
+            (
+                knobs.bitrate_bps.is_some()
+                    || knobs.sample_rate_hz.is_some()
+                    || knobs.channels.is_some(),
+                knobs.bit_depth.is_some(),
+            )
+        }
+        (fallback_policy, source_policy) => (
+            [fallback_policy, source_policy]
+                .into_iter()
+                .flatten()
+                .any(TranscodePolicy::reshapes),
+            fallback_policy
+                .as_ref()
+                .or(source_policy.as_ref())
+                .is_some_and(|policy| policy.bit_depth.is_some()),
+        ),
+    };
+    let own = match own_codec {
+        Some(codec) if !reshaping => Some((codec, source_codec_policy(knobs, codec, source)?)),
+        _ => None,
+    };
+    let reducing_depth = match &own {
+        Some((_, policy)) => policy.bit_depth.is_some(),
+        None => reference_depth,
+    };
+    if !(source.is_trimmed() || reshaping || reducing_depth) {
+        return Ok(SourceAudioChoice::Copy);
+    }
+    let Some((codec, mut policy)) = own else {
+        return Ok(SourceAudioChoice::Convert);
+    };
+    if !codec.is_lossless() {
+        let Some(probe) = own_encode(codec, &policy, source)?
+            .and_then(|encode| source.own_encodes.probe(&encode))
+        else {
+            return Ok(SourceAudioChoice::Convert);
+        };
+        // An encoder that lowers a target it can't use, as FFmpeg's AAC encoder does for low
+        // sample rates, encodes at what it reports, which the delivery then describes and keys.
+        if let Some(bitrate_bps) = probe.bitrate_bps {
+            policy.encoder_bitrate_bps = Some(bitrate_bps);
+        }
+    }
+    Ok(SourceAudioChoice::OwnCodec(codec, policy))
+}
+
 /// Resolves the delivery decision for a source that already has any request
 /// start offset applied.
 ///
-/// Resolution runs twice: once allowing `copy`, and — when `copy` won that
-/// first pass — once more with `copy` off, because a trimmed source or any
-/// transcode knob rules `copy` out. The copy-off answer is also what the
-/// transcode policy is derived from, so a bitrate cap is validated against the
-/// codec that would actually encode it. When only trimming, or for a lossless
-/// source a bit depth cap, rules `copy` out, the source is re-encoded in its own
-/// format and codec where it can be, so a slice of a file the client could have
-/// played as it is keeps its codec, and a lossy one its bitrate. That encode is
-/// left to the preferences when it would change the audio further, or its encoder
-/// can't take the source's audio.
+/// When the preferences pick `copy` of the source in its own format, [`choose_source_audio`]
+/// decides whether it is sent as it is, re-encoded in its own format and codec, or converted
+/// with the codec `copy` falls back to, resolved only then. Otherwise the preferences' codec
+/// encodes it.
 pub(crate) fn resolve_delivery(
     validated: &ValidatedRequest,
     source: &ValidatedTrackSource,
@@ -914,13 +967,12 @@ pub(crate) fn resolve_delivery(
     target: DeliveryTarget,
 ) -> Result<DeliveryDecision, DeliveryError> {
     let allow_copy = validated.allows_copy_of(source);
-    if !allow_copy
-        && !validated.preferred_codecs.is_empty()
+    let copy_only = !validated.preferred_codecs.is_empty()
         && validated
             .preferred_codecs
             .iter()
-            .all(|codec| matches!(codec, AudioCodec::Copy))
-    {
+            .all(|codec| matches!(codec, AudioCodec::Copy));
+    if !allow_copy && copy_only {
         return Err(DeliveryError::bad_request(
             "The source is not in copy_profiles, and codec names no codec to convert it to",
         ));
@@ -933,80 +985,92 @@ pub(crate) fn resolve_delivery(
         &source.full_path,
         allow_copy,
     )?;
-
     let copy_codec = resolve_codec(
         &validated.preferred_codecs,
         copy_output_format,
         source.entry_format,
         allow_copy,
     )?;
-    let copy_selected = matches!(copy_codec, AudioCodec::Copy);
+    if matches!(copy_codec, AudioCodec::Copy) && !allow_copy {
+        return Err(DeliveryError::bad_request(format!(
+            "Format '{}' only copies its source, and the source is not in copy_profiles",
+            copy_output_format.extension()
+        )));
+    }
 
-    let transcode_output_format = if copy_selected {
-        resolve_output_format(
+    let copies_source =
+        matches!(copy_codec, AudioCodec::Copy) && source.entry_format == Some(copy_output_format);
+    let (output_format, codec, policy) = if copies_source {
+        let fallback = resolve_output_format(
             validated.format,
             &validated.preferred_codecs,
             source.entry_format,
             &source.full_path,
             false,
-        )?
+        )
+        .and_then(|format| {
+            let codec = resolve_codec(
+                &validated.preferred_codecs,
+                format,
+                source.entry_format,
+                false,
+            )?;
+            Ok((format, codec))
+        });
+        let own = source_encoding(source);
+        let choice = choose_source_audio(
+            knobs,
+            source,
+            own.map(|(_, codec)| codec),
+            fallback.as_ref().ok().map(|(_, codec)| *codec),
+        )?;
+        match choice {
+            SourceAudioChoice::Copy => (
+                copy_output_format,
+                AudioCodec::Copy,
+                TranscodePolicy::default(),
+            ),
+            SourceAudioChoice::OwnCodec(codec, policy) => {
+                let format = own.map_or(copy_output_format, |(format, _)| format);
+                (format, codec, policy)
+            }
+            SourceAudioChoice::Convert => {
+                let (format, codec) = fallback.map_err(|error| {
+                    if copy_only {
+                        DeliveryError::bad_request(
+                            "The source can't be sent as it is, and codec names no codec to convert it to",
+                        )
+                    } else {
+                        error
+                    }
+                })?;
+                (
+                    format,
+                    codec,
+                    apply_transcode_policy(knobs, codec, source.into())?,
+                )
+            }
+        }
+    } else if matches!(copy_codec, AudioCodec::Copy) && source.is_trimmed() {
+        return Err(DeliveryError::bad_request(format!(
+            "Format '{}' only copies its source, which can't be cut sample-accurately for a CUE \
+             segment or a start offset",
+            copy_output_format.extension()
+        )));
     } else {
-        copy_output_format
+        (
+            copy_output_format,
+            copy_codec,
+            apply_transcode_policy(knobs, copy_codec, source.into())?,
+        )
     };
-    let transcode_codec = if copy_selected {
-        resolve_codec(
-            &validated.preferred_codecs,
-            transcode_output_format,
-            source.entry_format,
-            false,
-        )?
-    } else {
-        copy_codec
-    };
-
-    let policy = apply_transcode_policy(knobs, transcode_codec, source.into())?;
     let trimmed = source.is_trimmed();
-    let reshaping = policy.bitrate_bps.is_some()
-        || policy.sample_rate_hz.is_some()
-        || policy.channels.is_some();
-    let own_encoding = match source_encoding(source) {
-        Some((format, codec)) if copy_selected && !reshaping => {
-            Some((format, codec, source_codec_policy(knobs, codec, source)?))
-                .filter(|(_, _, own_policy)| !own_policy.reshapes())
-        }
-        _ => None,
-    };
-    let reducing_depth = match &own_encoding {
-        Some((_, _, own_policy)) => own_policy.bit_depth.is_some(),
-        None => policy.bit_depth.is_some(),
-    };
-    let copy_ruled_out = trimmed || reshaping || reducing_depth;
-
-    let own_encoding = match own_encoding {
-        Some((format, codec, own_policy)) if copy_selected && copy_ruled_out => {
-            as_encoder_takes(codec, own_policy, source)?.map(|policy| (format, codec, policy))
-        }
-        own_encoding => own_encoding,
-    };
-    let (output_format, codec, policy) = if copy_selected && copy_ruled_out {
-        own_encoding.unwrap_or((transcode_output_format, transcode_codec, policy))
-    } else {
-        (copy_output_format, copy_codec, policy)
-    };
     let codec = knobs
         .bit_depth
         .map_or(codec, |bits| codec.capped_to_bit_depth(bits));
 
-    if matches!(codec, AudioCodec::Copy) && !allow_copy {
-        return Err(DeliveryError::bad_request(format!(
-            "Format '{}' only copies its source, and the source is not in copy_profiles",
-            output_format.extension()
-        )));
-    }
-
-    let direct_passthrough = matches!(codec, AudioCodec::Copy)
-        && source.entry_format == Some(output_format)
-        && !copy_ruled_out;
+    let direct_passthrough =
+        matches!(codec, AudioCodec::Copy) && source.entry_format == Some(output_format);
 
     let reasons = if direct_passthrough {
         TranscodeReasons::default()
@@ -2131,6 +2195,19 @@ mod tests {
         );
         assert_eq!(unknown.output_format, AudioFormat::Opus);
         assert_eq!(unknown.codec, AudioCodec::Opus);
+
+        let validated = validate_request(None, Some("copy".to_string()), None).expect("parses");
+        let err = resolve_delivery(
+            &validated,
+            &vorbis_source(8_000, 1, None),
+            TranscodeKnobs::default(),
+            DeliveryTarget::Stream,
+        )
+        .expect_err("nothing else to convert to");
+        assert_eq!(
+            bad_request_message(err),
+            "The source can't be sent as it is, and codec names no codec to convert it to"
+        );
     }
 
     #[test]
@@ -2185,6 +2262,80 @@ mod tests {
     }
 
     #[test]
+    fn resolve_delivery_follows_the_preferences_when_the_own_codec_encode_reshapes() {
+        let source = mp3_source(Some(1_000), Some(320_000));
+
+        let capped = stream_with(
+            &source,
+            Some("copy,flac"),
+            TranscodeKnobs {
+                bitrate_bps: Some(128_000),
+                ..TranscodeKnobs::default()
+            },
+        );
+        assert_eq!(capped.output_format, AudioFormat::Flac);
+        assert_eq!(capped.codec, AudioCodec::Flac);
+
+        let resampled = stream_with(
+            &source,
+            Some("copy,opus"),
+            TranscodeKnobs {
+                sample_rate_hz: Some(22_050),
+                ..TranscodeKnobs::default()
+            },
+        );
+        assert_eq!(resampled.codec, AudioCodec::Opus);
+        assert_eq!(resampled.encoder.sample_rate_hz, None);
+    }
+
+    #[test]
+    fn resolve_delivery_converts_a_trimmed_source_its_format_cannot_hold() {
+        let mut mp3_in_m4a = mp3_source(Some(1_000), Some(320_000));
+        mp3_in_m4a.entry_format = Some(AudioFormat::M4a);
+        mp3_in_m4a.format.container = Some(SourceContainer::M4a);
+
+        let decision = stream_with(&mp3_in_m4a, Some("copy,aac"), TranscodeKnobs::default());
+        assert_eq!(decision.output_format, AudioFormat::M4a);
+        assert_eq!(decision.codec, AudioCodec::Aac);
+        assert_eq!(
+            decision.encoder.rate_control,
+            Some(RateControl::TargetBitrate {
+                bitrate_kbps: DEFAULT_LOSSY_BITRATE_KBPS
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_delivery_converts_a_source_whose_own_codec_the_knobs_reshape() {
+        let resample = TranscodeKnobs {
+            sample_rate_hz: Some(32_000),
+            ..TranscodeKnobs::default()
+        };
+        for start_ms in [None, Some(1_000)] {
+            let decision = stream_with(
+                &mp3_source(start_ms, Some(320_000)),
+                Some("copy,opus"),
+                resample,
+            );
+            assert_eq!(decision.codec, AudioCodec::Opus, "{start_ms:?}");
+
+            let validated = validate_request(None, Some("copy".to_string()), None).expect("parses");
+            let err = resolve_delivery(
+                &validated,
+                &probe_own_encodes_now(mp3_source(start_ms, Some(320_000))),
+                resample,
+                DeliveryTarget::Stream,
+            )
+            .expect_err("nothing to convert to");
+            assert_eq!(
+                bad_request_message(err),
+                "The source can't be sent as it is, and codec names no codec to convert it to",
+                "{start_ms:?}"
+            );
+        }
+    }
+
+    #[test]
     fn resolve_delivery_converts_a_trimmed_source_of_a_layout_no_probe_knows() {
         let mut quad = vorbis_source(48_000, 4, Some(256_000));
         quad.entry_format = Some(AudioFormat::Opus);
@@ -2229,47 +2380,82 @@ mod tests {
     }
 
     #[test]
-    fn resolve_delivery_follows_the_preferences_when_the_own_codec_encode_reshapes() {
-        let source = mp3_source(Some(1_000), Some(320_000));
+    fn resolve_delivery_refuses_to_remux_a_trimmed_source() {
+        let mut wav = flac_source(None, None);
+        wav.entry_format = Some(AudioFormat::Wav);
+        wav.source_codec = Some(AudioCodec::PcmS16Le);
+        let validated = validate_request(Some("caf".to_string()), None, None).expect("parses");
 
-        let capped = stream_with(
-            &source,
-            Some("copy,flac"),
+        let whole = resolve_delivery(
+            &validated,
+            &wav,
+            TranscodeKnobs::default(),
+            DeliveryTarget::Download,
+        )
+        .expect("a whole wav remuxes");
+        assert_eq!(whole.codec, AudioCodec::Copy);
+        assert!(!whole.direct_passthrough);
+
+        let trimmed = crate::services::delivery::apply_request_start_offset(wav, Some(1_001))
+            .expect("the offset applies");
+        let err = resolve_delivery(
+            &validated,
+            &trimmed,
+            TranscodeKnobs::default(),
+            DeliveryTarget::Download,
+        )
+        .expect_err("caf only copies");
+        assert_eq!(
+            bad_request_message(err),
+            "Format 'caf' only copies its source, which can't be cut sample-accurately for a CUE \
+             segment or a start offset"
+        );
+    }
+
+    #[test]
+    fn resolve_delivery_copies_or_reencodes_for_copy_alone() {
+        let validated =
+            validate_request(None, Some("copy".to_string()), Some("mp3/mp3".to_string()))
+                .expect("parses");
+        let resolve = |source: &ValidatedTrackSource| {
+            resolve_delivery(
+                &validated,
+                &probe_own_encodes_now(source.clone()),
+                TranscodeKnobs::default(),
+                DeliveryTarget::Stream,
+            )
+            .expect("copy alone resolves")
+        };
+
+        let whole = resolve(&mp3_source(None, Some(320_000)));
+        assert!(whole.direct_passthrough);
+
+        let offset = resolve(
+            &crate::services::delivery::apply_request_start_offset(
+                mp3_source(None, Some(320_000)),
+                Some(1_000),
+            )
+            .expect("the offset applies"),
+        );
+        assert!(!offset.direct_passthrough);
+        assert_eq!(offset.codec, AudioCodec::Mp3);
+        assert_eq!(
+            offset.encoder.rate_control,
+            Some(RateControl::TargetBitrate { bitrate_kbps: 320 })
+        );
+
+        let flac = validate_request(None, Some("copy".to_string()), None).expect("parses");
+        let flac = resolve_delivery(
+            &flac,
+            &flac_source(None, None),
             TranscodeKnobs {
                 bitrate_bps: Some(128_000),
                 ..TranscodeKnobs::default()
             },
-        );
-        assert_eq!(capped.output_format, AudioFormat::Flac);
-        assert_eq!(capped.codec, AudioCodec::Flac);
-
-        let resampled = stream_with(
-            &source,
-            Some("copy,opus"),
-            TranscodeKnobs {
-                sample_rate_hz: Some(22_050),
-                ..TranscodeKnobs::default()
-            },
-        );
-        assert_eq!(resampled.codec, AudioCodec::Opus);
-        assert_eq!(resampled.encoder.sample_rate_hz, None);
-    }
-
-    #[test]
-    fn resolve_delivery_converts_a_trimmed_source_its_format_cannot_hold() {
-        let mut mp3_in_m4a = mp3_source(Some(1_000), Some(320_000));
-        mp3_in_m4a.entry_format = Some(AudioFormat::M4a);
-        mp3_in_m4a.format.container = Some(SourceContainer::M4a);
-
-        let decision = stream_with(&mp3_in_m4a, Some("copy,aac"), TranscodeKnobs::default());
-        assert_eq!(decision.output_format, AudioFormat::M4a);
-        assert_eq!(decision.codec, AudioCodec::Aac);
-        assert_eq!(
-            decision.encoder.rate_control,
-            Some(RateControl::TargetBitrate {
-                bitrate_kbps: DEFAULT_LOSSY_BITRATE_KBPS
-            })
-        );
+            DeliveryTarget::Stream,
+        )
+        .expect("a lossless source ignores the cap");
+        assert!(flac.direct_passthrough);
     }
 
     #[test]
