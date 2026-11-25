@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::TrackMetadata;
 
-/// Fill `None` fields on `meta` from filename and parent directory.
+/// Fill `None` fields on `meta` from the file name.
 /// `known_artists` = artist names collected from tag data across the directory group.
 /// Without `stem_names_track`, the stem gives only disc and track numbers.
 pub fn fill_from_filename(
@@ -41,13 +41,6 @@ pub fn fill_from_filename(
         if meta.title.is_none() {
             meta.title = Some(title.to_string());
         }
-    }
-
-    if meta.album.is_none()
-        && let Some(parent) = file_path.parent().and_then(|p| p.file_name())
-        && let Some(name) = parent.to_str()
-    {
-        meta.album = Some(name.to_string());
     }
 }
 
@@ -248,7 +241,7 @@ mod tests {
         assert_eq!(meta.track, Some(4));
         assert_eq!(meta.disc, None);
         assert_eq!(meta.title.as_deref(), Some("ライアー -Instrumental-"));
-        assert_eq!(meta.album.as_deref(), Some("SomeAlbum"));
+        assert_eq!(meta.album, None, "the folder names no album");
     }
 
     #[test]
@@ -369,12 +362,10 @@ mod tests {
         let mut meta = empty_meta();
         meta.title = Some("Existing Title".to_string());
         meta.track = Some(99);
-        meta.album = Some("Existing Album".to_string());
         let path = Path::new("/music/DirAlbum/05. Different Title.flac");
         fill_from_filename(&mut meta, path, &[], true);
         assert_eq!(meta.title.as_deref(), Some("Existing Title"));
         assert_eq!(meta.track, Some(99));
-        assert_eq!(meta.album.as_deref(), Some("Existing Album"));
     }
 
     #[test]

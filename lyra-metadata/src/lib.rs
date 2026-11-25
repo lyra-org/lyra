@@ -320,7 +320,6 @@ pub fn process_raw_tags(raw_tags: Vec<RawTrackTags>) -> Vec<TrackMetadata> {
         .collect();
     for (meta, (path, stem_names_track)) in processed.iter_mut().zip(paths.iter()) {
         if meta.title.is_none()
-            || meta.album.is_none()
             || meta.track.is_none()
             || meta.disc.is_none()
             || meta.artists.is_none()
