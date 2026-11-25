@@ -314,6 +314,73 @@ mod tests {
     }
 
     #[test]
+    fn local_lyrics_follow_the_file_the_track_took_over() -> anyhow::Result<()> {
+        use lyra_db::{
+            fixtures::{
+                insert_file_entry,
+                insert_track_source,
+            },
+            lyrics::{
+                LocalOrigin,
+                LyricsInput,
+                LyricsKind,
+            },
+        };
+
+        let mut db = new_test_db()?;
+        let library = lyra_db::test_db::insert_library(&mut db, "Music", "/music")?;
+        let placed = |db: &mut DbAny, name: &str, words: &str| -> anyhow::Result<(DbId, DbId)> {
+            let track = insert_track(db, name)?;
+            let entry = insert_file_entry(db, library, name)?;
+            let source = insert_track_source(db, track, entry, name)?;
+            let input = LyricsInput {
+                language: "und".to_string(),
+                plain_text: words.to_string(),
+                lines: Vec::new(),
+                last_checked_at_ms: 1,
+            };
+            db.transaction_mut(|t| {
+                lyra_db::lyrics::sync_local(
+                    t,
+                    source,
+                    LocalOrigin::Sidecar,
+                    vec![input],
+                    true,
+                    None,
+                )
+            })?;
+            Ok((track, source))
+        };
+        let (missing, lost_source) = placed(&mut db, "gone.flac", "Gone words")?;
+        let (target, kept_source) = placed(&mut db, "here.flac", "Here words")?;
+        let lost_row = lyra_db::lyrics::local_for_source(&db, lost_source)?.remove(0);
+        let id = |db: &DbAny, track| {
+            lyra_db::lookup::find_id_by_db_id(db, track).map(|id| id.expect("public id"))
+        };
+        let (missing_id, target_id) = (id(&db, missing)?, id(&db, target)?);
+
+        db.transaction_mut(|t| take_over(t, missing, target, &missing_id, &target_id))?;
+
+        let rows = lyra_db::lyrics::get_visible_for_track(&db, missing, None)?;
+        assert_eq!(rows.len(), 1, "only the file it plays now");
+        assert_eq!(rows[0].kind, LyricsKind::Local);
+        assert_eq!(rows[0].plain_text, "Here words");
+        assert_eq!(
+            lyra_db::lyrics::local_for_source(&db, kept_source)?.len(),
+            1
+        );
+        let lost_row: DbId = lost_row.db_id.expect("row").into();
+        assert!(
+            !matches!(
+                lyra_db::graph::element_kind(&db, lost_row),
+                Ok(Some(kind)) if kind == "Lyrics"
+            ),
+            "the lost file's lyrics went with it"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_play_counted_for_the_target_is_a_duplicate_for_the_track_that_took_over()
     -> anyhow::Result<()> {
         use crate::services::listens::{

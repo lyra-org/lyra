@@ -158,6 +158,31 @@ pub fn insert_file_entry(db: &mut DbAny, parent: DbId, name: &str) -> anyhow::Re
     Ok(entry_db_id)
 }
 
+/// A primary embedded-tags source of `track` playing `entry`, keyed `key`.
+pub fn insert_track_source(
+    db: &mut DbAny,
+    track: DbId,
+    entry: DbId,
+    key: &str,
+) -> anyhow::Result<DbId> {
+    db.transaction_mut(|t| {
+        super::track_sources::upsert(
+            t,
+            track,
+            entry,
+            super::track_sources::TrackSourceUpsert {
+                source_kind: "embedded_tags".to_string(),
+                source_key: key.to_string(),
+                is_primary: true,
+                start_ms: None,
+                end_ms: None,
+                format: Default::default(),
+            },
+            None,
+        )
+    })
+}
+
 #[cfg(any(test, feature = "testing"))]
 pub fn connect_credit(
     db: &mut DbAny,

@@ -614,6 +614,23 @@ async fn build_track_context(
     Ok(Some((context, preferred_languages, local, track.id)))
 }
 
+/// Whether the track has lyrics a rescan leaves alone: manual or provider ones, or local ones
+/// with meaningful synced lines. Plain local text still asks the providers.
+fn has_lyrics(
+    db: &agdb::DbAny,
+    track_db_id: DbId,
+    providers: &crate::services::providers::ActiveProviders,
+    duration_ms: Option<u64>,
+) -> Result<bool> {
+    let mut candidates = selection::visible_for_track(db, track_db_id, None)?;
+    candidates.retain(|lyrics| {
+        lyrics.kind != lyra_db::lyrics::LyricsKind::Local
+            || selection::has_meaningful_synced(lyrics, duration_ms)
+    });
+    let ranking = selection::Ranking::default();
+    Ok(selection::pick_preferred(&candidates, providers, ranking, duration_ms).is_some())
+}
+
 /// `force_refresh = true` includes tracks that already have preferred lyrics.
 pub(crate) async fn rescan(force_refresh: bool, cancel: CancellationToken) -> Result<()> {
     let track_ids: Vec<(DbId, String)> = {
@@ -625,14 +642,8 @@ pub(crate) async fn rescan(force_refresh: bool, cancel: CancellationToken) -> Re
             let Some(track_db_id) = track.db_id.clone().map(DbId::from) else {
                 continue;
             };
-            if !force_refresh {
-                let candidates = selection::visible_for_track(&db, track_db_id, None)?;
-                let ranking = selection::Ranking::default();
-                if selection::pick_preferred(&candidates, &providers, ranking, track.duration_ms)
-                    .is_some()
-                {
-                    continue;
-                }
+            if !force_refresh && has_lyrics(&db, track_db_id, &providers, track.duration_ms)? {
+                continue;
             }
             filtered.push((track_db_id, track.id));
         }
@@ -686,6 +697,73 @@ mod tests {
     };
 
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn a_rescan_skips_tracks_with_lyrics_but_plain_local_text() -> anyhow::Result<()> {
+        use lyra_db::lyrics::{
+            LineInput,
+            LocalOrigin,
+            LyricsInput,
+        };
+
+        let mut db = lyra_db::test_db::new_test_db()?;
+        let library = lyra_db::test_db::insert_library(&mut db, "Music", "/music")?;
+        let providers = crate::services::providers::ActiveProviders::from_configs(vec![
+            lyra_db::ProviderConfig {
+                db_id: None,
+                provider_id: "plug".to_string(),
+                position: 0,
+                enabled: true,
+            },
+        ]);
+        let input = |lines: Vec<LineInput>| LyricsInput {
+            language: "und".to_string(),
+            plain_text: "Words".to_string(),
+            lines,
+            last_checked_at_ms: 1,
+        };
+        let line = |ts_ms| LineInput {
+            ts_ms,
+            text: "Line".to_string(),
+            words: Vec::new(),
+        };
+        let mut track_with = |name: &str, lines: Vec<LineInput>| -> anyhow::Result<DbId> {
+            let track = lyra_db::fixtures::insert_track(&mut db, name)?;
+            let entry = lyra_db::fixtures::insert_file_entry(&mut db, library, name)?;
+            let source = lyra_db::fixtures::insert_track_source(&mut db, track, entry, name)?;
+            let rows = vec![input(lines)];
+            db.transaction_mut(|t| {
+                lyra_db::lyrics::sync_local(
+                    t,
+                    source,
+                    LocalOrigin::Embedded,
+                    rows,
+                    true,
+                    Some(10_000),
+                )
+            })?;
+            Ok(track)
+        };
+        let plain = track_with("plain.flac", Vec::new())?;
+        let synced = track_with("synced.flac", vec![line(1_000), line(8_000)])?;
+        let provided = track_with("provided.flac", Vec::new())?;
+        lyra_db::lyrics::upsert_from_plugin(
+            &mut db,
+            provided,
+            input(Vec::new()),
+            "fetched".to_string(),
+            "plug",
+            None,
+        )?;
+
+        assert!(!has_lyrics(&db, plain, &providers, Some(10_000))?);
+        assert!(has_lyrics(&db, synced, &providers, Some(10_000))?);
+        assert!(
+            has_lyrics(&db, provided, &providers, Some(10_000))?,
+            "a provider's lyrics count though plain local text ranks above them"
+        );
+        Ok(())
+    }
 
     #[test]
     fn require_paths_check_external_ids_by_scheme() {

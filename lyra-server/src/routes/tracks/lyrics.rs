@@ -570,8 +570,12 @@ pub(super) fn openapi_routes() -> aide::axum::ApiRouter {
 fn get_track_lyrics_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get track lyrics").description(
         "Returns the best visible stored lyrics for a track. Automatic precedence is the caller's \
-         personal manual lyrics, shared manual lyrics, then enabled providers; a personal lyric \
-         remains preferred even when it does not match `language`. \
+         personal manual lyrics, shared manual lyrics, then local lyrics and enabled providers \
+         together; a personal lyric remains preferred even when it does not match `language`. \
+         Local lyrics, read by a library sync from an audio file's tags or the `.lrc` file of the \
+         same name beside it, rank ahead of providers only after language and synced coverage: \
+         a provider's synced lyrics beat local plain text. Among local lyrics, a `.lrc` file's \
+         rank ahead of tags'. \
          `?format=json|plain|lrc` controls the response format (default json). Use `?language=` to \
          prefer an ISO-639-1/3 code or language name; when no stored lyric matches, \
          the server falls back to the best available lyric; the `language` field on the \
@@ -590,7 +594,8 @@ fn get_track_lyrics_candidates_docs(op: TransformOperation) -> TransformOperatio
         "Enumerates stored candidates currently visible and eligible for the caller, best first. \
          For the same `language` and `format`, and with no `provider`, the order matches \
          `GET /api/tracks/{id}/lyrics`, whose response is the first candidate. The list contains \
-         enabled-provider rows, the shared manual row, and only the caller's personal row. \
+         enabled-provider rows, local rows, the shared manual row, and only the caller's personal \
+         row. \
          `format=lrc` omits candidates without meaningful synced coverage. Returns 400 for an \
          unsupported `format` or an unrecognized `language`, and 404 if the track does not exist \
          or is hidden from the caller.",
@@ -605,7 +610,8 @@ fn put_personal_track_lyrics_docs(op: TransformOperation) -> TransformOperation 
          lyrics JSON, `application/lrc` and `text/x-lrc` accept raw LRC text, and `text/plain` \
          stores non-timestamped plain text. Raw uploads use `?language=` for the stored language, \
          defaulting to `und`. All formats use a server-controlled singleton identity and are \
-         visible only to their owner.",
+         visible only to their owner. Local lyrics stay as they are; personal lyrics rank above \
+         them.",
     )
 }
 
@@ -624,7 +630,8 @@ fn put_shared_track_lyrics_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Write shared track lyrics").description(
         "Creates or replaces the track's singleton shared manual lyrics. Requires \
          `ManageMetadata` and track access. The server controls the manual identity, and the \
-         REST surface cannot impersonate a metadata provider.",
+         REST surface cannot impersonate a metadata provider. Shared lyrics rank above local \
+         lyrics, which no endpoint writes or deletes: they follow the library's files.",
     )
 }
 
@@ -633,7 +640,7 @@ fn delete_shared_track_lyrics_docs(op: TransformOperation) -> TransformOperation
     op.summary("Delete shared track lyrics")
         .description(
             "Deletes only the shared manual lyrics. Requires `ManageMetadata` and track access; \
-             personal and provider rows are left intact. Idempotent.",
+             personal, provider and local rows are left intact. Idempotent.",
         )
         .response::<204, ()>()
 }

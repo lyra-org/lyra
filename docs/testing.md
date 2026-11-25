@@ -226,7 +226,10 @@ updated = 1700000000000 # optional last change of the playback and its play, in 
 key = "fetched"      # optional; the entry's public id goes in `ids`
 track = "s1"
 provider = "lrclib"  # optional; a provider's entry, the provider enabled in order of first appearance
-user = "owner"       # optional; the user's personal entry. Without provider or user, the shared one
+user = "owner"       # optional; the user's personal entry
+origin = "sidecar"   # optional; the entry a sync read for the track's primary source, from its
+                     # tags (`embedded`) or its `.lrc` file (`sidecar`). Without one of the
+                     # three, the shared entry
 language = "eng"     # optional; `und` by default
 content_type = "application/lrc" # optional; as an upload names it, `text/plain` by default
 body = "[00:01.00]One\n[01:40.00]Two"

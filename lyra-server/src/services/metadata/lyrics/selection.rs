@@ -16,6 +16,7 @@ use crate::services::{
 };
 use lyra_db::{
     Lyrics,
+    lyrics::LocalOrigin,
     lyrics::LyricsDetail,
     lyrics::LyricsKind,
 };
@@ -84,9 +85,10 @@ pub(crate) struct Ranking<'a> {
     pub(crate) require_synced: bool,
 }
 
-/// Ordering, best first (first difference wins): personal, shared manual, language match,
-/// `has_meaningful_synced` (≥ `MIN_SYNCED_LINES` non-zero-ts lines AND `max_synced_ts_ms`
-/// ≥ 50% of duration), provider position, newer `updated_at_ms`, `provider_id` asc.
+/// Ordering, best first (first difference wins): personal, shared manual, then local and provider
+/// rows together; language match; `has_meaningful_synced` (≥ `MIN_SYNCED_LINES` non-zero-ts lines
+/// AND `max_synced_ts_ms` ≥ 50% of duration); position: local sidecar, local embedded, then
+/// providers in their order; newer `updated_at_ms`, `provider_id` asc, `id` asc.
 fn rank_order(
     a: &Lyrics,
     b: &Lyrics,
@@ -97,18 +99,23 @@ fn rank_order(
     let tier = |lyrics: &Lyrics| match lyrics.kind {
         LyricsKind::Personal => 0_u8,
         LyricsKind::Shared => 1,
-        LyricsKind::Provider => 2,
+        LyricsKind::Local | LyricsKind::Provider => 2,
     };
     let language = |lyrics: &Lyrics| {
         !language_hint.is_some_and(|hint| language_matches(&lyrics.language, hint))
     };
     let unsynced = |lyrics: &Lyrics| !has_meaningful_synced(lyrics, duration_ms);
-    let position = |lyrics: &Lyrics| {
-        lyrics
-            .provider_id
-            .as_deref()
-            .and_then(|provider_id| providers.position(provider_id))
-            .unwrap_or(u32::MAX)
+    let position = |lyrics: &Lyrics| match (lyrics.kind, lyrics.origin) {
+        (LyricsKind::Local, Some(LocalOrigin::Sidecar)) => (0_u8, 0),
+        (LyricsKind::Local, _) => (1, 0),
+        _ => (
+            2,
+            lyrics
+                .provider_id
+                .as_deref()
+                .and_then(|provider_id| providers.position(provider_id))
+                .unwrap_or(u32::MAX),
+        ),
     };
 
     tier(a)
@@ -118,6 +125,7 @@ fn rank_order(
         .then_with(|| position(a).cmp(&position(b)))
         .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
         .then_with(|| a.provider_id.cmp(&b.provider_id))
+        .then_with(|| a.id.cmp(&b.id))
 }
 
 /// Whether `ranking` keeps `lyrics`. Provider rows are eligible while their provider is active.
@@ -275,6 +283,7 @@ mod tests {
             provider_lyrics_id: (kind == Provider).then(|| id.to_string()),
             language: language.to_string(),
             kind,
+            origin: None,
             plain_text: String::new(),
             line_count,
             synced_line_count,
@@ -312,6 +321,122 @@ mod tests {
             },
             duration_ms,
         )
+    }
+
+    fn local(id: &str, origin: LocalOrigin, language: &str, max_synced_ts_ms: u64) -> Lyrics {
+        Lyrics {
+            origin: Some(origin),
+            ..lyrics(
+                id,
+                "",
+                language,
+                LyricsKind::Local,
+                10,
+                max_synced_ts_ms,
+                1000,
+            )
+        }
+    }
+
+    fn ranked_ids(
+        candidates: &[Lyrics],
+        providers: &ActiveProviders,
+        language_hint: Option<&str>,
+    ) -> Vec<String> {
+        let ranking = Ranking {
+            language_hint,
+            ..Ranking::default()
+        };
+        rank(candidates, providers, ranking, Some(200_000))
+            .into_iter()
+            .map(|lyrics| lyrics.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn local_lyrics_rank_with_providers_ahead_of_them() {
+        use LocalOrigin::{
+            Embedded,
+            Sidecar,
+        };
+        let providers = ActiveProviders::from_configs(vec![provider("plug", 0)]);
+        let synced_provider = lyrics("ps", "plug", "eng", Provider, 10, 180_000, 5000);
+        let plain_provider = lyrics("pp", "plug", "eng", Provider, 0, 0, 5000);
+
+        assert_eq!(
+            ranked_ids(
+                &[local("lp", Embedded, "eng", 0), synced_provider.clone()],
+                &providers,
+                None
+            ),
+            ["ps", "lp"],
+            "synced provider lyrics beat plain local text"
+        );
+        assert_eq!(
+            ranked_ids(
+                &[
+                    synced_provider.clone(),
+                    local("ls", Embedded, "eng", 180_000)
+                ],
+                &providers,
+                None
+            ),
+            ["ls", "ps"],
+            "synced local lyrics beat synced provider lyrics"
+        );
+        assert_eq!(
+            ranked_ids(
+                &[plain_provider, local("lp", Embedded, "eng", 0)],
+                &providers,
+                None
+            ),
+            ["lp", "pp"]
+        );
+        assert_eq!(
+            ranked_ids(
+                &[
+                    local("embedded", Embedded, "eng", 180_000),
+                    local("sidecar", Sidecar, "eng", 180_000)
+                ],
+                &providers,
+                None
+            ),
+            ["sidecar", "embedded"]
+        );
+        assert_eq!(
+            ranked_ids(
+                &[
+                    local("ls", Sidecar, "eng", 180_000),
+                    synced_provider.clone()
+                ],
+                &providers,
+                Some("fra")
+            ),
+            ["ls", "ps"],
+            "no match either way"
+        );
+        let french = lyrics("pf", "plug", "fra", Provider, 0, 0, 5000);
+        assert_eq!(
+            ranked_ids(
+                &[local("ls", Sidecar, "eng", 180_000), french],
+                &providers,
+                Some("fra")
+            ),
+            ["pf", "ls"],
+            "language decides before the position"
+        );
+        assert_eq!(
+            ranked_ids(
+                &[
+                    local("ls", Sidecar, "eng", 180_000),
+                    lyrics("shared", "", "eng", Shared, 0, 0, 1)
+                ],
+                &providers,
+                None
+            ),
+            ["shared", "ls"],
+            "manual lyrics beat everything"
+        );
     }
 
     #[test]
@@ -383,6 +508,7 @@ mod tests {
             provider_lyrics_id: Some("forged".to_string()),
             language: "eng".to_string(),
             kind: Provider,
+            origin: None,
             plain_text: String::new(),
             line_count: 50,
             synced_line_count: 1,

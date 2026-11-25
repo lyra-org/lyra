@@ -84,20 +84,20 @@ pub struct LyricsResponse {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "The lyrics entry's ID, kept while the entry is rewritten: a provider's re-fetch or a new upload to the same scope keeps it."
+            description = "The lyrics entry's ID, kept while the entry is rewritten: a provider's re-fetch, a new upload to the same scope, or a sync reading changed local lyrics keeps it."
         )
     )]
     pub id: String,
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Metadata provider ID; omitted for manual lyrics.")
+        schemars(description = "Metadata provider ID; omitted for manual and local lyrics.")
     )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "The provider's own ID for these lyrics; omitted for manual lyrics."
+            description = "The provider's own ID for these lyrics; omitted for manual and local lyrics."
         )
     )]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,9 +153,16 @@ pub enum LyricsScopeResponse {
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Serialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "docgen",
+    schemars(
+        description = "`manual` is a user's upload; `provider` came from a metadata provider; `local` was read from the library's files by a sync: an audio file's lyrics tags, or the `.lrc` file of the same name beside it. Local lyrics are shared and read-only; uploading shared or personal lyrics overrides them."
+    )
+)]
 pub enum LyricsSourceResponse {
     Manual,
     Provider,
+    Local,
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
@@ -215,7 +222,7 @@ impl LyricsScopeResponse {
     pub(crate) fn from_lyrics(lyrics: &lyra_db::Lyrics) -> Self {
         match lyrics.kind {
             LyricsKind::Personal => Self::Personal,
-            LyricsKind::Shared | LyricsKind::Provider => Self::Shared,
+            LyricsKind::Shared | LyricsKind::Provider | LyricsKind::Local => Self::Shared,
         }
     }
 }
@@ -225,6 +232,7 @@ impl LyricsSourceResponse {
         match lyrics.kind {
             LyricsKind::Personal | LyricsKind::Shared => Self::Manual,
             LyricsKind::Provider => Self::Provider,
+            LyricsKind::Local => Self::Local,
         }
     }
 }

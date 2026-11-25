@@ -1,0 +1,26 @@
+run_as = "admin"
+
+[[users]]
+key = "admin"
+admin = true
+
+[[releases]]
+key = "album"
+title = "Album"
+
+[[tracks]]
+key = "song"
+title = "Song"
+release = "album"
+file = "song.opus"
+
+[[lyrics]]
+track = "song"
+provider = "first"
+body = "Fetched words"
+
+[[lyrics]]
+key = "tagged"
+track = "song"
+origin = "embedded"
+body = "Tagged words"

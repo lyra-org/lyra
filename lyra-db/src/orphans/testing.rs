@@ -179,16 +179,8 @@ pub fn assert_collected(db: &DbAny) -> anyhow::Result<()> {
             releases.push(release);
         }
     }
-    let sources = db.exec(
-        QueryBuilder::search()
-            .elements()
-            .where_()
-            .key("db_element_id")
-            .value("TrackSource")
-            .query(),
-    )?;
     let mut track_sources = Vec::new();
-    for source in sources.ids() {
+    for source in all_of(db, "TrackSource")? {
         if inbound_neighbor_ids(db, source, "Track")?.is_empty() {
             track_sources.push(source);
         }
@@ -205,16 +197,48 @@ pub fn assert_collected(db: &DbAny) -> anyhow::Result<()> {
             cue_sheets.push(sheet);
         }
     }
+    let mut lyrics = Vec::new();
+    for row in all_of(db, "Lyrics")? {
+        if inbound_neighbor_ids(db, row, "Track")?.is_empty()
+            && inbound_neighbor_ids(db, row, "TrackSource")?.is_empty()
+        {
+            lyrics.push(row);
+        }
+    }
+    let mut lyric_parts = Vec::new();
+    for (part, parent) in [("LyricLine", "Lyrics"), ("LyricWord", "LyricLine")] {
+        for id in all_of(db, part)? {
+            if inbound_neighbor_ids(db, id, parent)?.is_empty() {
+                lyric_parts.push(id);
+            }
+        }
+    }
     for (kind, orphans) in [
         ("tracks without an entry", tracks),
         ("releases without a track", releases),
         ("track sources without a track", track_sources),
         ("cue tracks without a source", cue_tracks),
         ("cue sheets without a cue track", cue_sheets),
+        ("lyrics without a track or track source", lyrics),
+        ("lyric lines and words without their parent", lyric_parts),
     ] {
         anyhow::ensure!(orphans.is_empty(), "{kind}: {:?}", sorted(orphans));
     }
     assert_artists_tracked(db)
+}
+
+/// Every `kind` node, by a scan of every element.
+fn all_of(db: &DbAny, kind: &str) -> anyhow::Result<Vec<DbId>> {
+    Ok(db
+        .exec(
+            QueryBuilder::search()
+                .elements()
+                .where_()
+                .key("db_element_id")
+                .value(kind)
+                .query(),
+        )?
+        .ids())
 }
 
 /// Fails unless nothing at all is unreferenced, as a collection of the artist candidates that

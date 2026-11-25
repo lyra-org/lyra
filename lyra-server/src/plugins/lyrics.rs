@@ -71,12 +71,13 @@ enum LyricsScope {
 
 #[harmony_macros::string_enum(
     name = "LyricsSource",
-    description = "Where a lyrics entry came from: a user's upload (`manual`) or a metadata provider (`provider`)."
+    description = "Where a lyrics entry came from: a user's upload (`manual`), a metadata provider (`provider`), or the library's files (`local`): an audio file's lyrics tags or the `.lrc` file of the same name beside it, read by a library sync. Local entries are shared and read-only; uploading shared or personal lyrics overrides them."
 )]
 #[derive(Clone, Copy)]
 enum LyricsSource {
     Manual,
     Provider,
+    Local,
 }
 
 /// Serializes a string enum as its string.
@@ -205,11 +206,14 @@ impl LyricsSummary {
             language: lyrics.language.clone(),
             scope: match lyrics.kind {
                 LyricsKind::Personal => LyricsScope::Personal,
-                LyricsKind::Shared | LyricsKind::Provider => LyricsScope::Shared,
+                LyricsKind::Shared | LyricsKind::Provider | LyricsKind::Local => {
+                    LyricsScope::Shared
+                }
             },
             source: match lyrics.kind {
                 LyricsKind::Provider => LyricsSource::Provider,
                 LyricsKind::Personal | LyricsKind::Shared => LyricsSource::Manual,
+                LyricsKind::Local => LyricsSource::Local,
             },
             synced: lyrics_service::has_meaningful_synced(lyrics, duration_ms),
             has_word_cues: lyrics.has_word_cues,
@@ -280,7 +284,7 @@ fn parse_lrc_input(text: String, language: Option<String>) -> anyhow::Result<Par
 
 #[harmony_macros::module(
     id = "lyra/lyrics",
-    description = "Track lyrics: the entries metadata providers fetch, the one shared entry users with the manage_metadata permission upload, and each user's own personal entry. An entry is ranked by its scope and source (personal, then shared, then provider), whether its language matches a requested one, whether its synced lines cover at least half the track, its provider's position, then how recently it changed. Provider entries count while their provider is enabled.",
+    description = "Track lyrics: the entries metadata providers fetch, those a library sync reads from the track's files, the one shared entry users with the manage_metadata permission upload, and each user's own personal entry. An entry is ranked by its scope and source (personal, then shared, then local and provider entries together), whether its language matches a requested one, whether its synced lines cover at least half the track, its position (local entries from `.lrc` files, then from tags, then providers in their order), then how recently it changed. Provider entries count while their provider is enabled.",
     docs_feature = "docgen",
     extend = install_limits,
     describe = describe_limits
@@ -423,7 +427,7 @@ impl LyricsModule {
     }
 
     #[harmony(
-        description = "Removes every lyrics entry of the track: the providers', the shared one and every user's personal ones. Returns false when the track is missing, hidden from the caller, or has no lyrics. Raises when the caller lacks the manage_metadata permission. Needs the `lyra.lyrics.all` scope too."
+        description = "Removes every lyrics entry of the track but the local ones: the providers', the shared one and every user's personal ones. Returns false when the track is missing, hidden from the caller, or has none of those. Raises when the caller lacks the manage_metadata permission. Needs the `lyra.lyrics.all` scope too."
     )]
     async fn remove_all(
         track_id: String,

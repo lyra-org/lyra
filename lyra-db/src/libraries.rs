@@ -616,7 +616,7 @@ pub fn delete(
         }
     }
     // Before anything is collected, so no id here names an element reissued since it was read.
-    db.exec_mut(QueryBuilder::remove().ids(children).query())?;
+    super::lyrics::remove_with_local_rows(db, &children)?;
     super::metadata::cascade_remove_entities_in_txn(db, &entities)?;
     // A track another library reaches may have played this library's files alone.
     super::orphans::collect(db, left)?;

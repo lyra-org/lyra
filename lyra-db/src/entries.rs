@@ -831,9 +831,7 @@ pub fn remove_missing(
         }
         dependents.sort_unstable();
         dependents.dedup();
-        if !dependents.is_empty() {
-            t.exec_mut(QueryBuilder::remove().ids(&dependents).query())?;
-        }
+        crate::lyrics::remove_with_local_rows(t, &dependents)?;
         t.exec_mut(QueryBuilder::remove().ids(&order).query())?;
         crate::orphans::collect(t, left)
     })?;

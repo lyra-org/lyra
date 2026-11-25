@@ -5,9 +5,10 @@
 
 //! Collecting what a write leaves unreferenced.
 //!
-//! A track with no entry to play, a release with no track, a track source no track plays, a cue
-//! track no source plays and a cue sheet with no cue track go in the write that leaves them so:
-//! that write names them as [`Candidates`] and [`collect`] removes the ones nothing holds.
+//! A track with no entry to play, a release with no track, a track source no track plays, with the
+//! lyrics read for it, a cue track no source plays and a cue sheet with no cue track go in the
+//! write that leaves them so: that write names them as [`Candidates`] and [`collect`] removes the
+//! ones nothing holds.
 //!
 //! Artists wait. Several writes build one up before anything references it, and a refresh drops
 //! and re-adds them across writes, so a write that may leave an artist unreferenced only marks it
@@ -165,7 +166,7 @@ pub fn collect(db: &mut impl DbAccess, candidates: Candidates) -> anyhow::Result
     for &source in &track_sources {
         cue_tracks.extend(neighbor_ids(db, source, "CueTrack")?);
     }
-    remove_elements(db, &track_sources)?;
+    super::lyrics::remove_with_local_rows(db, &track_sources)?;
 
     let cue_tracks = unheld(db, &cue_tracks, "CueTrack", |cue_track| {
         Ok(!inbound_neighbor_ids(db, cue_track, "TrackSource")?.is_empty())

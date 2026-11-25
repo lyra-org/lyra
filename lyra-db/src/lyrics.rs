@@ -32,6 +32,10 @@ const EDGE_WORD_IDX_KEY: &str = "word_idx";
 /// never cross domains, and the edge leaves the user so track→lyrics walks never reach users.
 const LYRICS_OWNER_KEY: &str = "lyrics_owner";
 
+/// Tags the track source→local-lyrics edge. Local rows hang off the source they were read for
+/// and have no edge from the track, so they follow the source between tracks and go with it.
+const LOCAL_LYRICS_KEY: &str = "local_lyrics";
+
 /// Lowercase ISO-639-3 "unknown" — substituted for empty/whitespace input at upsert.
 const LANGUAGE_UNKNOWN: &str = "und";
 
@@ -57,6 +61,8 @@ pub enum LyricsKind {
     Personal,
     Shared,
     Provider,
+    /// Read from the files of a track source by a library scan.
+    Local,
 }
 
 impl LyricsKind {
@@ -65,6 +71,7 @@ impl LyricsKind {
             Self::Personal => "personal",
             Self::Shared => "shared",
             Self::Provider => "provider",
+            Self::Local => "local",
         }
     }
 
@@ -73,9 +80,56 @@ impl LyricsKind {
             "personal" => Ok(Self::Personal),
             "shared" => Ok(Self::Shared),
             "provider" => Ok(Self::Provider),
+            "local" => Ok(Self::Local),
             _ => Err(DbError::serialization(
                 agdb::DbErrorType::TypeError,
                 format!("invalid LyricsKind value '{value}'"),
+            )),
+        }
+    }
+}
+
+/// Where a local row was read: the audio file's own tags, or the `.lrc` file beside it.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, DbTypeMarker,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalOrigin {
+    Embedded,
+    Sidecar,
+}
+
+impl LocalOrigin {
+    fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Embedded => "embedded",
+            Self::Sidecar => "sidecar",
+        }
+    }
+}
+
+impl From<LocalOrigin> for DbValue {
+    fn from(value: LocalOrigin) -> Self {
+        Self::from(value.as_db_str())
+    }
+}
+
+impl From<&LocalOrigin> for DbValue {
+    fn from(value: &LocalOrigin) -> Self {
+        (*value).into()
+    }
+}
+
+impl TryFrom<DbValue> for LocalOrigin {
+    type Error = DbError;
+
+    fn try_from(value: DbValue) -> Result<Self, Self::Error> {
+        match value.string()?.as_str() {
+            "embedded" => Ok(Self::Embedded),
+            "sidecar" => Ok(Self::Sidecar),
+            other => Err(DbError::serialization(
+                agdb::DbErrorType::TypeError,
+                format!("invalid LocalOrigin value '{other}'"),
             )),
         }
     }
@@ -112,8 +166,11 @@ pub struct Lyrics {
     /// The provider's own id for the lyrics; present only for provider rows.
     pub provider_lyrics_id: Option<String>,
     pub language: String,
-    /// Personal rows have an owner; see `LYRICS_OWNER_KEY`.
+    /// Personal rows have an owner; see `LYRICS_OWNER_KEY`. Local rows have a track source; see
+    /// `LOCAL_LYRICS_KEY`.
     pub kind: LyricsKind,
+    /// Present only for local rows.
+    pub origin: Option<LocalOrigin>,
     pub plain_text: String,
     pub line_count: u32,
     /// Count of lines with `ts_ms > 0`; gates the selector's synced tier.
@@ -301,8 +358,21 @@ fn validate_word_offsets(lines: &[LineInput]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Returns every row `viewer` may see: provider rows, the shared row, and the viewer's own
-/// personal row. Personal rows whose owner edge is missing are corrupt and never returned.
+/// The checks every stored row passes, whatever wrote it.
+fn validate_input(input: &LyricsInput, max_ts_ms: Option<u64>) -> anyhow::Result<()> {
+    validate_size_caps(input)?;
+    validate_line_text(&input.lines)?;
+    anyhow::ensure!(
+        max_ts_ms.is_some() || input.lines.is_empty(),
+        "max_ts_ms required when lines.len() > 0"
+    );
+    validate_ts_ms(&input.lines, max_ts_ms)?;
+    validate_word_offsets(&input.lines)
+}
+
+/// Returns every row `viewer` may see: provider rows, the shared row, the local rows of the
+/// track's sources, and the viewer's own personal row. Personal rows whose owner edge is missing
+/// are corrupt and never returned.
 pub fn get_visible_for_track(
     db: &impl DbAccess,
     track_id: DbId,
@@ -311,7 +381,7 @@ pub fn get_visible_for_track(
     let mut visible = Vec::new();
     for row in rows_for_track(db, track_id)? {
         match row.kind {
-            LyricsKind::Provider | LyricsKind::Shared => visible.push(row),
+            LyricsKind::Provider | LyricsKind::Shared | LyricsKind::Local => visible.push(row),
             LyricsKind::Personal => {
                 let Some(owner) = personal_owner(db, &row)? else {
                     continue;
@@ -331,7 +401,18 @@ fn is_track(db: &impl DbAccess, track_id: DbId) -> anyhow::Result<bool> {
     Ok(super::tracks::get_by_id(db, track_id)?.is_some())
 }
 
+/// Every row of the track: those hanging off it, and the local rows of its sources, which only a
+/// track has edges to.
 fn rows_for_track(db: &impl DbAccess, track_id: DbId) -> anyhow::Result<Vec<Lyrics>> {
+    let mut rows = track_rows(db, track_id)?;
+    for source in super::graph::neighbor_ids(db, track_id, "TrackSource")? {
+        rows.extend(local_for_source(db, source)?);
+    }
+    Ok(rows)
+}
+
+/// The rows hanging off the track itself: every kind but local.
+fn track_rows(db: &impl DbAccess, track_id: DbId) -> anyhow::Result<Vec<Lyrics>> {
     if !is_track(db, track_id)? {
         return Ok(Vec::new());
     }
@@ -344,6 +425,39 @@ fn rows_for_track(db: &impl DbAccess, track_id: DbId) -> anyhow::Result<Vec<Lyri
                 .where_()
                 .neighbor()
                 .end_where()
+                .query(),
+        )?
+        .try_into()?)
+}
+
+/// The local rows read for the track source `source_id`, through its `LOCAL_LYRICS_KEY` edges.
+pub fn local_for_source(db: &impl DbAccess, source_id: DbId) -> anyhow::Result<Vec<Lyrics>> {
+    let rows: Vec<DbId> = db
+        .exec(
+            QueryBuilder::select()
+                .search()
+                .from(source_id)
+                .where_()
+                .edge()
+                .and()
+                .distance(CountComparison::Equal(1))
+                .and()
+                .keys(LOCAL_LYRICS_KEY)
+                .end_where()
+                .query(),
+        )?
+        .elements
+        .into_iter()
+        .map(|edge| edge.to)
+        .collect();
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(db
+        .exec(
+            QueryBuilder::select()
+                .elements::<Lyrics>()
+                .ids(rows)
                 .query(),
         )?
         .try_into()?)
@@ -387,6 +501,8 @@ fn slot_of(db: &impl DbAccess, row: &Lyrics) -> anyhow::Result<Option<Slot>> {
         LyricsKind::Provider => row.provider_id.clone().map(Slot::Provider),
         LyricsKind::Shared => Some(Slot::Shared),
         LyricsKind::Personal => personal_owner(db, row)?.map(Slot::Personal),
+        // A local row belongs to its track source and moves only with it.
+        LyricsKind::Local => None,
     })
 }
 
@@ -394,10 +510,10 @@ fn slot_of(db: &impl DbAccess, row: &Lyrics) -> anyhow::Result<Option<Slot>> {
 /// the rows of `from` it already has a slot for stay with `from`.
 pub fn retarget_missing(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<()> {
     let mut taken = std::collections::HashSet::new();
-    for row in rows_for_track(db, to)? {
+    for row in track_rows(db, to)? {
         taken.extend(slot_of(db, &row)?);
     }
-    for row in rows_for_track(db, from)? {
+    for row in track_rows(db, from)? {
         let Some(slot) = slot_of(db, &row)? else {
             continue;
         };
@@ -437,11 +553,7 @@ fn owner_edges(db: &impl DbAccess, lyrics_db_id: DbId) -> anyhow::Result<Vec<(Db
 
 /// Owner via the incoming `LYRICS_OWNER_KEY` edge; logs and returns `None` when missing.
 fn personal_owner(db: &impl DbAccess, row: &Lyrics) -> anyhow::Result<Option<DbId>> {
-    let lyrics_db_id: DbId = row
-        .db_id
-        .clone()
-        .map(Into::into)
-        .ok_or_else(|| anyhow::anyhow!("lyrics row selected without db_id"))?;
+    let lyrics_db_id = node_id(row)?;
     let owner = owner_edges(db, lyrics_db_id)?
         .first()
         .map(|&(_, owner)| owner);
@@ -531,6 +643,13 @@ pub fn get_visible(
         if let Some(track) = super::tracks::get_by_id(db, source)? {
             return Ok(Some((track, row)));
         }
+        if row.kind == LyricsKind::Local && super::graph::is_kind(db, source, "TrackSource")? {
+            for track_id in super::graph::inbound_neighbor_ids(db, source, "Track")? {
+                if let Some(track) = super::tracks::get_by_id(db, track_id)? {
+                    return Ok(Some((track, row)));
+                }
+            }
+        }
     }
     Ok(None)
 }
@@ -550,11 +669,7 @@ pub fn get_detail(db: &impl DbAccess, lyrics_id: DbId) -> anyhow::Result<Option<
 
 /// `lyrics` with its lines, read from the row's node.
 pub fn detail_of(db: &impl DbAccess, lyrics: Lyrics) -> anyhow::Result<LyricsDetail> {
-    let lyrics_id: DbId = lyrics
-        .db_id
-        .clone()
-        .map(Into::into)
-        .ok_or_else(|| anyhow::anyhow!("lyrics row selected without db_id"))?;
+    let lyrics_id = node_id(&lyrics)?;
     let lines = collect_lines(db, lyrics_id)?;
     let expected = lyrics.line_count as usize;
     if expected != lines.len() {
@@ -733,26 +848,45 @@ enum LyricsIdentity<'a> {
         owner_db_id: DbId,
     },
     Shared,
+    /// Keyed by the origin and the input's language, which must already be normalized.
+    Local {
+        source_id: DbId,
+        origin: LocalOrigin,
+    },
 }
 
 fn upsert_inner(
     db: &mut impl DbAccess,
     track_id: DbId,
-    mut input: LyricsInput,
+    input: LyricsInput,
     identity: LyricsIdentity<'_>,
     max_ts_ms: Option<u64>,
+) -> anyhow::Result<DbId> {
+    validate_input(&input, max_ts_ms)?;
+    write_row(db, track_id, input, identity)
+}
+
+/// Writes a row of `track_id`, or for a local identity of its track source, from validated input.
+fn write_row(
+    db: &mut impl DbAccess,
+    track_id: DbId,
+    mut input: LyricsInput,
+    identity: LyricsIdentity<'_>,
 ) -> anyhow::Result<DbId> {
     let existing = match &identity {
         LyricsIdentity::Provider { provider_id, .. } => find_provider(db, track_id, provider_id)?,
         LyricsIdentity::Personal { owner_db_id } => find_personal(db, track_id, *owner_db_id)?,
         LyricsIdentity::Shared => find_shared(db, track_id)?,
+        LyricsIdentity::Local { source_id, origin } => local_for_source(db, *source_id)?
+            .into_iter()
+            .find(|row| row.origin == Some(*origin) && row.language == input.language),
     };
     let existing_db_id = existing
         .as_ref()
         .and_then(|row| row.db_id.clone().map(Into::into));
     let id = existing.map_or_else(nanoid, |row| row.id);
 
-    let (provider_id, provider_lyrics_id, kind, owner_db_id) = match identity {
+    let (provider_id, provider_lyrics_id, kind, origin, parent) = match identity {
         LyricsIdentity::Provider {
             provider_lyrics_id,
             provider_id,
@@ -761,21 +895,33 @@ fn upsert_inner(
             Some(provider_lyrics_id),
             LyricsKind::Provider,
             None,
+            Parent::Track(track_id),
         ),
-        LyricsIdentity::Personal { owner_db_id } => {
-            (None, None, LyricsKind::Personal, Some(owner_db_id))
-        }
-        LyricsIdentity::Shared => (None, None, LyricsKind::Shared, None),
+        LyricsIdentity::Personal { owner_db_id } => (
+            None,
+            None,
+            LyricsKind::Personal,
+            None,
+            Parent::Owned {
+                track_id,
+                owner_db_id,
+            },
+        ),
+        LyricsIdentity::Shared => (
+            None,
+            None,
+            LyricsKind::Shared,
+            None,
+            Parent::Track(track_id),
+        ),
+        LyricsIdentity::Local { source_id, origin } => (
+            None,
+            None,
+            LyricsKind::Local,
+            Some(origin),
+            Parent::Source(source_id),
+        ),
     };
-
-    validate_size_caps(&input)?;
-    validate_line_text(&input.lines)?;
-    anyhow::ensure!(
-        max_ts_ms.is_some() || input.lines.is_empty(),
-        "max_ts_ms required when lines.len() > 0"
-    );
-    validate_ts_ms(&input.lines, max_ts_ms)?;
-    validate_word_offsets(&input.lines)?;
 
     input.language = normalize_language(&input.language)?;
     let content_hash = compute_content_hash(&input, kind);
@@ -802,6 +948,7 @@ fn upsert_inner(
                 provider_lyrics_id,
                 language: existing.language,
                 kind: existing.kind,
+                origin: existing.origin,
                 plain_text: existing.plain_text,
                 line_count: existing.line_count,
                 synced_line_count: existing.synced_line_count,
@@ -824,6 +971,7 @@ fn upsert_inner(
             provider_lyrics_id,
             language: input.language,
             kind,
+            origin,
             plain_text: input.plain_text,
             line_count,
             synced_line_count,
@@ -846,6 +994,7 @@ fn upsert_inner(
         provider_lyrics_id,
         language: input.language,
         kind,
+        origin,
         plain_text: input.plain_text,
         line_count,
         synced_line_count,
@@ -862,26 +1011,41 @@ fn upsert_inner(
         .map(|element| element.id)
         .ok_or_else(|| anyhow::anyhow!("lyrics insert returned no id"))?;
 
-    db.exec_mut(
-        QueryBuilder::insert()
-            .edges()
-            .from(track_id)
-            .to(lyrics_db_id)
-            .query(),
-    )?;
-    if let Some(owner_db_id) = owner_db_id {
-        db.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from(owner_db_id)
-                .to(lyrics_db_id)
-                .values_uniform([(LYRICS_OWNER_KEY, 1_u64).into()])
-                .query(),
-        )?;
+    match parent {
+        Parent::Track(track_id) => link(db, track_id, lyrics_db_id, None)?,
+        Parent::Owned {
+            track_id,
+            owner_db_id,
+        } => {
+            link(db, track_id, lyrics_db_id, None)?;
+            link(db, owner_db_id, lyrics_db_id, Some(LYRICS_OWNER_KEY))?;
+        }
+        Parent::Source(source_id) => link(db, source_id, lyrics_db_id, Some(LOCAL_LYRICS_KEY))?,
     }
 
     insert_children(db, lyrics_db_id, &input.lines)?;
     Ok(lyrics_db_id)
+}
+
+/// What a new row hangs off: its track, its track and owner, or its track source.
+enum Parent {
+    Track(DbId),
+    Owned { track_id: DbId, owner_db_id: DbId },
+    Source(DbId),
+}
+
+fn link(
+    db: &mut impl DbAccess,
+    from: DbId,
+    lyrics_db_id: DbId,
+    key: Option<&str>,
+) -> anyhow::Result<()> {
+    let edge = QueryBuilder::insert().edges().from(from).to(lyrics_db_id);
+    match key {
+        Some(key) => db.exec_mut(edge.values_uniform([(key, 1_u64).into()]).query())?,
+        None => db.exec_mut(edge.query())?,
+    };
+    Ok(())
 }
 
 fn insert_children(
@@ -991,35 +1155,25 @@ fn remove_children(db: &mut impl DbAccess, lyrics_db_id: DbId) -> anyhow::Result
 
 #[cfg(test)]
 pub(crate) fn delete_by_db_id(db: &mut DbAny, lyrics_db_id: DbId) -> anyhow::Result<()> {
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        remove_children(t, lyrics_db_id)?;
-        t.exec_mut(QueryBuilder::remove().ids(lyrics_db_id).query())?;
-        Ok(())
-    })
+    db.transaction_mut(|t| remove_row(t, lyrics_db_id))
 }
 
 pub fn delete_personal(db: &mut DbAny, track_id: DbId, owner_db_id: DbId) -> anyhow::Result<bool> {
     db.transaction_mut(|t| -> anyhow::Result<bool> {
-        let Some(lyrics_db_id) = find_personal(t, track_id, owner_db_id)?
-            .and_then(|lyrics| lyrics.db_id.map(Into::into))
-        else {
+        let Some(row) = find_personal(t, track_id, owner_db_id)? else {
             return Ok(false);
         };
-        remove_children(t, lyrics_db_id)?;
-        t.exec_mut(QueryBuilder::remove().ids(lyrics_db_id).query())?;
+        remove_row(t, node_id(&row)?)?;
         Ok(true)
     })
 }
 
 pub fn delete_shared(db: &mut DbAny, track_id: DbId) -> anyhow::Result<bool> {
     db.transaction_mut(|t| -> anyhow::Result<bool> {
-        let Some(lyrics_db_id) =
-            find_shared(t, track_id)?.and_then(|lyrics| lyrics.db_id.map(Into::into))
-        else {
+        let Some(row) = find_shared(t, track_id)? else {
             return Ok(false);
         };
-        remove_children(t, lyrics_db_id)?;
-        t.exec_mut(QueryBuilder::remove().ids(lyrics_db_id).query())?;
+        remove_row(t, node_id(&row)?)?;
         Ok(true)
     })
 }
@@ -1048,13 +1202,12 @@ pub(crate) fn delete_personal_for_owner_in_txn(
         .collect();
 
     for lyrics_db_id in lyrics_ids {
-        remove_children(db, lyrics_db_id)?;
-        db.exec_mut(QueryBuilder::remove().ids(lyrics_db_id).query())?;
+        remove_row(db, lyrics_db_id)?;
     }
     Ok(())
 }
 
-/// Returns whether the track had any lyrics.
+/// Removes the rows hanging off the track, every kind but local, and returns whether it had any.
 pub(crate) fn delete_for_track_in_txn(
     db: &mut impl DbAccess,
     track_id: DbId,
@@ -1080,15 +1233,103 @@ pub(crate) fn delete_for_track_in_txn(
 
     let any = !ids.is_empty();
     for lyrics_db_id in ids {
-        remove_children(db, lyrics_db_id)?;
-        db.exec_mut(QueryBuilder::remove().ids(lyrics_db_id).query())?;
+        remove_row(db, lyrics_db_id)?;
     }
     Ok(any)
 }
 
-/// Returns whether the track had any lyrics.
+/// [`delete_for_track_in_txn`] in a transaction of its own.
 pub fn delete_for_track(db: &mut DbAny, track_id: DbId) -> anyhow::Result<bool> {
     db.transaction_mut(|t| -> anyhow::Result<bool> { delete_for_track_in_txn(t, track_id) })
+}
+
+fn remove_row(db: &mut impl DbAccess, lyrics_db_id: DbId) -> anyhow::Result<()> {
+    remove_children(db, lyrics_db_id)?;
+    db.exec_mut(QueryBuilder::remove().ids(lyrics_db_id).query())?;
+    Ok(())
+}
+
+/// A row [`sync_local`] left out, with why.
+#[derive(Debug)]
+pub struct RejectedRow {
+    /// As the row gave it.
+    pub language: String,
+    pub error: anyhow::Error,
+}
+
+/// Writes `rows` as the `origin` rows of the track source `source_id`, one per language, inside
+/// the caller's transaction, and returns the rows it left out. A row whose content is unchanged
+/// stays as it is. Of `rows` in one language the first that passes validation counts; one that
+/// doesn't, or whose language is invalid, is left out, and the row stored in its language stays.
+/// With `prune_missing`, a stored row in a language no row gave goes.
+pub fn sync_local(
+    db: &mut impl DbAccess,
+    source_id: DbId,
+    origin: LocalOrigin,
+    rows: Vec<LyricsInput>,
+    prune_missing: bool,
+    max_ts_ms: Option<u64>,
+) -> anyhow::Result<Vec<RejectedRow>> {
+    let mut given = std::collections::HashSet::new();
+    let mut written = std::collections::HashSet::new();
+    let mut rejected = Vec::new();
+    for mut input in rows {
+        let checked = normalize_language(&input.language)
+            .and_then(|language| validate_input(&input, max_ts_ms).map(|()| language));
+        let language = match checked {
+            Ok(language) => language,
+            Err(error) => {
+                if let Ok(language) = normalize_language(&input.language) {
+                    given.insert(language);
+                }
+                rejected.push(RejectedRow {
+                    language: input.language,
+                    error,
+                });
+                continue;
+            }
+        };
+        given.insert(language.clone());
+        if !written.insert(language.clone()) {
+            continue;
+        }
+        input.language = language;
+        write_row(
+            db,
+            source_id,
+            input,
+            LyricsIdentity::Local { source_id, origin },
+        )?;
+    }
+    if prune_missing {
+        for row in local_for_source(db, source_id)? {
+            if row.origin == Some(origin) && !given.contains(&row.language) {
+                remove_row(db, node_id(&row)?)?;
+            }
+        }
+    }
+    Ok(rejected)
+}
+
+/// Removes the elements `ids`, raw, with the local rows of the track sources among them, which
+/// nothing would reach once their source is gone. Every removal of track sources goes through it.
+pub(crate) fn remove_with_local_rows(db: &mut impl DbAccess, ids: &[DbId]) -> anyhow::Result<()> {
+    for source_id in super::graph::existing_ids(db, ids, "TrackSource")? {
+        for row in local_for_source(db, source_id)? {
+            remove_row(db, node_id(&row)?)?;
+        }
+    }
+    if !ids.is_empty() {
+        db.exec_mut(QueryBuilder::remove().ids(ids).query())?;
+    }
+    Ok(())
+}
+
+fn node_id(row: &Lyrics) -> anyhow::Result<DbId> {
+    row.db_id
+        .clone()
+        .map(Into::into)
+        .ok_or_else(|| anyhow::anyhow!("lyrics row selected without db_id"))
 }
 
 #[cfg(test)]
@@ -2120,6 +2361,353 @@ mod tests {
             "lyrics node leaked after cascade_remove_entities removed its track",
         );
         Ok(())
+    }
+
+    fn local_input(language: &str, plain: &str, lines: Vec<LineInput>) -> LyricsInput {
+        LyricsInput {
+            language: language.to_string(),
+            plain_text: plain.to_string(),
+            lines,
+            last_checked_at_ms: 100,
+        }
+    }
+
+    /// A track playing a file of a library through one source, as `(library, track, entry,
+    /// source)`.
+    fn sourced_track(db: &mut DbAny, name: &str) -> anyhow::Result<(DbId, DbId, DbId, DbId)> {
+        let library = test_db::insert_library(db, "Music", "/music")?;
+        let track = crate::fixtures::insert_track(db, name)?;
+        let entry = crate::fixtures::insert_file_entry(db, library, name)?;
+        let source = crate::fixtures::insert_track_source(db, track, entry, name)?;
+        Ok((library, track, entry, source))
+    }
+
+    /// The languages of the rows left out.
+    fn sync_local_rows(
+        db: &mut DbAny,
+        source: DbId,
+        origin: LocalOrigin,
+        rows: Vec<LyricsInput>,
+        prune_missing: bool,
+    ) -> anyhow::Result<Vec<String>> {
+        let rejected = db.transaction_mut(|t| {
+            sync_local(t, source, origin, rows, prune_missing, Some(60_000))
+        })?;
+        Ok(rejected.into_iter().map(|row| row.language).collect())
+    }
+
+    fn exists(db: &DbAny, id: DbId) -> bool {
+        db.exec(QueryBuilder::select().ids(id).query())
+            .is_ok_and(|result| !result.elements.is_empty())
+    }
+
+    /// The ids of a row's node, lines and words.
+    fn row_nodes(db: &DbAny, row: &Lyrics) -> anyhow::Result<Vec<DbId>> {
+        let id = node_id(row)?;
+        let mut ids = vec![id];
+        ids.extend(
+            db.exec(
+                QueryBuilder::search()
+                    .from(id)
+                    .where_()
+                    .node()
+                    .and()
+                    .distance(CountComparison::GreaterThan(0))
+                    .query(),
+            )?
+            .ids(),
+        );
+        Ok(ids)
+    }
+
+    #[test]
+    fn local_rows_hang_off_their_source_and_read_from_the_track() -> anyhow::Result<()> {
+        let mut db = test_db::new_test_db()?;
+        let (_, track, _, source) = sourced_track(&mut db, "song.flac")?;
+
+        sync_local_rows(
+            &mut db,
+            source,
+            LocalOrigin::Embedded,
+            vec![
+                local_input("eng", "Words", Vec::new()),
+                local_input("jpn", "", vec![line(1_000, "一"), line(2_000, "二")]),
+            ],
+            true,
+        )?;
+
+        let rows = local_for_source(&db, source)?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.kind == LyricsKind::Local
+            && row.origin == Some(LocalOrigin::Embedded)
+            && row.provider_id.is_none()));
+        assert!(track_rows(&db, track)?.is_empty(), "no edge from the track");
+        assert_eq!(get_visible_for_track(&db, track, None)?.len(), 2);
+        let synced = rows.iter().find(|row| row.language == "jpn").expect("jpn");
+        let (owner, _) = get_visible(&db, node_id(synced)?, None)?.expect("visible");
+        assert_eq!(owner.db_id.map(DbId::from), Some(track));
+        assert_eq!(
+            get_detail(&db, node_id(synced)?)?
+                .expect("detail")
+                .lines
+                .len(),
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_sync_keeps_unchanged_rows_and_drops_removed_languages() -> anyhow::Result<()> {
+        let mut db = test_db::new_test_db()?;
+        let (_, _, _, source) = sourced_track(&mut db, "song.flac")?;
+        let embedded = |plain: &str| local_input("eng", plain, Vec::new());
+        sync_local_rows(
+            &mut db,
+            source,
+            LocalOrigin::Embedded,
+            vec![embedded("Words"), local_input("fra", "Mots", Vec::new())],
+            true,
+        )?;
+        sync_local_rows(
+            &mut db,
+            source,
+            LocalOrigin::Sidecar,
+            vec![embedded("Sidecar words")],
+            true,
+        )?;
+        let before = local_for_source(&db, source)?;
+        let eng = |rows: &[Lyrics], origin| {
+            rows.iter()
+                .find(|row| row.language == "eng" && row.origin == Some(origin))
+                .cloned()
+                .expect("eng row")
+        };
+
+        let mut again = embedded("Words");
+        again.last_checked_at_ms = 900;
+        sync_local_rows(&mut db, source, LocalOrigin::Embedded, vec![again], true)?;
+
+        let after = local_for_source(&db, source)?;
+        assert_eq!(
+            after.len(),
+            2,
+            "the French row went; the sidecar row stayed"
+        );
+        let (old, new) = (
+            eng(&before, LocalOrigin::Embedded),
+            eng(&after, LocalOrigin::Embedded),
+        );
+        assert_eq!(new.id, old.id);
+        assert_eq!(new.updated_at_ms, old.updated_at_ms, "unchanged content");
+        assert_eq!(
+            eng(&after, LocalOrigin::Sidecar).plain_text,
+            "Sidecar words",
+            "another origin's rows are left alone"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_rejected_local_row_keeps_what_was_stored() -> anyhow::Result<()> {
+        let mut db = test_db::new_test_db()?;
+        let (_, _, _, source) = sourced_track(&mut db, "song.flac")?;
+        let stored = |db: &DbAny| -> anyhow::Result<Vec<(String, String)>> {
+            let mut rows = local_for_source(db, source)?
+                .into_iter()
+                .map(|row| (row.language, row.plain_text))
+                .collect::<Vec<_>>();
+            rows.sort();
+            Ok(rows)
+        };
+        let pair = |language: &str, text: &str| (language.to_string(), text.to_string());
+        sync_local_rows(
+            &mut db,
+            source,
+            LocalOrigin::Embedded,
+            vec![
+                local_input("eng", "Words", Vec::new()),
+                local_input("fra", "Mots", Vec::new()),
+            ],
+            true,
+        )?;
+        let oversize = || local_input("eng", &"x".repeat(MAX_PLAIN_TEXT_BYTES + 1), Vec::new());
+
+        let rejected = sync_local_rows(
+            &mut db,
+            source,
+            LocalOrigin::Embedded,
+            vec![oversize(), local_input("fra", "Mots changés", Vec::new())],
+            false,
+        )?;
+        assert_eq!(rejected, ["eng"]);
+        assert_eq!(
+            stored(&db)?,
+            [pair("eng", "Words"), pair("fra", "Mots changés")],
+            "a rejected row keeps its language's row, and the others still change"
+        );
+
+        sync_local_rows(
+            &mut db,
+            source,
+            LocalOrigin::Embedded,
+            vec![oversize(), local_input("eng", "New words", Vec::new())],
+            true,
+        )?;
+        assert_eq!(
+            stored(&db)?,
+            [pair("eng", "New words")],
+            "a later valid row of a rejected language counts; French, not given, goes"
+        );
+
+        sync_local_rows(
+            &mut db,
+            source,
+            LocalOrigin::Embedded,
+            vec![oversize()],
+            true,
+        )?;
+        assert_eq!(stored(&db)?, [pair("eng", "New words")]);
+        Ok(())
+    }
+
+    #[test]
+    fn rows_stored_before_local_lyrics_read_back() -> anyhow::Result<()> {
+        let mut db = test_db::new_test_db()?;
+        let row = db
+            .exec_mut(
+                QueryBuilder::insert()
+                    .nodes()
+                    .values([[
+                        ("db_element_id", "Lyrics").into(),
+                        ("id", "old").into(),
+                        ("language", "eng").into(),
+                        ("kind", "shared").into(),
+                        ("plain_text", "Words").into(),
+                        ("line_count", 0_u64).into(),
+                        ("synced_line_count", 0_u64).into(),
+                        ("max_synced_ts_ms", 0_u64).into(),
+                        ("has_word_cues", false).into(),
+                        ("content_hash", "hash").into(),
+                        ("last_checked_at_ms", 1_u64).into(),
+                        ("updated_at_ms", 1_u64).into(),
+                    ]])
+                    .query(),
+            )?
+            .ids()[0];
+
+        let read = get_by_id(&db, row)?.expect("row");
+        assert_eq!((read.kind, read.origin), (LyricsKind::Shared, None));
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_a_tracks_lyrics_leaves_its_local_rows() -> anyhow::Result<()> {
+        let mut db = test_db::new_test_db()?;
+        let (_, track, _, source) = sourced_track(&mut db, "song.flac")?;
+        upsert_shared(
+            &mut db,
+            track,
+            local_input("eng", "Shared", Vec::new()),
+            None,
+        )?;
+        sync_local_rows(
+            &mut db,
+            source,
+            LocalOrigin::Sidecar,
+            vec![local_input("und", "Local", Vec::new())],
+            true,
+        )?;
+
+        assert!(delete_for_track(&mut db, track)?);
+        let rows = get_visible_for_track(&db, track, None)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, LyricsKind::Local);
+        assert!(
+            !delete_for_track(&mut db, track)?,
+            "only local rows are left"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_collected_source_takes_its_local_rows_with_it() -> anyhow::Result<()> {
+        let mut db = test_db::new_test_db()?;
+        let (_, track, _, source) = sourced_track(&mut db, "song.flac")?;
+        let mut words = line(1_000, "one two");
+        words.words = vec![WordInput {
+            ts_ms: 1_000,
+            char_start: 0,
+            char_end: 3,
+        }];
+        sync_local_rows(
+            &mut db,
+            source,
+            LocalOrigin::Embedded,
+            vec![local_input("eng", "", vec![words, line(2_000, "three")])],
+            true,
+        )?;
+        let nodes = row_nodes(&db, &local_for_source(&db, source)?[0])?;
+        assert_eq!(nodes.len(), 4, "the row, two lines and a word");
+
+        db.transaction_mut(|t| -> anyhow::Result<()> {
+            crate::graph::remove_edges_between(t, track, source)?;
+            crate::orphans::collect(
+                t,
+                crate::orphans::Candidates {
+                    tracks: vec![track],
+                    track_sources: vec![source],
+                    ..Default::default()
+                },
+            )
+        })?;
+
+        assert!(!exists(&db, source));
+        assert!(nodes.iter().all(|&id| !exists(&db, id)), "nothing orphaned");
+        crate::orphans::testing::assert_collected(&db)
+    }
+
+    #[test]
+    fn deleting_a_library_takes_the_local_rows_of_its_sources() -> anyhow::Result<()> {
+        let mut db = test_db::new_test_db()?;
+        let (library, _, _, source) = sourced_track(&mut db, "song.flac")?;
+        sync_local_rows(
+            &mut db,
+            source,
+            LocalOrigin::Sidecar,
+            vec![local_input("und", "", vec![line(1_000, "one")])],
+            true,
+        )?;
+        let nodes = row_nodes(&db, &local_for_source(&db, source)?[0])?;
+        let library = crate::libraries::get_by_id(&db, library)?.expect("library");
+
+        db.transaction_mut(|t| crate::libraries::delete(t, &library))?;
+
+        assert!(nodes.iter().all(|&id| !exists(&db, id)), "nothing orphaned");
+        crate::orphans::testing::assert_collected(&db)
+    }
+
+    #[test]
+    fn a_purged_missing_entry_takes_the_local_rows_of_its_sources() -> anyhow::Result<()> {
+        let mut db = test_db::new_test_db()?;
+        let (library, _, entry, source) = sourced_track(&mut db, "song.flac")?;
+        sync_local_rows(
+            &mut db,
+            source,
+            LocalOrigin::Embedded,
+            vec![local_input("und", "Words", Vec::new())],
+            true,
+        )?;
+        let nodes = row_nodes(&db, &local_for_source(&db, source)?[0])?;
+        crate::entries::set_missing(&mut db, &[entry], 1)?;
+        let library = crate::libraries::get_by_id(&db, library)?.expect("library");
+
+        assert_eq!(
+            crate::entries::remove_missing(&mut db, &library, &[entry])?,
+            1
+        );
+
+        assert!(nodes.iter().all(|&id| !exists(&db, id)), "nothing orphaned");
+        crate::orphans::testing::assert_collected(&db)
     }
 
     #[test]

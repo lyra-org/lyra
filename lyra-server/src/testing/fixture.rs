@@ -368,10 +368,40 @@ struct LyricsEntry {
     provider: Option<String>,
     /// The user whose personal entry it is.
     user: Option<String>,
+    /// Where a library sync read the entry for the track's primary source.
+    origin: Option<lyra_db::lyrics::LocalOrigin>,
     language: Option<String>,
     /// As an upload's `Content-Type` names it; `text/plain` by default.
     content_type: Option<String>,
     body: String,
+}
+
+/// Stores `input` as the `origin` lyrics of the track's primary source, as a library sync reads
+/// them.
+fn seed_local_lyrics(
+    db: &mut DbAny,
+    track_db_id: DbId,
+    origin: lyra_db::lyrics::LocalOrigin,
+    input: lyra_db::lyrics::LyricsInput,
+    duration_ms: Option<u64>,
+) -> anyhow::Result<DbId> {
+    let source = lyra_db::track_sources::get_by_track(db, track_db_id)?
+        .into_iter()
+        .find(|source| source.is_primary)
+        .and_then(|source| source.db_id)
+        .context("the track has no file")?;
+    let language = lyra_db::lyrics::normalize_language(&input.language)?;
+    let rejected = db.transaction_mut(|t| {
+        lyra_db::lyrics::sync_local(t, source, origin, vec![input], true, duration_ms)
+    })?;
+    if let Some(row) = rejected.into_iter().next() {
+        return Err(row.error);
+    }
+    lyra_db::lyrics::local_for_source(db, source)?
+        .into_iter()
+        .find(|row| row.origin == Some(origin) && row.language == language)
+        .and_then(|row| row.db_id.map(DbId::from))
+        .context("the lyrics were not stored")
 }
 
 /// A queue-backed playback, as a client playing its queue leaves it, or as a plugin's client saved
@@ -1268,11 +1298,21 @@ impl Fixture {
                 1,
             )
             .map_err(|error| anyhow::anyhow!("lyrics of `{}`: {error}", entry.track))?;
-            let lyrics_db_id = match (&entry.provider, &entry.user) {
-                (Some(_), Some(_)) => {
+            let lyrics_db_id = match (&entry.provider, &entry.user, entry.origin) {
+                (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
+                    anyhow::bail!(
+                        "local lyrics of `{}` name a provider or a user",
+                        entry.track
+                    )
+                }
+                (None, None, Some(origin)) => {
+                    seed_local_lyrics(db, track_db_id, origin, input, track.duration_ms)
+                        .with_context(|| format!("local lyrics of `{}`", entry.track))?
+                }
+                (Some(_), Some(_), None) => {
                     anyhow::bail!("lyrics of `{}` name a provider and a user", entry.track)
                 }
-                (Some(provider), None) => {
+                (Some(provider), None, None) => {
                     lyra_db::providers::register(db, provider)?;
                     lyra_db::lyrics::upsert_from_plugin(
                         db,
@@ -1283,14 +1323,14 @@ impl Fixture {
                         track.duration_ms,
                     )?
                 }
-                (None, Some(user)) => lyra_db::lyrics::upsert_personal(
+                (None, Some(user), None) => lyra_db::lyrics::upsert_personal(
                     db,
                     track_db_id,
                     input,
                     keys.user(user)?,
                     track.duration_ms,
                 )?,
-                (None, None) => {
+                (None, None, None) => {
                     lyra_db::lyrics::upsert_shared(db, track_db_id, input, track.duration_ms)?
                 }
             };
