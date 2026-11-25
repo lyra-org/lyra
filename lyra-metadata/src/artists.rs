@@ -167,17 +167,21 @@ fn parse_voice_credit(credit: &str) -> Option<(Vec<&str>, Vec<&str>)> {
     (!characters.is_empty() && !voice_actors.is_empty()).then_some((characters, voice_actors))
 }
 
-/// What follows a `CV` marker.
+/// What follows a `CV` marker and its delimiter.
 fn strip_cv_marker(value: &str) -> Option<&str> {
     let value = value.trim_start();
     let rest = value
         .get(..2)
         .filter(|marker| marker.eq_ignore_ascii_case("cv"))
-        .map(|_| &value[2..])?
+        .map(|_| &value[2..])?;
+    let delimited = rest.starts_with(|ch: char| {
+        ch.is_whitespace() || matches!(ch, ':' | '\u{ff1a}' | '.' | '\u{ff0e}')
+    });
+    let rest = rest
         .trim_start()
         .trim_start_matches([':', '\u{ff1a}', '.', '\u{ff0e}'])
         .trim();
-    (!rest.is_empty()).then_some(rest)
+    (delimited && !rest.is_empty()).then_some(rest)
 }
 
 /// The guests the title's first feature marker that names any introduces: up to the closer of
@@ -506,6 +510,18 @@ mod tests {
                 voiced("東山奈央", "古賀朋絵", CHARACTER),
             ]
         );
+    }
+
+    #[test]
+    fn voice_markers_need_a_delimiter() {
+        let parsed = parse_artist_credits(["Artist (CVR)"], None);
+        assert_eq!(parsed.artists, ["Artist (CVR)"]);
+        assert!(parsed.relations.is_empty());
+        for credit in ["Artist (CV)", "Artist (CV: )", "(CV: A)", "Artist (CVS: A)"] {
+            let parsed = parse_artist_credits([credit], None);
+            assert_eq!(parsed.artists, [credit]);
+            assert!(parsed.relations.is_empty());
+        }
     }
 
     #[test]
