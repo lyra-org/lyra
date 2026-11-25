@@ -50,6 +50,7 @@ use crate::{
             ReleaseResponse,
             TrackChains,
             TrackResponse,
+            TrackSourceResponse,
         },
     },
     services::STATE,
@@ -91,7 +92,7 @@ struct TrackQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated values: releases, artists, entries, release_covers (requires releases), artist_covers (requires artists)."
+            description = "Comma-separated values: releases, artists, entries, sources, release_covers (requires releases), artist_covers (requires artists)."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
@@ -104,7 +105,7 @@ struct TrackListQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Comma-separated values: releases, artists, entries, release_covers (requires releases), artist_covers (requires artists)."
+            description = "Comma-separated values: releases, artists, entries, sources, release_covers (requires releases), artist_covers (requires artists)."
         )
     )]
     #[serde(default, deserialize_with = "deserialize_inc")]
@@ -224,6 +225,7 @@ pub(crate) fn parse_inc(inc: Option<Vec<String>>) -> Result<TrackRouteIncludes, 
             ("releases", &[]),
             ("artists", &[]),
             ("entries", &[]),
+            ("sources", &[]),
             ("release_covers", &["releases"]),
             ("artist_covers", &["artists"]),
         ],
@@ -232,6 +234,7 @@ pub(crate) fn parse_inc(inc: Option<Vec<String>>) -> Result<TrackRouteIncludes, 
         service: track_service::TrackIncludes {
             releases: false,
             artists: false,
+            sources: false,
         },
         entries: false,
         release_covers: false,
@@ -242,6 +245,7 @@ pub(crate) fn parse_inc(inc: Option<Vec<String>>) -> Result<TrackRouteIncludes, 
             "releases" => result.service.releases = true,
             "artists" => result.service.artists = true,
             "entries" => result.entries = true,
+            "sources" => result.service.sources = true,
             "release_covers" => result.release_covers = true,
             "artist_covers" => result.artist_covers = true,
             _ => {}
@@ -400,6 +404,9 @@ fn track_detail_to_response(
             )
         }),
         entries,
+        sources: detail
+            .sources
+            .map(|sources| sources.into_iter().map(TrackSourceResponse::from).collect()),
     }
 }
 
@@ -758,14 +765,14 @@ async fn get_track(
 #[cfg(feature = "docgen")]
 fn list_tracks_docs(op: TransformOperation) -> TransformOperation {
     op.summary("List tracks").description(
-        "Returns tracks as `{ items, total, offset }`, where `total` counts every track the filters keep. Supported query parameters: `inc`, `query`, `library_id`, `release_id`, `genre_id`, `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type`, `exclude_credit_type`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `tag`, `bookmarked`, `available`, `limit`, `offset`, `seed`. `available=true` keeps only tracks that can play and `available=false` only those whose files are all missing; tracks report it as `available`. `min_rating` and `max_rating` filter tracks by the authenticated user's inclusive personal rating range; either bound excludes unrated tracks. `rated=true` keeps only tracks the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only tracks the user has favorited and `favorite=false` the rest. `listened=true` keeps only tracks the user has listened to at least once and `listened=false` the rest. `tag` keeps only tracks the user has tagged with that tag name. `bookmarked=true` keeps only tracks the user has bookmarked and `bookmarked=false` the rest. `library_id` scopes results to tracks belonging to that public library ID. `release_id` scopes results to one public release ID and defaults ordering to album order: disc, track, sort name, id. `genre_id` keeps the tracks on a release in any of one or more public genre IDs. `artist_id` keeps the tracks credited to any of one or more public artist IDs, in the roles `credit_role` names: `track` for the track's own credits, `release` for tracks on a release credited to the artist, or `any`, the default; `exclude_credit_role` leaves out those credited to them in that role, so `credit_role=track&exclude_credit_role=release` lists the artist's tracks on releases not credited to them. `credit_type` and `exclude_credit_type` narrow the credits both roles read to those of the comma-separated credit types named, or to those of any other type: credits are filtered before roles, so an item the artist holds another credit on still matches through it, and `credit_role=track&exclude_credit_role=release&credit_type=producer` lists the tracks the artist produced on releases they didn't produce. An `artist_id` that doesn't name an artist the caller can see fails with 404; a blank `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type` or `exclude_credit_type`, or a role or type without `artist_id`, fails with 400. Roles and types ignore case. `sort_by` supports `name`, `sort_name`, `date_created`, `year`, `duration`, `disc`, `track`, `release_title` (the title of the track's release), `artist_name` (the first credited artist), `release_artist_name` (the first artist credited on the track's release), `listen_count`, `last_played_at`, `rating` (the authenticated user's personal rating), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the track), `bookmarked_at` (when they last set their bookmark of the track), `relevance` (with `query`), `random`, and `id`. `random` moves the tracks of a chain as one, keeping them together and in chain order in either direction. `sort_order` supports `ascending` and `descending` and applies to every key. Tracks without a value for a key sort last in both directions, except missing disc and track numbers, which sort first. Ties fall back to sort name, name, then id. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. `query` matches track titles and sort titles, the tracks' artists, and the titles and artists of the releases holding them that the caller can see; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. A track in a chain carries `chain` with the chain's `id` and the track's 0-based `position` in it. Use `inc` to include releases, artists, and/or entries. When `inc=entries`, each track carries the files holding its audio that the caller can see, by name, `[]` when it can see none, and `full_path` is included only for authenticated users with ManageLibraries permission. When `inc=releases,release_covers`, nested release metadata includes a public cover image URL; `release_covers` without `releases` fails with 400. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata; `artist_covers` without `artists` fails with 400. An artist may appear multiple times with different credits. Artists without direct track credits inherit from the release (`source: release`).",
+        "Returns tracks as `{ items, total, offset }`, where `total` counts every track the filters keep. Supported query parameters: `inc`, `query`, `library_id`, `release_id`, `genre_id`, `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type`, `exclude_credit_type`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `tag`, `bookmarked`, `available`, `limit`, `offset`, `seed`. `available=true` keeps only tracks that can play and `available=false` only those whose files are all missing; tracks report it as `available`. `min_rating` and `max_rating` filter tracks by the authenticated user's inclusive personal rating range; either bound excludes unrated tracks. `rated=true` keeps only tracks the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only tracks the user has favorited and `favorite=false` the rest. `listened=true` keeps only tracks the user has listened to at least once and `listened=false` the rest. `tag` keeps only tracks the user has tagged with that tag name. `bookmarked=true` keeps only tracks the user has bookmarked and `bookmarked=false` the rest. `library_id` scopes results to tracks belonging to that public library ID. `release_id` scopes results to one public release ID and defaults ordering to album order: disc, track, sort name, id. `genre_id` keeps the tracks on a release in any of one or more public genre IDs. `artist_id` keeps the tracks credited to any of one or more public artist IDs, in the roles `credit_role` names: `track` for the track's own credits, `release` for tracks on a release credited to the artist, or `any`, the default; `exclude_credit_role` leaves out those credited to them in that role, so `credit_role=track&exclude_credit_role=release` lists the artist's tracks on releases not credited to them. `credit_type` and `exclude_credit_type` narrow the credits both roles read to those of the comma-separated credit types named, or to those of any other type: credits are filtered before roles, so an item the artist holds another credit on still matches through it, and `credit_role=track&exclude_credit_role=release&credit_type=producer` lists the tracks the artist produced on releases they didn't produce. An `artist_id` that doesn't name an artist the caller can see fails with 404; a blank `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type` or `exclude_credit_type`, or a role or type without `artist_id`, fails with 400. Roles and types ignore case. `sort_by` supports `name`, `sort_name`, `date_created`, `year`, `duration`, `disc`, `track`, `release_title` (the title of the track's release), `artist_name` (the first credited artist), `release_artist_name` (the first artist credited on the track's release), `listen_count`, `last_played_at`, `rating` (the authenticated user's personal rating), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the track), `bookmarked_at` (when they last set their bookmark of the track), `relevance` (with `query`), `random`, and `id`. `random` moves the tracks of a chain as one, keeping them together and in chain order in either direction. `sort_order` supports `ascending` and `descending` and applies to every key. Tracks without a value for a key sort last in both directions, except missing disc and track numbers, which sort first. Ties fall back to sort name, name, then id. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. `query` matches track titles and sort titles, the tracks' artists, and the titles and artists of the releases holding them that the caller can see; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. A track in a chain carries `chain` with the chain's `id` and the track's 0-based `position` in it. Use `inc` to include releases, artists, entries, and/or sources. When `inc=entries`, each track carries the files holding its audio that the caller can see, by name, `[]` when it can see none, and `full_path` is included only for authenticated users with ManageLibraries permission. When `inc=sources`, each track carries its sources whose files the caller can see, `[]` when it can see none: its primary source first, in the order playback tries them, as playback plays the first that is available. Each has its `id`, the `entry_id` of its file, whether it is `available`, the `start_ms` and `end_ms` a CUE sheet marks in the file, and the file's format as scanned: `container`, `codec`, `bitrate_bps`, `sample_rate_hz`, `channels` and `bit_depth`, each omitted when unknown. A CUE segment's `bitrate_bps` is the whole file's average. When `inc=releases,release_covers`, nested release metadata includes a public cover image URL; `release_covers` without `releases` fails with 400. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata; `artist_covers` without `artists` fails with 400. An artist may appear multiple times with different credits. Artists without direct track credits inherit from the release (`source: release`).",
     )
 }
 
 #[cfg(feature = "docgen")]
 fn get_track_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get track by ID").description(
-        "Returns a single track. 404 if not found. A track in a chain carries `chain` with the chain's `id` and the track's 0-based `position` in it. Use `inc` to include releases, artists, and/or entries. When `inc=entries`, each track carries the files holding its audio that the caller can see, by name, `[]` when it can see none, and `full_path` is included only for authenticated users with ManageLibraries permission. When `inc=releases,release_covers`, nested release metadata includes a public cover image URL; `release_covers` without `releases` fails with 400. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata; `artist_covers` without `artists` fails with 400. An artist may appear multiple times with different credits. Artists without direct track credits inherit from the release (`source: release`).",
+        "Returns a single track. 404 if not found. A track in a chain carries `chain` with the chain's `id` and the track's 0-based `position` in it. Use `inc` to include releases, artists, entries, and/or sources. When `inc=entries`, each track carries the files holding its audio that the caller can see, by name, `[]` when it can see none, and `full_path` is included only for authenticated users with ManageLibraries permission. When `inc=sources`, each track carries its sources whose files the caller can see, `[]` when it can see none: its primary source first, in the order playback tries them, as playback plays the first that is available. Each has its `id`, the `entry_id` of its file, whether it is `available`, the `start_ms` and `end_ms` a CUE sheet marks in the file, and the file's format as scanned: `container`, `codec`, `bitrate_bps`, `sample_rate_hz`, `channels` and `bit_depth`, each omitted when unknown. A CUE segment's `bitrate_bps` is the whole file's average. When `inc=releases,release_covers`, nested release metadata includes a public cover image URL; `release_covers` without `releases` fails with 400. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata; `artist_covers` without `artists` fails with 400. An artist may appear multiple times with different credits. Artists without direct track credits inherit from the release (`source: release`).",
     )
 }
 
@@ -1235,6 +1242,305 @@ mod tests {
             .collect::<HashMap<_, _>>();
         assert_eq!(counts["Shared"], Some(2));
         assert_eq!(counts["Hidden Only"], Some(0));
+        Ok(())
+    }
+
+    /// A track with sources of every kind a listing shows: a primary FLAC, a lossy CUE segment,
+    /// a segment whose cue sheet is missing, a missing file, a file entry turned into a
+    /// directory, and a file in a hidden library. A second track plays only from a hidden file.
+    /// Both are on a release in the shown library, and the first also on a second one there. The
+    /// listener is limited to the shown library.
+    struct SourceFixture {
+        track: String,
+        hidden_track: String,
+        /// The first track's sources the listener sees, in stored order.
+        stored: Vec<String>,
+        primary: String,
+        segment: String,
+        segment_entry: String,
+        cue_gone: String,
+        missing: String,
+        directory: String,
+        listener: Principal,
+    }
+
+    async fn source_fixture() -> anyhow::Result<SourceFixture> {
+        use lyra_db::track_sources::{
+            SourceCodec,
+            SourceContainer,
+            SourceFormat,
+            TrackSourceUpsert,
+        };
+
+        setup_route_test().await?;
+        let mut db = STATE.db.write().await;
+        let user_db_id = lyra_db::test_db::insert_user(&mut db, "source-viewer")?;
+        let shown = insert_library(&mut db, "Shown", "/music/shown")?;
+        let hidden = insert_library(&mut db, "Hidden", "/music/hidden")?;
+        let shown_public_id = lyra_db::libraries::get_by_id(&*db, shown)?
+            .ok_or_else(|| anyhow::anyhow!("library missing"))?
+            .id;
+        let track = insert_track(&mut db, "Sourced")?;
+        let hidden_track = insert_track(&mut db, "Hidden Sourced")?;
+        for title in ["Source Release", "Source Release Two"] {
+            let release = insert_release(&mut db, title)?;
+            connect(&mut db, shown, release)?;
+            lyra_db::fixtures::link_track(&mut db, release, track)?;
+            if title == "Source Release" {
+                lyra_db::fixtures::link_track(&mut db, release, hidden_track)?;
+            }
+        }
+
+        let update_entry =
+            |db: &mut DbAny, entry: DbId, change: fn(&mut lyra_db::Entry)| -> anyhow::Result<()> {
+                let mut stored = lyra_db::entries::get_by_id(&*db, entry)?
+                    .ok_or_else(|| anyhow::anyhow!("entry missing"))?;
+                change(&mut stored);
+                db.exec_mut(agdb::QueryBuilder::insert().element(&stored).query())?;
+                Ok(())
+            };
+        let segment_entry = insert_file_entry(&mut db, shown, "album.mp3")?;
+        let segment_cue = insert_file_entry(&mut db, shown, "album.cue")?;
+        let gone_cue_audio = insert_file_entry(&mut db, shown, "other.mp3")?;
+        let gone_cue = insert_file_entry(&mut db, shown, "other.cue")?;
+        update_entry(&mut db, gone_cue, |entry| entry.missing_at_ms = Some(1))?;
+        let primary_entry = insert_file_entry(&mut db, shown, "track.flac")?;
+        let missing_entry = insert_file_entry(&mut db, shown, "gone.flac")?;
+        update_entry(&mut db, missing_entry, |entry| {
+            entry.missing_at_ms = Some(1)
+        })?;
+        let directory_entry = insert_file_entry(&mut db, shown, "now-a-dir")?;
+        update_entry(&mut db, directory_entry, |entry| {
+            entry.kind = lyra_db::entries::EntryKind::Dir;
+            entry.file_kind = None;
+        })?;
+        let hidden_entry = insert_file_entry(&mut db, hidden, "hidden.flac")?;
+        let hidden_only_entry = insert_file_entry(&mut db, hidden, "hidden-only.flac")?;
+
+        let flac = SourceFormat {
+            container: Some(SourceContainer::Flac),
+            codec: Some(SourceCodec::Flac),
+            sample_rate_hz: Some(96_000),
+            channel_count: Some(2),
+            bit_depth: Some(24),
+            bitrate_bps: None,
+        };
+        let mp3 = SourceFormat {
+            container: Some(SourceContainer::Mp3),
+            codec: Some(SourceCodec::Mp3),
+            sample_rate_hz: Some(44_100),
+            channel_count: Some(2),
+            bit_depth: None,
+            bitrate_bps: Some(320_000),
+        };
+        let sources = [
+            (
+                track,
+                segment_entry,
+                Some(segment_cue),
+                "segment",
+                false,
+                mp3,
+            ),
+            (
+                track,
+                gone_cue_audio,
+                Some(gone_cue),
+                "cue_gone",
+                false,
+                mp3,
+            ),
+            (track, missing_entry, None, "missing", false, flac),
+            (track, primary_entry, None, "primary", true, flac),
+            (track, directory_entry, None, "directory", false, flac),
+            (track, hidden_entry, None, "hidden", false, flac),
+            (
+                hidden_track,
+                hidden_only_entry,
+                None,
+                "hidden_only",
+                true,
+                flac,
+            ),
+        ];
+        let mut ids = HashMap::new();
+        for (owner, entry, cue, key, is_primary, format) in sources {
+            let source = db.transaction_mut(|t| {
+                let cue_track = cue
+                    .map(|cue| -> anyhow::Result<DbId> {
+                        let sheet = lyra_db::cue::sheets::upsert(t, cue, key)?;
+                        lyra_db::cue::tracks::upsert(t, sheet, cue, 1, entry, None, 0)
+                    })
+                    .transpose()?;
+                lyra_db::track_sources::upsert(
+                    t,
+                    owner,
+                    entry,
+                    TrackSourceUpsert {
+                        source_kind: "embedded_tags".into(),
+                        source_key: format!("source-fixture-{key}"),
+                        is_primary,
+                        start_ms: cue.map(|_| 1_000),
+                        end_ms: cue.map(|_| 5_000),
+                        format,
+                    },
+                    cue_track,
+                )
+            })?;
+            let source = lyra_db::track_sources::get_by_id(&*db, source)?
+                .ok_or_else(|| anyhow::anyhow!("source missing"))?;
+            ids.insert(key, source.id);
+        }
+        let hidden_id = ids["hidden"].clone();
+        let stored = lyra_db::track_sources::get_by_track(&db, track)?
+            .into_iter()
+            .map(|source| source.id)
+            .filter(|id| *id != hidden_id)
+            .collect();
+
+        let public_id = |id| -> anyhow::Result<String> {
+            lyra_db::lookup::find_id_by_db_id(&*db, id)?
+                .ok_or_else(|| anyhow::anyhow!("no public id"))
+        };
+        Ok(SourceFixture {
+            track: public_id(track)?,
+            hidden_track: public_id(hidden_track)?,
+            stored,
+            primary: ids["primary"].clone(),
+            segment: ids["segment"].clone(),
+            segment_entry: public_id(segment_entry)?,
+            cue_gone: ids["cue_gone"].clone(),
+            missing: ids["missing"].clone(),
+            directory: ids["directory"].clone(),
+            listener: Principal::for_user(
+                &*db,
+                user_db_id,
+                Vec::new(),
+                HashSet::from([shown_public_id]),
+            ),
+        })
+    }
+
+    fn source_ids(sources: &serde_json::Value) -> Vec<&str> {
+        sources
+            .as_array()
+            .expect("sources are an array")
+            .iter()
+            .map(|source| source["id"].as_str().expect("source has an id"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn track_sources_list_the_visible_sources_in_playback_order() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        let fixture = source_fixture().await?;
+
+        let track = get_track_json(&fixture.listener, &fixture.track, Some("sources")).await?;
+        let mut expected = vec![fixture.primary.as_str()];
+        expected.extend(
+            fixture
+                .stored
+                .iter()
+                .map(String::as_str)
+                .filter(|id| *id != fixture.primary),
+        );
+        assert_eq!(source_ids(&track["sources"]), expected);
+
+        let sources = track["sources"].as_array().expect("sources are an array");
+        let source = |id: &str| {
+            sources
+                .iter()
+                .find(|source| source["id"] == id)
+                .expect("source is listed")
+        };
+        assert_eq!(
+            source(&fixture.segment),
+            &serde_json::json!({
+                "id": fixture.segment,
+                "entry_id": fixture.segment_entry,
+                "available": true,
+                "start_ms": 1_000,
+                "end_ms": 5_000,
+                "container": "mp3",
+                "codec": "mp3",
+                "bitrate_bps": 320_000,
+                "sample_rate_hz": 44_100,
+                "channels": 2,
+            })
+        );
+        let primary = source(&fixture.primary);
+        assert_eq!(primary["available"], true);
+        assert_eq!(primary["bit_depth"], 24);
+        assert!(primary.get("start_ms").is_none());
+        assert!(primary.get("bitrate_bps").is_none());
+        for unavailable in [&fixture.cue_gone, &fixture.missing, &fixture.directory] {
+            assert_eq!(source(unavailable)["available"], false, "{unavailable}");
+        }
+
+        let hidden =
+            get_track_json(&fixture.listener, &fixture.hidden_track, Some("sources")).await?;
+        assert_eq!(hidden["sources"], serde_json::json!([]));
+        let unasked = get_track_json(&fixture.listener, &fixture.track, None).await?;
+        assert!(unasked.get("sources").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn track_list_sources_match_each_track() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        let fixture = source_fixture().await?;
+
+        let page = list_track_responses(
+            &fixture.listener,
+            TrackListOptions::for_query(
+                Some(vec!["sources".to_string()]),
+                "Sourced".to_string(),
+                catalog::PersonalFilter::default(),
+                None,
+                super::super::PageRequest::first(100),
+            ),
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let page = serde_json::to_value(page)?;
+        let items = page["items"].as_array().expect("items are an array");
+        assert_eq!(items.len(), 2);
+        for item in items {
+            let id = item["id"].as_str().expect("track has an id");
+            let single = get_track_json(&fixture.listener, id, Some("sources")).await?;
+            assert_eq!(item["sources"], single["sources"], "{id}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_tracks_each_carry_their_entries_and_sources() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        let fixture = source_fixture().await?;
+
+        let db = &*STATE.db.read().await;
+        let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &fixture.track)?
+            .ok_or_else(|| anyhow::anyhow!("track missing"))?;
+        let track = lyra_db::tracks::get_by_id(db, track_db_id)?
+            .ok_or_else(|| anyhow::anyhow!("track missing"))?;
+        let includes = parse_inc(Some(vec!["entries,sources".to_string()]))
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let viewer = catalog::Viewer::user(db, fixture.listener.clone())?;
+        let details = track_service::list_details_for_tracks(
+            db,
+            &viewer,
+            includes.service,
+            vec![track.clone(), track],
+        )?;
+        let chains = TrackChains::of(db, details.iter().map(|detail| &detail.track))?;
+        let responses = track_responses(db, &fixture.listener, details, includes, &chains)
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let [first, second] = responses.as_slice() else {
+            anyhow::bail!("expected two responses");
+        };
+        assert!(!first.entries.as_ref().expect("entries included").is_empty());
+        assert!(!first.sources.as_ref().expect("sources included").is_empty());
+        assert_eq!(serde_json::to_value(first)?, serde_json::to_value(second)?);
         Ok(())
     }
 

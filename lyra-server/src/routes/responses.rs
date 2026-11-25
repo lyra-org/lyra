@@ -10,7 +10,13 @@ use agdb::{
     DbId,
 };
 
-use crate::services::catalog::Availability;
+use crate::services::{
+    catalog::Availability,
+    playback_sources::{
+        ListedSource,
+        SourceDescription,
+    },
+};
 use serde::Serialize;
 
 use crate::services::entities::{
@@ -425,6 +431,72 @@ pub struct TrackResponse {
     )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entries: Option<Vec<EntryResponse>>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "The track's sources whose files the caller can see, its primary one first, in the order playback tries them: it plays the first that is available. `[]` when it can see none."
+        )
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<TrackSourceResponse>>,
+}
+
+/// A track source: a file, or the part of one a CUE sheet marks, that the track plays from.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+pub struct TrackSourceResponse {
+    pub id: String,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(description = "The public id of the entry of the file the source plays.")
+    )]
+    pub entry_id: String,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Whether playback can read the source: false when its file, or the CUE sheet marking its part of it, is missing, or the file is no longer an audio file."
+        )
+    )]
+    pub available: bool,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Where in the file the track starts, as a CUE sheet marks it; omitted when it starts with the file."
+        )
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<u64>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Where in the file the track ends, as a CUE sheet marks it; omitted when it ends with the file."
+        )
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+    #[serde(flatten)]
+    pub format: SourceDescription,
+}
+
+impl From<ListedSource> for TrackSourceResponse {
+    fn from(listed: ListedSource) -> Self {
+        let ListedSource {
+            id,
+            entry_id,
+            available,
+            start_ms,
+            end_ms,
+            format,
+        } = listed;
+        Self {
+            id,
+            entry_id,
+            available,
+            start_ms,
+            end_ms,
+            format,
+        }
+    }
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
@@ -516,6 +588,7 @@ impl TrackChains {
             releases: None,
             artists: None,
             entries: None,
+            sources: None,
         }
     }
 }
@@ -537,6 +610,7 @@ impl TrackResponse {
             releases: None,
             artists: None,
             entries: None,
+            sources: None,
         }
     }
 }

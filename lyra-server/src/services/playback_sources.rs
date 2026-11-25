@@ -23,11 +23,16 @@ use crate::services::{
     entries::PlacedEntry,
     libraries::MediaRoots,
 };
-use lyra_db::Track;
 use lyra_db::track_sources::{
     SourceCodec,
     SourceContainer,
     SourceFormat,
+    TrackSource,
+};
+use lyra_db::{
+    Entry,
+    Track,
+    entries::EntryKind,
 };
 
 pub(crate) struct PlaybackSource {
@@ -57,49 +62,33 @@ pub(crate) fn candidates(
         return Ok(Vec::new());
     };
 
-    let primary_source_id = lyra_db::track_sources::get_primary_by_track(db, track_db_id)?
-        .and_then(|source| source.db_id);
-    let mut sources = lyra_db::track_sources::get_by_track(db, track_db_id)?;
-    if let Some(primary_source_id) = primary_source_id {
-        sources.sort_by_key(|source| source.db_id != Some(primary_source_id));
-    } else {
-        sources.sort_by_key(|source| !source.is_primary);
-    }
-
     let mut candidates = Vec::new();
-    for source in sources {
-        let Some(source_id) = source.db_id else {
-            continue;
-        };
-        if !lyra_db::track_sources::is_available(db, source_id)? {
+    for file in source_files(db, track_db_id)? {
+        if !file.playable {
             continue;
         }
-        let Some(entry_db_id) = lyra_db::track_sources::get_entry_id(db, source_id)? else {
-            continue;
-        };
-        let Some(entry) = lyra_db::entries::get_by_id(db, entry_db_id)? else {
-            continue;
-        };
-        if entry.kind != lyra_db::entries::EntryKind::File
-            || entry.file_kind.as_deref() != Some("audio")
-        {
-            continue;
-        }
-
+        let SourceFile {
+            source,
+            source_db_id,
+            entry,
+            ..
+        } = file;
+        let entry_db_id = entry
+            .db_id
+            .ok_or_else(|| anyhow::anyhow!("entry missing db id"))?;
         let input_path = entry.full_path.to_string_lossy().into_owned();
         let full_path = entry.full_path.clone();
         let entry = include_entry
             .then(|| PlacedEntry::locate(db, entry))
             .transpose()?;
 
-        let format = source.format();
         candidates.push(PlaybackSource {
-            source_db_id: source_id,
+            source_db_id,
+            format: source.format(),
             source_id: source.id,
             entry_db_id,
             input_path,
             full_path,
-            format,
             start_ms: source.start_ms,
             end_ms: source.end_ms,
             entry,
@@ -107,6 +96,45 @@ pub(crate) fn candidates(
     }
 
     Ok(candidates)
+}
+
+/// A track source and the entry of the file it plays.
+pub(crate) struct SourceFile {
+    pub(crate) source: TrackSource,
+    pub(crate) source_db_id: DbId,
+    pub(crate) entry: Entry,
+    /// Whether playback can read the source: its entry is an audio file, and the source is
+    /// available as [`lyra_db::track_sources::is_available`] tells.
+    pub(crate) playable: bool,
+}
+
+/// The sources of the track `track_db_id` that have a file, each with it, in the order playback
+/// tries them: its primary one first, then the rest as stored.
+pub(crate) fn source_files(db: &DbAny, track_db_id: DbId) -> anyhow::Result<Vec<SourceFile>> {
+    let mut sources = lyra_db::track_sources::get_by_track(db, track_db_id)?;
+    if let Some(primary) = sources.iter().position(|source| source.is_primary) {
+        sources[..=primary].rotate_right(1);
+    }
+
+    let mut files = Vec::with_capacity(sources.len());
+    for source in sources {
+        let Some(source_db_id) = source.db_id else {
+            continue;
+        };
+        let Some(entry) = lyra_db::track_sources::get_entry(db, source_db_id)? else {
+            continue;
+        };
+        let playable = entry.kind == EntryKind::File
+            && entry.file_kind.as_deref() == Some("audio")
+            && lyra_db::track_sources::is_available_from(db, source_db_id, &entry)?;
+        files.push(SourceFile {
+            source,
+            source_db_id,
+            entry,
+            playable,
+        });
+    }
+    Ok(files)
 }
 
 /// A source file's format, read from its contents when it was scanned; a field is absent when the
@@ -141,6 +169,32 @@ impl From<&SourceFormat> for SourceDescription {
             sample_rate_hz: format.sample_rate_hz,
             channels: format.channel_count,
             bit_depth: format.bit_depth,
+        }
+    }
+}
+
+/// A track source as a listing of its track shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedSource {
+    pub(crate) id: String,
+    /// The public id of the entry of the file the source plays.
+    pub(crate) entry_id: String,
+    /// Whether playback can read the source, as [`SourceFile::playable`] tells.
+    pub(crate) available: bool,
+    pub(crate) start_ms: Option<u64>,
+    pub(crate) end_ms: Option<u64>,
+    pub(crate) format: SourceDescription,
+}
+
+impl From<SourceFile> for ListedSource {
+    fn from(file: SourceFile) -> Self {
+        Self {
+            format: SourceDescription::from(&file.source.format()),
+            id: file.source.id,
+            entry_id: file.entry.id,
+            available: file.playable,
+            start_ms: file.source.start_ms,
+            end_ms: file.source.end_ms,
         }
     }
 }

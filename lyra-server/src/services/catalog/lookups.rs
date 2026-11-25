@@ -31,9 +31,15 @@ use super::{
     releases::Releases,
     tracks::Tracks,
 };
-use crate::services::artists::{
-    ResolvedRelation,
-    get_relations_many,
+use crate::services::{
+    artists::{
+        ResolvedRelation,
+        get_relations_many,
+    },
+    playback_sources::{
+        self,
+        ListedSource,
+    },
 };
 use lyra_db::{
     Artist,
@@ -169,6 +175,41 @@ pub(crate) fn tracks_by_entry(
         |track| track.db_id.clone().map(DbId::from),
         Snapshot::track_available,
     )?)
+}
+
+/// The sources of each visible track whose files the viewer sees, in the order playback tries
+/// them. A source is seen through the library or directory holding its file, as its entry is.
+pub(crate) fn sources_by_track(
+    db: &DbAny,
+    viewer: &Viewer,
+    tracks: &[DbId],
+) -> Result<HashMap<DbId, Vec<ListedSource>>, CatalogError> {
+    let mut files = Vec::new();
+    for track in visible_in_order::<Tracks>(db, viewer, tracks)? {
+        files.push((track, playback_sources::source_files(db, track)?));
+    }
+
+    let mut entries = files
+        .iter()
+        .flat_map(|(_, files)| files.iter().filter_map(|file| file.entry.db_id))
+        .collect::<Vec<_>>();
+    entries.sort_unstable();
+    entries.dedup();
+    let visible = crate::services::entries::visible_ids(db, viewer, &entries)?
+        .into_iter()
+        .collect::<HashSet<_>>();
+
+    Ok(files
+        .into_iter()
+        .map(|(track, files)| {
+            let sources = files
+                .into_iter()
+                .filter(|file| file.entry.db_id.is_some_and(|id| visible.contains(&id)))
+                .map(ListedSource::from)
+                .collect();
+            (track, sources)
+        })
+        .collect())
 }
 
 /// A track's chain and its 0-based place in it.

@@ -92,13 +92,8 @@ pub fn get_by_track(db: &DbAny, track_db_id: DbId) -> anyhow::Result<Vec<TrackSo
     Ok(sources)
 }
 
-pub fn get_primary_by_track(db: &DbAny, track_db_id: DbId) -> anyhow::Result<Option<TrackSource>> {
-    let mut sources = get_by_track(db, track_db_id)?;
-    sources.sort_by_key(|source| !source.is_primary);
-    Ok(sources.into_iter().next())
-}
-
-pub fn get_entry_id(db: &DbAny, source_id: DbId) -> anyhow::Result<Option<DbId>> {
+/// The entry of the file the source plays.
+pub fn get_entry(db: &DbAny, source_id: DbId) -> anyhow::Result<Option<super::entries::Entry>> {
     let entries: Vec<super::entries::Entry> = db
         .exec(
             QueryBuilder::select()
@@ -112,7 +107,7 @@ pub fn get_entry_id(db: &DbAny, source_id: DbId) -> anyhow::Result<Option<DbId>>
         )?
         .try_into()?;
 
-    Ok(entries.into_iter().find_map(|e| e.db_id))
+    Ok(entries.into_iter().next())
 }
 
 /// The cue sheet entry a cue source's segment comes from, or `None` for a source of its own file.
@@ -160,20 +155,30 @@ pub fn depending_on(db: &impl DbAccess, entry_id: DbId) -> anyhow::Result<Vec<Db
 /// Whether the source can play: its audio entry is available, and so is the cue sheet entry its
 /// segment comes from, if any. A track is available when any of its sources is.
 pub fn is_available(db: &impl DbAccess, source_id: DbId) -> anyhow::Result<bool> {
-    let present = |entry_id: DbId| -> anyhow::Result<bool> {
-        Ok(super::entries::get_by_id(db, entry_id)?.is_some_and(|entry| !entry.is_unavailable()))
-    };
     let Some(entry_id) = super::graph::neighbor_ids(db, source_id, "Entry")?
         .into_iter()
         .next()
     else {
         return Ok(false);
     };
-    if !present(entry_id)? {
+    match super::entries::get_by_id(db, entry_id)? {
+        Some(entry) => is_available_from(db, source_id, &entry),
+        None => Ok(false),
+    }
+}
+
+/// [`is_available`] for a source whose audio entry, `entry`, is already read.
+pub fn is_available_from(
+    db: &impl DbAccess,
+    source_id: DbId,
+    entry: &super::entries::Entry,
+) -> anyhow::Result<bool> {
+    if entry.is_unavailable() {
         return Ok(false);
     }
     match cue_entry_id(db, source_id)? {
-        Some(cue_entry_id) => present(cue_entry_id),
+        Some(cue_entry_id) => Ok(super::entries::get_by_id(db, cue_entry_id)?
+            .is_some_and(|entry| !entry.is_unavailable())),
         None => Ok(true),
     }
 }
@@ -533,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn get_entry_id_returns_entry_linked_to_source() -> anyhow::Result<()> {
+    fn get_entry_returns_entry_linked_to_source() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let track_db_id = insert_track(&mut db, "Track 1")?;
         let entry_db_id = insert_entry(&mut db)?;
@@ -556,20 +561,19 @@ mod tests {
             )
         })?;
 
-        let found_entry_db_id = get_entry_id(&db, source_id)?;
-        assert_eq!(found_entry_db_id, Some(entry_db_id));
+        let found = get_entry(&db, source_id)?.and_then(|entry| entry.db_id);
+        assert_eq!(found, Some(entry_db_id));
         Ok(())
     }
 
     #[test]
-    fn get_entry_id_returns_none_when_no_entry_linked() -> anyhow::Result<()> {
+    fn get_entry_returns_none_when_no_entry_linked() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let bare_node = db
             .exec_mut(QueryBuilder::insert().nodes().count(1).query())?
             .ids()[0];
 
-        let found = get_entry_id(&db, bare_node)?;
-        assert_eq!(found, None);
+        assert!(get_entry(&db, bare_node)?.is_none());
         Ok(())
     }
 

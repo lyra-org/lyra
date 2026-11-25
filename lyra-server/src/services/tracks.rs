@@ -9,11 +9,15 @@ use agdb::{
 };
 
 use super::{
-    catalog::Viewer,
+    catalog::{
+        Viewer,
+        lookups,
+    },
     entities::{
         ResolvedCreditedArtist,
         relations,
     },
+    playback_sources::ListedSource,
 };
 use lyra_db::{
     Release,
@@ -24,6 +28,7 @@ use lyra_db::{
 pub(crate) struct TrackIncludes {
     pub(crate) releases: bool,
     pub(crate) artists: bool,
+    pub(crate) sources: bool,
 }
 
 pub(crate) struct TrackDetails {
@@ -32,6 +37,8 @@ pub(crate) struct TrackDetails {
     pub(crate) releases: Option<Vec<Release>>,
     /// The track's artists, else those of the releases holding it that the viewer sees.
     pub(crate) artists: Option<Vec<ResolvedCreditedArtist>>,
+    /// The track's sources whose files the viewer sees, in the order playback tries them.
+    pub(crate) sources: Option<Vec<ListedSource>>,
 }
 
 /// The details of `tracks`, with the includes the viewer sees. They read the catalog index, so the
@@ -59,6 +66,10 @@ pub(crate) fn list_details_for_tracks(
             )
         })
         .transpose()?;
+    let sources_by_track = includes
+        .sources
+        .then(|| lookups::sources_by_track(db, viewer, &track_ids))
+        .transpose()?;
 
     let mut details = Vec::with_capacity(tracks.len());
     for track in tracks {
@@ -73,11 +84,15 @@ pub(crate) fn list_details_for_tracks(
         let artists = artists_by_track
             .as_ref()
             .map(|m| m.get(&track_db_id).cloned().unwrap_or_default());
+        let sources = sources_by_track
+            .as_ref()
+            .map(|m| m.get(&track_db_id).cloned().unwrap_or_default());
 
         details.push(TrackDetails {
             track,
             releases,
             artists,
+            sources,
         });
     }
 
@@ -136,6 +151,7 @@ mod tests {
         let includes = TrackIncludes {
             releases: true,
             artists: true,
+            sources: false,
         };
         let details = list_details(&db, includes)?;
 
@@ -167,6 +183,7 @@ mod tests {
         let includes = TrackIncludes {
             releases: false,
             artists: false,
+            sources: false,
         };
         let details = list_details(&db, includes)?;
 
@@ -202,6 +219,7 @@ mod tests {
         let includes = TrackIncludes {
             releases: true,
             artists: true,
+            sources: false,
         };
         let details =
             get_details(&db, &Viewer::System, track_id, includes)?.expect("track should exist");
@@ -235,6 +253,7 @@ mod tests {
         let includes = TrackIncludes {
             releases: false,
             artists: true,
+            sources: false,
         };
         let details =
             get_details(&db, &Viewer::System, track_id, includes)?.expect("track should exist");
@@ -262,6 +281,7 @@ mod tests {
             let includes = TrackIncludes {
                 releases,
                 artists: true,
+                sources: false,
             };
             let details = list_details_for_tracks(
                 &db,
