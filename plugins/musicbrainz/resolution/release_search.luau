@@ -19,6 +19,7 @@ type LocalArtist = track_helpers.LocalArtist
 type LocalTrack = track_helpers.LocalTrack
 type ReleaseArtist = track_helpers.ReleaseArtist
 type Release = track_helpers.Release
+type ReleaseArtistCredit = track_helpers.ReleaseArtistCredit
 type ReleaseSearchResult = musicbrainz_api.ReleaseSearchResult
 type Recording = musicbrainz_api.Recording
 
@@ -50,6 +51,9 @@ local normalize_lookup_context = local_release.normalize_lookup_context
 
 -- Alias search can list many releases; trying each is slow.
 local MAX_ALIAS_RELEASE_TRIES = 5
+-- Artists sharing the searched artist's name whose releases artist-filtered
+-- searches look through, in the search's order.
+local MAX_NAMESAKES = 5
 
 local module = {}
 
@@ -91,6 +95,18 @@ local function score_artist_candidate_match(
 		score += 75
 	end
 	return score
+end
+
+-- The `arid:` term matching a release by any of `ids`.
+local function arid_clause(ids: { string }): string
+	if #ids == 1 then
+		return `arid:{ids[1]}`
+	end
+	local terms: { string } = {}
+	for _, id in ids do
+		table.insert(terms, `arid:{id}`)
+	end
+	return `({table.concat(terms, " OR ")})`
 end
 
 local function select_artist_country_hint(local_name: string, candidates: { ReleaseArtist }): (string?, number)
@@ -168,6 +184,10 @@ function module.search_and_fetch_release(local_release_info: LocalRelease): bool
 	local artist_ids: ArtistIdSet? = nil
 	local top_artist_id: string? = nil
 	local top_artist_ids: ArtistIdSet? = nil
+	-- What artist-filtered searches put for the searched artist: its best match
+	-- and the artists sharing its name.
+	local top_artist_clause = ""
+	local has_namesakes = false
 	local has_artist_name_match = false
 	local inferred_artist_country: string? = nil
 	local inferred_artist_country_score = -1
@@ -245,29 +265,50 @@ function module.search_and_fetch_release(local_release_info: LocalRelease): bool
 					end
 				end
 				local top_score = if artists_data.artists[1] then artists_data.artists[1].score else nil
-				local query_top_artist_id: string? = nil
 				local query_has_text_match = false
-				for i: number, artist: ReleaseArtist in artists_data.artists do
+				local strong_matches: { ReleaseArtist } = {}
+				for _, artist: ReleaseArtist in artists_data.artists do
 					if artist.name and artist_name_matches(name, artist.name) then
 						query_has_text_match = true
 					end
-					local strong_match = is_strong_artist_result(name, artist, top_score)
-					if strong_match then
+					if artist.id and is_strong_artist_result(name, artist, top_score) then
 						local resolved_artist_ids: ArtistIdSet = if artist_ids ~= nil then artist_ids else {}
 						artist_ids = resolved_artist_ids
-						if artist.id then
-							resolved_artist_ids[artist.id] = true
-							if not query_top_artist_id then
-								query_top_artist_id = artist.id
-							end
-						end
+						resolved_artist_ids[artist.id] = true
+						table.insert(strong_matches, artist)
 					end
 				end
-				if not query_top_artist_id and artists_data.artists[1] then
-					query_top_artist_id = artists_data.artists[1].id
+				-- When the best match carries the searched name, the search can't tell it
+				-- apart from other artists carrying it.
+				local query_top_ids: { string } = {}
+				local best = strong_matches[1] or artists_data.artists[1]
+				local best_name = if best then normalize_artist_name_for_lookup(best.name) else ""
+				if best_name ~= normalize_artist_name_for_lookup(name) then
+					best_name = ""
 				end
-				if not top_artist_id then
-					top_artist_id = query_top_artist_id
+				for _, artist in strong_matches do
+					if
+						#query_top_ids < MAX_NAMESAKES
+						and (
+							artist == best
+							or (best_name ~= "" and normalize_artist_name_for_lookup(artist.name) == best_name)
+						)
+					then
+						table.insert(query_top_ids, artist.id :: string)
+					end
+				end
+				if #query_top_ids == 0 and best and best.id then
+					table.insert(query_top_ids, best.id)
+				end
+				if not top_artist_id and #query_top_ids > 0 then
+					top_artist_id = query_top_ids[1]
+					local ids: ArtistIdSet = {}
+					for _, id in query_top_ids do
+						ids[id] = true
+					end
+					top_artist_ids = ids
+					top_artist_clause = arid_clause(query_top_ids)
+					has_namesakes = #query_top_ids > 1
 				end
 				if query_has_text_match then
 					has_artist_name_match = true
@@ -287,11 +328,34 @@ function module.search_and_fetch_release(local_release_info: LocalRelease): bool
 		if not artist_ids then
 			return false
 		end
-		if top_artist_id then
-			top_artist_ids = { [top_artist_id] = true }
-		end
 		local_release_info = local_release.with_artist_search(local_release_info, artist_ids, not has_artist_name_match)
 	end
+	-- An artist-filtered search reaches the searched artist's namesakes only when
+	-- its best match has nothing there.
+	local function credits_best_match(credits: { ReleaseArtistCredit }?): boolean
+		if credits == nil then
+			return false
+		end
+		for _, credit in credits do
+			if credit.artist and credit.artist.id == top_artist_id then
+				return true
+			end
+		end
+		return false
+	end
+	local function by_best_match(data: ReleaseSearchResult?): ReleaseSearchResult?
+		if not data or not has_namesakes then
+			return data
+		end
+		local releases: { Release } = {}
+		for _, release in data.releases do
+			if credits_best_match(release["artist-credit"]) then
+				table.insert(releases, release)
+			end
+		end
+		return if #releases > 0 then { count = #releases, releases = releases } else data
+	end
+
 	local function normalize_release_query_title(raw_title)
 		local normalized_title = raw_title
 		local paren_normalized = string.gsub(raw_title, "（", "(")
@@ -343,24 +407,23 @@ function module.search_and_fetch_release(local_release_info: LocalRelease): bool
 		and not search_title_has_multibyte
 		and track_count > 1
 	then
-		local resolved_top_artist_id = top_artist_id
 		local resolved_hint_search_title = hint_search_title
 		local hint_query_title = normalize_release_query_title(resolved_hint_search_title)
 		local hint_lucene_query = `release:{escape_lucene(hint_query_title)}`
 		local hint_primary_data: ReleaseSearchResult? = nil
 		local hint_primary_arid_query: string
 		if first_track_title and first_track_title ~= "" then
-			hint_primary_arid_query = `arid:{resolved_top_artist_id} AND (release:{escape_lucene(
-				resolved_hint_search_title
-			)} OR recording:{escape_lucene(first_track_title)})`
-		else
 			hint_primary_arid_query =
-				`arid:{resolved_top_artist_id} AND release:{escape_lucene(resolved_hint_search_title)}`
+				`{top_artist_clause} AND (release:{escape_lucene(resolved_hint_search_title)} OR recording:{escape_lucene(
+					first_track_title
+				)})`
+		else
+			hint_primary_arid_query = `{top_artist_clause} AND release:{escape_lucene(resolved_hint_search_title)}`
 		end
 		local hint_primary_response =
 			mb_get(`/release?query={http.encode_uri_component(hint_primary_arid_query)}&limit=100`)
 		hint_primary_data = if hint_primary_response
-			then normalize_release_search_result(hint_primary_response)
+			then by_best_match(normalize_release_search_result(hint_primary_response))
 			else nil
 		if not hint_primary_data or hint_primary_data.count == 0 then
 			local hint_lucene_response =
@@ -391,19 +454,17 @@ function module.search_and_fetch_release(local_release_info: LocalRelease): bool
 		and not search_title_has_multibyte
 		and (title_has_ascii_upper or title_is_low_information_single)
 	then
-		local resolved_top_artist_id = top_artist_id
 		local arid_query: string
 		if first_track_title and first_track_title ~= "" then
-			arid_query =
-				`arid:{resolved_top_artist_id} AND (release:{escape_lucene(search_title)} OR recording:{escape_lucene(
-					first_track_title
-				)})`
+			arid_query = `{top_artist_clause} AND (release:{escape_lucene(search_title)} OR recording:{escape_lucene(
+				first_track_title
+			)})`
 		else
-			arid_query = `arid:{resolved_top_artist_id} AND release:{escape_lucene(search_title)}`
+			arid_query = `{top_artist_clause} AND release:{escape_lucene(search_title)}`
 		end
 		attempted_arid_primary = true
 		local arid_response = mb_get(`/release?query={http.encode_uri_component(arid_query)}&limit=100`)
-		releases_data = if arid_response then normalize_release_search_result(arid_response) else nil
+		releases_data = if arid_response then by_best_match(normalize_release_search_result(arid_response)) else nil
 		used_arid_primary_results = releases_data ~= nil and releases_data.count > 0
 	end
 	if not releases_data or releases_data.count == 0 then
@@ -428,14 +489,16 @@ function module.search_and_fetch_release(local_release_info: LocalRelease): bool
 			local hint_arid_query: string
 			if first_track_title and first_track_title ~= "" then
 				hint_arid_query =
-					`arid:{top_artist_id} AND (release:{escape_lucene(hint_search_title)} OR recording:{escape_lucene(
+					`{top_artist_clause} AND (release:{escape_lucene(hint_search_title)} OR recording:{escape_lucene(
 						first_track_title
 					)})`
 			else
-				hint_arid_query = `arid:{top_artist_id} AND release:{escape_lucene(hint_search_title)}`
+				hint_arid_query = `{top_artist_clause} AND release:{escape_lucene(hint_search_title)}`
 			end
 			local hint_arid_response = mb_get(`/release?query={http.encode_uri_component(hint_arid_query)}&limit=100`)
-			hint_releases_data = if hint_arid_response then normalize_release_search_result(hint_arid_response) else nil
+			hint_releases_data = if hint_arid_response
+				then by_best_match(normalize_release_search_result(hint_arid_response))
+				else nil
 		end
 		if not hint_releases_data or hint_releases_data.count == 0 then
 			local hint_lucene_response =
@@ -695,20 +758,21 @@ function module.search_and_fetch_release(local_release_info: LocalRelease): bool
 			or (deferred_release and string.find(search_title, "/", 1, true) ~= nil)
 		)
 	if top_artist_id ~= nil and not skip_arid_fallback and not attempted_arid_primary then
-		local resolved_top_artist_id = top_artist_id
 		local fallback_query: string
 		if first_track_title and first_track_title ~= "" then
 			fallback_query =
-				`arid:{resolved_top_artist_id} AND (release:{escape_lucene(search_title)} OR recording:{escape_lucene(
+				`{top_artist_clause} AND (release:{escape_lucene(search_title)} OR recording:{escape_lucene(
 					first_track_title
 				)})`
 		else
-			fallback_query = `arid:{resolved_top_artist_id} AND release:{escape_lucene(search_title)}`
+			fallback_query = `{top_artist_clause} AND release:{escape_lucene(search_title)}`
 		end
 		local fallback_response = mb_get(`/release?query={http.encode_uri_component(fallback_query)}`)
-		local fallback_data = if fallback_response then normalize_release_search_result(fallback_response) else nil
+		local fallback_data = if fallback_response
+			then by_best_match(normalize_release_search_result(fallback_response))
+			else nil
 		if fallback_data and fallback_data.count > 0 then
-			local fallback_ids = { [resolved_top_artist_id] = true }
+			local fallback_ids = top_artist_ids
 			local fallback_candidates = fallback_data.releases
 			local artist_filtered_fallback: { Release } = {}
 			for _, candidate: Release in fallback_candidates do
@@ -798,11 +862,11 @@ function module.search_and_fetch_release(local_release_info: LocalRelease): bool
 		then
 			return false
 		end
-		local year_query = `arid:{top_artist_id} AND date:{inferred_year}`
+		local year_query = `{top_artist_clause} AND date:{inferred_year}`
 		local year_response = mb_get(
 			`/release?query={http.encode_uri_component(year_query)}&limit=100&inc=recordings+genres+artist-credits+media+release-groups`
 		)
-		local year_data = if year_response then normalize_release_search_result(year_response) else nil
+		local year_data = if year_response then by_best_match(normalize_release_search_result(year_response)) else nil
 		local year_releases = if year_data then year_data.releases else nil
 		if not year_releases or #year_releases == 0 then
 			return false
@@ -851,7 +915,7 @@ function module.search_and_fetch_release(local_release_info: LocalRelease): bool
 	if top_artist_id and not skip_alias_search and not skip_recording_fallbacks then
 		local normalized_artist_name = normalize_artist_name_for_lookup(artist_name)
 		local use_broad_alias_query = track_count > 1 and #normalized_artist_name > 0 and #normalized_artist_name <= 4
-		local alias_query = `alias:{escape_lucene(search_title)} AND arid:{top_artist_id}`
+		local alias_query = `alias:{escape_lucene(search_title)} AND {top_artist_clause}`
 		if use_broad_alias_query then
 			alias_query = `alias:{escape_lucene(search_title)}`
 		end
@@ -863,6 +927,17 @@ function module.search_and_fetch_release(local_release_info: LocalRelease): bool
 		end
 		local recording_response = mb_get(`/recording?query={http.encode_uri_component(alias_query)}`)
 		local recording_data = if recording_response then normalize_recording_search_result(recording_response) else nil
+		if recording_data and has_namesakes and not use_broad_alias_query then
+			local by_best: { Recording } = {}
+			for _, recording in recording_data.recordings do
+				if credits_best_match(recording["artist-credit"]) then
+					table.insert(by_best, recording)
+				end
+			end
+			if #by_best > 0 then
+				recording_data = { count = #by_best, recordings = by_best }
+			end
+		end
 		local tries = 0
 		local tried_groups: { [string]: boolean } = {}
 		if recording_data then
@@ -918,13 +993,15 @@ function module.search_and_fetch_release(local_release_info: LocalRelease): bool
 	then
 		local translit_first_track_title = representative_track_title()
 		if translit_first_track_title and translit_first_track_title ~= "" then
-			local translit_query = `arid:{top_artist_id} AND recording:{escape_lucene(translit_first_track_title)}`
+			local translit_query = `{top_artist_clause} AND recording:{escape_lucene(translit_first_track_title)}`
 			local translit_response = mb_get(
 				`/release?query={http.encode_uri_component(translit_query)}&limit=100&inc=recordings+artist-credits+genres+media+release-groups`
 			)
-			local translit_data = if translit_response then normalize_release_search_result(translit_response) else nil
+			local translit_data = if translit_response
+				then by_best_match(normalize_release_search_result(translit_response))
+				else nil
 			if translit_data and #translit_data.releases > 0 then
-				local translit_ids = { [top_artist_id] = true }
+				local translit_ids = top_artist_ids
 				local translit_release = select_best_release(
 					translit_data.releases,
 					track_count,
