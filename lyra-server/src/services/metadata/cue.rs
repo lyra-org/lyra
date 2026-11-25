@@ -27,6 +27,7 @@ use lyra_metadata::{
     normalize_release_date,
     normalize_unicode_nfc,
     normalize_unicode_nfkc,
+    parse_artist_credits,
     split_genres,
 };
 
@@ -512,10 +513,7 @@ pub(super) async fn parse_cue_metadata_for_entry(
             .filter(|value| !value.trim().is_empty())
             .map(normalize_unicode_nfc)
     });
-    let album_artists = parsed_sheet
-        .album_performer
-        .clone()
-        .map(|value| vec![value]);
+    let album_credits = parse_artist_credits(&parsed_sheet.album_performer, None);
     let inferred_disc = infer_cue_disc_number(&cue_entry.full_path, parsed_sheet.disc_number);
 
     let mut resolved_tracks = Vec::new();
@@ -636,10 +634,12 @@ pub(super) async fn parse_cue_metadata_for_entry(
             .title
             .clone()
             .or_else(|| Some(format!("Track {:02}", track.track_no)));
-        let performer = track
-            .performer
-            .clone()
-            .or_else(|| parsed_sheet.album_performer.clone());
+        let mut credits = [&track.performer, &parsed_sheet.album_performer]
+            .into_iter()
+            .map(|performer| parse_artist_credits(performer, track.title.as_deref()))
+            .find(|credits| !credits.artists.is_empty())
+            .unwrap_or_default();
+        credits.add_relations(album_credits.relations.iter().cloned());
         let date = track
             .comments
             .date
@@ -655,7 +655,8 @@ pub(super) async fn parse_cue_metadata_for_entry(
                 .copied()
                 .unwrap_or_default(),
             album: album_title.clone(),
-            album_artists: album_artists.clone(),
+            album_artists: (!album_credits.artists.is_empty())
+                .then(|| album_credits.artists.clone()),
             date: date.and_then(normalize_release_date),
             year: extract_year(date, None).or_else(|| {
                 extract_year_from_file_path_for_canonical(
@@ -663,8 +664,8 @@ pub(super) async fn parse_cue_metadata_for_entry(
                 )
             }),
             title: track_title,
-            artists: performer.map(|value| vec![value]),
-            artist_relations: Vec::new(),
+            artists: (!credits.artists.is_empty()).then_some(credits.artists),
+            artist_relations: credits.relations,
             disc: inferred_disc,
             disc_total: None,
             track: Some(track.track_no),
@@ -1619,6 +1620,42 @@ FILE "02 second.wav" WAVE
 
         let metadata = cue_tracks_from(
             "PERFORMER \"Disc Artist\"\nFILE \"album.wav\" WAVE\n  TRACK 01 AUDIO\n    PERFORMER \" \"\n    INDEX 01 00:00:00\n",
+        )
+        .await?;
+
+        assert_eq!(metadata[0].artists, Some(vec!["Disc Artist".to_string()]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cue_performers_parse_as_artist_tags_do() -> anyhow::Result<()> {
+        let metadata = cue_tracks_from(
+            "PERFORMER \"A (CV: B)\"\nFILE \"album.wav\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"Song (feat. C)\"\n    PERFORMER \"nameless; とあ\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Other (feat. C)\"\n    INDEX 01 00:01:00\n",
+        )
+        .await?;
+
+        assert_eq!(metadata[0].album_artists, Some(vec!["A".to_string()]));
+        assert_eq!(
+            metadata[0].artists,
+            Some(vec!["nameless".to_string(), "とあ".to_string()])
+        );
+        assert_eq!(
+            metadata[1].artists,
+            Some(vec!["A".to_string(), "C".to_string()])
+        );
+        for track in &metadata {
+            assert_eq!(track.artist_relations.len(), 1);
+            assert_eq!(track.artist_relations[0].source_artist, "B");
+            assert_eq!(track.artist_relations[0].target_artist, "A");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cue_performers_naming_no_artist_fall_back_to_the_album_performer() -> anyhow::Result<()>
+    {
+        let metadata = cue_tracks_from(
+            "PERFORMER \"Disc Artist\"\nFILE \"album.wav\" WAVE\n  TRACK 01 AUDIO\n    PERFORMER \"；\"\n    INDEX 01 00:00:00\n",
         )
         .await?;
 
