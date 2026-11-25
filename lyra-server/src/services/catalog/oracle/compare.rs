@@ -342,6 +342,24 @@ fn fixture(seed: u64) -> anyhow::Result<Fixture> {
                 .query(),
         )?;
     }
+    // A few partly playable releases whose every playable track was listened to, which
+    // `listened` with `available` tells apart from those listened to in full.
+    let mut partly_listened = 0;
+    for release in &releases {
+        let on = lyra_db::graph::neighbor_ids(&db, *release, "Track")?;
+        let mut playable = Vec::new();
+        for track in &on {
+            if lyra_db::track_sources::track_available(&db, *track)? {
+                playable.push(*track);
+            }
+        }
+        if partly_listened < 3 && !playable.is_empty() && playable.len() < on.len() {
+            for track in playable {
+                insert_listen(&mut db, user, track, 1000)?;
+            }
+            partly_listened += 1;
+        }
+    }
     Ok(Fixture {
         db,
         user,
@@ -975,6 +993,30 @@ fn releases_match_the_scanning_pipeline() -> anyhow::Result<()> {
                 ReleaseFilter {
                     available: Some(false),
                     exclude_artists: fixture.artists[..4].to_vec(),
+                    ..Default::default()
+                },
+                ReleaseFilter {
+                    available: Some(true),
+                    personal: PersonalFilter {
+                        listened: Some(true),
+                        ..PersonalFilter::default()
+                    },
+                    ..Default::default()
+                },
+                ReleaseFilter {
+                    available: Some(true),
+                    personal: PersonalFilter {
+                        listened: Some(false),
+                        ..PersonalFilter::default()
+                    },
+                    ..Default::default()
+                },
+                ReleaseFilter {
+                    available: Some(false),
+                    personal: PersonalFilter {
+                        listened: Some(true),
+                        ..PersonalFilter::default()
+                    },
                     ..Default::default()
                 },
             ],

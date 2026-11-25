@@ -535,7 +535,7 @@ fn filter_fields() -> Vec<FieldDescriptor> {
         described_field(
             "listened",
             Option::<bool>::luau_type(),
-            "Whether the caller has listened to every one of the release's tracks.",
+            "Whether the caller has listened to every one of the release's tracks, of those `available` keeps when given.",
         ),
         catalog::tags_field(),
     ];

@@ -49,9 +49,11 @@ impl Old for Releases {
             let user = viewer.user_db_id("the listened filter")?;
             let listened_tracks = lyra_db::listens::listened_track_ids(db, user)?;
             let mut listened_ids = HashSet::new();
+            // Like the totals, it asks only about the tracks availability keeps.
             for release in releases_of_tracks(db, listened_tracks.iter().copied())? {
                 if lyra_db::graph::neighbor_ids(db, release, "Track")?
                     .iter()
+                    .filter(|track| kept.as_ref().is_none_or(|kept| kept.tracks.contains(track)))
                     .all(|track| listened_tracks.contains(track))
                 {
                     listened_ids.insert(release);

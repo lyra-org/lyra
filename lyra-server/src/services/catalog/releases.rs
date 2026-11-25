@@ -121,7 +121,8 @@ pub(crate) struct ReleaseFilter {
     pub(crate) artists: Option<ArtistCredit>,
     pub(crate) genres: Vec<DbId>,
     pub(crate) years: Vec<u32>,
-    /// `listened` keeps releases whose every track the user has listened to.
+    /// `listened` keeps releases whose every track the user has listened to, of those
+    /// `available` keeps when given.
     pub(crate) personal: PersonalFilter,
 }
 
