@@ -43,6 +43,7 @@ use lyra_db::{
     Library,
     entries::{
         EntryKind,
+        FileStamp,
         StoredEntries,
         classify_file_kind,
         is_protected,
@@ -62,7 +63,11 @@ pub(crate) struct EntryScanPlan {
     /// The entries that moved, as they were before.
     pub(crate) moved_from: Vec<Entry>,
     pub(crate) gaps: ScanGaps,
+    pub(crate) lrc_files: LrcFiles,
 }
+
+/// The `.lrc` files a scan saw, regular files only, by path.
+pub(crate) type LrcFiles = HashMap<PathBuf, FileStamp>;
 
 /// What a scan left out.
 #[derive(Debug, Default)]
@@ -104,6 +109,7 @@ pub(crate) enum ScanError {
 pub(crate) struct ScanResult {
     pub(crate) entries: Vec<Entry>,
     pub(crate) gaps: ScanGaps,
+    pub(crate) lrc_files: LrcFiles,
 }
 
 /// The libraries a scan runs among, and whether it follows links.
@@ -219,6 +225,7 @@ impl ScanBounds {
 pub(crate) fn scan_fs(root: &Path, scope: ScanScope) -> anyhow::Result<ScanResult> {
     let mut entries = Vec::new();
     let mut gaps = ScanGaps::default();
+    let mut lrc_files = LrcFiles::new();
     let mut bounds = ScanBounds::new(scope);
 
     let following = bounds.followed.is_some();
@@ -305,6 +312,18 @@ pub(crate) fn scan_fs(root: &Path, scope: ScanScope) -> anyhow::Result<ScanResul
 
         let is_file = md.is_file();
         if is_file && !is_supported_extension(de.path()) {
+            if de.path().extension() == Some("lrc".as_ref())
+                && !de.path_is_symlink()
+                && let Some(modified_at_ms) = modified_ms(&md)
+            {
+                lrc_files.insert(
+                    de.path().to_path_buf(),
+                    FileStamp {
+                        size: md.len(),
+                        modified_at_ms,
+                    },
+                );
+            }
             continue;
         }
         let file_kind = if is_file {
@@ -314,12 +333,8 @@ pub(crate) fn scan_fs(root: &Path, scope: ScanScope) -> anyhow::Result<ScanResul
         };
 
         let size = if is_file { md.len() } else { 0 };
-        let file_modified_at_ms = match md
-            .modified()
-            .ok()
-            .and_then(|modified| modified.duration_since(time::UNIX_EPOCH).ok())
-        {
-            Some(modified) => modified.as_millis() as u64,
+        let file_modified_at_ms = match modified_ms(&md) {
+            Some(modified) => modified,
             None => {
                 gaps.unlistable.push((
                     de.path().to_path_buf(),
@@ -358,6 +373,8 @@ pub(crate) fn scan_fs(root: &Path, scope: ScanScope) -> anyhow::Result<ScanResul
             synced_at_ms: None,
             missing_at_ms: None,
             rejected_at_ms: None,
+            lrc_size: None,
+            lrc_modified_at_ms: None,
         });
     }
 
@@ -401,7 +418,18 @@ pub(crate) fn scan_fs(root: &Path, scope: ScanScope) -> anyhow::Result<ScanResul
         .into_iter()
         .filter(|entry| entry.kind == EntryKind::File || valid_dirs.contains(&entry.full_path))
         .collect();
-    Ok(ScanResult { entries, gaps })
+    Ok(ScanResult {
+        entries,
+        gaps,
+        lrc_files,
+    })
+}
+
+fn modified_ms(md: &std::fs::Metadata) -> Option<u64> {
+    md.modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(time::UNIX_EPOCH).ok())
+        .map(|modified| modified.as_millis() as u64)
 }
 
 /// The scanned entries with what the library already knows of them: the stored ids of those at a
@@ -576,27 +604,29 @@ pub(crate) async fn prepare_entry_scan_plan(
     scope: ScanScope,
 ) -> anyhow::Result<EntryScanPlan> {
     let scanned_library = library.clone();
-    let (moves, stored, gaps) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let ScanResult {
-            entries: scanned,
-            gaps,
-        } = scan_fs(&scanned_library.path, scope)?;
-        let stored = StoredEntries::new(&scanned_library, existing)?;
-        let unexplained = stored.entries().any(|entry| {
-            entry.kind == EntryKind::File
-                && !entry.is_missing()
-                && !gaps
-                    .left_out()
-                    .any(|path| entry.full_path.starts_with(path))
-        });
-        if unexplained && !scanned.iter().any(|entry| entry.kind == EntryKind::File) {
-            return Err(ScanError::EmptyRoot { gaps }.into());
-        }
-        let moves = MoveMatch::new(scanned, &stored, &gaps.protected_paths());
-        Ok((moves, stored, gaps))
-    })
-    .await
-    .context("library scan task panicked")??;
+    let (moves, stored, gaps, lrc_files) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let ScanResult {
+                entries: scanned,
+                gaps,
+                lrc_files,
+            } = scan_fs(&scanned_library.path, scope)?;
+            let stored = StoredEntries::new(&scanned_library, existing)?;
+            let unexplained = stored.entries().any(|entry| {
+                entry.kind == EntryKind::File
+                    && !entry.is_missing()
+                    && !gaps
+                        .left_out()
+                        .any(|path| entry.full_path.starts_with(path))
+            });
+            if unexplained && !scanned.iter().any(|entry| entry.kind == EntryKind::File) {
+                return Err(ScanError::EmptyRoot { gaps }.into());
+            }
+            let moves = MoveMatch::new(scanned, &stored, &gaps.protected_paths());
+            Ok((moves, stored, gaps, lrc_files))
+        })
+        .await
+        .context("library scan task panicked")??;
     let (enriched, moved_from) = moves.resolve().await?;
     let root = library.path.clone();
     tokio::task::spawn_blocking(move || {
@@ -615,6 +645,7 @@ pub(crate) async fn prepare_entry_scan_plan(
             observed_paths,
             moved_from,
             gaps,
+            lrc_files,
         }
     })
     .await
@@ -1150,7 +1181,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("config.json"), &linked_file)?;
         std::os::unix::fs::symlink(root.join("nothing"), &broken)?;
 
-        let ScanResult { entries, gaps } = scan_fs(&root, ScanScope::alone())?;
+        let ScanResult { entries, gaps, .. } = scan_fs(&root, ScanScope::alone())?;
 
         let paths = entries
             .iter()
@@ -1207,7 +1238,7 @@ mod tests {
         let root = temp_path("link-root");
         std::os::unix::fs::symlink(&real, &root)?;
 
-        let ScanResult { entries, gaps } = scan_fs(&root, ScanScope::alone())?;
+        let ScanResult { entries, gaps, .. } = scan_fs(&root, ScanScope::alone())?;
 
         assert!(gaps.skipped_links.is_empty());
         assert!(

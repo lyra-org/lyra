@@ -101,6 +101,8 @@ fn plugin_executor_exposes_db_backed_lyra_chromaprint_module() -> Result<()> {
         synced_at_ms: None,
         missing_at_ms: None,
         rejected_at_ms: None,
+        lrc_size: None,
+        lrc_modified_at_ms: None,
     };
     db.exec_mut(agdb::QueryBuilder::insert().element(&entry).query())?;
     let db = lyra_db::DbAsync::new(db);
@@ -600,6 +602,8 @@ fn playback_sources_describe_sources_without_reading_their_files() -> Result<()>
         synced_at_ms: None,
         missing_at_ms: None,
         rejected_at_ms: None,
+        lrc_size: None,
+        lrc_modified_at_ms: None,
     };
     let entry_db_id = db
         .exec_mut(agdb::QueryBuilder::insert().element(&entry).query())?

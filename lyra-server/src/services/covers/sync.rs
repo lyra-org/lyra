@@ -2146,6 +2146,8 @@ mod tests {
             synced_at_ms: Some(1),
             missing_at_ms: None,
             rejected_at_ms: None,
+            lrc_size: None,
+            lrc_modified_at_ms: None,
         };
         let entry = db
             .exec_mut(QueryBuilder::insert().element(&entry).query())?

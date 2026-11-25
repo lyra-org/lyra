@@ -1081,6 +1081,8 @@ mod tests {
             synced_at_ms: None,
             missing_at_ms: None,
             rejected_at_ms: None,
+            lrc_size: None,
+            lrc_modified_at_ms: None,
         };
         let qr = db.exec_mut(QueryBuilder::insert().element(&entry).query())?;
         qr.elements

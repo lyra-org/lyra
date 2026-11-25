@@ -643,6 +643,7 @@ pub(crate) fn persist_release(
             cue_index01_frames,
             track_gain_db,
             album_gain_db,
+            embedded_lyrics,
         } = track.meta;
 
         let effective_disc_total = disc_total.or(inferred_disc_total);
@@ -768,7 +769,7 @@ pub(crate) fn persist_release(
             None
         };
 
-        lyra_db::track_sources::upsert(
+        let source_id = lyra_db::track_sources::upsert(
             db,
             track_db_id,
             entry_db_id,
@@ -781,6 +782,12 @@ pub(crate) fn persist_release(
                 format,
             },
             cue_track_id,
+        )?;
+        crate::services::metadata::lyrics::local::apply_embedded(
+            db,
+            source_id,
+            &embedded_lyrics,
+            lyra_db::tracks::get_by_id(db, track_db_id)?.and_then(|track| track.duration_ms),
         )?;
 
         collect_scanned_artist_relations(

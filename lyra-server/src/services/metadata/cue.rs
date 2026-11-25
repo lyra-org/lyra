@@ -690,6 +690,7 @@ pub(super) async fn parse_cue_metadata_for_entry(
             cue_index01_frames: Some(track.index01_frames),
             track_gain_db: None,
             album_gain_db: None,
+            embedded_lyrics: Default::default(),
         });
     }
 
@@ -701,10 +702,10 @@ pub(super) async fn parse_cue_metadata_for_entry(
 }
 
 fn probe_audio_file(path: &Path) -> Option<(u64, SourceFormat)> {
-    let (tagged_file, _, format) = super::read_tagged_file(path, false).ok()?;
+    let read = super::read_tagged_file(path, false).ok()?;
     Some((
-        tagged_file.properties().duration().as_millis() as u64,
-        format,
+        read.file.properties().duration().as_millis() as u64,
+        read.format,
     ))
 }
 
@@ -1124,6 +1125,7 @@ mod tests {
             cue_index01_frames: None,
             track_gain_db: None,
             album_gain_db: None,
+            embedded_lyrics: Default::default(),
         }
     }
 

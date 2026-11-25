@@ -890,6 +890,8 @@ mod tests {
                 synced_at_ms: None,
                 missing_at_ms: None,
                 rejected_at_ms: None,
+                lrc_size: None,
+                lrc_modified_at_ms: None,
             },
             false,
         ))?;
@@ -916,6 +918,8 @@ mod tests {
                 synced_at_ms: Some(1_700_000_000_000),
                 missing_at_ms: None,
                 rejected_at_ms: Some(1_700_000_000_000),
+                lrc_size: None,
+                lrc_modified_at_ms: None,
             },
             false,
         ))?;

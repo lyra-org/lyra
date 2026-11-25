@@ -974,3 +974,93 @@ pub(crate) fn existing_cover_path() -> String {
     .to_string_lossy()
     .into_owned()
 }
+
+#[cfg(test)]
+/// Writes ten seconds of silent mono WAV to `path`, tagged with an ID3v2 tag of `title`, `artist`
+/// and `album` that holds `frames` too.
+pub(crate) fn id3v2_wav(
+    path: &std::path::Path,
+    (title, artist, album): (&str, &str, &str),
+    frames: Vec<lofty::id3::v2::Frame<'static>>,
+) -> anyhow::Result<()> {
+    use lofty::{
+        config::WriteOptions,
+        id3::v2::Id3v2Tag,
+        prelude::*,
+    };
+
+    const SAMPLE_RATE: u32 = 8_000;
+    let data_len = SAMPLE_RATE * 2 * 10;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2_u16.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.resize(44 + data_len as usize, 0);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, wav)?;
+
+    let mut tag = Id3v2Tag::new();
+    tag.set_title(title.to_string());
+    tag.set_artist(artist.to_string());
+    tag.set_album(album.to_string());
+    for frame in frames {
+        tag.insert(frame);
+    }
+    tag.save_to_path(path, WriteOptions::default())?;
+    Ok(())
+}
+
+#[cfg(test)]
+/// An ID3v2 `USLT` frame of `text` in `language`.
+pub(crate) fn uslt(language: &[u8; 3], text: &str) -> lofty::id3::v2::Frame<'static> {
+    lofty::id3::v2::Frame::UnsynchronizedText(lofty::id3::v2::UnsynchronizedTextFrame::new(
+        lofty::TextEncoding::UTF8,
+        *language,
+        String::new(),
+        text.to_string(),
+    ))
+}
+
+#[cfg(test)]
+/// An ID3v2 `SYLT` frame of lyrics in `language`, timed as `format` gives.
+pub(crate) fn sylt(
+    language: &[u8; 3],
+    format: lofty::id3::v2::TimestampFormat,
+    lines: &[(u32, &str)],
+) -> anyhow::Result<lofty::id3::v2::Frame<'static>> {
+    use lofty::id3::v2::{
+        BinaryFrame,
+        Frame,
+        FrameId,
+        SyncTextContentType,
+        SynchronizedTextFrame,
+    };
+
+    let frame = SynchronizedTextFrame::new(
+        lofty::TextEncoding::UTF8,
+        *language,
+        format,
+        SyncTextContentType::Lyrics,
+        None,
+        lines
+            .iter()
+            .map(|(ts, text)| (*ts, (*text).to_string()))
+            .collect(),
+    );
+    let bytes = frame.as_bytes(lofty::config::WriteOptions::default())?;
+    Ok(Frame::Binary(BinaryFrame::new(
+        FrameId::Valid("SYLT".into()),
+        bytes,
+    )))
+}

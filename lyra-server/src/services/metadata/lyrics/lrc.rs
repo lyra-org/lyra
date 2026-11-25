@@ -3,9 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-//! LRC parsing. Handles the standard `[mm:ss.xx]` line timestamps plus Enhanced-LRC
-//! `<mm:ss.xx>` word cues, with per-`WordInput` offsets keyed to character positions in the
-//! cleaned line.
+//! LRC parsing, for uploads and for the lyrics a library holds. Handles the standard
+//! `[mm:ss.xx]` line timestamps plus Enhanced-LRC `<mm:ss.xx>` word cues, with per-`WordInput`
+//! offsets keyed to character positions in the cleaned line.
 
 use lyra_db::lyrics::{
     LineInput,
@@ -36,6 +36,39 @@ pub(crate) fn parse(contents: &str) -> Result<Vec<LineInput>, String> {
     lines
         .finish()
         .ok_or_else(|| "LRC contains no timestamped lyric lines".to_string())
+}
+
+/// An LRC payload holding more than a stored row may.
+#[derive(Debug, thiserror::Error)]
+#[error("LRC too large: {0}")]
+pub(crate) struct TooLarge(&'static str);
+
+/// The lines of an LRC payload a library holds, as [`parse`] reads them but leaving out the lines
+/// that don't parse and keeping the text of a line whose word cues don't. `None` unless its
+/// timestamped lines outnumber the lines left out, as plain text with a stray timestamp isn't LRC.
+pub(crate) fn parse_lenient(contents: &str) -> Result<Option<Vec<LineInput>>, TooLarge> {
+    let mut lines = Lines::default();
+    let (mut timed, mut left_out) = (0_usize, 0_usize);
+    for (_, raw_line) in content_lines(contents) {
+        let Ok((timestamps, text)) = parse_lrc_line(raw_line) else {
+            left_out += 1;
+            continue;
+        };
+        if timestamps.is_empty() {
+            lines.read_metadata(raw_line);
+            continue;
+        }
+        timed += 1;
+        let (cleaned_text, words) =
+            parse_enhanced_lrc_words(text).unwrap_or_else(|_| (text.to_string(), Vec::new()));
+        lines
+            .push(&timestamps, cleaned_text, words)
+            .map_err(TooLarge)?;
+    }
+    if timed <= left_out {
+        return Ok(None);
+    }
+    Ok(lines.finish())
 }
 
 /// The lines' text, one per line.
@@ -360,12 +393,35 @@ mod tests {
     }
 
     #[test]
+    fn parse_lenient_leaves_out_lines_that_do_not_parse() {
+        let lines = parse_lenient(
+            "[ar:artist]\n[00:01.00]one\nCredits: someone\n[00:02.00]<i>two\n[00:03.00]three",
+        )
+        .unwrap()
+        .expect("mostly LRC");
+        assert_eq!(plain_text(&lines), "one\n<i>two\nthree");
+        assert!(lines.iter().all(|line| line.words.is_empty()));
+    }
+
+    #[test]
+    fn parse_lenient_refuses_plain_text_with_a_stray_timestamp() {
+        assert!(
+            parse_lenient("Verse one\n[00:30.00]Chorus\nVerse two")
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_lenient("[Chorus]\nWords").unwrap().is_none());
+        assert!(parse_lenient("").unwrap().is_none());
+    }
+
+    #[test]
     fn repeated_timestamps_stop_at_the_limits_before_expanding() {
         let stamps = "[00:01.00]".repeat(3_200);
         let text = "x".repeat(MAX_LINE_TEXT_BYTES);
         let payload = format!("{stamps}{text}");
         let err = parse(&payload).unwrap_err();
         assert!(err.contains("too large"), "{err}");
+        assert!(parse_lenient(&payload).is_err());
 
         let many = "[00:01.00]".repeat(MAX_LINES_PER_LYRIC + 1) + "x";
         assert!(parse(&many).unwrap_err().contains("more lines"));
@@ -384,5 +440,9 @@ mod tests {
         assert_eq!(lines[1].words[0].ts_ms, 700);
         let later = parse("[00:01.00]One\n[offset:-250]").unwrap();
         assert_eq!(later[0].ts_ms, 1_250);
+        let lenient = parse_lenient("[offset:1000]\n[00:03.00]Three")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lenient[0].ts_ms, 2_000);
     }
 }

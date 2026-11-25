@@ -100,12 +100,32 @@ pub struct Entry {
     /// When a sync first read the changed file and found nothing in it to replace the track
     /// sources it held, which stay, unable to play; absent while it yields them.
     pub rejected_at_ms: Option<u64>,
+    /// The size of the `.lrc` file beside an audio file, as a sync last read it; absent when it
+    /// found none.
+    pub lrc_size: Option<u64>,
+    /// The modification time of that `.lrc` file, with `lrc_size`.
+    pub lrc_modified_at_ms: Option<u64>,
+}
+
+/// What tells one version of a file from another without reading it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub size: u64,
+    pub modified_at_ms: u64,
 }
 
 impl Entry {
     /// Whether a sync last failed to find the entry on disk.
     pub fn is_missing(&self) -> bool {
         self.missing_at_ms.is_some()
+    }
+
+    /// The `.lrc` file beside the audio file, as a sync last read it.
+    pub fn lrc_stamp(&self) -> Option<FileStamp> {
+        Some(FileStamp {
+            size: self.lrc_size?,
+            modified_at_ms: self.lrc_modified_at_ms?,
+        })
     }
 
     /// Whether the entry's file, as a sync last read it, yields none of the sources it holds.
@@ -1058,6 +1078,32 @@ fn unsync(
     mark_unsynced(t, &unsynced.into_iter().collect::<Vec<_>>())
 }
 
+/// Records the `.lrc` file a sync read beside the audio file `entry_id`, or that it found none.
+pub fn set_lrc_stamp(
+    db: &mut impl super::DbAccess,
+    entry_id: DbId,
+    stamp: Option<FileStamp>,
+) -> anyhow::Result<()> {
+    match stamp {
+        Some(stamp) => db.exec_mut(
+            QueryBuilder::insert()
+                .values_uniform([
+                    ("lrc_size", stamp.size).into(),
+                    ("lrc_modified_at_ms", stamp.modified_at_ms).into(),
+                ])
+                .ids(entry_id)
+                .query(),
+        )?,
+        None => db.exec_mut(
+            QueryBuilder::remove()
+                .values(["lrc_size", "lrc_modified_at_ms"])
+                .ids(entry_id)
+                .query(),
+        )?,
+    };
+    Ok(())
+}
+
 /// Clears the sync stamps of `entry_ids`, so the next sync reads them again.
 pub fn mark_unsynced(db: &mut impl super::DbAccess, entry_ids: &[DbId]) -> anyhow::Result<()> {
     if entry_ids.is_empty() {
@@ -1101,6 +1147,31 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_without_an_lrc_stamp_reads_back_and_takes_one() -> anyhow::Result<()> {
+        let mut db = crate::test_db::new_test_db()?;
+        let library = crate::test_db::insert_library(&mut db, "Music", "/music")?;
+        let entry = crate::fixtures::insert_file_entry(&mut db, library, "song.flac")?;
+        let keys = |db: &DbAny| crate::test_db::stored_keys(db, entry);
+        assert!(!keys(&db)?.contains("lrc_size"), "stored as before stamps");
+        assert_eq!(get_by_id(&db, entry)?.expect("entry").lrc_stamp(), None);
+
+        let stamp = FileStamp {
+            size: 12,
+            modified_at_ms: 34,
+        };
+        set_lrc_stamp(&mut db, entry, Some(stamp))?;
+        assert_eq!(
+            get_by_id(&db, entry)?.expect("entry").lrc_stamp(),
+            Some(stamp)
+        );
+
+        set_lrc_stamp(&mut db, entry, None)?;
+        assert!(!keys(&db)?.contains("lrc_modified_at_ms"));
+        assert_eq!(get_by_id(&db, entry)?.expect("entry").lrc_stamp(), None);
+        Ok(())
+    }
+
+    #[test]
     fn entry_kind_uses_stable_string_db_values() -> anyhow::Result<()> {
         assert_eq!(DbValue::from(EntryKind::File), DbValue::from("file"));
         assert_eq!(DbValue::from(EntryKind::Dir), DbValue::from("dir"));
@@ -1126,6 +1197,8 @@ mod tests {
             synced_at_ms: None,
             missing_at_ms: None,
             rejected_at_ms: None,
+            lrc_size: None,
+            lrc_modified_at_ms: None,
         };
         let entry_id = db
             .exec_mut(QueryBuilder::insert().element(&entry).query())?
@@ -1180,6 +1253,8 @@ mod tests {
             synced_at_ms: None,
             missing_at_ms: None,
             rejected_at_ms: None,
+            lrc_size: None,
+            lrc_modified_at_ms: None,
         }
     }
 
@@ -1712,6 +1787,8 @@ mod tests {
             synced_at_ms: None,
             missing_at_ms: None,
             rejected_at_ms: None,
+            lrc_size: None,
+            lrc_modified_at_ms: None,
         };
         let entry_db_id = db
             .exec_mut(QueryBuilder::insert().element(&entry).query())?

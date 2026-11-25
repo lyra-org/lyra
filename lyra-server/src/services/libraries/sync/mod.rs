@@ -27,6 +27,7 @@ use super::{
     },
     scanning::{
         EntryScanPlan,
+        LrcFiles,
         ScanError,
         ScanGaps,
         ScanScope,
@@ -35,6 +36,7 @@ use super::{
     },
 };
 mod album_group;
+mod lyrics_files;
 
 use self::album_group::process_album_group;
 pub(crate) use crate::services::system::library_sync_context as system_context;
@@ -112,10 +114,11 @@ pub(crate) struct LibrarySyncOptions {
     pub(crate) covers: CoverSyncOptions,
 }
 
-/// What the scan saw: the paths it observed and those it couldn't read.
+/// What the scan saw: the paths it observed, those it couldn't read, and the `.lrc` files.
 pub(crate) struct ScanObservation {
     pub(super) observed_paths: HashSet<std::path::PathBuf>,
     protected_paths: Vec<std::path::PathBuf>,
+    lrc_files: LrcFiles,
 }
 
 pub(crate) async fn sync_entries_incremental(
@@ -158,6 +161,7 @@ pub(crate) async fn sync_entries_incremental(
         mut stored,
         observed_paths,
         moved_from,
+        lrc_files,
         ..
     } = scan_plan;
     let entry_group_count = groups.len();
@@ -280,6 +284,7 @@ pub(crate) async fn sync_entries_incremental(
     Ok(ScanObservation {
         observed_paths,
         protected_paths,
+        lrc_files,
     })
 }
 
@@ -497,7 +502,18 @@ pub(crate) async fn sync_library_pipeline(
     let observation = sync_entries_incremental(db, library, progress.clone()).await?;
     mark_missing_entries_for_scan(db, library, &observation, progress.clone()).await?;
     progress.check_cancelled()?;
-    let mut plans = process_pending_metadata(db, library, progress.clone()).await?;
+    let (mut plans, reread) = process_pending_metadata(db, library, progress.clone()).await?;
+    // With the files' other changes, before the releases' artifacts.
+    match lyrics_files::sync_lyrics_files(db, library_db_id, &observation, &reread, &progress).await
+    {
+        Err(err) if err.downcast_ref::<SyncRunControlError>().is_some() => return Err(err),
+        Err(err) => tracing::error!(
+            library_db_id = library_db_id.0,
+            error = %format_args!("{err:#}"),
+            "lyrics files could not be applied"
+        ),
+        Ok(()) => {}
+    }
     // Every group is applied by now, so a release can't look alone in a folder because another
     // album's files in it are still to come; those a failed group left stay unread.
     let audio_folders = if plans.is_empty() {
@@ -801,12 +817,13 @@ fn is_unsynced_file(entry: &Entry) -> bool {
 /// now, and applies the batches those files are in, a few groups at a time, each visible in the
 /// catalog before the scan moves past it. Files with nothing left to do are marked synced as their
 /// group is read. A failed group, like a transiently unreadable file, is a failed unit, and its
-/// files stay unsynced for the next sync.
+/// files stay unsynced for the next sync. Returns the release plans, with the audio files the
+/// groups held.
 async fn process_pending_metadata(
     db: &DbAsync,
     library: &Library,
     progress: SyncRunProgress,
-) -> anyhow::Result<Vec<ReleaseArtifactPlan>> {
+) -> anyhow::Result<(Vec<ReleaseArtifactPlan>, HashSet<DbId>)> {
     let run_id = progress.run_id().to_string();
     let library_db_id = library
         .db_id
@@ -820,7 +837,7 @@ async fn process_pending_metadata(
     .filter(|entry| !entry.is_missing())
     .collect::<Vec<_>>();
     if !entries.iter().any(is_unsynced_file) {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     let (cue_links, roots) = {
         let cue_entry_ids = entries
@@ -844,6 +861,12 @@ async fn process_pending_metadata(
             group.entries.iter().any(is_unsynced_file) || !group.unread_sheets.is_empty()
         })
         .collect::<Vec<_>>();
+    let audio = groups
+        .iter()
+        .flat_map(|group| &group.entries)
+        .filter(|entry| entry.file_kind.as_deref() == Some("audio"))
+        .filter_map(|entry| entry.db_id)
+        .collect::<HashSet<_>>();
     // A sheet the grouping couldn't read for now may name audio its group lacks, so it's read again
     // on the next sync whatever this one makes of it: its stamp goes before any group settles.
     let unread_sheets = groups
@@ -909,7 +932,7 @@ async fn process_pending_metadata(
         group_count,
         "scan metadata groups completed"
     );
-    Ok(plans)
+    Ok((plans, audio))
 }
 
 struct ReleaseArtifactPlan {
@@ -6136,6 +6159,8 @@ FILE "a.flac" WAVE
             synced_at_ms: None,
             missing_at_ms: None,
             rejected_at_ms: None,
+            lrc_size: None,
+            lrc_modified_at_ms: None,
         };
         let artists = (0..DIR_BATCH + 1)
             .map(|index| PathBuf::from(format!("/music/{index}")))

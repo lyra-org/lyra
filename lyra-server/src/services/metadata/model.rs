@@ -43,6 +43,8 @@ pub(crate) struct TrackMetadata {
     pub(crate) cue_index01_frames: Option<u32>,
     pub(crate) track_gain_db: Option<f64>,
     pub(crate) album_gain_db: Option<f64>,
+    #[serde(skip)]
+    pub(crate) embedded_lyrics: super::lyrics::local::EmbeddedLyrics,
 }
 
 impl lyra_metadata::ReleaseCoalesceTrack for TrackMetadata {

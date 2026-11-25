@@ -281,6 +281,8 @@ mod tests {
             synced_at_ms: None,
             missing_at_ms: None,
             rejected_at_ms: None,
+            lrc_size: None,
+            lrc_modified_at_ms: None,
         };
         let qr = db.exec_mut(QueryBuilder::insert().element(&entry).query())?;
         Ok(qr.elements[0].id)
@@ -471,6 +473,7 @@ mod tests {
             cue_index01_frames: None,
             track_gain_db: None,
             album_gain_db: None,
+            embedded_lyrics: Default::default(),
         }
     }
 
@@ -1121,6 +1124,7 @@ mod tests {
                 cue_index01_frames: None,
                 track_gain_db: None,
                 album_gain_db: None,
+                embedded_lyrics: Default::default(),
             }],
         )?;
 
@@ -1200,6 +1204,7 @@ mod tests {
                 cue_index01_frames: None,
                 track_gain_db: None,
                 album_gain_db: None,
+                embedded_lyrics: Default::default(),
             }],
         )?;
 
@@ -2082,6 +2087,7 @@ mod tests {
             cue_index01_frames: None,
             track_gain_db: None,
             album_gain_db: None,
+            embedded_lyrics: Default::default(),
         }
     }
 
@@ -2301,6 +2307,7 @@ mod tests {
                 cue_index01_frames: None,
                 track_gain_db: None,
                 album_gain_db: None,
+                embedded_lyrics: Default::default(),
             };
 
         apply_whole_read(
@@ -2382,6 +2389,7 @@ mod tests {
             cue_index01_frames: None,
             track_gain_db: None,
             album_gain_db: None,
+            embedded_lyrics: Default::default(),
         };
 
         apply_whole_read(
@@ -2462,6 +2470,7 @@ mod tests {
                 cue_index01_frames: None,
                 track_gain_db: None,
                 album_gain_db: None,
+                embedded_lyrics: Default::default(),
             };
 
         apply_whole_read(
@@ -2743,6 +2752,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 cue_index01_frames: None,
                 track_gain_db: None,
                 album_gain_db: None,
+                embedded_lyrics: Default::default(),
             },
             TrackMetadata {
                 entry_db_id: entry_two,
@@ -2778,6 +2788,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 cue_index01_frames: None,
                 track_gain_db: None,
                 album_gain_db: None,
+                embedded_lyrics: Default::default(),
             },
         ];
 
@@ -2850,6 +2861,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 cue_index01_frames: None,
                 track_gain_db: None,
                 album_gain_db: None,
+                embedded_lyrics: Default::default(),
             },
             TrackMetadata {
                 entry_db_id: entry_two,
@@ -2885,6 +2897,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 cue_index01_frames: None,
                 track_gain_db: None,
                 album_gain_db: None,
+                embedded_lyrics: Default::default(),
             },
         ];
 
@@ -2958,6 +2971,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 cue_index01_frames: None,
                 track_gain_db: None,
                 album_gain_db: None,
+                embedded_lyrics: Default::default(),
             },
             TrackMetadata {
                 entry_db_id: entry_two,
@@ -2993,6 +3007,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 cue_index01_frames: None,
                 track_gain_db: None,
                 album_gain_db: None,
+                embedded_lyrics: Default::default(),
             },
         ];
         apply_whole_read(&mut db, library_db_id, first_scan)?;
@@ -3032,6 +3047,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 cue_index01_frames: None,
                 track_gain_db: None,
                 album_gain_db: None,
+                embedded_lyrics: Default::default(),
             },
             TrackMetadata {
                 entry_db_id: entry_two,
@@ -3067,6 +3083,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
                 cue_index01_frames: None,
                 track_gain_db: None,
                 album_gain_db: None,
+                embedded_lyrics: Default::default(),
             },
         ];
         apply_whole_read(&mut db, library_db_id, second_scan)?;
@@ -3322,6 +3339,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             cue_index01_frames: None,
             track_gain_db: None,
             album_gain_db: None,
+            embedded_lyrics: Default::default(),
         };
         apply_whole_read(&mut db, library_db_id, vec![first_scan])?;
 
@@ -3440,6 +3458,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             cue_index01_frames: None,
             track_gain_db: None,
             album_gain_db: None,
+            embedded_lyrics: Default::default(),
         };
         apply_whole_read(&mut db, library_db_id, vec![second_scan])?;
 
@@ -3510,6 +3529,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             cue_index01_frames: None,
             track_gain_db: None,
             album_gain_db: None,
+            embedded_lyrics: Default::default(),
         };
         apply_whole_read(&mut db, library_db_id, vec![tagged])?;
 
@@ -3572,6 +3592,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             cue_index01_frames: None,
             track_gain_db: None,
             album_gain_db: None,
+            embedded_lyrics: Default::default(),
         };
         apply_whole_read(&mut db, library_db_id, vec![stripped])?;
 
@@ -3647,6 +3668,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             cue_index01_frames: None,
             track_gain_db: None,
             album_gain_db: None,
+            embedded_lyrics: Default::default(),
         };
         apply_whole_read(&mut db, library_db_id, vec![first_scan])?;
 
@@ -3729,6 +3751,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             cue_index01_frames: None,
             track_gain_db: None,
             album_gain_db: None,
+            embedded_lyrics: Default::default(),
         };
         apply_whole_read(&mut db, library_db_id, vec![second_scan])?;
 
@@ -4423,6 +4446,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             cue_index01_frames: None,
             track_gain_db: None,
             album_gain_db: None,
+            embedded_lyrics: Default::default(),
         };
         apply_whole_read(&mut db, library_db_id, vec![scan])?;
 

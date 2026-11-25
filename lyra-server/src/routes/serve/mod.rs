@@ -706,7 +706,7 @@ pub(crate) mod tests {
         fixture_dst: PathBuf,
         tags_from: PathBuf,
     ) -> anyhow::Result<String> {
-        let (tag, properties, _) = crate::services::metadata::read_audio_tags(tags_from)?;
+        let (tag, properties, ..) = crate::services::metadata::read_audio_tags(tags_from)?;
         let fixture_str = fixture_dst.to_string_lossy().to_string();
         let mapping_config = crate::services::metadata::mapping::default_config();
         let raw_tags = crate::services::metadata::mapping::apply_mapping(

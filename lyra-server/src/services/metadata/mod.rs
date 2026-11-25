@@ -33,6 +33,7 @@ use anyhow::{
     anyhow,
 };
 use lofty::{
+    aac::AacFile,
     config::ParseOptions,
     file::{
         AudioFile,
@@ -41,6 +42,13 @@ use lofty::{
         TaggedFileExt,
     },
     flac::FlacFile,
+    id3::v2::{
+        Frame,
+        Id3v2Tag,
+        SyncTextContentType,
+        SynchronizedTextFrame,
+        TimestampFormat,
+    },
     iff::{
         aiff::AiffFile,
         wav::WavFile,
@@ -58,9 +66,15 @@ use lofty::{
     tag::{
         ItemKey,
         Tag,
+        TagType,
     },
 };
 use lyra_metadata::normalize_unicode_nfc;
+use lyrics::local::{
+    EmbeddedLyrics,
+    LyricsTag,
+    TagContent,
+};
 
 use cue::{
     AudioStates,
@@ -99,10 +113,16 @@ pub(crate) fn classify_entry_file_kind(entry: &Entry) -> Option<String> {
 #[error("no tags found in {0}")]
 pub(crate) struct NoTags(String);
 
+/// The tags of an audio file, with the lyrics among them, its properties and its format.
 pub(crate) fn read_audio_tags(
     path: std::path::PathBuf,
-) -> anyhow::Result<(Tag, FileProperties, SourceFormat)> {
-    let (mut tagged_file, fallbacks, format) = read_tagged_file(&path, true)
+) -> anyhow::Result<(Tag, FileProperties, SourceFormat, EmbeddedLyrics)> {
+    let ReadFile {
+        file: mut tagged_file,
+        fallbacks,
+        format,
+        id3v2_lyrics,
+    } = read_tagged_file(&path, true)
         .with_context(|| format!("failed to read file: {}", path.display()))?;
 
     let tag_type = tagged_file
@@ -112,6 +132,15 @@ pub(crate) fn read_audio_tags(
     let mut tag = tag_type
         .and_then(|tag_type| tagged_file.remove(tag_type))
         .ok_or_else(|| NoTags(path.display().to_string()))?;
+    let lyrics = match id3v2_lyrics {
+        Some((tags, failed)) if tag.tag_type() == TagType::Id3v2 => {
+            EmbeddedLyrics::Read { tags, failed }
+        }
+        _ => EmbeddedLyrics::Read {
+            tags: tag_lyrics(&tag),
+            failed: false,
+        },
+    };
 
     for (key, value) in [
         (ItemKey::Barcode, fallbacks.barcode),
@@ -124,14 +153,77 @@ pub(crate) fn read_audio_tags(
         }
     }
 
-    Ok((tag, tagged_file.properties().clone(), format))
+    Ok((tag, tagged_file.properties().clone(), format, lyrics))
+}
+
+/// The lyrics of a tag lofty maps to its generic keys: `LYRICS` before `UNSYNCEDLYRICS`, as only
+/// the first may be LRC.
+fn tag_lyrics(tag: &Tag) -> Vec<LyricsTag> {
+    [ItemKey::Lyrics, ItemKey::UnsyncLyrics]
+        .into_iter()
+        .flat_map(|key| tag.get_items(key))
+        .filter_map(|item| {
+            Some(LyricsTag {
+                language: std::str::from_utf8(item.lang()).ok().map(str::to_string),
+                content: TagContent::Text(item.value().text()?.to_string()),
+            })
+        })
+        .collect()
+}
+
+/// The lyrics frames of an ID3v2 tag: each `USLT`, and each `SYLT` of lyrics timed in
+/// milliseconds. `true` with them when a `SYLT` couldn't be read.
+fn id3v2_lyrics(tag: &Id3v2Tag) -> (Vec<LyricsTag>, bool) {
+    let language = |lang: &[u8; 3]| std::str::from_utf8(lang).ok().map(str::to_string);
+    let mut tags = Vec::new();
+    let mut failed = false;
+    for frame in tag {
+        match frame {
+            Frame::UnsynchronizedText(text) => tags.push(LyricsTag {
+                language: language(&text.language),
+                content: TagContent::Text(text.content.to_string()),
+            }),
+            Frame::Binary(binary) if frame.id_str() == "SYLT" => {
+                match SynchronizedTextFrame::parse(&binary.data, frame.flags()) {
+                    Ok(timed)
+                        if timed.content_type == SyncTextContentType::Lyrics
+                            && timed.timestamp_format == TimestampFormat::MS =>
+                    {
+                        tags.push(LyricsTag {
+                            language: language(&timed.language),
+                            content: TagContent::Timed(
+                                timed
+                                    .content
+                                    .into_iter()
+                                    .map(|(ts_ms, text)| (u64::from(ts_ms), text))
+                                    .collect(),
+                            ),
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(_) => failed = true,
+                }
+            }
+            _ => {}
+        }
+    }
+    (tags, failed)
 }
 
 /// A file's container, codec and audio properties, read the way a scan reads them.
 pub(crate) fn read_source_format(path: &std::path::Path) -> anyhow::Result<SourceFormat> {
-    let (_, _, format) = read_tagged_file(path, false)
+    let read = read_tagged_file(path, false)
         .with_context(|| format!("failed to read file: {}", path.display()))?;
-    Ok(format)
+    Ok(read.format)
+}
+
+/// A file as [`read_tagged_file`] reads it, with the lyrics of its ID3v2 tag, if it has one,
+/// read before the tag becomes a generic one, which keeps a single `USLT` and no `SYLT`.
+struct ReadFile {
+    file: TaggedFile,
+    fallbacks: VorbisFallbacks,
+    format: SourceFormat,
+    id3v2_lyrics: Option<(Vec<LyricsTag>, bool)>,
 }
 
 /// Vorbis comments lofty has no `ItemKey` for, so its generic `Tag` discards them.
@@ -162,13 +254,11 @@ impl VorbisFallbacks {
     }
 }
 
-/// Reads Vorbis comment files through their concrete types to keep [`VorbisFallbacks`], and files
-/// whose type holds several codecs through theirs to learn the codec. Without `read_tags`, malformed
-/// tags can't fail the read.
-fn read_tagged_file(
-    path: &std::path::Path,
-    read_tags: bool,
-) -> anyhow::Result<(TaggedFile, VorbisFallbacks, SourceFormat)> {
+/// Reads Vorbis comment files through their concrete types to keep [`VorbisFallbacks`], files
+/// whose type holds several codecs through theirs to learn the codec, and files with ID3v2 tags
+/// through theirs to keep every lyrics frame. Without `read_tags`, malformed tags can't fail the
+/// read.
+fn read_tagged_file(path: &std::path::Path, read_tags: bool) -> anyhow::Result<ReadFile> {
     // The contents decide the type; the extension counts only when they don't.
     let probe = Probe::open(path)
         .with_context(|| format!("bad path: {}", path.display()))?
@@ -180,9 +270,15 @@ fn read_tagged_file(
     let Some(file_type) = probe.file_type() else {
         let file = probe.options(options).read()?;
         let format = format::with_properties(SourceFormat::default(), file.properties());
-        return Ok((file, VorbisFallbacks::default(), format));
+        return Ok(ReadFile {
+            file,
+            fallbacks: VorbisFallbacks::default(),
+            format,
+            id3v2_lyrics: None,
+        });
     };
     let by_type = format::of_file_type(file_type);
+    let mut id3v2 = None;
     let (file, fallbacks, format): (TaggedFile, _, _) = match file_type {
         FileType::Flac => {
             let file = FlacFile::read_from(&mut probe.into_inner(), options)?;
@@ -206,6 +302,7 @@ fn read_tagged_file(
         }
         FileType::Mpeg => {
             let file = MpegFile::read_from(&mut probe.into_inner(), options)?;
+            id3v2 = file.id3v2().map(id3v2_lyrics);
             let format = format::of_mpeg(file.properties());
             (file.into(), VorbisFallbacks::default(), format)
         }
@@ -216,13 +313,20 @@ fn read_tagged_file(
         }
         FileType::Wav => {
             let file = WavFile::read_from(&mut probe.into_inner(), options)?;
+            id3v2 = file.id3v2().map(id3v2_lyrics);
             let format = format::of_wav(file.properties());
             (file.into(), VorbisFallbacks::default(), format)
         }
         FileType::Aiff => {
             let file = AiffFile::read_from(&mut probe.into_inner(), options)?;
+            id3v2 = file.id3v2().map(id3v2_lyrics);
             let format = format::of_aiff(file.properties());
             (file.into(), VorbisFallbacks::default(), format)
+        }
+        FileType::Aac => {
+            let file = AacFile::read_from(&mut probe.into_inner(), options)?;
+            id3v2 = file.id3v2().map(id3v2_lyrics);
+            (file.into(), VorbisFallbacks::default(), by_type)
         }
         _ => (
             probe.options(options).read()?,
@@ -231,7 +335,12 @@ fn read_tagged_file(
         ),
     };
     let format = format::with_properties(format, file.properties());
-    Ok((file, fallbacks, format))
+    Ok(ReadFile {
+        file,
+        fallbacks,
+        format,
+        id3v2_lyrics: id3v2,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -472,7 +581,7 @@ pub(crate) async fn parse_metadata(
         let task_result =
             tokio::task::spawn_blocking(move || read_audio_tags(roots.resolve(&path_for_task)?))
                 .await;
-        let (tag, properties, format) = match task_result {
+        let (tag, properties, format, lyrics) = match task_result {
             Ok(Ok(result)) => result,
             Ok(Err(err)) => {
                 tracing::warn!(
@@ -504,7 +613,7 @@ pub(crate) async fn parse_metadata(
         };
         let file_path = path.to_string_lossy().to_string();
         let raw = mapping::apply_mapping(&tag, &properties, &file_path, mapping_config);
-        reads.push((entry_db_id, path, entry.id, format, raw));
+        reads.push((entry_db_id, path, entry.id, format, lyrics, raw));
     }
 
     // A claimed file's tags, once accepted, give its cue tracks their album.
@@ -559,10 +668,12 @@ pub(crate) async fn parse_metadata(
     let mut undecided_folders = folders_of(&mut unread.iter().chain(&deferred));
     undecided_folders.retain(|folder| !kept_folders.contains(folder));
 
-    let mut entry_ids_by_path: HashMap<String, VecDeque<(DbId, String, SourceFormat)>> =
-        HashMap::new();
+    let mut entry_ids_by_path: HashMap<
+        String,
+        VecDeque<(DbId, String, SourceFormat, EmbeddedLyrics)>,
+    > = HashMap::new();
     let mut raw_tags = Vec::with_capacity(reads.len());
-    for (entry_db_id, path, entry_public_id, format, mut raw) in reads {
+    for (entry_db_id, path, entry_public_id, format, lyrics, mut raw) in reads {
         let undecided = raw
             .album
             .as_deref()
@@ -593,7 +704,7 @@ pub(crate) async fn parse_metadata(
         entry_ids_by_path
             .entry(raw.file_path.clone())
             .or_default()
-            .push_back((entry_db_id, entry_public_id, format));
+            .push_back((entry_db_id, entry_public_id, format, lyrics));
         let folder = audio_folders
             .get(&entry_db_id)
             .filter(|folder| !kept_folders.contains(*folder))
@@ -623,12 +734,13 @@ pub(crate) async fn parse_metadata(
             .file_path
             .clone()
             .ok_or_else(|| anyhow!("processed metadata missing file_path"))?;
-        let (entry_db_id, entry_public_id, format) = entry_ids_by_path
+        let (entry_db_id, entry_public_id, format, lyrics) = entry_ids_by_path
             .get_mut(&path)
             .and_then(|ids| ids.pop_front())
             .ok_or_else(|| anyhow!("missing entry id mapping for processed track: {path}"))?;
 
-        let embedded = embedded_track_metadata(entry_db_id, &entry_public_id, format, track);
+        let mut embedded = embedded_track_metadata(entry_db_id, &entry_public_id, format, track);
+        embedded.embedded_lyrics = lyrics;
 
         if claims.claimed.contains(&entry_db_id) {
             embedded_by_entry_id.entry(entry_db_id).or_insert(embedded);
@@ -657,13 +769,25 @@ pub(crate) async fn parse_metadata(
     }
 
     for cue_track in &mut cue_metadata {
+        let preserve_cue_track_identity = cue_tracks_per_entry
+            .get(&cue_track.entry_db_id)
+            .copied()
+            .unwrap_or_default()
+            > 1;
+        // Lyrics tagged in audio holding several cue tracks belong to none of them.
+        if preserve_cue_track_identity {
+            cue_track.embedded_lyrics = EmbeddedLyrics::Skipped;
+        }
         if let Some(embedded) = embedded_by_entry_id.get(&cue_track.entry_db_id) {
-            let preserve_cue_track_identity = cue_tracks_per_entry
-                .get(&cue_track.entry_db_id)
-                .copied()
-                .unwrap_or_default()
-                > 1;
             merge_embedded_into_cue_metadata(cue_track, embedded, preserve_cue_track_identity);
+            if !preserve_cue_track_identity {
+                cue_track.embedded_lyrics = embedded.embedded_lyrics.clone();
+            }
+        } else if !preserve_cue_track_identity && tagless.contains(&cue_track.entry_db_id) {
+            cue_track.embedded_lyrics = EmbeddedLyrics::Read {
+                tags: Vec::new(),
+                failed: false,
+            };
         }
     }
 
@@ -783,6 +907,7 @@ pub(crate) fn embedded_track_metadata(
         cue_index01_frames: None,
         track_gain_db: track.track_gain_db,
         album_gain_db: track.album_gain_db,
+        embedded_lyrics: Default::default(),
     }
 }
 
@@ -876,6 +1001,8 @@ mod tests {
             synced_at_ms: None,
             missing_at_ms: None,
             rejected_at_ms: None,
+            lrc_size: None,
+            lrc_modified_at_ms: None,
         }
     }
 
@@ -1964,10 +2091,121 @@ mod tests {
                 ("UPC", "0199957588430"),
             ],
         )?;
-        let (tag, _, _) = read_audio_tags(path.clone())?;
+        let (tag, _, _, _) = read_audio_tags(path.clone())?;
 
         assert_eq!(tag.get_string(ItemKey::OriginalMediaType), Some("File"));
         assert_eq!(tag.get_string(ItemKey::Barcode), Some("0199957588430"));
+        Ok(())
+    }
+
+    #[test]
+    fn read_audio_tags_reads_every_id3v2_lyrics_frame() -> anyhow::Result<()> {
+        use crate::services::testing::{
+            id3v2_wav,
+            sylt,
+            uslt,
+        };
+        use lofty::id3::v2::TimestampFormat;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("song.wav");
+        id3v2_wav(
+            &path,
+            ("Song", "Artist", "Album"),
+            vec![
+                uslt(b"eng", "English words"),
+                uslt(b"jpn", "[00:01.00]一\n[00:02.00]二"),
+                sylt(
+                    b"deu",
+                    TimestampFormat::MS,
+                    &[(1_000, "Eins"), (2_000, "Zwei")],
+                )?,
+            ],
+        )?;
+
+        let (.., lyrics) = read_audio_tags(path)?;
+
+        let EmbeddedLyrics::Read { mut tags, failed } = lyrics else {
+            panic!("lyrics read: {lyrics:?}");
+        };
+        assert!(!failed);
+        tags.sort_by(|a, b| a.language.cmp(&b.language));
+        assert_eq!(
+            tags,
+            vec![
+                LyricsTag {
+                    language: Some("deu".to_string()),
+                    content: TagContent::Timed(vec![
+                        (1_000, "Eins".to_string()),
+                        (2_000, "Zwei".to_string())
+                    ]),
+                },
+                LyricsTag {
+                    language: Some("eng".to_string()),
+                    content: TagContent::Text("English words".to_string()),
+                },
+                LyricsTag {
+                    language: Some("jpn".to_string()),
+                    content: TagContent::Text("[00:01.00]一\n[00:02.00]二".to_string()),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_audio_tags_leaves_out_sylt_timed_in_mpeg_frames() -> anyhow::Result<()> {
+        use crate::services::testing::{
+            id3v2_wav,
+            sylt,
+        };
+        use lofty::id3::v2::TimestampFormat;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("song.wav");
+        id3v2_wav(
+            &path,
+            ("Song", "Artist", "Album"),
+            vec![sylt(b"eng", TimestampFormat::MPEG, &[(10, "Frames")])?],
+        )?;
+
+        let (.., lyrics) = read_audio_tags(path)?;
+
+        assert!(
+            matches!(&lyrics, EmbeddedLyrics::Read { tags, failed: false } if tags.is_empty()),
+            "{lyrics:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_audio_tags_reads_vorbis_lyrics_comments() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("integration_track.flac");
+        fixture_with_comments(
+            &path,
+            "integration_track.flac",
+            &[],
+            &[
+                ("UNSYNCEDLYRICS", "Plain words"),
+                ("LYRICS", "[00:01.00]One"),
+            ],
+        )?;
+
+        let (.., lyrics) = read_audio_tags(path)?;
+
+        let EmbeddedLyrics::Read { tags, failed } = lyrics else {
+            panic!("lyrics read: {lyrics:?}");
+        };
+        assert!(!failed);
+        let texts = tags
+            .into_iter()
+            .map(|tag| match tag.content {
+                TagContent::Text(text) => text,
+                TagContent::Timed(_) => panic!("vorbis has no timed lyrics"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(texts, ["[00:01.00]One", "Plain words"], "LYRICS first");
         Ok(())
     }
 
@@ -1986,7 +2224,7 @@ mod tests {
                 ("UPC", "0199957588430"),
             ],
         )?;
-        let (tag, _, _) = read_audio_tags(path.clone())?;
+        let (tag, _, _, _) = read_audio_tags(path.clone())?;
 
         assert_eq!(tag.get_string(ItemKey::OriginalMediaType), Some("CD"));
         assert_eq!(tag.get_string(ItemKey::Barcode), Some("4988031554531"));
@@ -1997,7 +2235,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("integration_track.flac");
         fixture_with_comments(&path, "integration_track.flac", &[], comments)?;
-        let (tag, properties, _) = read_audio_tags(path.clone())?;
+        let (tag, properties, _, _) = read_audio_tags(path.clone())?;
 
         let raw = mapping::apply_mapping(
             &tag,
@@ -2044,7 +2282,7 @@ mod tests {
                 ("R128_ALBUM_GAIN", "-512"),
             ],
         )?;
-        let (tag, properties, _) = read_audio_tags(path.clone())?;
+        let (tag, properties, _, _) = read_audio_tags(path.clone())?;
 
         let raw = mapping::apply_mapping(
             &tag,
@@ -2068,7 +2306,7 @@ mod tests {
             &[],
             &[("UPC", "0199957588430"), ("R128_TRACK_GAIN", "-512")],
         )?;
-        let (tag, properties, _) = read_audio_tags(path.clone())?;
+        let (tag, properties, _, _) = read_audio_tags(path.clone())?;
 
         assert_eq!(tag.get_string(ItemKey::Barcode), Some("0199957588430"));
         let raw = mapping::apply_mapping(
