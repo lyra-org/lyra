@@ -38,6 +38,7 @@ pub struct SyncRunRecord {
     pub current_subject: Option<String>,
     pub active_units: u64,
     pub failure_count: u64,
+    pub skipped_file_count: u64,
 }
 
 /// One failed unit of a run's work, an outgoing neighbor of the run's node.
@@ -55,6 +56,20 @@ pub struct SyncRunFailureRecord {
     pub source_dir: Option<String>,
     pub message: String,
     pub failed_at_ms: u64,
+}
+
+/// One file a run read and left out of the catalog, an outgoing neighbor of the run's node.
+#[derive(DbElement, Clone, Debug)]
+pub struct SyncRunSkippedFileRecord {
+    pub db_id: Option<DbId>,
+    /// The run's skipped file count when this file was skipped.
+    pub ordinal: u64,
+    pub path: String,
+    pub reason: String,
+    /// The required fields the file lacks.
+    pub missing: Vec<String>,
+    pub message: Option<String>,
+    pub skipped_at_ms: u64,
 }
 
 pub fn create(db: &mut DbAny, record: &SyncRunRecord) -> anyhow::Result<DbId> {
@@ -106,20 +121,22 @@ pub(crate) fn update_in_transaction(
     )
 }
 
-/// Stores `record` unless a newer one of its run is, and `failure` under the run either way, in
-/// one transaction. Writes nothing once the run's library is gone.
+/// Stores `record` unless a newer one of its run is, and `failure` and `skipped_files` under the
+/// run either way, in one transaction. Writes nothing once the run's library is gone.
 pub fn persist(
     db: &mut DbAny,
     record: &SyncRunRecord,
     failure: Option<&SyncRunFailureRecord>,
+    skipped_files: &[SyncRunSkippedFileRecord],
 ) -> anyhow::Result<()> {
-    db.transaction_mut(|t| persist_in_transaction(t, record, failure))
+    db.transaction_mut(|t| persist_in_transaction(t, record, failure, skipped_files))
 }
 
 fn persist_in_transaction(
     db: &mut DbAnyTransactionMut<'_>,
     record: &SyncRunRecord,
     failure: Option<&SyncRunFailureRecord>,
+    skipped_files: &[SyncRunSkippedFileRecord],
 ) -> anyhow::Result<()> {
     if super::lookup::find_node_id_by_id(db, &record.library_id)?.is_none() {
         return Ok(());
@@ -144,27 +161,30 @@ fn persist_in_transaction(
         None => create_in_transaction(db, record)?,
     };
     if let Some(failure) = failure {
-        insert_failure_in_transaction(db, run_db_id, failure)?;
+        insert_child_in_transaction(db, run_db_id, failure)?;
+    }
+    for skipped_file in skipped_files {
+        insert_child_in_transaction(db, run_db_id, skipped_file)?;
     }
     Ok(())
 }
 
-fn insert_failure_in_transaction(
+fn insert_child_in_transaction(
     db: &mut DbAnyTransactionMut<'_>,
     run_db_id: DbId,
-    failure: &SyncRunFailureRecord,
+    child: &impl agdb::DbType,
 ) -> anyhow::Result<()> {
-    let result = db.exec_mut(QueryBuilder::insert().element(failure).query())?;
-    let failure_db_id = result
+    let result = db.exec_mut(QueryBuilder::insert().element(child).query())?;
+    let child_db_id = result
         .ids()
         .first()
         .copied()
-        .ok_or_else(|| anyhow::anyhow!("sync run failure insert returned no id"))?;
+        .ok_or_else(|| anyhow::anyhow!("sync run item insert returned no id"))?;
     db.exec_mut(
         QueryBuilder::insert()
             .edges()
             .from(run_db_id)
-            .to(failure_db_id)
+            .to(child_db_id)
             .query(),
     )?;
     Ok(())
@@ -186,6 +206,8 @@ pub fn failures_for_run(
                 .from(run_db_id)
                 .where_()
                 .neighbor()
+                .and()
+                .element::<SyncRunFailureRecord>()
                 .query(),
         )?
         .try_into()?;
@@ -193,7 +215,33 @@ pub fn failures_for_run(
     Ok(failures)
 }
 
-pub(crate) fn failure_ids(db: &impl super::DbAccess, run_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
+/// The stored skipped files of the run `run_id` names, oldest first.
+pub fn skipped_files_for_run(
+    db: &impl super::DbAccess,
+    run_id: &str,
+) -> anyhow::Result<Vec<SyncRunSkippedFileRecord>> {
+    let Some(run_db_id) = get_by_id(db, run_id)?.and_then(|run| run.db_id) else {
+        return Ok(Vec::new());
+    };
+    let mut skipped: Vec<SyncRunSkippedFileRecord> = db
+        .exec(
+            QueryBuilder::select()
+                .elements::<SyncRunSkippedFileRecord>()
+                .search()
+                .from(run_db_id)
+                .where_()
+                .neighbor()
+                .and()
+                .element::<SyncRunSkippedFileRecord>()
+                .query(),
+        )?
+        .try_into()?;
+    skipped.sort_by_key(|skipped| skipped.ordinal);
+    Ok(skipped)
+}
+
+/// The failures and skipped files stored under a run.
+pub(crate) fn child_ids(db: &impl super::DbAccess, run_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
     Ok(db
         .exec(
             QueryBuilder::search()
@@ -206,7 +254,7 @@ pub(crate) fn failure_ids(db: &impl super::DbAccess, run_db_id: DbId) -> anyhow:
 }
 
 /// Removes the library's runs past its newest `keep`, except the latest finished run of each
-/// kind, along with their failures.
+/// kind, along with their failures and skipped files.
 pub fn prune_for_library(db: &mut DbAny, library_id: &str, keep: usize) -> anyhow::Result<()> {
     db.transaction_mut(|t| {
         let mut finished_kinds = HashSet::new();
@@ -217,7 +265,7 @@ pub fn prune_for_library(db: &mut DbAny, library_id: &str, keep: usize) -> anyho
                 continue;
             }
             if let Some(run_db_id) = run.db_id {
-                removed.extend(failure_ids(t, run_db_id)?);
+                removed.extend(child_ids(t, run_db_id)?);
                 removed.push(run_db_id);
             }
         }
@@ -348,6 +396,7 @@ mod tests {
             current_subject: None,
             active_units: 0,
             failure_count: 0,
+            skipped_file_count: 0,
         }
     }
 
@@ -410,6 +459,7 @@ mod tests {
                     ..run.clone()
                 },
                 Some(&failure(ordinal)),
+                &[],
             )?;
         }
 
@@ -437,14 +487,14 @@ mod tests {
             status: "running".to_string(),
             ..finished_run(&library_id, "run", "library_sync", 9)
         };
-        persist(&mut db, &newest, None)?;
+        persist(&mut db, &newest, None, &[])?;
 
         let late = SyncRunRecord {
             status: "planning".to_string(),
             sequence: 5,
             ..newest.clone()
         };
-        persist(&mut db, &late, Some(&failure(1)))?;
+        persist(&mut db, &late, Some(&failure(1)), &[])?;
 
         let stored = get_by_id(&db, "run")?.expect("run");
         assert_eq!((stored.status.as_str(), stored.sequence), ("running", 9));
@@ -457,7 +507,7 @@ mod tests {
         let mut db = new_test_db()?;
         let run = finished_run("gone", "run", "library_sync", 1);
 
-        persist(&mut db, &run, Some(&failure(1)))?;
+        persist(&mut db, &run, Some(&failure(1)), &[])?;
 
         assert!(get_by_id(&db, "run")?.is_none());
         assert_eq!(failure_node_count(&db)?, 0);
@@ -470,7 +520,7 @@ mod tests {
         let library = insert_library(&mut db, "Music", "/runs")?;
         let library_id = library_public_id(&db, library)?;
         let run = finished_run(&library_id, "run", "library_sync", 1);
-        persist(&mut db, &run, None)?;
+        persist(&mut db, &run, None, &[])?;
 
         let result = db.transaction_mut(|t| -> anyhow::Result<()> {
             let newer = SyncRunRecord {
@@ -478,7 +528,7 @@ mod tests {
                 sequence: 2,
                 ..run.clone()
             };
-            persist_in_transaction(t, &newer, Some(&failure(1)))?;
+            persist_in_transaction(t, &newer, Some(&failure(1)), &[])?;
             anyhow::bail!("the transaction fails after both writes")
         });
 
@@ -495,8 +545,8 @@ mod tests {
         let library = insert_library(&mut db, "Music", "/runs")?;
         let library_id = library_public_id(&db, library)?;
         let run = finished_run(&library_id, "run", "library_sync", 1);
-        persist(&mut db, &run, Some(&failure(1)))?;
-        persist(&mut db, &run, Some(&failure(2)))?;
+        persist(&mut db, &run, Some(&failure(1)), &[])?;
+        persist(&mut db, &run, Some(&failure(2)), &[])?;
 
         let at_members = |db: &DbAny, key: &str| -> anyhow::Result<usize> {
             Ok(db
@@ -554,6 +604,7 @@ mod tests {
                 &mut db,
                 &finished_run(&shown_id, &format!("old-{kind}"), kind, sequence),
                 Some(&failure(sequence)),
+                &[],
             )?;
         }
         for sequence in 3..=8 {
@@ -562,12 +613,14 @@ mod tests {
                 &mut db,
                 &finished_run(&shown_id, &id, "library_sync", sequence),
                 Some(&failure(1)),
+                &[],
             )?;
         }
         persist(
             &mut db,
             &finished_run(&other_id, "untouched", "library_sync", 1),
             Some(&failure(1)),
+            &[],
         )?;
 
         prune_for_library(&mut db, &shown_id, 3)?;
@@ -595,6 +648,44 @@ mod tests {
         Ok(())
     }
 
+    fn skipped_file(ordinal: u64) -> SyncRunSkippedFileRecord {
+        SyncRunSkippedFileRecord {
+            db_id: None,
+            ordinal,
+            path: format!("/music/{ordinal}.flac"),
+            reason: "missing_required_fields".to_string(),
+            missing: vec!["album".to_string()],
+            message: None,
+            skipped_at_ms: ordinal,
+        }
+    }
+
+    #[test]
+    fn failures_and_skipped_files_read_back_apart() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = insert_library(&mut db, "Music", "/runs")?;
+        let library_id = library_public_id(&db, library)?;
+        let run = finished_run(&library_id, "run", "library_sync", 1);
+        persist(
+            &mut db,
+            &run,
+            Some(&failure(1)),
+            &[skipped_file(2), skipped_file(1)],
+        )?;
+
+        assert_eq!(ordinals(&db, "run")?, [1]);
+        let skipped = skipped_files_for_run(&db, "run")?;
+        assert_eq!(
+            skipped
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/music/1.flac", "/music/2.flac"]
+        );
+        assert_eq!(skipped[0].missing, ["album"]);
+        Ok(())
+    }
+
     #[test]
     fn deleting_a_library_removes_its_runs_and_failures() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
@@ -604,6 +695,7 @@ mod tests {
             &mut db,
             &finished_run(&library_id, "run", "library_sync", 1),
             Some(&failure(1)),
+            &[skipped_file(1)],
         )?;
 
         let library = crate::libraries::get_by_id(&db, library)?.expect("library exists");
@@ -611,6 +703,18 @@ mod tests {
 
         assert!(list(&db)?.is_empty());
         assert_eq!(failure_node_count(&db)?, 0);
+        assert!(
+            db.exec(
+                QueryBuilder::search()
+                    .elements()
+                    .where_()
+                    .key("db_element_id")
+                    .value("SyncRunSkippedFileRecord")
+                    .query(),
+            )?
+            .elements
+            .is_empty()
+        );
         Ok(())
     }
 
@@ -639,6 +743,7 @@ mod tests {
             current_subject: Some("provider-a".to_string()),
             active_units: 1,
             failure_count: 0,
+            skipped_file_count: 0,
         };
 
         let db_id = create(&mut db, &record)?;
@@ -686,6 +791,7 @@ mod tests {
             current_subject: None,
             active_units: 0,
             failure_count: 0,
+            skipped_file_count: 0,
         };
         for record in [
             run("tied-earlier", "succeeded", 50, 3),
@@ -742,6 +848,7 @@ mod tests {
             current_subject: Some("s".to_string()),
             active_units: 0,
             failure_count: 0,
+            skipped_file_count: 0,
         };
         let record_db_id = create(&mut db, &populated)?;
         update(
@@ -785,6 +892,7 @@ mod tests {
                 "total_units",
                 "active_units",
                 "failure_count",
+                "skipped_file_count",
             ]
             .into_iter()
             .map(str::to_string)
@@ -819,6 +927,7 @@ mod tests {
             current_subject: Some("provider-a".to_string()),
             active_units: 1,
             failure_count: 0,
+            skipped_file_count: 0,
         };
 
         record.db_id = Some(create(&mut db, &record)?);

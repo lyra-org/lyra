@@ -51,8 +51,13 @@ use crate::{
 use lyra_db::{
     DbAsync,
     Library,
-    sync_runs::SyncRunFailureRecord,
+    sync_runs::{
+        SyncRunFailureRecord,
+        SyncRunSkippedFileRecord,
+    },
 };
+
+use crate::services::metadata::mapping::MissingRequiredField;
 
 use super::sync::{
     LibrarySyncOptions,
@@ -267,6 +272,9 @@ pub(crate) struct SyncRunSummary {
     pub(crate) current: Option<SyncRunCurrent>,
     pub(crate) active_units: u64,
     pub(crate) failure_count: u64,
+    /// The files the run read and took no playable track from, as
+    /// `GET /api/sync/runs/{run_id}/skipped-files` lists them.
+    pub(crate) skipped_file_count: u64,
     /// Orders the library's summaries, across its runs: a higher sequence is newer.
     pub(crate) sequence: u64,
 }
@@ -321,6 +329,66 @@ pub(crate) struct SyncRunFailure {
     pub(crate) details: SyncWorkDetails,
     pub(crate) message: String,
     pub(crate) failed_at: String,
+}
+
+/// A file a run read and took no playable track from, until a sync reads it again.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SyncSkippedFile {
+    #[serde(flatten)]
+    pub(crate) file: SkippedFile,
+    pub(crate) skipped_at: String,
+}
+
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SkippedFile {
+    pub(crate) path: String,
+    pub(crate) reason: SkippedFileReason,
+    /// The required fields the file lacks, for `missing_required_fields`; empty for the others.
+    pub(crate) missing: Vec<MissingRequiredField>,
+    /// Why the file couldn't be read or parsed, for `unreadable` and `cue_unparseable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) message: Option<String>,
+}
+
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SkippedFileReason {
+    /// Its tags lack a field a track needs, and its folder supplies none.
+    MissingRequiredFields,
+    /// It reads as no audio, or holds no tags.
+    Unreadable,
+    /// A cue sheet whose audio another sheet claims.
+    CueOutbid,
+    /// A cue sheet that can't be parsed.
+    CueUnparseable,
+    /// Audio whose cue sheet can't be read, so its segments can't be told apart.
+    CueUnreadable,
+}
+
+impl SkippedFileReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingRequiredFields => "missing_required_fields",
+            Self::Unreadable => "unreadable",
+            Self::CueOutbid => "cue_outbid",
+            Self::CueUnparseable => "cue_unparseable",
+            Self::CueUnreadable => "cue_unreadable",
+        }
+    }
+
+    fn from_str(value: &str) -> anyhow::Result<Self> {
+        match value {
+            "missing_required_fields" => Ok(Self::MissingRequiredFields),
+            "unreadable" => Ok(Self::Unreadable),
+            "cue_outbid" => Ok(Self::CueOutbid),
+            "cue_unparseable" => Ok(Self::CueUnparseable),
+            "cue_unreadable" => Ok(Self::CueUnreadable),
+            _ => anyhow::bail!("unknown skipped file reason: {value}"),
+        }
+    }
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
@@ -445,6 +513,7 @@ struct SyncRunState {
     stages: BTreeMap<SyncStageKey, SyncStageState>,
     active: Vec<SyncActiveWork>,
     failure_count: u64,
+    skipped_file_count: u64,
     started_at_ms: u64,
     updated_at_ms: u64,
     finished_at_ms: Option<u64>,
@@ -469,6 +538,7 @@ impl SyncRunState {
             stages: BTreeMap::new(),
             active: Vec::new(),
             failure_count: 0,
+            skipped_file_count: 0,
             started_at_ms: now_ms,
             updated_at_ms: now_ms,
             finished_at_ms: None,
@@ -492,6 +562,7 @@ impl SyncRunState {
             stages: BTreeMap::new(),
             active: Vec::new(),
             failure_count: 0,
+            skipped_file_count: 0,
             started_at_ms: now_ms,
             updated_at_ms: now_ms,
             finished_at_ms: None,
@@ -564,6 +635,7 @@ impl SyncRunState {
             current: self.current(),
             active_units: self.active.len() as u64,
             failure_count: self.failure_count,
+            skipped_file_count: self.skipped_file_count,
             sequence: self.sequence,
         }
     }
@@ -598,6 +670,7 @@ impl SyncRunState {
             current_subject: current.and_then(|current| current.subject),
             active_units: self.active.len() as u64,
             failure_count: self.failure_count,
+            skipped_file_count: self.skipped_file_count,
         })
     }
 }
@@ -789,6 +862,27 @@ impl SyncRunProgress {
             .await;
     }
 
+    /// Counts `files` as skipped by the run, storing them until the run holds its most.
+    pub(crate) async fn skip_files(&self, files: Vec<SkippedFile>) {
+        if files.is_empty() {
+            return;
+        }
+        self.mutate_recording(|state| {
+            let mut stored = Vec::new();
+            for file in files {
+                state.skipped_file_count = state.skipped_file_count.saturating_add(1);
+                if state.skipped_file_count <= MAX_STORED_SKIPPED_FILES {
+                    stored.push(skipped_file_record(state.skipped_file_count, file));
+                }
+            }
+            RunItems {
+                failure: None,
+                skipped_files: stored,
+            }
+        })
+        .await;
+    }
+
     async fn finish_work(&self, work_id: u64, stage: SyncStageKey, outcome: WorkOutcome) {
         if self.run.is_none() {
             if let WorkOutcome::Fail(details, message) = outcome {
@@ -845,7 +939,10 @@ impl SyncRunProgress {
                     SyncStageStatus::Failed
                 };
             }
-            failure
+            RunItems {
+                failure,
+                skipped_files: Vec::new(),
+            }
         })
         .await;
     }
@@ -878,20 +975,20 @@ impl SyncRunProgress {
     {
         self.mutate_recording(|state| {
             update(state);
-            None
+            RunItems::default()
         })
         .await;
     }
 
-    /// Applies `update`, then stores the run with the failure it hands out in one write.
+    /// Applies `update`, then stores the run with the items it hands out in one write.
     async fn mutate_recording<F>(&self, update: F)
     where
-        F: FnOnce(&mut SyncRunState) -> Option<SyncRunFailureRecord>,
+        F: FnOnce(&mut SyncRunState) -> RunItems,
     {
         let Some(run) = &self.run else {
             return;
         };
-        let Some((summary, record, failure)) = ({
+        let Some((summary, record, items)) = ({
             let mut states = sync_run_states().write_owned().await;
             let Some(state) = states.get_mut(&run.run_id) else {
                 return;
@@ -899,11 +996,11 @@ impl SyncRunProgress {
             if !state.status.is_active() {
                 return;
             }
-            let failure = update(state);
+            let items = update(state);
             state.updated_at_ms = now_unix_ms();
             state.sequence = state.sequence.saturating_add(1);
             match state.record(None) {
-                Ok(record) => Some((state.summary(), record, failure)),
+                Ok(record) => Some((state.summary(), record, items)),
                 Err(err) => {
                     tracing::warn!(
                         run_id = %run.run_id,
@@ -916,7 +1013,7 @@ impl SyncRunProgress {
         }) else {
             return;
         };
-        persist_record(&run.db, record, failure).await;
+        persist_record(&run.db, record, items).await;
         publish_event(summary);
     }
 }
@@ -941,6 +1038,13 @@ fn log_work_failure(
         error = %message,
         "sync work failed"
     );
+}
+
+/// What a run's write stores under the run besides its record.
+#[derive(Default)]
+struct RunItems {
+    failure: Option<SyncRunFailureRecord>,
+    skipped_files: Vec<SyncRunSkippedFileRecord>,
 }
 
 enum WorkOutcome {
@@ -970,6 +1074,24 @@ fn failure_record(
     }
 }
 
+fn skipped_file_record(ordinal: u64, file: SkippedFile) -> SyncRunSkippedFileRecord {
+    SyncRunSkippedFileRecord {
+        db_id: None,
+        ordinal,
+        path: file.path,
+        reason: file.reason.as_str().to_string(),
+        missing: file
+            .missing
+            .into_iter()
+            .map(|field| field.as_str().to_string())
+            .collect(),
+        message: file.message.map(|message| {
+            message[..message.floor_char_boundary(MAX_FAILURE_MESSAGE_BYTES)].to_string()
+        }),
+        skipped_at_ms: now_unix_ms(),
+    }
+}
+
 const SYNC_EVENT_BROADCAST_CAPACITY: usize = 512;
 
 /// The most runs a library's run list returns.
@@ -980,6 +1102,8 @@ const RUNS_KEPT_AT_START: usize = 49;
 /// The most failures stored per run; the run's count keeps going past it.
 const MAX_STORED_FAILURES: u64 = 200;
 const MAX_FAILURE_MESSAGE_BYTES: usize = 2_000;
+/// The most skipped files stored per run; the run's count keeps going past it.
+const MAX_STORED_SKIPPED_FILES: u64 = 200;
 
 // Pure serialization lock with no DB-derived data; intentionally
 // process-wide rather than generation-owned.
@@ -1095,7 +1219,7 @@ pub(crate) async fn cancel_sync_run(run_id: &str) -> anyhow::Result<Option<SyncR
         }
         (state.summary(), state.record(None)?)
     };
-    persist_record(&STATE.db.get(), record, None).await;
+    persist_record(&STATE.db.get(), record, RunItems::default()).await;
     publish_event(summary.clone());
     Ok(Some(summary))
 }
@@ -1202,7 +1326,7 @@ async fn start_locked(
     let supervisor = {
         let summary = summary.clone();
         async move {
-            persist_record(&db, record, None).await;
+            persist_record(&db, record, RunItems::default()).await;
             publish_event(summary);
             let _ = registered_tx.send(());
             let work_progress = progress.clone();
@@ -1440,7 +1564,7 @@ async fn mark_terminal(
         };
         (state.summary(), record)
     };
-    persist_record(db, record, None).await;
+    persist_record(db, record, RunItems::default()).await;
     publish_event(summary.clone());
     sync_run_states().write_owned().await.remove(run_id);
     Some(summary)
@@ -1555,6 +1679,15 @@ pub(crate) async fn sync_run_failures(run_id: &str) -> anyhow::Result<Vec<SyncRu
     lyra_db::sync_runs::failures_for_run(&db, run_id)?
         .into_iter()
         .map(record_to_failure)
+        .collect()
+}
+
+/// The stored skipped files of the run `run_id` names, oldest first.
+pub(crate) async fn sync_run_skipped_files(run_id: &str) -> anyhow::Result<Vec<SyncSkippedFile>> {
+    let db = STATE.db.read().await;
+    lyra_db::sync_runs::skipped_files_for_run(&db, run_id)?
+        .into_iter()
+        .map(record_to_skipped_file)
         .collect()
 }
 
@@ -1737,15 +1870,16 @@ async fn prune_runs(db: &DbAsync, library_id: &str) -> anyhow::Result<()> {
     lyra_db::sync_runs::prune_for_library(&mut db_write, library_id, RUNS_KEPT_AT_START)
 }
 
-async fn persist_record(
-    db: &DbAsync,
-    record: lyra_db::sync_runs::SyncRunRecord,
-    failure: Option<SyncRunFailureRecord>,
-) {
+async fn persist_record(db: &DbAsync, record: lyra_db::sync_runs::SyncRunRecord, items: RunItems) {
     let result = {
         // Writes sync run records only.
         let mut db_write = db.write_outside_catalog().await;
-        lyra_db::sync_runs::persist(&mut db_write, &record, failure.as_ref())
+        lyra_db::sync_runs::persist(
+            &mut db_write,
+            &record,
+            items.failure.as_ref(),
+            &items.skipped_files,
+        )
     };
     if let Err(err) = result {
         tracing::warn!(run_id = %record.id, error = %err, "failed to persist sync run summary");
@@ -1765,6 +1899,22 @@ fn record_to_failure(record: SyncRunFailureRecord) -> anyhow::Result<SyncRunFail
         },
         message: record.message,
         failed_at: unix_ms_to_rfc3339_u64(record.failed_at_ms),
+    })
+}
+
+fn record_to_skipped_file(record: SyncRunSkippedFileRecord) -> anyhow::Result<SyncSkippedFile> {
+    Ok(SyncSkippedFile {
+        file: SkippedFile {
+            path: record.path,
+            reason: SkippedFileReason::from_str(&record.reason)?,
+            missing: record
+                .missing
+                .iter()
+                .map(|field| MissingRequiredField::from_str(field))
+                .collect::<anyhow::Result<_>>()?,
+            message: record.message,
+        },
+        skipped_at: unix_ms_to_rfc3339_u64(record.skipped_at_ms),
     })
 }
 
@@ -1802,6 +1952,7 @@ fn record_to_summary(record: lyra_db::sync_runs::SyncRunRecord) -> anyhow::Resul
         current,
         active_units: record.active_units,
         failure_count: record.failure_count,
+        skipped_file_count: record.skipped_file_count,
         sequence: record.sequence,
     })
 }
@@ -1860,10 +2011,10 @@ mod tests {
 
         let db = STATE.db.get();
         let mut state = SyncRunState::new(SyncRunKind::Sync, library_id, 10_000, 0);
-        persist_record(&db, state.record(None)?, None).await;
+        persist_record(&db, state.record(None)?, RunItems::default()).await;
         state.status = SyncRunStatus::Running;
         state.sequence += 1;
-        persist_record(&db, state.record(None)?, None).await;
+        persist_record(&db, state.record(None)?, RunItems::default()).await;
         reconcile_interrupted_runs(&db).await?;
         assert_eq!(lyra_db::sync_runs::list(&*db.read().await)?.len(), 1);
         assert!(std::sync::Arc::ptr_eq(
@@ -1922,9 +2073,9 @@ mod tests {
         let late = state.record(None)?;
         state.status = SyncRunStatus::Succeeded;
         state.sequence = 2;
-        persist_record(&db, state.record(None)?, None).await;
+        persist_record(&db, state.record(None)?, RunItems::default()).await;
 
-        persist_record(&db, late, None).await;
+        persist_record(&db, late, RunItems::default()).await;
 
         let stored =
             lyra_db::sync_runs::get_by_id(&*db.read().await, &state.run_id)?.expect("run stored");
@@ -2218,17 +2369,20 @@ mod tests {
             persist_record(
                 &db,
                 record.clone(),
-                Some(failure_record(
-                    1,
-                    SyncStageKey::Purge,
-                    SyncWorkDetails::new("purge_track"),
-                    "failed",
-                )),
+                RunItems {
+                    failure: Some(failure_record(
+                        1,
+                        SyncStageKey::Purge,
+                        SyncWorkDetails::new("purge_track"),
+                        "failed",
+                    )),
+                    skipped_files: Vec::new(),
+                },
             )
             .await;
         }
         let other_run = stored_run(&other.id, "other", SyncRunKind::Sync, 1)?;
-        persist_record(&db, other_run, None).await;
+        persist_record(&db, other_run, RunItems::default()).await;
 
         start_library_run(db.clone(), LibraryRun::Purge(PurgeScope::All), |db| {
             still_exists(db, library.clone())
@@ -2314,7 +2468,7 @@ mod tests {
         let library = test_library().await?;
         let db = STATE.db.get();
         let record = stored_run(&library.id, "run", SyncRunKind::Sync, 1)?;
-        persist_record(&db, record.clone(), None).await;
+        persist_record(&db, record.clone(), RunItems::default()).await;
         let run_db_id = lyra_db::sync_runs::get_by_id(&*db.read().await, "run")?
             .and_then(|run| run.db_id)
             .expect("run stored");
@@ -2336,7 +2490,15 @@ mod tests {
             SyncWorkDetails::new("purge_track"),
             "failed",
         );
-        persist_record(&db, newer, Some(failure)).await;
+        persist_record(
+            &db,
+            newer,
+            RunItems {
+                failure: Some(failure),
+                skipped_files: Vec::new(),
+            },
+        )
+        .await;
 
         let neighbors = db
             .read()

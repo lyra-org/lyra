@@ -61,7 +61,7 @@ impl DryRunReport {
                 path,
                 missing: missing
                     .into_iter()
-                    .map(|m| missing_name(m).to_string())
+                    .map(|field| field.as_str().to_string())
                     .collect(),
             });
         }
@@ -88,14 +88,6 @@ pub(crate) struct RejectedSample {
 pub(crate) struct ReadFailureSample {
     pub path: String,
     pub error: String,
-}
-
-fn missing_name(m: MissingRequiredField) -> &'static str {
-    match m {
-        MissingRequiredField::Title => "title",
-        MissingRequiredField::Album => "album",
-        MissingRequiredField::ArtistKey => "artist_key",
-    }
 }
 
 /// Full scan; expect multi-second latency on large libraries.

@@ -4247,6 +4247,39 @@ FILE "two.flac" WAVE
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_settlement_lists_none_of_the_files_waiting_on_it() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("cue-settlement-fails").await?;
+        let audio = album_track(&root.join("Album"), "Album")?;
+        std::fs::rename(&audio, root.join("Album/album.flac"))?;
+        let cue = root.join("Album/album.cue");
+        std::fs::write(&cue, CUE_SHEET)?;
+        sync(&library).await?;
+
+        std::fs::write(&cue, b"FILE \"\xff\xfe.flac\" WAVE\n  TRACK 01 AUDIO\n\xff")?;
+        shift_mtime(&cue, 5)?;
+        let progress = super::super::orchestrator::begin_test_run(&library).await;
+        let hooks = Hooks {
+            fail_settlement: true,
+            ..Hooks::default()
+        };
+        sync_with(hooks.into(), &library, progress.clone()).await?;
+        let run = super::super::orchestrator::get_sync_run(progress.run_id())
+            .await?
+            .expect("run");
+        super::super::orchestrator::end_test_run(&progress).await;
+
+        assert_eq!(run.failure_count, 1);
+        assert_eq!(
+            run.skipped_file_count, 0,
+            "a file the next sync reads again is listed"
+        );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_settlement_is_a_failed_unit_and_retried() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
@@ -4267,6 +4300,10 @@ FILE "two.flac" WAVE
         super::super::orchestrator::end_test_run(&progress).await;
         assert_eq!(run.progress.failed_units, 1, "the failure went unreported");
         assert_eq!(run.failure_count, 1);
+        assert_eq!(
+            run.skipped_file_count, 0,
+            "a file the next sync reads again is listed then"
+        );
         let entry = entry_for(&library, &audio).await?;
         assert_eq!(
             entry.synced_at_ms, None,
@@ -7732,6 +7769,70 @@ FILE "two.flac" WAVE
             Some(art.as_str()),
             "a file on no release says nothing about who owns the folder"
         );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// Copies the fixture to `path` as track `track` by `artist`, without an album.
+    fn albumless_file(path: &Path, artist: &str, track: u32) -> anyhow::Result<()> {
+        use lofty::{
+            config::WriteOptions,
+            prelude::*,
+            tag::ItemKey,
+        };
+
+        album_file(path, "", track)?;
+        let mut tagged = lofty::read_from_path(path)?;
+        let tag = tagged.primary_tag_mut().expect("tag");
+        tag.remove_album();
+        tag.remove_key(ItemKey::AlbumArtist);
+        tag.set_artist(artist.to_string());
+        tag.set_title(format!("{artist} {track}"));
+        tag.save_to_path(path, WriteOptions::default())?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_reports_the_files_it_skips() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("skipped-files").await?;
+        let loose = root.join("loose.flac");
+        albumless_file(&loose, "Artist", 1)?;
+        let tagged = root.join("Album/01.flac");
+        album_file(&tagged, "Album", 1)?;
+
+        let progress = super::super::orchestrator::begin_test_run(&library).await;
+        sync_with(Hooks::default().into(), &library, progress.clone()).await?;
+        let run = super::super::orchestrator::get_sync_run(progress.run_id())
+            .await?
+            .expect("run");
+        let skipped = super::super::sync_run_skipped_files(progress.run_id()).await?;
+        super::super::orchestrator::end_test_run(&progress).await;
+
+        assert_eq!(run.skipped_file_count, 1);
+        assert_eq!(
+            serde_json::to_value(&skipped)?
+                .as_array()
+                .expect("array")
+                .iter()
+                .map(|file| (
+                    file["path"].clone(),
+                    file["reason"].clone(),
+                    file["missing"].clone()
+                ))
+                .collect::<Vec<_>>(),
+            [(
+                loose.to_string_lossy().into(),
+                "missing_required_fields".into(),
+                serde_json::json!(["album"]),
+            )]
+        );
+        assert!(
+            synced(&library, &loose).await?,
+            "a skipped file waits for a change"
+        );
+        assert!(snapshot(&library).await?[&loose].1.is_empty());
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }

@@ -69,6 +69,7 @@ use crate::{
         libraries::{
             RunFilter,
             SyncRunFailure,
+            SyncSkippedFile,
             control::{
                 self,
                 LibraryControlError,
@@ -76,6 +77,7 @@ use crate::{
                 require_manage_libraries_on,
             },
             sync_run_failures,
+            sync_run_skipped_files,
         },
         remote::constants::{
             AUTH_CHECK_INTERVAL,
@@ -135,6 +137,14 @@ async fn get_run_failures(
 ) -> Result<Json<Vec<SyncRunFailure>>, AppError> {
     let _summary = load_authorized_run(&headers, &run_id).await?;
     Ok(Json(sync_run_failures(&run_id).await?))
+}
+
+async fn get_run_skipped_files(
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Result<Json<Vec<SyncSkippedFile>>, AppError> {
+    let _summary = load_authorized_run(&headers, &run_id).await?;
+    Ok(Json(sync_run_skipped_files(&run_id).await?))
 }
 
 async fn build_events_sse(
@@ -405,6 +415,28 @@ fn get_run_failures_docs(op: TransformOperation) -> TransformOperation {
 }
 
 #[cfg(feature = "docgen")]
+fn get_run_skipped_files_docs(op: TransformOperation) -> TransformOperation {
+    op.summary("List sync run skipped files").description(
+        "Returns the files a run read and took no playable track from, oldest first, as a bare \
+         array. It can be read during a run and grows as the run proceeds. A file new to the \
+         catalog stays out of it, and one whose tracks it held keeps them, unable to play, until a \
+         sync reads the file again, as one does once it or another file of its album folder \
+         changes; a run that reads it and skips it again lists it again. A run lists a file once \
+         it has written what it made of it; a file whose write failed is read again by the next \
+         sync. Each item carries the file's `path`, its `reason`, the required fields it lacks in \
+         `missing`, empty unless the reason is `missing_required_fields`, a `message` of at most \
+         2,000 bytes for `unreadable` and `cue_unparseable`, and `skipped_at`. A file a sync \
+         couldn't read for now is no skipped file but part of a failure, read again on the next \
+         sync.\n\
+         At most 200 items are stored. The array may hold fewer than the run's \
+         `skipped_file_count`: the list is capped, a write can fail, and an active run's newest \
+         files may still be waiting to be written.\n\
+         Requires ManageLibraries on the run's library. A missing or hidden run is 404, and a \
+         caller who can see the run but can't manage its library is 403.",
+    )
+}
+
+#[cfg(feature = "docgen")]
 fn get_events_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Stream library sync statuses")
         .description(
@@ -470,6 +502,7 @@ pub fn sync_routes() -> Router {
         .route("/runs/{run_id}", get(get_run))
         .route("/runs/{run_id}/cancel", post(cancel_run))
         .route("/runs/{run_id}/failures", get(get_run_failures))
+        .route("/runs/{run_id}/skipped-files", get(get_run_skipped_files))
 }
 
 #[cfg(feature = "docgen")]
@@ -489,6 +522,10 @@ pub(crate) fn sync_openapi_routes() -> aide::axum::ApiRouter {
         .api_route(
             "/runs/{run_id}/failures",
             get_with(get_run_failures, get_run_failures_docs),
+        )
+        .api_route(
+            "/runs/{run_id}/skipped-files",
+            get_with(get_run_skipped_files, get_run_skipped_files_docs),
         )
 }
 
@@ -512,6 +549,8 @@ mod tests {
     use crate::services::{
         STATE,
         libraries::{
+            SkippedFile,
+            SkippedFileReason,
             SyncRunProgress,
             SyncRunStatus,
             SyncStageKey,
@@ -520,6 +559,7 @@ mod tests {
             end_test_run,
             get_sync_run,
         },
+        metadata::mapping::MissingRequiredField,
         testing::{
             create_session,
             init_default_test_state,
@@ -728,6 +768,48 @@ mod tests {
         }
         end_test_run(&shown).await;
         end_test_run(&hidden).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_manager_of_the_runs_library_reads_its_skipped_files() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        let fixture = setup().await?;
+        let shown = run_on(fixture.shown).await?;
+        shown
+            .skip_files(vec![SkippedFile {
+                path: SECRET.to_string(),
+                reason: SkippedFileReason::MissingRequiredFields,
+                missing: vec![MissingRequiredField::Album],
+                message: None,
+            }])
+            .await;
+        let manager = headers(&token(fixture.manager).await?)?;
+        let listener = headers(&token(fixture.listener).await?)?;
+        let read = |headers: &HeaderMap, run_id: &str| {
+            get_run_skipped_files(headers.clone(), Path(run_id.to_string()))
+        };
+
+        let Json(files) = read(&manager, shown.run_id())
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let value = serde_json::to_value(&files)?;
+        assert_eq!(value.as_array().map(Vec::len), Some(1));
+        assert_eq!(value[0]["path"], SECRET);
+        assert_eq!(value[0]["reason"], "missing_required_fields");
+        assert_eq!(value[0]["missing"], serde_json::json!(["album"]));
+        assert!(value[0].get("message").is_none());
+        assert!(value[0]["skipped_at"].is_string());
+        let Json(run) = get_run(manager.clone(), Path(shown.run_id().to_string()))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(run.skipped_file_count, 1);
+
+        assert_eq!(
+            status_of(read(&listener, shown.run_id()).await),
+            StatusCode::FORBIDDEN
+        );
+        end_test_run(&shown).await;
         Ok(())
     }
 

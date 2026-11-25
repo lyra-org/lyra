@@ -180,15 +180,38 @@ pub(crate) fn apply_mapping(
     }
 }
 
-/// The three `coalesce.rs` poison points: release grouping collapses
-/// without title/album, and unrelated releases merge on title alone
-/// without an artist key. Disc/track numbers are excluded — singles,
-/// podcasts, and loose files are valid with those missing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// The three `coalesce.rs` poison points: release grouping collapses
+// without title/album, and unrelated releases merge on title alone
+// without an artist key. Disc/track numbers are excluded — singles,
+// podcasts, and loose files are valid with those missing.
+/// A field a track needs from its file: a title, an album, or an artist or album artist
+/// (`artist_key`).
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum MissingRequiredField {
     Title,
     Album,
     ArtistKey,
+}
+
+impl MissingRequiredField {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Album => "album",
+            Self::ArtistKey => "artist_key",
+        }
+    }
+
+    pub(crate) fn from_str(value: &str) -> anyhow::Result<Self> {
+        match value {
+            "title" => Ok(Self::Title),
+            "album" => Ok(Self::Album),
+            "artist_key" => Ok(Self::ArtistKey),
+            _ => anyhow::bail!("unknown required field: {value}"),
+        }
+    }
 }
 
 /// The album and artist key a track's mapped tags lack. Local inference

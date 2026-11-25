@@ -663,6 +663,7 @@ mod tests {
                 current_subject: None,
                 active_units: 0,
                 failure_count: 0,
+                skipped_file_count: 0,
             },
         )?;
         Ok(())

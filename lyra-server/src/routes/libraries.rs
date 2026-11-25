@@ -1035,6 +1035,7 @@ mod tests {
             current_subject: None,
             active_units: 0,
             failure_count: 0,
+            skipped_file_count: 0,
         }
     }
 
@@ -1208,6 +1209,7 @@ mod tests {
                 current_subject: None,
                 active_units: 0,
                 failure_count: 0,
+                skipped_file_count: 0,
             };
             let run_id = lyra_db::sync_runs::create(&mut db, &record)?;
             (manager, listener, library, run_id)

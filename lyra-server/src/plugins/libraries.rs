@@ -455,6 +455,8 @@ struct SyncRunRecord {
     failed_units: u64,
     skipped_units: u64,
     total_units: u64,
+    failure_count: u64,
+    skipped_file_count: u64,
     stage: Option<&'static str>,
     subject: Option<String>,
 }
@@ -476,6 +478,8 @@ impl From<&SyncRunSummary> for SyncRunRecord {
             failed_units: progress.failed_units,
             skipped_units: progress.skipped_units,
             total_units: progress.total_units,
+            failure_count: summary.failure_count,
+            skipped_file_count: summary.skipped_file_count,
             stage: summary
                 .current
                 .as_ref()
@@ -554,6 +558,16 @@ impl DescribeInterface for SyncRunRecord {
                 Some("Units of work skipped, including those a finished run left."),
             ),
             field("total_units", count(), Some("Units of work found so far.")),
+            field(
+                "failure_count",
+                count(),
+                Some("Failures of the run's units of work, each failed unit one."),
+            ),
+            field(
+                "skipped_file_count",
+                count(),
+                Some("Files the run read and took no playable track from."),
+            ),
             field(
                 "stage",
                 Option::<LuauSyncStage>::luau_type(),

@@ -39,6 +39,7 @@ mod overlapping_libraries;
 mod reported_session_key;
 mod repository_entry_digest;
 mod secondary_release_types;
+mod sync_run_skipped_files;
 mod track_source_key;
 mod track_sources_root;
 mod unreferenced;
@@ -60,6 +61,7 @@ pub(crate) const STEPS: &[Step] = &[
     overlapping_libraries::run,
     secondary_release_types::run,
     album_artists_rule::run,
+    sync_run_skipped_files::run,
 ];
 
 const STAMP_ALIAS: &str = "server";

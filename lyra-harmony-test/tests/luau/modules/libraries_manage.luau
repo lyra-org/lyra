@@ -60,7 +60,12 @@ assert(statuses[hidden] == nil and statuses.missing == nil, "missing and hidden 
 local idle = statuses[shown]
 assert(idle.id == nil and idle.status == "idle" and idle.kind == "library_sync")
 assert(idle.started_at_ms == nil and idle.finished_at_ms == nil)
-assert(idle.total_units == 0 and idle.cancellation_requested == false)
+assert(
+	idle.total_units == 0
+		and idle.failure_count == 0
+		and idle.skipped_file_count == 0
+		and idle.cancellation_requested == false
+)
 local cancelled_idle = libraries.cancel_sync(shown)
 assert(cancelled_idle ~= nil and cancelled_idle.status == "idle", "cancelling nothing returns the idle run")
 

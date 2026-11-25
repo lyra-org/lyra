@@ -752,6 +752,7 @@ fn insert_running_run(db: &mut DbAny, library_id: &str) -> anyhow::Result<()> {
             current_subject: None,
             active_units: 0,
             failure_count: 0,
+            skipped_file_count: 0,
         },
     )?;
     Ok(())

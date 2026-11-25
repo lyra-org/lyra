@@ -510,7 +510,11 @@ pub(crate) async fn parse_metadata(
         &states,
         &mut skipped,
     );
+    // A claimed file is read for its sheet, whatever its own tags lack.
     for (entry_db_id, path, reason) in failed {
+        if claims.claimed.contains(&entry_db_id) {
+            continue;
+        }
         let reason = if claims.unreadable.contains(&entry_db_id) {
             SkipReason::CueUnreadable
         } else {
@@ -549,6 +553,12 @@ pub(crate) async fn parse_metadata(
 
     let processed = mapping::process_tags(raw_tags);
     for rejected in processed.rejected {
+        let claimed = entry_ids_by_path
+            .get(&rejected.file_path)
+            .is_some_and(|ids| ids.iter().any(|(id, ..)| claims.claimed.contains(id)));
+        if claimed {
+            continue;
+        }
         skip_required_field_empty(
             &mut skipped,
             std::path::Path::new(&rejected.file_path),
@@ -1418,15 +1428,10 @@ mod tests {
                 .map(|track| (track.entry_db_id, track.cue_sheet_entry_id))
                 .collect::<Vec<_>>();
             assert_eq!(tracks, [(DbId(1), Some(DbId(3)))], "{order:?}");
-            let mut skipped = skipped_for(&output);
-            skipped.sort_by(|a, b| a.0.cmp(&b.0));
             assert_eq!(
-                skipped,
-                [
-                    (untitled.clone(), vec![mapping::MissingRequiredField::Album]),
-                    (audio.clone(), vec![mapping::MissingRequiredField::Album]),
-                ],
-                "{order:?}"
+                skipped_for(&output),
+                [(untitled.clone(), vec![mapping::MissingRequiredField::Album])],
+                "{order:?}: the claimed audio is no skipped file"
             );
         }
         Ok(())

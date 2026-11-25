@@ -32,6 +32,8 @@ use lyra_db::{
 
 use super::super::{
     MediaRoots,
+    SkippedFile,
+    SkippedFileReason,
     orchestrator::{
         SyncRunControlError,
         SyncRunProgress,
@@ -44,6 +46,8 @@ use crate::services::metadata::{
     Components,
     CueLinks,
     ParseMetadataOutput,
+    SkipReason,
+    SkipRecord,
     TrackMetadata,
     classify_entry_file_kind,
     ingestion::{
@@ -156,6 +160,16 @@ pub(super) async fn process_album_group(
                 .await;
         }
     }
+    let skipped = parsed
+        .skipped
+        .iter()
+        .filter_map(|record| {
+            Some((
+                files.by_path.get(&record.path).copied(),
+                skipped_file(record)?,
+            ))
+        })
+        .collect::<Vec<_>>();
 
     // The synced files the read missed lose their stamps before anything settles, so a failed
     // write settles nothing and leaves the group to read again.
@@ -203,6 +217,8 @@ pub(super) async fn process_album_group(
     let mut batches = batches.into_iter().map(Some).collect::<Vec<_>>();
     let mut applied = Vec::new();
     let mut held = Vec::new();
+    // The sets whose writes failed, the last standing for the files of no set.
+    let mut failed_sets = HashSet::new();
     for (set, set_batches) in linked.sets.iter().enumerate() {
         let commit = SetCommit {
             settlement: settlement(set),
@@ -225,14 +241,19 @@ pub(super) async fn process_album_group(
             &progress,
         )
         .await?;
-        if let Some((releases, set_held)) = committed {
-            held.extend(set_held);
-            applied.extend(
-                releases
-                    .into_iter()
-                    .zip(commit.settled)
-                    .filter_map(|(release, settled)| Some((release?, settled))),
-            );
+        match committed {
+            Some((releases, set_held)) => {
+                held.extend(set_held);
+                applied.extend(
+                    releases
+                        .into_iter()
+                        .zip(commit.settled)
+                        .filter_map(|(release, settled)| Some((release?, settled))),
+                );
+            }
+            None => {
+                failed_sets.insert(set);
+            }
         }
     }
 
@@ -241,8 +262,26 @@ pub(super) async fn process_album_group(
     match settle_unyielding(db, &setless, &progress).await {
         Ok(settled_held) => held.extend(settled_held),
         Err(err) if err.downcast_ref::<SyncRunControlError>().is_some() => return Err(err),
-        Err(err) => report_failed_settlement(&progress, &source_dir, &err).await,
+        Err(err) => {
+            report_failed_settlement(&progress, &source_dir, &err).await;
+            failed_sets.insert(linked.sets.len());
+        }
     }
+    // A file waiting on a failed write is read again by the next sync, which reports it then.
+    progress
+        .skip_files(
+            skipped
+                .into_iter()
+                .filter(|(entry_id, _)| {
+                    entry_id.is_none_or(|entry_id| {
+                        let set = linked.set_of.get(&entry_id).copied();
+                        !failed_sets.contains(&set.unwrap_or(linked.sets.len()))
+                    })
+                })
+                .map(|(_, file)| file)
+                .collect(),
+        )
+        .await;
     let newly_held = held
         .iter()
         .filter(|entry_id| !files.held.contains(entry_id))
@@ -274,6 +313,38 @@ async fn report_held_files(progress: &SyncRunProgress, source_dir: &Path, count:
             format!("{source_dir}: {count} files newly yield no track; their tracks can't play"),
         )
         .await;
+}
+
+/// A file the read left out for good, until it changes.
+fn skipped_file(record: &SkipRecord) -> Option<SkippedFile> {
+    let (reason, missing, message) = match &record.reason {
+        SkipReason::RequiredFieldEmpty(missing) => (
+            SkippedFileReason::MissingRequiredFields,
+            missing.clone(),
+            None,
+        ),
+        SkipReason::ReadFailed(error) if !error.transient => (
+            SkippedFileReason::Unreadable,
+            Vec::new(),
+            Some(error.message.clone()),
+        ),
+        SkipReason::CueParseFailed(error) if !error.transient => (
+            SkippedFileReason::CueUnparseable,
+            Vec::new(),
+            Some(error.message.clone()),
+        ),
+        SkipReason::CueAlreadyClaimed => (SkippedFileReason::CueOutbid, Vec::new(), None),
+        SkipReason::CueUnreadable => (SkippedFileReason::CueUnreadable, Vec::new(), None),
+        SkipReason::ReadFailed(_) | SkipReason::CueParseFailed(_) | SkipReason::TaskFailed(_) => {
+            return None;
+        }
+    };
+    Some(SkippedFile {
+        path: record.path.to_string_lossy().into_owned(),
+        reason,
+        missing,
+        message,
+    })
 }
 
 fn source_keys(segments: Vec<&StoredSegment>) -> Vec<String> {
