@@ -343,6 +343,7 @@ fn memory_boot() -> anyhow::Result<Boot> {
         cover_cache_dir: data_dir.join("cover-transforms"),
         hls_dir: data_dir.join("hls"),
         require_setup_code: false,
+        default_server_name: "Lyra Test".to_string(),
         data_dir,
         db: DbConfig {
             kind: DbKind::Memory,
@@ -367,7 +368,13 @@ pub(crate) fn open_memory_state(
     );
     let file_settings = server_settings::normalize_file(&settings)?;
     let mut created = lyra_db::create(&boot.db)?;
-    let resolved = resolve_settings(&mut created, &boot.data_dir, library, file_settings)?;
+    let resolved = resolve_settings(
+        &mut created,
+        &boot.data_dir,
+        &boot.default_server_name,
+        library,
+        file_settings,
+    )?;
     Ok((boot, created, resolved))
 }
 

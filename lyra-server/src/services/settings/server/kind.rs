@@ -36,6 +36,11 @@ pub(crate) enum Kind {
     },
     NullableU64,
     NullableOrigin,
+    /// Trimmed text of at most `max_bytes` UTF-8 bytes, neither empty nor holding control
+    /// characters.
+    NullableText {
+        max_bytes: usize,
+    },
     /// Stored as written; relative values resolve under the data directory
     /// when read, through [`resolve_path`].
     Path {
@@ -61,7 +66,7 @@ impl Kind {
             Self::Bool { default } => json!(default),
             Self::U32 { default } => json!(default),
             Self::U64 { default } => json!(default),
-            Self::NullableU64 | Self::NullableOrigin => Value::Null,
+            Self::NullableU64 | Self::NullableOrigin | Self::NullableText { .. } => Value::Null,
             Self::Path { default } | Self::Choice { default, .. } => json!(default),
             Self::OriginList { default } | Self::IpRangeList { default } => json!(default),
         }
@@ -84,6 +89,11 @@ impl Kind {
             Self::NullableOrigin => match value {
                 Value::Null => Ok(Value::Null),
                 Value::String(raw) => Ok(json!(normalize_origin(raw)?)),
+                _ => bail!("must be a string or null"),
+            },
+            Self::NullableText { max_bytes } => match value {
+                Value::Null => Ok(Value::Null),
+                Value::String(raw) => Ok(json!(normalize_text(raw, max_bytes)?)),
                 _ => bail!("must be a string or null"),
             },
             Self::Path { .. } => {
@@ -163,6 +173,20 @@ fn strings_of(value: &Value) -> Result<Vec<&str>> {
                 .ok_or_else(|| anyhow!("must contain only strings"))
         })
         .collect()
+}
+
+fn normalize_text(raw: &str, max_bytes: usize) -> Result<&str> {
+    let text = raw.trim();
+    if text.is_empty() {
+        bail!("must not be empty");
+    }
+    if text.chars().any(char::is_control) {
+        bail!("must not contain control characters");
+    }
+    if text.len() > max_bytes {
+        bail!("must be at most {max_bytes} bytes of UTF-8");
+    }
+    Ok(text)
 }
 
 /// Normalizes an http(s) origin: trims, lowercases the host, and rejects
@@ -295,6 +319,21 @@ mod tests {
         );
         assert!(normalize(Kind::NullableOrigin, json!("*")).is_err());
         assert!(normalize(Kind::NullableOrigin, json!(1)).is_err());
+    }
+
+    #[test]
+    fn nullable_text_is_trimmed_and_bounded_in_bytes() {
+        let kind = Kind::NullableText { max_bytes: 4 };
+        assert_eq!(kind.default(), Value::Null);
+        assert_eq!(normalize(kind, json!(null)).unwrap(), Value::Null);
+        assert_eq!(normalize(kind, json!("  a.b ")).unwrap(), json!("a.b"));
+        assert_eq!(normalize(kind, json!("aé!")).unwrap(), json!("aé!"));
+        let error = normalize(kind, json!("aéé")).expect_err("five bytes");
+        assert_eq!(error.to_string(), "must be at most 4 bytes of UTF-8");
+        assert!(normalize(kind, json!("   ")).is_err());
+        assert!(normalize(kind, json!("a\tb")).is_err());
+        assert!(normalize(kind, json!("a\u{7f}")).is_err());
+        assert!(normalize(kind, json!(1)).is_err());
     }
 
     #[test]

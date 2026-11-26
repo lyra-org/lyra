@@ -19,10 +19,12 @@ use super::{
 use crate::services::libraries::LibraryConfig;
 
 /// Runtime configuration. Every field except `library` is a declared server
-/// setting; boot values live on [`crate::services::boot::Boot`] and are not
+/// setting, with boot values only standing in for unset ones; boot values live on [`crate::services::boot::Boot`] and are not
 /// duplicated here.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Config {
+    /// The `server_name` setting, or the default name the server started with.
+    pub(crate) server_name: String,
     pub(crate) published_url: Option<String>,
     pub(crate) cors: CorsConfig,
     pub(crate) rate_limit: RateLimitConfig,
@@ -46,8 +48,12 @@ impl Config {
         settings: &Lookup<'_>,
         library: Option<LibraryConfig>,
         data_dir: &Path,
+        default_server_name: &str,
     ) -> Self {
         Self {
+            server_name: settings
+                .value::<Option<String>>("server_name")
+                .unwrap_or_else(|| default_server_name.to_string()),
             published_url: settings.value("published_url"),
             cors: CorsConfig {
                 allowed_origins: settings.value("cors.allowed_origins"),
@@ -103,6 +109,7 @@ impl Config {
     pub(crate) fn for_tests() -> Self {
         let resolved = super::resolve(
             std::path::Path::new("data"),
+            "Lyra",
             None,
             FileSettings::default(),
             &[],

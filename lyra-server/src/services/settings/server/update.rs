@@ -134,6 +134,7 @@ pub(crate) fn republish(db: &mut agdb::DbAny) -> Result<()> {
     let resolved = load_stored(db).and_then(|stored| {
         resolve(
             &boot.data_dir,
+            &boot.default_server_name,
             previous.config.library.clone(),
             previous.file.clone(),
             &stored,
@@ -177,7 +178,7 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_string(), value.clone()))
             .collect();
-        resolve(&data_dir(), None, file, &[]).expect("resolves")
+        resolve(&data_dir(), "media", None, file, &[]).expect("resolves")
     }
 
     fn values(entries: &[(&str, Value)]) -> HashMap<String, Value> {

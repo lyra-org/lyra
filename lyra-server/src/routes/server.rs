@@ -40,6 +40,7 @@ use crate::{
         settings::server::{
             self as server_settings,
             ApplyMode,
+            Config,
             EffectiveSetting,
             Kind,
             SettingSource,
@@ -108,8 +109,9 @@ enum SettingFieldResponse {
         props: SettingPropsResponse,
         value: Option<String>,
         default: Option<String>,
-        /// For a path setting, the directory `value` points at: relative
-        /// values sit under the data directory.
+        /// What the server takes this setting to be: for a path setting, the directory `value`
+        /// points at, as relative values sit under the data directory; for the server name, the
+        /// name in effect, taken from the host name while `value` is unset.
         #[serde(skip_serializing_if = "Option::is_none")]
         resolved: Option<String>,
     },
@@ -226,7 +228,11 @@ fn string_list_of(value: &serde_json::Value) -> Option<Vec<String>> {
     })
 }
 
-fn field_response(setting: &EffectiveSetting, data_dir: &Path) -> SettingFieldResponse {
+fn field_response(
+    setting: &EffectiveSetting,
+    config: &Config,
+    data_dir: &Path,
+) -> SettingFieldResponse {
     let definition = setting.definition;
     let kind = definition.kind;
     let key = definition.key.to_string();
@@ -262,6 +268,13 @@ fn field_response(setting: &EffectiveSetting, data_dir: &Path) -> SettingFieldRe
             value: string_of(value),
             default: string_of(&default),
             resolved: None,
+        },
+        Kind::NullableText { .. } => SettingFieldResponse::String {
+            resolved: (definition.key == "server_name").then(|| config.server_name.clone()),
+            key,
+            props: props(false),
+            value: string_of(value),
+            default: string_of(&default),
         },
         Kind::Path { .. } => SettingFieldResponse::String {
             key,
@@ -300,7 +313,7 @@ fn settings_response() -> Result<ServerSettingsResponse, AppError> {
     let mut groups: Vec<SettingGroupResponse> = Vec::new();
     for setting in &current.effective {
         let group = setting.definition.group;
-        let field = field_response(setting, &boot.data_dir);
+        let field = field_response(setting, &current.config, &boot.data_dir);
         match groups.iter_mut().find(|existing| existing.id == group.id) {
             Some(existing) => existing.fields.push(field),
             None => groups.push(SettingGroupResponse {
@@ -967,6 +980,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_server_name_reports_the_name_in_effect() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        initialize_test_state(&[]).await?;
+        let headers = manage_server_headers().await?;
+        let default_name = STATE.boot.get().default_server_name.clone();
+
+        let unset = body(get_server_settings(headers.clone()).await);
+        let name = field(&unset, "server_name");
+        assert_eq!(name["type"], json!("string"));
+        assert_eq!(name["value"], Value::Null);
+        assert_eq!(name["required"], json!(false));
+        assert_eq!(name["resolved"], json!(default_name));
+
+        let named = body(
+            update_server_settings(
+                headers.clone(),
+                request(&[("server_name", json!(" Living room "))]),
+            )
+            .await,
+        );
+        let name = field(&named, "server_name");
+        assert_eq!(name["value"], json!("Living room"));
+        assert_eq!(name["resolved"], json!("Living room"));
+        assert_eq!(STATE.config().server_name, "Living room");
+
+        let (status, message) = error(
+            update_server_settings(headers, request(&[("server_name", json!("a".repeat(129)))]))
+                .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message.contains("at most 128 bytes"), "{message}");
+        assert_eq!(STATE.config().server_name, "Living room");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_file_null_server_name_reports_the_default_name_over_a_stored_one()
+    -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        initialize_test_state(&[("server_name", Value::Null)]).await?;
+        {
+            let mut db = STATE.db.write().await;
+            lyra_db::settings::server::ensure(&mut db)?;
+            db.transaction_mut(|t| {
+                lyra_db::settings::server::upsert_with(t, "server_name".into(), "\"Den\"".into())
+            })?;
+            server_settings::republish(&mut db)?;
+        }
+        let headers = manage_server_headers().await?;
+
+        let body = body(get_server_settings(headers).await);
+
+        let name = field(&body, "server_name");
+        assert_eq!(name["value"], Value::Null);
+        assert_eq!(name["locked"], json!(true));
+        assert_eq!(name["source"], json!("file"));
+        assert_eq!(
+            name["resolved"],
+            json!(STATE.boot.get().default_server_name)
+        );
+        assert_eq!(stored_keys().await?, vec!["server_name"]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn integers_round_trip_exactly() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         initialize_test_state(&[]).await?;
@@ -1284,4 +1363,5 @@ mod tests {
         assert!(!info.auth_enabled);
         Ok(())
     }
+
 }

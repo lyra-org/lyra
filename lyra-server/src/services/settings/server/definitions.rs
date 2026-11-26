@@ -13,6 +13,7 @@ use super::{
     },
     ClientIpHeader,
     Kind,
+    SERVER_NAME_MAX_BYTES,
     SettingDefinition,
     SettingGroup,
 };
@@ -93,6 +94,16 @@ const fn setting(
 }
 
 pub(super) static ALL: &[SettingDefinition] = &[
+    setting(
+        "server_name",
+        SERVER,
+        "Server name",
+        "Name apps show for this server, at most 128 bytes of UTF-8. Unset, it is the first part of the host name.",
+        Live,
+        Kind::NullableText {
+            max_bytes: SERVER_NAME_MAX_BYTES,
+        },
+    ),
     setting(
         "published_url",
         SERVER,

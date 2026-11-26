@@ -37,6 +37,25 @@ pub(crate) fn plugins_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("plugins"))
 }
 
+/// The host name the operating system reports, or an empty one where it reports none.
+#[cfg(unix)]
+pub(crate) fn host_name() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(windows)]
+pub(crate) fn host_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn host_name() -> String {
+    String::new()
+}
+
 /// Everything read at startup: the boot values plus the file they came from.
 /// The runtime config is resolved later, once the database is open.
 pub(crate) struct LoadedConfig {

@@ -73,9 +73,11 @@ pub async fn run_server(build: BuildInfo, capture: Option<CaptureArgs>) -> Resul
             .unshared_mut()
             .ok_or_else(|| anyhow::anyhow!("database was shared before it was seeded"))?,
     )?;
+    let default_server_name = server_settings::default_server_name(&config::host_name());
     let resolved = services::state::resolve_settings(
         &mut created,
         &loaded.boot.data_dir,
+        &default_server_name,
         library,
         file_settings,
     )?;
@@ -86,6 +88,7 @@ pub async fn run_server(build: BuildInfo, capture: Option<CaptureArgs>) -> Resul
         cover_cache_dir: loaded.boot.cover_cache_dir(),
         hls_dir: loaded.boot.hls_dir(),
         require_setup_code: loaded.boot.require_setup_code,
+        default_server_name,
         data_dir: loaded.boot.data_dir,
         db: loaded.boot.db,
         plugins_dir,

@@ -28,6 +28,7 @@ mod client_ip;
 mod config;
 mod definitions;
 mod kind;
+mod server_name;
 mod update;
 
 pub(crate) use client_ip::{
@@ -43,6 +44,10 @@ pub(crate) use kind::{
     Kind,
     normalize_origin,
     resolve_path,
+};
+pub(crate) use server_name::{
+    SERVER_NAME_MAX_BYTES,
+    default_server_name,
 };
 pub(crate) use update::{
     UpdateError,
@@ -242,9 +247,10 @@ pub(crate) fn reset_stored(db: &mut agdb::DbAny) -> Result<Vec<String>> {
 /// value. `file` must already be normalized by [`normalize_file`]. A stored
 /// value that is undeclared or no longer validates is an error rather than
 /// being ignored: silently falling back would run with settings the operator
-/// did not choose.
+/// did not choose. `default_server_name` is the name without a `server_name` setting.
 pub(crate) fn resolve(
     data_dir: &Path,
+    default_server_name: &str,
     library: Option<LibraryConfig>,
     file: FileSettings,
     stored: &[StoredSetting],
@@ -294,6 +300,7 @@ pub(crate) fn resolve(
         },
         library,
         data_dir,
+        default_server_name,
     );
     Ok(ResolvedSettings {
         config: Arc::new(config),
@@ -353,9 +360,10 @@ mod tests {
 
     #[test]
     fn all_defaults_match_hand_built_config() -> anyhow::Result<()> {
-        let resolved = resolve(&data_dir(), None, FileSettings::default(), &[])?;
+        let resolved = resolve(&data_dir(), "media", None, FileSettings::default(), &[])?;
 
         let expected = Config {
+            server_name: "media".to_string(),
             published_url: None,
             cors: CorsConfig {
                 allowed_origins: Vec::new(),
@@ -416,7 +424,7 @@ mod tests {
         ]);
         let file = file(&[("auth.session_ttl_seconds", json!(120))]);
 
-        let resolved = resolve(&data_dir(), None, file.clone(), &stored)?;
+        let resolved = resolve(&data_dir(), "media", None, file.clone(), &stored)?;
 
         assert_eq!(resolved.config.rate_limit.login_burst, 9);
         assert_eq!(resolved.config.auth.session_ttl_seconds, 120);
@@ -438,7 +446,7 @@ mod tests {
     fn file_presence_locks_even_when_equal_to_default() -> anyhow::Result<()> {
         let file = file(&[("auth.enabled", json!(true))]);
 
-        let resolved = resolve(&data_dir(), None, file, &[])?;
+        let resolved = resolve(&data_dir(), "media", None, file, &[])?;
 
         let setting = effective(&resolved, "auth.enabled");
         assert!(setting.locked);
@@ -500,7 +508,7 @@ mod tests {
         let stored = stored(&[("published_url", json!("https://stored.example"))]);
         let file = normalize_file(&file(&[("published_url", json!(null))]))?;
 
-        let resolved = resolve(&data_dir(), None, file, &stored)?;
+        let resolved = resolve(&data_dir(), "media", None, file, &stored)?;
         assert!(resolved.config.published_url.is_none());
         let setting = effective(&resolved, "published_url");
         assert!(setting.locked);
@@ -518,7 +526,7 @@ mod tests {
     fn undeclared_stored_key_fails() {
         let stored = stored(&[("legacy.key", json!(1))]);
 
-        let error = resolve(&data_dir(), None, FileSettings::default(), &stored)
+        let error = resolve(&data_dir(), "media", None, FileSettings::default(), &stored)
             .expect_err("undeclared stored key should fail");
 
         let message = error.to_string();
@@ -529,7 +537,7 @@ mod tests {
     fn invalid_stored_value_fails() {
         let stored = stored(&[("rate_limit.login_burst", json!("many"))]);
 
-        let error = resolve(&data_dir(), None, FileSettings::default(), &stored)
+        let error = resolve(&data_dir(), "media", None, FileSettings::default(), &stored)
             .expect_err("invalid stored value should fail");
 
         let message = error.to_string();
@@ -543,7 +551,7 @@ mod tests {
             json!(["192.0.2.1", "::ffff:192.0.2.2", "::1"]),
         )]);
 
-        let resolved = resolve(&data_dir(), None, FileSettings::default(), &stored)?;
+        let resolved = resolve(&data_dir(), "media", None, FileSettings::default(), &stored)?;
 
         assert_eq!(
             resolved.config.rate_limit.trusted_proxies.entries(),
@@ -559,7 +567,7 @@ mod tests {
             json!("X-Real-IP"),
         )]))?;
 
-        let resolved = resolve(&data_dir(), None, file, &[])?;
+        let resolved = resolve(&data_dir(), "media", None, file, &[])?;
 
         assert_eq!(
             resolved.config.rate_limit.client_ip_header,
@@ -592,6 +600,7 @@ mod tests {
 
         let resolved = resolve(
             &data_dir(),
+            "media",
             Some(library.clone()),
             FileSettings::default(),
             &[],
@@ -606,7 +615,7 @@ mod tests {
         let stored = stored(&[("published_url", json!(null))]);
         let file = file(&[("hls.temp_disk_budget_bytes", json!(null))]);
 
-        let resolved = resolve(&data_dir(), None, file, &stored)?;
+        let resolved = resolve(&data_dir(), "media", None, file, &stored)?;
 
         assert!(resolved.config.published_url.is_none());
         assert!(resolved.config.hls.temp_disk_budget_bytes.is_none());
@@ -614,6 +623,41 @@ mod tests {
             effective(&resolved, "published_url").source,
             SettingSource::Database
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_server_name_stands_in_for_the_default_name_when_set() -> anyhow::Result<()> {
+        let unset = resolve(&data_dir(), "media", None, FileSettings::default(), &[])?;
+        let stored = stored(&[("server_name", json!(" Living room "))]);
+        let named = resolve(&data_dir(), "media", None, FileSettings::default(), &stored)?;
+
+        assert_eq!(unset.config.server_name, "media");
+        assert_eq!(named.config.server_name, "Living room");
+        let definition = registry()
+            .definition("server_name")
+            .expect("server_name is declared");
+        assert!(
+            definition
+                .description
+                .contains(&format!("{SERVER_NAME_MAX_BYTES} bytes"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_null_server_name_in_the_file_keeps_the_default_name_over_a_stored_one()
+    -> anyhow::Result<()> {
+        let stored = stored(&[("server_name", json!("Den"))]);
+        let file = normalize_file(&file(&[("server_name", json!(null))]))?;
+
+        let resolved = resolve(&data_dir(), "media", None, file, &stored)?;
+
+        assert_eq!(resolved.config.server_name, "media");
+        let setting = effective(&resolved, "server_name");
+        assert_eq!(setting.value, serde_json::Value::Null);
+        assert_eq!(setting.source, SettingSource::File);
+        assert!(setting.locked);
         Ok(())
     }
 
@@ -646,7 +690,7 @@ mod tests {
 
         let stored = load_stored(&mut db)?;
         assert_eq!(stored.len(), 2);
-        let resolved = resolve(&data_dir(), None, FileSettings::default(), &stored)?;
+        let resolved = resolve(&data_dir(), "media", None, FileSettings::default(), &stored)?;
         assert!(!resolved.config.auth.enabled);
         assert_eq!(resolved.config.sync.interval_secs, 5);
 

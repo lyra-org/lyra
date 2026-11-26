@@ -431,6 +431,7 @@ impl AppState {
 pub(crate) fn resolve_settings(
     created: &mut lyra_db::Created,
     data_dir: &Path,
+    default_server_name: &str,
     library: Option<LibraryConfig>,
     file_settings: FileSettings,
 ) -> Result<ResolvedSettings> {
@@ -438,7 +439,13 @@ pub(crate) fn resolve_settings(
         .unshared_mut()
         .ok_or_else(|| anyhow::anyhow!("database was shared before settings were resolved"))?;
     let stored = server_settings::load_stored(db)?;
-    server_settings::resolve(data_dir, library, file_settings, &stored)
+    server_settings::resolve(
+        data_dir,
+        default_server_name,
+        library,
+        file_settings,
+        &stored,
+    )
 }
 
 /// Application state slot with explicit initialization. Entry points that
