@@ -257,22 +257,16 @@ impl Catalog for Releases {
             ReleaseKey::ReleaseDate => Column::Fields(&index.release.date),
             ReleaseKey::Year => Column::Fields(&index.release.year),
             // Narrowed to the available tracks or the unavailable ones, a release holds fewer.
-            ReleaseKey::TotalDuration if cx.scope.available.is_some() => linked(&|| {
-                (0..releases.len() as u32)
-                    .map(|release| {
-                        tracks_of(release)
-                            .into_iter()
-                            .map(|track| index.track.duration[track as usize])
-                            .filter(|duration| *duration != super::index::MISSING)
-                            .fold(0u64, u64::saturating_add)
-                    })
-                    .collect()
-            }),
-            ReleaseKey::TrackCount if cx.scope.available.is_some() => linked(&|| {
-                (0..releases.len() as u32)
-                    .map(|release| tracks_of(release).len() as u64)
-                    .collect()
-            }),
+            ReleaseKey::TotalDuration if cx.scope.available.is_some() => {
+                totals_column(cx, releases, slots, false, tracks_of, |totals| {
+                    Some(totals.total_duration)
+                })?
+            }
+            ReleaseKey::TrackCount if cx.scope.available.is_some() => {
+                totals_column(cx, releases, slots, false, tracks_of, |totals| {
+                    Some(totals.track_count)
+                })?
+            }
             ReleaseKey::TotalDuration => Column::Fields(&index.release.total_duration),
             ReleaseKey::TrackCount => Column::Fields(&index.release.track_count),
             ReleaseKey::ArtistName => linked(&|| {

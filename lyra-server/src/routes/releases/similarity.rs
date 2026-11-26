@@ -71,8 +71,7 @@ pub(super) async fn get_similar_releases(
             releases::MAX_SIMILAR_RELEASE_LIMIT
         )));
     }
-    let (includes, include_covers, include_genres, include_artist_covers) =
-        super::parse_release_includes(query.inc)?;
+    let inc = super::parse_inc(query.inc)?;
     let include_entry_paths =
         lyra_db::roles::has_permission(&principal.permissions, Permission::ManageLibraries);
 
@@ -106,14 +105,14 @@ pub(super) async fn get_similar_releases(
         return Err(AppError::not_found(format!("Release not found: {id}")));
     }
     let accessible = still_visible(&db, &viewer, found)?;
-    let details = releases::list_details_for_releases(&db, &viewer, includes, accessible)?;
+    let details = releases::list_details_for_releases(&db, &viewer, inc.service(), accessible)?;
     let responses = super::release_responses(
         &db,
         &principal,
+        &viewer,
+        &catalog::releases::ReleaseFilter::default(),
         details,
-        include_covers,
-        include_artist_covers,
-        include_genres,
+        inc,
         include_entry_paths,
     )?;
     Ok(Json(responses))

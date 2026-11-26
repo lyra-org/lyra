@@ -319,6 +319,22 @@ pub struct ReleaseResponse {
     pub release_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "The release's tracks, counting only those the request's `available` filter keeps when it is set, as the `track_count` sort key does. `inc=tracks` lists every track of the release whatever `available` says, so its length can differ from `track_count` when `available` is set. Present on the release list, release lookup, similar releases and search; omitted where a release appears inside another resource."
+        )
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_count: Option<u64>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Summed duration in milliseconds of the tracks `track_count` counts; tracks with no known duration contribute nothing. Present wherever `track_count` is."
+        )
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub genres: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -343,6 +359,8 @@ impl ReleaseResponse {
             secondary_types: release.secondary_types,
             release_date: release.release_date,
             description: release.description,
+            track_count: None,
+            total_duration_ms: None,
             genres: None,
             artists: None,
             tracks: None,
@@ -363,6 +381,8 @@ impl ReleaseResponse {
             secondary_types: None,
             release_date: None,
             description: None,
+            track_count: None,
+            total_duration_ms: None,
             genres: None,
             artists: None,
             tracks: None,

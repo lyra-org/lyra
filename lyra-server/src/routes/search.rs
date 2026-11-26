@@ -490,7 +490,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn searched_artists_carry_totals_that_credited_artists_leave_out() -> anyhow::Result<()> {
+    async fn searched_items_carry_totals_that_nested_ones_leave_out() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup().await?;
         {
@@ -503,17 +503,32 @@ mod tests {
         }
         let principal = principal(true, HashSet::new()).await;
 
-        let response = search(&principal, "query=blue&release_inc=artists").await?;
+        let response = search(
+            &principal,
+            "query=blue&release_inc=artists&track_inc=releases",
+        )
+        .await?;
         let artist = &response.artists.items[0];
         assert_eq!(
             (artist.release_count, artist.track_count),
             (Some(1), Some(1))
         );
-        let credited = serde_json::to_value(&response.releases.items[0])?;
-        let credited = &credited["artists"][0];
+        let release = &response.releases.items[0];
+        assert_eq!(
+            (release.track_count, release.total_duration_ms),
+            (Some(1), Some(0))
+        );
+        let release = serde_json::to_value(release)?;
+        let credited = &release["artists"][0];
         assert_eq!(credited["name"], "Blue Artist");
         for field in ["release_count", "track_count", "total_duration_ms"] {
             assert!(credited.get(field).is_none(), "{field} on {credited}");
+        }
+        let track = serde_json::to_value(&response.tracks.items[0])?;
+        let nested = &track["releases"][0];
+        assert_eq!(nested["title"], "Blue");
+        for field in ["track_count", "total_duration_ms"] {
+            assert!(nested.get(field).is_none(), "{field} on {nested}");
         }
         Ok(())
     }

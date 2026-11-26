@@ -54,6 +54,7 @@ use crate::{
             self,
             releases::{
                 ReleaseFilter,
+                ReleaseKey,
                 Releases,
             },
         },
@@ -203,34 +204,31 @@ pub(crate) fn parse_inc(inc: Option<Vec<String>>) -> Result<ReleaseInc, AppError
     Ok(result)
 }
 
-pub(crate) fn parse_release_includes(
-    inc: Option<Vec<String>>,
-) -> Result<(releases::ReleaseIncludes, bool, bool, bool), AppError> {
-    let parsed = parse_inc(inc)?;
-    let includes = releases::ReleaseIncludes {
-        artists: parsed.artists,
-        tracks: parsed.tracks,
-        track_artists: parsed.track_artists,
-        track_sources: parsed.track_sources,
-        entries: parsed.entries,
-    };
-
-    Ok((includes, parsed.covers, parsed.genres, parsed.artist_covers))
+impl ReleaseInc {
+    /// The relations the release service reads for these includes.
+    pub(crate) fn service(self) -> releases::ReleaseIncludes {
+        releases::ReleaseIncludes {
+            artists: self.artists,
+            tracks: self.tracks,
+            track_artists: self.track_artists,
+            track_sources: self.track_sources,
+            entries: self.entries,
+        }
+    }
 }
 
 /// The covers the responses of `details` show: each release's own, and its artists' and track
 /// artists', as included.
 fn release_cover_targets(
     details: &[releases::ReleaseDetails],
-    include_covers: bool,
-    include_artist_covers: bool,
+    inc: ReleaseInc,
     targets: &mut Vec<CoverTarget<'_>>,
 ) {
     for detail in details {
-        if include_covers {
+        if inc.covers {
             targets.push(CoverTarget::Release(detail.release_db_id));
         }
-        if !include_artist_covers {
+        if !inc.artist_covers {
             continue;
         }
         let track_artists = detail.track_artists.iter().flat_map(HashMap::values);
@@ -244,33 +242,41 @@ fn release_cover_targets(
     }
 }
 
-/// The responses of `details`, with the covers included resolved together.
+/// The responses of `details`, with the covers included resolved together and each release's
+/// totals under `filter`.
 pub(crate) fn release_responses(
     db: &DbAny,
     principal: &Principal,
+    viewer: &catalog::Viewer,
+    filter: &ReleaseFilter,
     details: Vec<releases::ReleaseDetails>,
-    include_covers: bool,
-    include_artist_covers: bool,
-    include_genres: bool,
+    inc: ReleaseInc,
     include_entry_paths: bool,
 ) -> Result<Vec<ReleaseResponse>, AppError> {
     let mut targets = Vec::new();
-    release_cover_targets(
-        &details,
-        include_covers,
-        include_artist_covers,
-        &mut targets,
-    );
+    release_cover_targets(&details, inc, &mut targets);
     let covers = route_covers::resolve_principal_covers(db, principal, &targets)?;
+    let totals = catalog::counts::<Releases>(
+        db,
+        viewer,
+        filter,
+        details.iter().map(|detail| detail.release_db_id).collect(),
+        &[ReleaseKey::TrackCount, ReleaseKey::TotalDuration],
+    )?;
+    let availability = catalog::Availability::of(db)?;
     let mut items = Vec::with_capacity(details.len());
     for detail in details {
+        let totals = totals
+            .get(&detail.release_db_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         items.push(detail_to_release_response(
             db,
             detail,
             &covers,
-            include_covers,
-            include_artist_covers,
-            include_genres,
+            totals,
+            &availability,
+            inc,
             include_entry_paths,
         )?);
     }
@@ -278,14 +284,14 @@ pub(crate) fn release_responses(
 }
 
 /// `detail`'s response, with its covers taken from `covers`, which holds those of
-/// [`release_cover_targets`].
+/// [`release_cover_targets`], and its track count and total duration from `totals`.
 fn detail_to_release_response(
     db: &DbAny,
     detail: releases::ReleaseDetails,
     covers: &HashMap<DbId, ResolvedCover>,
-    include_covers: bool,
-    include_artist_covers: bool,
-    include_genres: bool,
+    totals: &[u64],
+    availability: &catalog::Availability,
+    inc: ReleaseInc,
     include_entry_paths: bool,
 ) -> anyhow::Result<ReleaseResponse> {
     let entries = detail.entries.map(|entries| {
@@ -295,13 +301,13 @@ fn detail_to_release_response(
             .collect::<Vec<EntryResponse>>()
     });
 
-    let cover = route_covers::cover_field(covers, include_covers, Some(detail.release_db_id));
-    let genres = if include_genres {
+    let cover = route_covers::cover_field(covers, inc.covers, Some(detail.release_db_id));
+    let genres = if inc.genres {
         lyra_db::genres::get_names_for_release(db, detail.release_db_id)?
     } else {
         None
     };
-    let availability = crate::services::catalog::Availability::of(db)?;
+    let total = |index: usize| totals.get(index).copied().unwrap_or_default();
 
     Ok(ReleaseResponse {
         available: Some(availability.release(detail.release_db_id)),
@@ -312,11 +318,13 @@ fn detail_to_release_response(
         secondary_types: detail.release.secondary_types,
         release_date: detail.release.release_date,
         description: detail.release.description,
+        track_count: Some(total(0)),
+        total_duration_ms: Some(total(1)),
         genres,
         cover,
-        artists: detail.artists.map(|v| {
-            super::credited_artist_responses(&availability, v, covers, include_artist_covers)
-        }),
+        artists: detail
+            .artists
+            .map(|v| super::credited_artist_responses(availability, v, covers, inc.artist_covers)),
         tracks: detail
             .tracks
             .map(|tracks| -> anyhow::Result<_> {
@@ -327,10 +335,10 @@ fn detail_to_release_response(
                         let artists = detail.track_artists.as_ref().and_then(|m| {
                             let db_id = track.db_id.clone().map(DbId::from)?;
                             Some(super::credited_artist_responses(
-                                &availability,
+                                availability,
                                 m.get(&db_id)?.clone(),
                                 covers,
-                                include_artist_covers,
+                                inc.artist_covers,
                             ))
                         });
                         let sources = detail.track_sources.as_ref().map(|by_track| {
@@ -425,8 +433,7 @@ pub(crate) fn release_page(
     let include_entry_paths =
         lyra_db::roles::has_permission(&principal.permissions, Permission::ManageLibraries);
 
-    let (includes, include_covers, include_genres, include_artist_covers) =
-        parse_release_includes(inc)?;
+    let inc = parse_inc(inc)?;
     let search_term = super::parse_text_query(query);
     let sort = super::parse_catalog_sort(sort_by, sort_order)?;
     let library = crate::services::auth::access::resolve_optional_library_filter(
@@ -443,7 +450,7 @@ pub(crate) fn release_page(
         "Genre",
     )?;
     let artists = artists.resolve(db, &viewer)?;
-    let mut query = catalog::Query::<Releases>::new(ReleaseFilter {
+    let filter = ReleaseFilter {
         library,
         artists,
         genres,
@@ -451,21 +458,23 @@ pub(crate) fn release_page(
         personal,
         available,
         ..ReleaseFilter::default()
-    });
+    };
+    let mut query = catalog::Query::<Releases>::new(filter.clone());
     query.matching.search = search_term;
     query.sort = sort;
     page_request
         .catalog(db, &viewer, query)?
         .try_map_items(|releases| {
             let releases = releases.into_iter().map(|listed| listed.item).collect();
-            let details = releases::list_details_for_releases(db, &viewer, includes, releases)?;
+            let details =
+                releases::list_details_for_releases(db, &viewer, inc.service(), releases)?;
             release_responses(
                 db,
                 principal,
+                &viewer,
+                &filter,
                 details,
-                include_covers,
-                include_artist_covers,
-                include_genres,
+                inc,
                 include_entry_paths,
             )
         })
@@ -523,8 +532,7 @@ async fn get_release(
         lyra_db::roles::has_permission(&principal.permissions, Permission::ManageLibraries);
 
     let db = &*STATE.db.read().await;
-    let (includes, include_covers, include_genres, include_artist_covers) =
-        parse_release_includes(query.inc)?;
+    let inc = parse_inc(query.inc)?;
     let release_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
         .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
     crate::services::auth::access::require_entity_accessible(
@@ -534,16 +542,16 @@ async fn get_release(
         || AppError::not_found(format!("Release not found: {id}")),
     )?;
     let viewer = catalog::Viewer::user(db, principal.clone())?;
-    let detail = releases::get_details(db, &viewer, release_db_id, includes)?
+    let detail = releases::get_details(db, &viewer, release_db_id, inc.service())?
         .ok_or_else(|| AppError::not_found(format!("Release not found: {}", id)))?;
 
     let mut responses = release_responses(
         db,
         &principal,
+        &viewer,
+        &ReleaseFilter::default(),
         vec![detail],
-        include_covers,
-        include_artist_covers,
-        include_genres,
+        inc,
         include_entry_paths,
     )?;
     Ok(Json(responses.remove(0)))
@@ -590,14 +598,14 @@ async fn search_release_covers(
 #[cfg(feature = "docgen")]
 fn list_releases_docs(op: TransformOperation) -> TransformOperation {
     op.summary("List releases").description(
-        "Returns releases as `{ items, total, offset }`, where `total` counts every release the filters keep. Supported query parameters: `inc`, `query`, `year`, `library_id`, `genre_id`, `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type`, `exclude_credit_type`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `tag`, `available`, `limit`, `offset`, `seed`. `available=true` keeps the releases whose `available` field is true, counting only their tracks that can play; `available=false` keeps the releases holding a track that can't play, partly playable ones included, counting only such tracks. Either way, `artist_id` reads track credits only on the tracks counted, so with `credit_role=track` a release credited to the artist only on a track `available` leaves out isn't kept. `min_rating` and `max_rating` filter releases by the authenticated user's inclusive personal rating range; either bound excludes unrated releases. `rated=true` keeps only releases the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only releases the user has favorited and `favorite=false` the rest. `listened=true` keeps only releases whose every track the user has listened to, of those `available` counts when given, and `listened=false` the rest. `tag` keeps only releases the user has tagged with that tag name. `library_id` scopes results to releases belonging to that public library ID. `genre_id` filters by one or more public genre IDs. `artist_id` keeps the releases credited to any of one or more public artist IDs, in the roles `credit_role` names: `release` for the release's own credits, `track` for releases holding a track credited to the artist, or `any`, the default; `exclude_credit_role` leaves out those credited to them in that role, so `credit_role=track&exclude_credit_role=release` lists the releases the artist only appears on. `credit_type` and `exclude_credit_type` narrow the credits both roles read to those of the comma-separated credit types named, or to those of any other type: credits are filtered before roles, so an item the artist holds another credit on still matches through it, and `credit_role=track&exclude_credit_role=release&credit_type=producer` lists the releases the artist produced a track on but not the release itself. An `artist_id` that doesn't name an artist the caller can see fails with 404; a blank `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type` or `exclude_credit_type`, or a role or type without `artist_id`, fails with 400. Roles and types ignore case. `query` matches release titles and sort titles and their artists' names; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. `sort_by` supports `sort_name`, `name`, `date_created`, `release_date`, `last_played_at`, `listen_count`, `total_duration`, `rating` (the authenticated user's personal rating; unrated releases sort last in both directions), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the release), `random`, and `id`; `sort_order` supports `ascending` and `descending`. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. Supported `inc` values: `artists`, `tracks`, `track_artists`, `track_sources`, `entries`, `covers`, `artist_covers`, `genres`. When `inc=covers`, cover metadata includes a public image URL. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata, for the release's artists and, with `track_artists`, its tracks' artists; `artist_covers` without `artists` or `track_artists` fails with 400. An artist may appear multiple times with different credits (for example, artist and producer). When `inc=tracks,track_artists`, each track carries its artists; `track_artists` without `tracks` fails with 400. When `inc=tracks,track_sources`, each track carries its `sources`, as `inc=sources` on `GET /api/tracks` gives them; `track_sources` without `tracks` fails with 400. Track artists without direct credits inherit from the release (`source: release`). When `inc=entries`, `full_path` is included only for authenticated users with ManageLibraries permission.",
+        "Returns releases as `{ items, total, offset }`, where `total` counts every release the filters keep. Supported query parameters: `inc`, `query`, `year`, `library_id`, `genre_id`, `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type`, `exclude_credit_type`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `tag`, `available`, `limit`, `offset`, `seed`. `available=true` keeps the releases whose `available` field is true, counting only their tracks that can play; `available=false` keeps the releases holding a track that can't play, partly playable ones included, counting only such tracks. Each release's `track_count` and `total_duration_ms` count those same tracks, while `inc=tracks` still lists all of them. Either way, `artist_id` reads track credits only on the tracks counted, so with `credit_role=track` a release credited to the artist only on a track `available` leaves out isn't kept. `min_rating` and `max_rating` filter releases by the authenticated user's inclusive personal rating range; either bound excludes unrated releases. `rated=true` keeps only releases the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only releases the user has favorited and `favorite=false` the rest. `listened=true` keeps only releases whose every track the user has listened to, of those `available` counts when given, and `listened=false` the rest. `tag` keeps only releases the user has tagged with that tag name. `library_id` scopes results to releases belonging to that public library ID. `genre_id` filters by one or more public genre IDs. `artist_id` keeps the releases credited to any of one or more public artist IDs, in the roles `credit_role` names: `release` for the release's own credits, `track` for releases holding a track credited to the artist, or `any`, the default; `exclude_credit_role` leaves out those credited to them in that role, so `credit_role=track&exclude_credit_role=release` lists the releases the artist only appears on. `credit_type` and `exclude_credit_type` narrow the credits both roles read to those of the comma-separated credit types named, or to those of any other type: credits are filtered before roles, so an item the artist holds another credit on still matches through it, and `credit_role=track&exclude_credit_role=release&credit_type=producer` lists the releases the artist produced a track on but not the release itself. An `artist_id` that doesn't name an artist the caller can see fails with 404; a blank `artist_id`, `credit_role`, `exclude_credit_role`, `credit_type` or `exclude_credit_type`, or a role or type without `artist_id`, fails with 400. Roles and types ignore case. `query` matches release titles and sort titles and their artists' names; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. `sort_by` supports `sort_name`, `name`, `date_created`, `release_date`, `last_played_at`, `listen_count`, `total_duration`, `rating` (the authenticated user's personal rating; unrated releases sort last in both directions), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the release), `random`, and `id`; `sort_order` supports `ascending` and `descending`. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. Supported `inc` values: `artists`, `tracks`, `track_artists`, `track_sources`, `entries`, `covers`, `artist_covers`, `genres`. When `inc=covers`, cover metadata includes a public image URL. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata, for the release's artists and, with `track_artists`, its tracks' artists; `artist_covers` without `artists` or `track_artists` fails with 400. An artist may appear multiple times with different credits (for example, artist and producer). When `inc=tracks,track_artists`, each track carries its artists; `track_artists` without `tracks` fails with 400. When `inc=tracks,track_sources`, each track carries its `sources`, as `inc=sources` on `GET /api/tracks` gives them; `track_sources` without `tracks` fails with 400. Track artists without direct credits inherit from the release (`source: release`). When `inc=entries`, `full_path` is included only for authenticated users with ManageLibraries permission.",
     )
 }
 
 #[cfg(feature = "docgen")]
 fn get_release_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get release by ID").description(
-        "Returns a single release. 404 if not found. Use `inc` to include artists, tracks, track_artists, track_sources, entries, covers, artist_covers, and/or genres. When `inc=covers`, cover metadata includes a public image URL. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata, for the release's artists and, with `track_artists`, its tracks' artists; `artist_covers` without `artists` or `track_artists` fails with 400. An artist may appear multiple times with different credits. When `inc=tracks,track_artists`, each track carries its artists; `track_artists` without `tracks` fails with 400. When `inc=tracks,track_sources`, each track carries its `sources`, as `inc=sources` on `GET /api/tracks` gives them; `track_sources` without `tracks` fails with 400. Track artists without direct credits inherit from the release (`source: release`). When `inc=entries`, `full_path` is included only for authenticated users with ManageLibraries permission.",
+        "Returns a single release. 404 if not found. Its `track_count` and `total_duration_ms` count all of its tracks. Use `inc` to include artists, tracks, track_artists, track_sources, entries, covers, artist_covers, and/or genres. When `inc=covers`, cover metadata includes a public image URL. When `inc=artists`, each artist carries a `credit` object with `type`, `detail`, and `source`; add `artist_covers` to include public artist image metadata, for the release's artists and, with `track_artists`, its tracks' artists; `artist_covers` without `artists` or `track_artists` fails with 400. An artist may appear multiple times with different credits. When `inc=tracks,track_artists`, each track carries its artists; `track_artists` without `tracks` fails with 400. When `inc=tracks,track_sources`, each track carries its `sources`, as `inc=sources` on `GET /api/tracks` gives them; `track_sources` without `tracks` fails with 400. Track artists without direct credits inherit from the release (`source: release`). When `inc=entries`, `full_path` is included only for authenticated users with ManageLibraries permission.",
     )
 }
 
@@ -1485,6 +1493,209 @@ mod tests {
         Ok(())
     }
 
+    /// A release in `library` holding a track of 1 s that plays, one of 2 s whose only file is
+    /// missing, and one of unknown length; its id and public id.
+    fn insert_totalled_release(
+        db: &mut DbAny,
+        library: DbId,
+        title: &str,
+    ) -> anyhow::Result<(DbId, String)> {
+        insert_release_with_tracks(
+            db,
+            library,
+            title,
+            &[(Some(1_000), false), (Some(2_000), true), (None, false)],
+        )
+    }
+
+    /// A release in `library` holding a track of each length, whose only file is missing when
+    /// its flag is set; its id and public id.
+    fn insert_release_with_tracks(
+        db: &mut DbAny,
+        library: DbId,
+        title: &str,
+        tracks: &[(Option<u64>, bool)],
+    ) -> anyhow::Result<(DbId, String)> {
+        let release = insert_test_release(db, title)?;
+        connect(db, library, release)?;
+        for (position, (duration_ms, missing)) in tracks.iter().enumerate() {
+            let track = insert_track(db, &format!("{title} {position}"))?;
+            lyra_db::fixtures::link_track(db, release, track)?;
+            if let Some(duration_ms) = duration_ms {
+                let mut stored = lyra_db::tracks::get_by_id(db, track)?
+                    .ok_or_else(|| anyhow::anyhow!("track missing"))?;
+                stored.duration_ms = Some(*duration_ms);
+                lyra_db::tracks::update(db, &stored)?;
+            }
+            if *missing {
+                let entry = insert_file_entry(db, library, &format!("{}.flac", nanoid()))?;
+                lyra_db::fixtures::insert_track_source(db, track, entry, &nanoid())?;
+                lyra_db::entries::set_missing(db, &[entry], 1)?;
+            }
+        }
+        let id = lyra_db::releases::get_by_id(db, release)?
+            .ok_or_else(|| anyhow::anyhow!("release missing"))?
+            .id;
+        Ok((release, id))
+    }
+
+    fn totals(release: &ReleaseResponse) -> (Option<u64>, Option<u64>) {
+        (release.track_count, release.total_duration_ms)
+    }
+
+    #[tokio::test]
+    async fn release_totals_count_the_tracks_available_keeps() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        setup_route_test().await?;
+        let release_id = {
+            let mut db = STATE.db.write().await;
+            let library = insert_library(&mut db, "Totals", "/tmp/lyra-release-totals")?;
+            insert_totalled_release(&mut db, library, "Totalled")?.1
+        };
+        let headers = create_admin_headers("release-totals-admin").await?;
+
+        for (available, expected, listed_tracks) in [
+            ("", (Some(3), Some(3_000)), 3),
+            ("&available=true", (Some(2), Some(1_000)), 3),
+            ("&available=false", (Some(1), Some(2_000)), 3),
+        ] {
+            let uri: axum::http::Uri = format!("/api/releases?inc=tracks{available}").parse()?;
+            let Json(page) = get_releases(headers.clone(), Query::try_from_uri(&uri)?)
+                .await
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+            assert_eq!(page.items.len(), 1, "{available}");
+            assert_eq!(totals(&page.items[0]), expected, "{available}");
+            let tracks = page.items[0].tracks.as_ref().map(Vec::len);
+            assert_eq!(tracks, Some(listed_tracks), "{available}");
+        }
+
+        let Json(release) =
+            get_release(headers, Path(release_id), Query(ReleaseQuery { inc: None }))
+                .await
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(totals(&release), (Some(3), Some(3_000)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_totals_order_the_sort_on_them_under_availability() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        setup_route_test().await?;
+        {
+            let mut db = STATE.db.write().await;
+            let library = insert_library(&mut db, "Sorted Totals", "/tmp/lyra-sorted-totals")?;
+            insert_release_with_tracks(
+                &mut db,
+                library,
+                "Many",
+                &[(Some(500), false), (Some(500), false), (Some(10_000), true)],
+            )?;
+            insert_release_with_tracks(
+                &mut db,
+                library,
+                "Long",
+                &[(Some(5_000), false), (Some(1), true), (Some(1), true)],
+            )?;
+        }
+        let headers = create_admin_headers("sorted-totals-admin").await?;
+
+        for (query, expected) in [
+            (
+                "available=true&sort_by=track_count&sort_order=descending",
+                [("Many", 2, 1_000), ("Long", 1, 5_000)],
+            ),
+            (
+                "available=true&sort_by=total_duration&sort_order=descending",
+                [("Long", 1, 5_000), ("Many", 2, 1_000)],
+            ),
+            (
+                "available=false&sort_by=track_count&sort_order=descending",
+                [("Long", 2, 2), ("Many", 1, 10_000)],
+            ),
+            (
+                "available=false&sort_by=total_duration&sort_order=descending",
+                [("Many", 1, 10_000), ("Long", 2, 2)],
+            ),
+        ] {
+            let uri: axum::http::Uri = format!("/api/releases?{query}").parse()?;
+            let Json(page) = get_releases(headers.clone(), Query::try_from_uri(&uri)?)
+                .await
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+            let listed = page
+                .items
+                .iter()
+                .map(|release| {
+                    (
+                        release.title.as_str(),
+                        release.track_count.unwrap_or_default(),
+                        release.total_duration_ms.unwrap_or_default(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(listed, expected, "{query}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn similar_releases_carry_their_totals() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        setup_route_test().await?;
+        let (seed_id, candidate) = {
+            let mut db = STATE.db.write().await;
+            let library = insert_library(&mut db, "Similar Totals", "/tmp/lyra-similar-totals")?;
+            let (_, seed_id) = insert_totalled_release(&mut db, library, "Seed")?;
+            let candidate = insert_totalled_release(&mut db, library, "Candidate")?;
+            (seed_id, candidate)
+        };
+        let plugins_dir = tempfile::tempdir()?;
+        crate::plugins::testing::write_plugin(
+            &plugins_dir.path().join("similartotals"),
+            "similartotals",
+            &["lyra.metadata"],
+            &format!(
+                r#"
+                    local metadata = require("@lyra/metadata")
+                    metadata.Provider.new("similartotals"):similar_releases({{}}, function()
+                        return {{
+                            candidates = {{ {{ release_db_id = {}, release_id = {:?} }} }},
+                        }}
+                    end)
+                "#,
+                candidate.0.0, candidate.1
+            ),
+        )?;
+        let (runtime, errors) =
+            crate::plugins::executor::PluginExecutorHandle::discover_from_plugins_dir_with_db_and_modules(
+                plugins_dir.path().to_path_buf(),
+                crate::plugins::server::load_server_info().await?,
+                crate::plugins::auth::AuthCapabilities::from_config(&STATE.config().auth),
+                STATE.db.get(),
+                Vec::new(),
+                Some(STATE.settings.clone()),
+            )?;
+        anyhow::ensure!(errors.is_empty(), "{errors:?}");
+        runtime.exec_plugin("similartotals").await?;
+        crate::plugins::STATE.publish_runtime(&STATE.generation(), runtime);
+        let headers = create_admin_headers("similar-totals-admin").await?;
+
+        let similar = similarity::get_similar_releases(
+            headers,
+            Path(seed_id),
+            Query(similarity::SimilarReleasesQuery {
+                limit: None,
+                inc: None,
+            }),
+        )
+        .await;
+        crate::plugins::STATE.clear_runtime();
+        let Json(items) = similar.map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, candidate.1);
+        assert_eq!(totals(&items[0]), (Some(3), Some(3_000)));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn get_similar_releases_returns_empty_array_without_handlers() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
@@ -1768,6 +1979,8 @@ mod tests {
             entries: None,
             release_date: None,
             description: None,
+            track_count: None,
+            total_duration_ms: None,
             genres: None,
             cover: None,
             available: Some(true),
@@ -1791,6 +2004,8 @@ mod tests {
             entries: None,
             release_date: None,
             description: None,
+            track_count: None,
+            total_duration_ms: None,
             genres: None,
             cover: Some(None),
             available: Some(true),
@@ -1874,7 +2089,6 @@ mod benches {
     };
 
     use super::*;
-    use crate::services::catalog::releases::ReleaseKey;
     use lyra_db::fixtures::insert_release as insert_test_release;
     use lyra_db::fixtures::{
         connect,
