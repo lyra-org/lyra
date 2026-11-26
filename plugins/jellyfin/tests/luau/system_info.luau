@@ -6,6 +6,7 @@ local P = constants.ROUTE_PREFIX
 local function info(published_url: string?, base_url: string?)
 	local server_info = {
 		id = "server",
+		name = "Living room",
 		version = "1.0.0",
 		commit_hash = "abc",
 		port = 4746,
@@ -47,4 +48,5 @@ for _, response in { published, derived, neither } do
 	check(response.PublicAddress, nil, "PublicAddress is not a Jellyfin field")
 	check(response.Extra, true, "the handler's own fields are kept")
 	check(response.ProductName, "Jellyfin Server", "the fixed fields are set")
+	check(response.ServerName, "Living room", "the server's name is the server name")
 end

@@ -29,7 +29,7 @@ local SERVER_VERSION = "12.4.0"
 function module.public_system_info<T>(server_info: ServerInfo, ctx: ApiContext, extra: T): T & PublicSystemInfo
 	local base_url = server_info.published_url or ctx.request.base_url
 	local info: T & PublicSystemInfo = extra
-	info.ServerName = "Lyra"
+	info.ServerName = server_info.name
 	info.Version = SERVER_VERSION
 	-- Official Jellyfin SDK server discovery rejects servers whose product name is not "Jellyfin Server".
 	info.ProductName = "Jellyfin Server"

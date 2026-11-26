@@ -1354,4 +1354,4 @@ api.post(P .. "/DisplayPreferences/{displayPreferencesId}", function(ctx: ApiCon
 	end
 	return preferences.display_prefs_set(ctx, principal.user_id, prefs_id)
 end, { auth = "public", case_insensitive = true })
-discovery.start(server_info)
+discovery.start()

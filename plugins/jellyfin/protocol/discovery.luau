@@ -7,14 +7,10 @@
 local serde = require("@harmony/serde")
 local json = serde.json
 local net = require("@harmony/net")
+local server = require("@lyra/server")
 local task = require("@harmony/task")
 
 local constants = require("../constants")
-
-type ServerInfo = {
-	port: number,
-	tls: boolean,
-}
 
 local module = {}
 
@@ -43,7 +39,19 @@ local function is_private_ipv4(ip: string): boolean
 	return false
 end
 
-function module.start(server_info: ServerInfo)
+-- The reply to a discovery request that reached the server at `local_ip`, read from the server's
+-- current info so a renamed server answers with its new name.
+function module.reply(local_ip: string): string
+	local server_info = server.info()
+	local scheme = if server_info.tls then "https" else "http"
+	return json.encode({
+		Address = `{scheme}://{local_ip}:{server_info.port}{constants.ROUTE_PREFIX}`,
+		Id = constants.SERVER_ID,
+		Name = server_info.name,
+	})
+end
+
+function module.start()
 	if not constants.DISCOVERY_ENABLED then
 		return
 	end
@@ -109,15 +117,10 @@ function module.start(server_info: ServerInfo)
 				continue
 			end
 
-			local scheme = if server_info.tls then "https" else "http"
-			local address = `{scheme}://{local_ip}:{server_info.port}{constants.ROUTE_PREFIX}`
-			local response = json.encode({
-				Address = address,
-				Id = constants.SERVER_ID,
-				Name = "Lyra",
-			})
-
-			pcall(socket.send_to, socket, response, sender :: net.SocketAddress, nil)
+			local reply_ok, reply = pcall(module.reply, local_ip)
+			if reply_ok then
+				pcall(socket.send_to, socket, reply :: string, sender :: net.SocketAddress, nil)
+			end
 		end
 	end)
 end
