@@ -124,6 +124,7 @@ struct Server {
 fn server_info() -> crate::plugins::server::ServerInfo {
     crate::plugins::server::ServerInfo {
         id: "stream-tests".to_string(),
+        name: "Lyra".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         commit_hash: "test".to_string(),
         port: 0,

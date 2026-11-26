@@ -18,6 +18,7 @@ use crate::services::STATE;
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct ServerInfo {
     pub(crate) id: String,
+    pub(crate) name: String,
     pub(crate) version: String,
     pub(crate) commit_hash: String,
     pub(crate) port: u16,
@@ -38,7 +39,9 @@ impl ServerModule {
         let store = vm.data().get::<ServerInfoModuleStore>()?;
         let mut info = store.info.clone();
         if let Some(settings) = &store.settings {
-            info.published_url = settings.get().config.published_url.clone();
+            let config = &settings.get().config;
+            info.name = config.server_name.clone();
+            info.published_url = config.published_url.clone();
         }
         Ok(server_info_table(&info))
     }
@@ -57,6 +60,7 @@ pub(crate) async fn load_server_info() -> anyhow::Result<ServerInfo> {
 
     Ok(ServerInfo {
         id: info.id,
+        name: config.server_name.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         commit_hash: STATE.boot.get().build.commit_hash.clone(),
         port: STATE.boot.get().port,
@@ -79,8 +83,9 @@ impl ServerInfoModuleStore {
     }
 }
 fn server_info_table(info: &ServerInfo) -> luau::OwnedTable {
-    let mut table = luau::OwnedTable::with_capacity(0, 7);
+    let mut table = luau::OwnedTable::with_capacity(0, 8);
     table.set_field("id", info.id.clone());
+    table.set_field("name", info.name.clone());
     table.set_field("version", info.version.clone());
     table.set_field("commit_hash", info.commit_hash.clone());
     table.set_field("port", i64::from(info.port));
@@ -111,6 +116,13 @@ impl DescribeInterface for ServerInfo {
                 name: "id",
                 ty: String::luau_type(),
                 description: None,
+            },
+            FieldDescriptor {
+                name: "name",
+                ty: String::luau_type(),
+                description: Some(
+                    "The `server_name` setting, or a name taken from the host name while it is unset.",
+                ),
             },
             FieldDescriptor {
                 name: "version",

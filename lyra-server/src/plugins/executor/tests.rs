@@ -19,6 +19,7 @@ use std::time::Duration;
 fn default_server_info() -> crate::plugins::server::ServerInfo {
     crate::plugins::server::ServerInfo {
         id: "raw-runtime".to_string(),
+        name: "Lyra".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         commit_hash: "test".to_string(),
         port: 0,
@@ -1296,9 +1297,10 @@ fn plugin_executor_reads_live_settings_through_injected_handle() -> Result<()> {
         stores,
         MemorySourceLoader::new(),
     )?;
-    let source = &b"return require('@lyra/server').info().published_url, require('@lyra/auth').capabilities().enabled"[..];
+    let source = &b"local info = require('@lyra/server').info() return info.name, info.published_url, require('@lyra/auth').capabilities().enabled"[..];
     let before = runtime.eval_plugin_source("demo", "check.luau", source)?;
     let mut config = (*crate::services::STATE.config()).clone();
+    config.server_name = "Den".to_string();
     config.published_url = Some("https://updated.example".to_string());
     config.auth.enabled = !config.auth.enabled;
     let enabled = config.auth.enabled;
@@ -1308,6 +1310,7 @@ fn plugin_executor_reads_live_settings_through_injected_handle() -> Result<()> {
     assert_eq!(
         after,
         vec![
+            luau::Value::String(b"Den".to_vec()),
             luau::Value::String(b"https://updated.example".to_vec()),
             luau::Value::Boolean(enabled)
         ]
@@ -1321,6 +1324,7 @@ fn plugin_executor_reads_server_info_from_vm_context() -> Result<()> {
         Arc::from(vec![manifest("demo", &["lyra.server"])]),
         crate::plugins::server::ServerInfo {
             id: "server-1".to_string(),
+            name: "Den".to_string(),
             version: "9.8.7".to_string(),
             commit_hash: "abc123".to_string(),
             port: 3210,
@@ -1340,6 +1344,7 @@ fn plugin_executor_reads_server_info_from_vm_context() -> Result<()> {
             local server = require("@lyra/server")
             local info = server.info()
             executor_server_id = info.id
+            executor_server_name = info.name
             executor_server_port = info.port
             executor_server_url = info.published_url
             executor_server_account_required = info.setup.account_required
@@ -1350,12 +1355,13 @@ fn plugin_executor_reads_server_info_from_vm_context() -> Result<()> {
     let values = runtime.eval_plugin_source(
         "demo",
         "check.luau",
-        &b"return executor_server_id, executor_server_port, executor_server_url, executor_server_account_required, executor_server_plugin_selection_required"[..],
+        &b"return executor_server_id, executor_server_name, executor_server_port, executor_server_url, executor_server_account_required, executor_server_plugin_selection_required"[..],
     )?;
     assert_eq!(
         values,
         vec![
             luau::Value::String(b"server-1".to_vec()),
+            luau::Value::String(b"Den".to_vec()),
             luau::Value::Number(3210.0),
             luau::Value::String(b"https://lyra.example".to_vec()),
             luau::Value::Boolean(false),
