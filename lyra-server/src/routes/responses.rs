@@ -282,7 +282,7 @@ pub struct ReleaseResponse {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Whether any of the release's tracks can play; omitted for a release the caller can't see."
+            description = "Whether the release can play: false when it holds tracks and none of them can, true otherwise, including for a release with no tracks; omitted for a release the caller can't see."
         )
     )]
     #[serde(skip_serializing_if = "Option::is_none")]

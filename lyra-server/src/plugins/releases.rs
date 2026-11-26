@@ -425,7 +425,9 @@ fn release_type() -> LuauType {
         FieldDescriptor {
             name: "available",
             ty: bool::luau_type(),
-            description: Some("Whether any of the release's tracks can play."),
+            description: Some(
+                "Whether the release can play: false when it holds tracks and none of them can, true otherwise, including for a release with no tracks.",
+            ),
         },
         field("release_title", String::luau_type()),
         field("sort_title", Option::<String>::luau_type()),
