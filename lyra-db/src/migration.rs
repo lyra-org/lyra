@@ -38,6 +38,7 @@ mod listen_totals;
 mod overlapping_libraries;
 mod reported_session_key;
 mod repository_entry_digest;
+mod reread_audio_bitrate;
 mod reread_audio_lyrics;
 mod reread_rejected_audio;
 mod secondary_release_types;
@@ -66,6 +67,7 @@ pub(crate) const STEPS: &[Step] = &[
     sync_run_skipped_files::run,
     reread_rejected_audio::run,
     reread_audio_lyrics::run,
+    reread_audio_bitrate::run,
 ];
 
 const STAMP_ALIAS: &str = "server";
