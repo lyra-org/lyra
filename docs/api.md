@@ -103,12 +103,14 @@ own endpoint, as do covers, lyrics and track remaps.
 
 While the `discovery.enabled` setting is on, the server announces itself over mDNS (DNS-SD) as
 `_lyra._tcp.local.`, on interfaces with a private or link-local IPv4 address. The instance name
-is the first label of the machine's hostname, and the SRV and A records carry the port and the
-IPv4 addresses. The TXT record holds:
+is `lyra-` and the first eight letters and digits of the server id, lowercased, and so is the host
+label of the SRV and A records, which carry the port and the IPv4 addresses. A client displays the
+TXT `name`, not the instance name. The TXT record holds:
 
 | Key | Value |
 |---|---|
 | `id` | The server id, as `GET /api/server/public` returns it in `server_id`. |
+| `name` | The server name, as `GET /api/server/public` returns it in `name`. |
 | `tls` | `1` when the port serves HTTPS, `0` when it serves plain HTTP. |
 | `url` | The `published_url` setting; absent when it isn't set or doesn't fit a TXT entry. |
 

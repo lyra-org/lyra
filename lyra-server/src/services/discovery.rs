@@ -20,7 +20,10 @@ use mdns_sd::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::services::STATE;
+use crate::services::{
+    STATE,
+    settings::server::SERVER_NAME_MAX_BYTES,
+};
 
 const SERVICE_TYPE: &str = "_lyra._tcp.local.";
 /// How long starting waits for the daemon to report its sockets.
@@ -29,10 +32,8 @@ const STATUS_WAIT: Duration = Duration::from_secs(1);
 const STOP_WAIT: Duration = Duration::from_secs(1);
 /// How often a desired advert the daemon couldn't take is tried again.
 const RETRY_INTERVAL: Duration = Duration::from_secs(60);
-/// The longest instance name that still fits one DNS label once mdns-sd appends a conflict
-/// suffix such as ` (2)`.
-const INSTANCE_NAME_MAX: usize = 63 - " (999)".len();
 const TXT_ENTRY_MAX: usize = 255;
+const _: () = assert!("name=".len() + SERVER_NAME_MAX_BYTES <= TXT_ENTRY_MAX);
 
 /// Keeps the advert of the server listening on `port` in line with the `discovery.enabled`
 /// setting until `shutdown`.
@@ -53,12 +54,11 @@ async fn run_on(port: u16, loopback_port: Option<u16>, shutdown: CancellationTok
             return;
         }
     };
-    let instance = instance_name(&host_name());
     let mut settings_changed = STATE.watch_settings_changes();
     let mut announcer = Announcer::new(loopback_port);
     let mut url_omission_reported = false;
     loop {
-        let desired = desired_advert(&server_id, &instance, port);
+        let desired = desired_advert(&server_id, port);
         if let Some(advert) = &desired
             && advert.omits_url
             && !url_omission_reported
@@ -81,12 +81,12 @@ async fn run_on(port: u16, loopback_port: Option<u16>, shutdown: CancellationTok
     announcer.stop().await;
 }
 
-fn desired_advert(server_id: &str, instance: &str, port: u16) -> Option<Advert> {
+fn desired_advert(server_id: &str, port: u16) -> Option<Advert> {
     let config = STATE.config();
     config.discovery.enabled.then(|| {
         Advert::new(
             server_id,
-            instance,
+            &config.server_name,
             port,
             STATE.boot.get().tls.is_some(),
             config.published_url.as_deref(),
@@ -116,22 +116,24 @@ struct Advert {
 impl Advert {
     fn new(
         server_id: &str,
-        instance: &str,
+        server_name: &str,
         port: u16,
         tls: bool,
         published_url: Option<&str>,
     ) -> Self {
         let mut properties = vec![
             ("id", server_id.to_string()),
+            ("name", server_name.to_string()),
             ("tls", if tls { "1" } else { "0" }.to_string()),
         ];
         let url = published_url.filter(|url| "url=".len() + url.len() <= TXT_ENTRY_MAX);
         if let Some(url) = url {
             properties.push(("url", url.to_string()));
         }
+        let instance = host_label(server_id);
         Self {
-            instance: instance.to_string(),
-            host: format!("{}.local.", host_label(server_id)),
+            host: format!("{instance}.local."),
+            instance,
             port,
             properties,
             omits_url: published_url.is_some() && url.is_none(),
@@ -151,8 +153,8 @@ impl Advert {
     }
 }
 
-/// `lyra-` and the first eight letters and digits of `server_id`, lowercased: the id's other
-/// characters don't belong in a host name.
+/// The instance and host label: `lyra-` and the first eight letters and digits of `server_id`,
+/// lowercased, as the id's other characters don't belong in a host name.
 fn host_label(server_id: &str) -> String {
     let suffix: String = server_id
         .chars()
@@ -165,32 +167,6 @@ fn host_label(server_id: &str) -> String {
     } else {
         format!("lyra-{suffix}")
     }
-}
-
-#[cfg(unix)]
-fn host_name() -> String {
-    rustix::system::uname()
-        .nodename()
-        .to_string_lossy()
-        .into_owned()
-}
-
-#[cfg(not(unix))]
-fn host_name() -> String {
-    String::new()
-}
-
-/// The first label of `host_name`, short enough to take a conflict suffix, or `Lyra` without one.
-fn instance_name(host_name: &str) -> String {
-    let label = host_name.split('.').next().unwrap_or_default().trim();
-    if label.is_empty() {
-        return "Lyra".to_string();
-    }
-    let mut end = label.len().min(INSTANCE_NAME_MAX);
-    while !label.is_char_boundary(end) {
-        end -= 1;
-    }
-    label[..end].trim_end().to_string()
 }
 
 struct Announcer {
@@ -218,7 +194,8 @@ impl Announcer {
         self.active.is_some()
     }
 
-    /// Every advert of a run has the same name, so registering a new one updates it in place.
+    /// Every advert of a run has the same instance name, so registering a new one updates it in
+    /// place. A failed update leaves the announcer stopped, so the retry starts it over.
     async fn apply(&mut self, desired: Option<Advert>) {
         let Some(advert) = desired else {
             self.stop().await;
@@ -353,14 +330,14 @@ mod tests {
     }
 
     #[test]
-    fn an_advert_names_the_host_after_the_server_id() {
-        let advert = Advert::new(SERVER_ID, "media", 4746, false, None);
+    fn an_advert_names_the_instance_and_host_after_the_server_id() {
+        let advert = Advert::new(SERVER_ID, "Living room 2.0", 4746, false, None);
 
-        assert_eq!(advert.instance, "media");
+        assert_eq!(advert.instance, "lyra-abcdefgh");
         assert_eq!(advert.host, "lyra-abcdefgh.local.");
         assert_eq!(advert.port, 4746);
         let info = advert.service_info().expect("the advert is valid");
-        assert_eq!(info.get_fullname(), "media._lyra._tcp.local.");
+        assert_eq!(info.get_fullname(), "lyra-abcdefgh._lyra._tcp.local.");
         assert!(info.is_addr_auto());
     }
 
@@ -371,12 +348,18 @@ mod tests {
     }
 
     #[test]
-    fn an_advert_carries_the_server_id_and_tls_without_a_published_url() {
+    fn an_advert_carries_the_server_id_name_and_tls_without_a_published_url() {
         let plain = Advert::new(SERVER_ID, "media", 4746, false, None);
         let tls = Advert::new(SERVER_ID, "media", 4746, true, None);
 
-        assert_eq!(properties(&plain), [("id", SERVER_ID), ("tls", "0")]);
-        assert_eq!(properties(&tls), [("id", SERVER_ID), ("tls", "1")]);
+        assert_eq!(
+            properties(&plain),
+            [("id", SERVER_ID), ("name", "media"), ("tls", "0")]
+        );
+        assert_eq!(
+            properties(&tls),
+            [("id", SERVER_ID), ("name", "media"), ("tls", "1")]
+        );
         assert!(!plain.omits_url);
     }
 
@@ -401,6 +384,7 @@ mod tests {
             properties(&plain),
             [
                 ("id", SERVER_ID),
+                ("name", "media"),
                 ("tls", "0"),
                 ("url", "http://media.example")
             ]
@@ -409,6 +393,7 @@ mod tests {
             properties(&tls),
             [
                 ("id", SERVER_ID),
+                ("name", "media"),
                 ("tls", "1"),
                 ("url", "https://media.example")
             ]
@@ -429,21 +414,10 @@ mod tests {
         assert!(!fits.omits_url);
         assert!(fits.service_info().is_ok());
         assert!(omitted.omits_url);
-        assert_eq!(properties(&omitted), [("id", SERVER_ID), ("tls", "1")]);
-    }
-
-    #[test]
-    fn the_instance_name_is_the_first_label_of_the_host_name() {
-        assert_eq!(instance_name("media\n"), "media");
-        assert_eq!(instance_name("media.home.example"), "media");
-        assert_eq!(instance_name("  "), "Lyra");
-        assert_eq!(instance_name(".home"), "Lyra");
         assert_eq!(
-            instance_name(&"a".repeat(64)),
-            "a".repeat(INSTANCE_NAME_MAX)
+            properties(&omitted),
+            [("id", SERVER_ID), ("name", "media"), ("tls", "1")]
         );
-        let cut = instance_name(&format!("{}é", "a".repeat(INSTANCE_NAME_MAX - 1)));
-        assert_eq!(cut, "a".repeat(INSTANCE_NAME_MAX - 1));
     }
 
     #[test]
@@ -569,31 +543,72 @@ mod tests {
         Ok(())
     }
 
+    /// Waits until the browse resolves the advert of `server_id` with TXT `name`, each version
+    /// of it under `fullname` and none withdrawn on the way.
+    async fn named(
+        events: &mdns_sd::Receiver<ServiceEvent>,
+        server_id: &str,
+        fullname: &str,
+        name: &str,
+    ) {
+        next_event(events, |event| {
+            if let ServiceEvent::ServiceRemoved(_, removed) = &event {
+                panic!("{removed} was withdrawn");
+            }
+            let service = resolved(event, server_id)?;
+            assert_eq!(service.get_fullname(), fullname);
+            (service.get_property_val_str("name") == Some(name)).then_some(())
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_second_server_on_the_host_takes_a_name_that_still_fits_a_label() -> anyhow::Result<()>
-    {
+    async fn a_renamed_server_keeps_its_instance_name_and_updates_its_txt_name()
+    -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        init_default_test_state()?;
+        let server_id = lyra_db::server::ensure(&mut *STATE.db.write().await)?.id;
+        let fullname = format!("{}.{SERVICE_TYPE}", host_label(&server_id));
+        let mdns_port = unused_udp_port();
+        let shutdown = CancellationToken::new();
+        let announcer = tokio::spawn(run_on(4746, Some(mdns_port), shutdown.clone()));
+        let (browser, events) = loopback_browser(mdns_port)?;
+        let mut config = (*STATE.config()).clone();
+        named(&events, &server_id, &fullname, &config.server_name).await;
+        for name in ["Living room 2.0", "Den", "DEN"] {
+            config.server_name = name.to_string();
+            publish_config(config.clone());
+            named(&events, &server_id, &fullname, name).await;
+        }
+
+        shutdown.cancel();
+        next_event(&events, |event| removed(event, &fullname)).await;
+        tokio::time::timeout(STOP_WAIT + Duration::from_secs(1), announcer).await??;
+        let _ = browser.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_server_under_the_same_instance_name_takes_a_suffixed_one()
+    -> anyhow::Result<()> {
         let mdns_port = unused_udp_port();
         let (browser, events) = loopback_browser(mdns_port)?;
-        let instance = instance_name(&format!("{}.home.example", "h".repeat(80)));
         let mut first = Announcer::new(Some(mdns_port));
         let mut second = Announcer::new(Some(mdns_port));
 
         first
-            .apply(Some(Advert::new("first", &instance, 4746, false, None)))
+            .apply(Some(Advert::new("abcdefgh-1", "Den", 4746, false, None)))
             .await;
-        let announced = next_event(&events, |event| resolved(event, "first")).await;
+        let announced = next_event(&events, |event| resolved(event, "abcdefgh-1")).await;
         second
-            .apply(Some(Advert::new("second", &instance, 4747, false, None)))
+            .apply(Some(Advert::new("abcdefgh-2", "Den", 4747, false, None)))
             .await;
-        let renamed = next_event(&events, |event| resolved(event, "second")).await;
+        let renamed = next_event(&events, |event| resolved(event, "abcdefgh-2")).await;
 
-        assert_eq!(
-            announced.get_fullname(),
-            format!("{instance}._lyra._tcp.local.")
-        );
+        assert_eq!(announced.get_fullname(), "lyra-abcdefgh._lyra._tcp.local.");
         assert_eq!(
             renamed.get_fullname(),
-            format!("{instance} (2)._lyra._tcp.local.")
+            "lyra-abcdefgh (2)._lyra._tcp.local."
         );
         assert_eq!(renamed.get_port(), 4747);
         first.stop().await;
