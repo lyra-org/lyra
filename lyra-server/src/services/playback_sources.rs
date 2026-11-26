@@ -148,7 +148,9 @@ pub(crate) struct SourceDescription {
     /// The audio's encoding inside its container, named as FFmpeg names codecs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) codec: Option<SourceCodec>,
-    /// The file's overall bitrate: for a CUE segment, the average of the whole file.
+    /// The bitrate of the file's audio, without its tags and artwork, except that an Ogg Vorbis or
+    /// Speex file gives the nominal rate its encoder states, and a Vorbis file that states none gives
+    /// the whole file's. A CUE segment's is its file's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) bitrate_bps: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

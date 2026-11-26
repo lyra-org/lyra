@@ -1856,7 +1856,7 @@ pub(crate) mod tests {
             "a cap the 16-bit source already meets keeps it as it is"
         );
 
-        let mp3 = playback_urls(&track_id, &headers, "format=mp3&bitrate_bps=96000").await?;
+        let mp3 = playback_urls(&track_id, &headers, "format=mp3&bitrate_bps=64000").await?;
         let delivery = &mp3["stream_delivery"];
         assert_eq!(delivery["transcode"], true);
         assert_eq!(
@@ -1866,7 +1866,7 @@ pub(crate) mod tests {
         assert_eq!(delivery["container"], "mp3");
         assert_eq!(delivery["codec"], "mp3");
         assert_eq!(delivery["content_type"], "audio/mpeg");
-        assert_eq!(delivery["bitrate_bps"], 96_000);
+        assert_eq!(delivery["bitrate_bps"], 64_000);
         assert_eq!(delivery["bit_depth"], serde_json::Value::Null);
         assert_eq!(delivery["source"]["codec"], "flac");
 

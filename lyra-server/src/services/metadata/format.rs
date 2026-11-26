@@ -43,15 +43,18 @@ fn format(container: SourceContainer, codec: Option<SourceCodec>) -> SourceForma
     }
 }
 
-/// Adds the audio properties every file type reports to a format read from its type.
+/// Adds the audio properties every file type reports to a format read from its type. The bitrate
+/// is the audio stream's, or the whole file's when the type leaves the stream's unknown, as an Ogg
+/// Vorbis header without a nominal bitrate does.
 pub(super) fn with_properties(format: SourceFormat, properties: &FileProperties) -> SourceFormat {
     SourceFormat {
         sample_rate_hz: properties.sample_rate().filter(|&v| v > 0),
         channel_count: properties.channels().filter(|&v| v > 0).map(u32::from),
         bit_depth: properties.bit_depth().filter(|&v| v > 0).map(u32::from),
         bitrate_bps: properties
-            .overall_bitrate()
+            .audio_bitrate()
             .filter(|&v| v > 0)
+            .or_else(|| properties.overall_bitrate().filter(|&v| v > 0))
             .and_then(|kbps| kbps.checked_mul(1_000)),
         ..format
     }
@@ -261,6 +264,41 @@ mod tests {
         assert_eq!(wav.channel_count, Some(2));
         assert_eq!(wav.bit_depth, Some(24));
         assert!(wav.bitrate_bps.is_some_and(|bps| bps > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn the_bitrate_leaves_out_embedded_artwork() -> anyhow::Result<()> {
+        use lofty::{
+            config::WriteOptions,
+            picture::{
+                MimeType,
+                Picture,
+                PictureType,
+            },
+            prelude::*,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("covered.flac");
+        std::fs::copy(asset("integration_track.flac"), &path)?;
+        let bare = read_source_format(&path)?.bitrate_bps;
+        assert!(bare.is_some_and(|bps| bps > 0));
+
+        let mut file = lofty::read_from_path(&path)?;
+        let tag = file
+            .primary_tag_mut()
+            .ok_or_else(|| anyhow::anyhow!("fixture has no primary tag"))?;
+        tag.push_picture(
+            Picture::unchecked(vec![0; 1 << 20])
+                .pic_type(PictureType::CoverFront)
+                .mime_type(MimeType::Png)
+                .build(),
+        );
+        tag.save_to_path(&path, WriteOptions::default())?;
+        assert!(std::fs::metadata(&path)?.len() > 1 << 20);
+
+        assert_eq!(read_source_format(&path)?.bitrate_bps, bare);
         Ok(())
     }
 

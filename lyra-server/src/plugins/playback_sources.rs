@@ -446,7 +446,9 @@ impl DescribeInterface for SourceDescription {
             field(
                 "bitrate_bps",
                 Option::<u32>::luau_type(),
-                Some("The file's overall bitrate."),
+                Some(
+                    "The bitrate of the file's audio, without its tags and artwork, except that an Ogg Vorbis or Speex file gives the nominal rate its encoder states, and a Vorbis file that states none gives the whole file's. A CUE segment's is its file's.",
+                ),
             ),
             field("sample_rate_hz", Option::<u32>::luau_type(), None),
             field("channels", Option::<u32>::luau_type(), None),
