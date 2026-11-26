@@ -60,6 +60,8 @@ use super::{
 #[derive(Serialize)]
 struct ServerInfoResponse {
     server_id: String,
+    /// The `server_name` setting, or a name taken from the host name while it is unset.
+    name: String,
     version: String,
     published_url: Option<String>,
     setup: crate::services::setup::Status,
@@ -385,6 +387,7 @@ async fn get_server_info() -> Result<Json<ServerInfoResponse>, AppError> {
 
     Ok(Json(ServerInfoResponse {
         server_id: info.id,
+        name: config.server_name.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         published_url: config.published_url.clone(),
         setup,
@@ -458,7 +461,7 @@ async fn delete_server_settings(
 #[cfg(feature = "docgen")]
 fn get_server_info_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get public server info").description(
-        "Returns server identity, setup status, and whether authentication is enabled.",
+        "Returns server identity and name, setup status, and whether authentication is enabled.",
     )
 }
 
@@ -1361,7 +1364,30 @@ mod tests {
         };
 
         assert!(!info.auth_enabled);
+        assert_eq!(info.name, STATE.boot.get().default_server_name);
         Ok(())
     }
 
+    #[tokio::test]
+    async fn public_info_follows_the_server_name() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        initialize_test_state(&[]).await?;
+        let headers = manage_server_headers().await?;
+        let name = || async {
+            match get_server_info().await {
+                Ok(Json(info)) => info.name,
+                Err(error) => panic!("server info should resolve, got {error:?}"),
+            }
+        };
+
+        body(
+            update_server_settings(headers.clone(), request(&[("server_name", json!("Den"))]))
+                .await,
+        );
+        assert_eq!(name().await, "Den");
+
+        body(update_server_settings(headers, request(&[("server_name", Value::Null)])).await);
+        assert_eq!(name().await, STATE.boot.get().default_server_name);
+        Ok(())
+    }
 }
