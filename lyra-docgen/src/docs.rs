@@ -406,7 +406,7 @@ mod tests {
             "track_ids",
             "current_index",
             "repeat_mode",
-            "shuffle_enabled",
+            "unshuffled_track_ids",
         ] {
             assert!(
                 create_properties.get(field).is_some(),
@@ -414,6 +414,7 @@ mod tests {
             );
         }
         assert!(create_properties.get("track_id").is_none());
+        assert!(create_properties.get("shuffle_enabled").is_none());
         assert!(
             json["components"]["schemas"]["PlaybackProgressRequest"]["properties"]
                 .get("handoff_token")

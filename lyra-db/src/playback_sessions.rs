@@ -714,7 +714,7 @@ mod tests {
                     track_ids: vec!["track".to_string()],
                     current_index: 0,
                     repeat_mode: crate::playbacks::RepeatMode::None,
-                    shuffle_enabled: false,
+                    unshuffled_track_ids: None,
                 }),
                 created_at_ms: 1,
                 updated_at_ms: 1,

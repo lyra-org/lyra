@@ -165,7 +165,7 @@ fn active_filter_requires_a_live_current_session() {
             track_ids: vec!["track".to_string()],
             current_index: 0,
             repeat_mode: playbacks::RepeatMode::None,
-            shuffle_enabled: false,
+            unshuffled_track_ids: None,
         }),
         created_at_ms: 1,
         updated_at_ms: 1,
@@ -381,7 +381,7 @@ async fn create_replace_queue_and_advance_current_track() -> anyhow::Result<()> 
                 track_ids: vec![first_track_id.clone(), second_track_id.clone()],
                 current_index: 0,
                 repeat_mode: playbacks::RepeatMode::All,
-                shuffle_enabled: false,
+                unshuffled_track_ids: None,
             },
             position_ms: Some(0),
             duration_ms: Some(100_000),
@@ -410,7 +410,7 @@ async fn create_replace_queue_and_advance_current_track() -> anyhow::Result<()> 
                 track_ids: vec![first_track_id, second_track_id.clone()],
                 current_index: 1,
                 repeat_mode: playbacks::RepeatMode::All,
-                shuffle_enabled: false,
+                unshuffled_track_ids: None,
             },
         }),
     )
@@ -462,6 +462,126 @@ async fn create_replace_queue_and_advance_current_track() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
+async fn a_queue_is_shuffled_while_it_has_an_unshuffled_order() -> anyhow::Result<()> {
+    let _guard = crate::services::testing::runtime_test_lock().await;
+    let fixture = setup_admin_with_tracks().await?;
+    let headers = fixture.headers;
+    let (one, two) = (fixture.first_track_id, fixture.second_track_id);
+    let (_, Json(created)) = create_playback(
+        headers.clone(),
+        Json(serde_json::from_value(serde_json::json!({
+            "play_id": TEST_PLAY_ID,
+            "track_ids": [two, one, one],
+            "current_index": 0,
+            "repeat_mode": "none",
+            "unshuffled_track_ids": [one, two, one],
+        }))?),
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let stored = || async {
+        let db = STATE.db.read().await;
+        let playback_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &created.id)?.unwrap();
+        anyhow::Ok(
+            lyra_db::playbacks::get_by_id(&*db, playback_db_id)?
+                .unwrap()
+                .queue()
+                .unwrap()
+                .unshuffled_track_ids
+                .clone(),
+        )
+    };
+    let Json(queue) = queue::get_queue(
+        headers.clone(),
+        Path(created.id.clone()),
+        Query(queue::QueueGetQuery { revision: None }),
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert_eq!(
+        serde_json::to_value(&queue)?["unshuffled_track_ids"],
+        serde_json::json!([one, two, one])
+    );
+
+    let replace = |revision: u64, body: serde_json::Value| {
+        let mut body = body;
+        body["expected_revision"] = revision.into();
+        body["current_index"] = 0.into();
+        body["repeat_mode"] = "none".into();
+        let headers = headers.clone();
+        let id = created.id.clone();
+        async move {
+            replace_queue(headers, Path(id), Json(serde_json::from_value(body)?))
+                .await
+                .map(|Json(queue)| queue)
+                .map_err(|error| anyhow::anyhow!("{}", error.into_response().status()))
+        }
+    };
+    let rejected = |result: anyhow::Result<queue::QueueResponse>| {
+        result.is_err_and(|error| error.to_string() == StatusCode::BAD_REQUEST.to_string())
+    };
+    assert!(
+        rejected(
+            replace(
+                1,
+                serde_json::json!({
+                    "track_ids": [two, one, one],
+                    "unshuffled_track_ids": [one, two, two],
+                })
+            )
+            .await
+        ),
+        "it holds each id as many times"
+    );
+    assert!(
+        rejected(
+            replace(
+                1,
+                serde_json::json!({
+                    "track_ids": [two, one, one],
+                    "unshuffled_track_ids": [one, two],
+                })
+            )
+            .await
+        ),
+        "it holds every id"
+    );
+    assert_eq!(
+        stored().await?,
+        Some(vec![one.clone(), two.clone(), one.clone()])
+    );
+
+    let omitted = replace(1, serde_json::json!({ "track_ids": [two, one, one] })).await?;
+    assert_eq!(omitted.snapshot.unshuffled_track_ids, None);
+    assert_eq!(
+        serde_json::to_value(&omitted)?["unshuffled_track_ids"],
+        serde_json::Value::Null,
+        "an unshuffled queue reads as null"
+    );
+    assert_eq!(stored().await?, None, "omitting it unshuffles the queue");
+
+    let shuffled = replace(
+        2,
+        serde_json::json!({
+            "track_ids": [two, one],
+            "unshuffled_track_ids": [one, two],
+        }),
+    )
+    .await?;
+    assert_eq!(
+        shuffled.snapshot.unshuffled_track_ids,
+        Some(vec![one.clone(), two.clone()])
+    );
+    replace(
+        3,
+        serde_json::json!({ "track_ids": [one, two], "unshuffled_track_ids": null }),
+    )
+    .await?;
+    assert_eq!(stored().await?, None, "null unshuffles the queue");
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_queue_gives_the_position_to_resume_its_current_track_from() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
     let fixture = setup_admin_with_tracks().await?;
@@ -477,7 +597,7 @@ async fn the_queue_gives_the_position_to_resume_its_current_track_from() -> anyh
                 ],
                 current_index: 1,
                 repeat_mode: playbacks::RepeatMode::None,
-                shuffle_enabled: false,
+                unshuffled_track_ids: None,
             },
             position_ms: Some(1_500),
             duration_ms: Some(100_000),
@@ -537,7 +657,10 @@ async fn replacing_a_pruned_queue_lets_progress_follow_it() -> anyhow::Result<()
                 track_ids: vec![fixture.first_track_id.clone(), second_track_id.clone()],
                 current_index: 0,
                 repeat_mode: playbacks::RepeatMode::None,
-                shuffle_enabled: false,
+                unshuffled_track_ids: Some(vec![
+                    second_track_id.clone(),
+                    fixture.first_track_id.clone(),
+                ]),
             },
             position_ms: Some(1_500),
             duration_ms: Some(100_000),
@@ -582,6 +705,10 @@ async fn replacing_a_pruned_queue_lets_progress_follow_it() -> anyhow::Result<()
     assert_eq!(pruned.revision, 1);
     assert_eq!(pruned.snapshot.track_ids, vec![second_track_id.clone()]);
     assert_eq!(pruned.snapshot.current_index, 0);
+    assert_eq!(
+        pruned.snapshot.unshuffled_track_ids,
+        Some(vec![second_track_id.clone()])
+    );
     assert_eq!(pruned.position_ms, 0);
 
     let progress = |queue_revision, play_id: &str| {
@@ -623,6 +750,7 @@ async fn replacing_a_pruned_queue_lets_progress_follow_it() -> anyhow::Result<()
     assert!(!replaced.pruned);
     let Json(stored) = get().await.map_err(|error| anyhow::anyhow!("{error:?}"))?;
     assert!(!stored.pruned);
+    assert_eq!(stored.snapshot, pruned.snapshot);
 
     let Json(progressed) = progress(replaced.revision, NEXT_TEST_PLAY_ID)
         .await

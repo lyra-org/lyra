@@ -1446,7 +1446,7 @@ impl Fixture {
                 track_ids,
                 current_index: playback.current,
                 repeat_mode: lyra_db::playbacks::RepeatMode::None,
-                shuffle_enabled: false,
+                unshuffled_track_ids: None,
             }),
             created_at_ms: updated_at_ms,
             updated_at_ms,

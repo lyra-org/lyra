@@ -191,7 +191,9 @@ pub(crate) fn save_queue(
                 track_ids: request.track_ids.clone(),
                 current_index: request.current_index,
                 repeat_mode: stored.repeat_mode,
-                shuffle_enabled: stored.shuffle_enabled,
+                unshuffled_track_ids: (stored.track_ids == request.track_ids)
+                    .then(|| stored.unshuffled_track_ids.clone())
+                    .flatten(),
             },
         )?;
         let replaced = lyra_db::playbacks::replace_queue_in_transaction(
@@ -202,7 +204,7 @@ pub(crate) fn save_queue(
                 track_ids: validated.snapshot.track_ids,
                 current_index: validated.snapshot.current_index,
                 repeat_mode: validated.snapshot.repeat_mode,
-                shuffle_enabled: validated.snapshot.shuffle_enabled,
+                unshuffled_track_ids: validated.snapshot.unshuffled_track_ids,
                 updated_at_ms: request.now_ms,
                 clear_current_session: false,
             },
@@ -241,7 +243,7 @@ fn create_saved(
             track_ids: request.track_ids.clone(),
             current_index: request.current_index,
             repeat_mode: RepeatMode::None,
-            shuffle_enabled: false,
+            unshuffled_track_ids: None,
         },
     )?;
     if lyra_db::playbacks::count_for_user_up_to_limit(t, request.user_db_id)?
@@ -258,7 +260,7 @@ fn create_saved(
             track_ids: validated.snapshot.track_ids,
             current_index: validated.snapshot.current_index,
             repeat_mode: validated.snapshot.repeat_mode,
-            shuffle_enabled: validated.snapshot.shuffle_enabled,
+            unshuffled_track_ids: validated.snapshot.unshuffled_track_ids,
         }),
         created_at_ms: request.now_ms,
         updated_at_ms: request.now_ms,
@@ -483,6 +485,57 @@ mod tests {
         assert!(
             lyra_db::listens::find_by_play_id(&saver.db, saver.user_db_id, &replaced.play_id)?
                 .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_keeps_the_unshuffled_order_only_for_the_same_tracks() -> anyhow::Result<()> {
+        let mut saver = saver()?;
+        let [(_, one), (_, two)] = saver.tracks.clone();
+        let saved = save(&mut saver, "Phone", &[&two, &one], 0, 0, 10)?;
+        let playback_db_id =
+            lyra_db::lookup::find_node_id_by_id(&saver.db, &saved.playback_id)?.unwrap();
+        saver.db.transaction_mut(|t| {
+            lyra_db::playbacks::replace_queue_in_transaction(
+                t,
+                playback_db_id,
+                lyra_db::playbacks::QueueReplacement {
+                    expected_revision: 1,
+                    track_ids: vec![two.clone(), one.clone()],
+                    current_index: 0,
+                    repeat_mode: RepeatMode::All,
+                    unshuffled_track_ids: Some(vec![one.clone(), two.clone()]),
+                    updated_at_ms: 11,
+                    clear_current_session: false,
+                },
+            )
+        })?;
+        let stored = |db: &DbAny| -> anyhow::Result<lyra_db::playbacks::Queue> {
+            Ok(lyra_db::playbacks::get_by_id(db, playback_db_id)?
+                .unwrap()
+                .queue()
+                .unwrap()
+                .clone())
+        };
+
+        save(&mut saver, "Phone", &[&two, &one], 1, 0, 20)?;
+        let moved = stored(&saver.db)?;
+        assert_eq!(moved.revision, 3);
+        assert_eq!(moved.current_index, 1);
+        assert_eq!(
+            moved.unshuffled_track_ids,
+            Some(vec![one.clone(), two.clone()]),
+            "the same tracks keep their unshuffled order"
+        );
+
+        save(&mut saver, "Phone", &[&two, &one, &one], 1, 0, 30)?;
+        let replaced = stored(&saver.db)?;
+        assert_eq!(replaced.track_ids, vec![two.clone(), one.clone(), one]);
+        assert_eq!(replaced.repeat_mode, RepeatMode::All);
+        assert_eq!(
+            replaced.unshuffled_track_ids, None,
+            "other tracks leave the queue unshuffled"
         );
         Ok(())
     }

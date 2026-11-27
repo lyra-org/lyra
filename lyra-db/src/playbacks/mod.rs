@@ -44,6 +44,7 @@ pub use saved::{
 const OWNER_EDGE_KEY: &str = "owner";
 const CURRENT_SESSION_EDGE_KEY: &str = "current_session";
 const PREVIOUS_SESSION_EDGE_KEY: &str = "previous_session";
+const UNSHUFFLED_TRACK_IDS_KEY: &str = "queue_unshuffled_track_ids";
 pub const MAX_PLAYBACKS_PER_USER: usize = 10_000;
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
@@ -138,7 +139,36 @@ pub struct Queue {
     pub track_ids: Vec<String>,
     pub current_index: u64,
     pub repeat_mode: RepeatMode,
-    pub shuffle_enabled: bool,
+    /// The order of `track_ids` before shuffling, present exactly while the queue is shuffled.
+    pub unshuffled_track_ids: Option<Vec<String>>,
+}
+
+impl Queue {
+    /// Whether `unshuffled_track_ids`, when present, holds the ids of `track_ids`, each as many
+    /// times.
+    pub fn has_valid_unshuffled_order(&self) -> bool {
+        self.unshuffled_track_ids
+            .as_ref()
+            .is_none_or(|unshuffled| same_tracks(&self.track_ids, unshuffled))
+    }
+}
+
+/// Whether both lists hold the same ids, each as many times, in any order.
+pub fn same_tracks(left: &[String], right: &[String]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut counts = std::collections::HashMap::<&str, usize>::new();
+    for id in left {
+        *counts.entry(id).or_default() += 1;
+    }
+    for id in right {
+        match counts.get_mut(id.as_str()) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[derive(agdb::DbType, Clone, Debug)]
@@ -151,7 +181,7 @@ struct PlaybackRecord {
     queue_track_ids: Option<Vec<String>>,
     queue_current_index: Option<u64>,
     queue_repeat_mode: Option<RepeatMode>,
-    queue_shuffle_enabled: Option<bool>,
+    queue_unshuffled_track_ids: Option<Vec<String>>,
     created_at_ms: u64,
     updated_at_ms: u64,
 }
@@ -172,7 +202,7 @@ impl PlaybackRecord {
             queue_track_ids: queue.map(|queue| queue.track_ids.clone()),
             queue_current_index: queue.map(|queue| queue.current_index),
             queue_repeat_mode: queue.map(|queue| queue.repeat_mode),
-            queue_shuffle_enabled: queue.map(|queue| queue.shuffle_enabled),
+            queue_unshuffled_track_ids: queue.and_then(|queue| queue.unshuffled_track_ids.clone()),
             created_at_ms: playback.created_at_ms,
             updated_at_ms: playback.updated_at_ms,
         }
@@ -184,24 +214,25 @@ impl PlaybackRecord {
             self.queue_track_ids,
             self.queue_current_index,
             self.queue_repeat_mode,
-            self.queue_shuffle_enabled,
         ) {
-            (
-                Some(revision),
-                Some(track_ids),
-                Some(current_index),
-                Some(repeat_mode),
-                Some(shuffle_enabled),
-            ) => Some(Queue {
-                revision,
-                track_ids,
-                current_index,
-                repeat_mode,
-                shuffle_enabled,
-            }),
-            (None, None, None, None, None) => None,
+            (Some(revision), Some(track_ids), Some(current_index), Some(repeat_mode)) => {
+                Some(Queue {
+                    revision,
+                    track_ids,
+                    current_index,
+                    repeat_mode,
+                    unshuffled_track_ids: self.queue_unshuffled_track_ids,
+                })
+            }
+            (None, None, None, None) if self.queue_unshuffled_track_ids.is_none() => None,
             _ => anyhow::bail!("playback {} has incomplete queue fields", self.id),
         };
+        if queue
+            .as_ref()
+            .is_some_and(|queue| !queue.has_valid_unshuffled_order())
+        {
+            anyhow::bail!("playback {} has an invalid unshuffled queue order", self.id);
+        }
         let source = match (queue, self.reported_session_key) {
             (Some(queue), None) => PlaybackSource::Queue(queue),
             (None, Some(session_key)) => PlaybackSource::Reported(ReportedSource { session_key }),
@@ -866,7 +897,7 @@ pub struct QueueReplacement {
     pub track_ids: Vec<String>,
     pub current_index: u64,
     pub repeat_mode: RepeatMode,
-    pub shuffle_enabled: bool,
+    pub unshuffled_track_ids: Option<Vec<String>>,
     pub updated_at_ms: u64,
     pub clear_current_session: bool,
 }
@@ -890,7 +921,7 @@ pub fn replace_queue_in_transaction(
         track_ids,
         current_index,
         repeat_mode,
-        shuffle_enabled,
+        unshuffled_track_ids,
         updated_at_ms,
         clear_current_session,
     } = replacement;
@@ -913,25 +944,38 @@ pub fn replace_queue_in_transaction(
     queue.track_ids = track_ids;
     queue.current_index = current_index;
     queue.repeat_mode = repeat_mode;
-    queue.shuffle_enabled = shuffle_enabled;
+    queue.unshuffled_track_ids = unshuffled_track_ids;
+    let clears_unshuffled = queue.unshuffled_track_ids.is_none();
     playback.updated_at_ms = updated_at_ms;
     db.exec_mut(
         QueryBuilder::insert()
             .element(PlaybackRecord::from_playback(&playback))
             .query(),
     )?;
+    if clears_unshuffled {
+        db.exec_mut(
+            QueryBuilder::remove()
+                .values([UNSHUFFLED_TRACK_IDS_KEY])
+                .ids(playback_db_id)
+                .query(),
+        )?;
+    }
     if clear_current_session {
         remove_current_session_edge(db, playback_db_id)?;
     }
     Ok(playback)
 }
 
-/// Swaps the track `from` for `to` in every saved queue that holds it, as a new revision, both
-/// public ids.
+/// Swaps the track `from` for `to` in every saved queue that holds it, in both its orders, as a new
+/// revision, both public ids.
 pub fn retarget_queue_track(db: &mut impl DbAccess, from: &str, to: &str) -> anyhow::Result<()> {
     let records = db.exec(
         QueryBuilder::select()
-            .values(["queue_track_ids", "queue_revision"])
+            .values([
+                "queue_track_ids",
+                "queue_revision",
+                UNSHUFFLED_TRACK_IDS_KEY,
+            ])
             .search()
             .from("playbacks")
             .where_()
@@ -940,13 +984,26 @@ pub fn retarget_queue_track(db: &mut impl DbAccess, from: &str, to: &str) -> any
             .keys(["queue_track_ids", "queue_revision"])
             .query(),
     )?;
+    let swap = |ids: &mut Vec<String>| {
+        for id in ids {
+            if id == from {
+                *id = to.to_string();
+            }
+        }
+    };
     for element in records.elements {
         let mut track_ids = None;
+        let mut unshuffled_track_ids = None;
         let mut revision = None;
         for kv in &element.values {
             match (&kv.key, &kv.value) {
                 (DbValue::String(key), DbValue::VecString(ids)) if key == "queue_track_ids" => {
                     track_ids = Some(ids.clone());
+                }
+                (DbValue::String(key), DbValue::VecString(ids))
+                    if key == UNSHUFFLED_TRACK_IDS_KEY =>
+                {
+                    unshuffled_track_ids = Some(ids.clone());
                 }
                 (DbValue::String(key), DbValue::U64(value)) if key == "queue_revision" => {
                     revision = Some(*value);
@@ -960,17 +1017,18 @@ pub fn retarget_queue_track(db: &mut impl DbAccess, from: &str, to: &str) -> any
         if !track_ids.iter().any(|id| id == from) {
             continue;
         }
-        for id in &mut track_ids {
-            if id == from {
-                *id = to.to_string();
-            }
+        swap(&mut track_ids);
+        let mut values = vec![
+            ("queue_track_ids", track_ids).into(),
+            ("queue_revision", revision.saturating_add(1)).into(),
+        ];
+        if let Some(mut unshuffled_track_ids) = unshuffled_track_ids {
+            swap(&mut unshuffled_track_ids);
+            values.push((UNSHUFFLED_TRACK_IDS_KEY, unshuffled_track_ids).into());
         }
         db.exec_mut(
             QueryBuilder::insert()
-                .values_uniform([
-                    ("queue_track_ids", track_ids).into(),
-                    ("queue_revision", revision.saturating_add(1)).into(),
-                ])
+                .values_uniform(values)
                 .ids(element.id)
                 .query(),
         )?;
@@ -1190,7 +1248,7 @@ mod tests {
                 track_ids: vec!["track".to_string()],
                 current_index: 0,
                 repeat_mode: RepeatMode::None,
-                shuffle_enabled: false,
+                unshuffled_track_ids: None,
             }),
             created_at_ms: 1,
             updated_at_ms: 1,
@@ -1390,7 +1448,7 @@ mod tests {
         assert_eq!(queue.track_ids, vec!["track"]);
         assert_eq!(queue.current_index, 0);
         assert_eq!(queue.repeat_mode, RepeatMode::None);
-        assert!(!queue.shuffle_enabled);
+        assert_eq!(queue.unshuffled_track_ids, None);
         let outgoing = db
             .exec(
                 QueryBuilder::search()
@@ -1458,7 +1516,7 @@ mod tests {
                 track_ids: vec!["track".into()],
                 current_index: 0,
                 repeat_mode: RepeatMode::None,
-                shuffle_enabled: false,
+                unshuffled_track_ids: None,
                 updated_at_ms: 2,
                 clear_current_session: true,
             },
@@ -1520,7 +1578,7 @@ mod tests {
                 track_ids: vec!["updated".to_string()],
                 current_index: 0,
                 repeat_mode: RepeatMode::All,
-                shuffle_enabled: true,
+                unshuffled_track_ids: None,
                 updated_at_ms: 2,
                 clear_current_session: false,
             },
@@ -1535,7 +1593,7 @@ mod tests {
                 track_ids: vec!["stale".to_string()],
                 current_index: 0,
                 repeat_mode: RepeatMode::None,
-                shuffle_enabled: false,
+                unshuffled_track_ids: None,
                 updated_at_ms: 3,
                 clear_current_session: false,
             },
@@ -1551,7 +1609,6 @@ mod tests {
         let stored = get_by_id(&db, playback_id)?.unwrap();
         assert_eq!(stored.queue().unwrap().track_ids, vec!["updated"]);
         assert_eq!(stored.queue().unwrap().repeat_mode, RepeatMode::All);
-        assert!(stored.queue().unwrap().shuffle_enabled);
         Ok(())
     }
 
@@ -1567,7 +1624,7 @@ mod tests {
                 track_ids: vec!["track".to_string()],
                 current_index: 0,
                 repeat_mode: RepeatMode::None,
-                shuffle_enabled: false,
+                unshuffled_track_ids: None,
                 updated_at_ms: 2,
                 clear_current_session: true,
             },
@@ -1575,6 +1632,166 @@ mod tests {
         assert_eq!(get_current_session_id(&db, playback_id)?, None);
         assert!(crate::playback_sessions::get_by_id(&db, session_id)?.is_some());
         Ok(())
+    }
+
+    fn shuffled_playback(track_ids: &[&str], unshuffled: &[&str]) -> Playback {
+        let mut playback = playback();
+        if let PlaybackSource::Queue(queue) = &mut playback.source {
+            queue.track_ids = track_ids.iter().map(ToString::to_string).collect();
+            queue.unshuffled_track_ids = Some(unshuffled.iter().map(ToString::to_string).collect());
+        }
+        playback
+    }
+
+    fn stored_unshuffled(db: &DbAny, playback_id: DbId) -> anyhow::Result<Option<Vec<String>>> {
+        Ok(get_by_id(db, playback_id)?
+            .unwrap()
+            .queue()
+            .unwrap()
+            .unshuffled_track_ids
+            .clone())
+    }
+
+    fn has_unshuffled_key(db: &DbAny, playback_id: DbId) -> anyhow::Result<bool> {
+        Ok(db
+            .exec(QueryBuilder::select().keys().ids(playback_id).query())?
+            .elements[0]
+            .values
+            .iter()
+            .any(|kv| kv.key == DbValue::from(UNSHUFFLED_TRACK_IDS_KEY)))
+    }
+
+    fn shuffle_replacement(
+        expected_revision: u64,
+        unshuffled_track_ids: Option<Vec<String>>,
+    ) -> QueueReplacement {
+        QueueReplacement {
+            expected_revision,
+            track_ids: vec!["b".to_string(), "a".to_string()],
+            current_index: 0,
+            repeat_mode: RepeatMode::None,
+            unshuffled_track_ids,
+            updated_at_ms: 2,
+            clear_current_session: false,
+        }
+    }
+
+    #[test]
+    fn queue_replacement_without_an_unshuffled_order_deletes_the_stored_one() -> anyhow::Result<()>
+    {
+        let (mut db, user_id, session_id) = setup()?;
+        let playback_id = create(
+            &mut db,
+            &shuffled_playback(&["b", "a"], &["a", "b"]),
+            user_id,
+            session_id,
+        )?;
+        assert_eq!(
+            stored_unshuffled(&db, playback_id)?,
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+
+        replace_queue(&mut db, playback_id, shuffle_replacement(1, None))?;
+        assert_eq!(stored_unshuffled(&db, playback_id)?, None);
+        assert!(!has_unshuffled_key(&db, playback_id)?);
+
+        replace_queue(
+            &mut db,
+            playback_id,
+            shuffle_replacement(2, Some(vec!["a".to_string(), "b".to_string()])),
+        )?;
+        assert!(has_unshuffled_key(&db, playback_id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn retargeting_a_track_swaps_it_in_both_queue_orders() -> anyhow::Result<()> {
+        let (mut db, user_id, session_id) = setup()?;
+        let shuffled = create(
+            &mut db,
+            &shuffled_playback(&["b", "a", "b"], &["a", "b", "b"]),
+            user_id,
+            session_id,
+        )?;
+        let plain = create(&mut db, &playback(), user_id, session_id)?;
+        let mut unshuffled_match = playback();
+        if let PlaybackSource::Queue(queue) = &mut unshuffled_match.source {
+            queue.track_ids = vec!["a".to_string(), "b".to_string()];
+        }
+        let unshuffled_match = create(&mut db, &unshuffled_match, user_id, session_id)?;
+        db.transaction_mut(|t| retarget_queue_track(t, "b", "c"))?;
+
+        let queue = get_by_id(&db, shuffled)?.unwrap().queue().unwrap().clone();
+        assert_eq!(queue.revision, 2);
+        assert_eq!(queue.track_ids, vec!["c", "a", "c"]);
+        assert_eq!(
+            queue.unshuffled_track_ids,
+            Some(vec!["a".to_string(), "c".to_string(), "c".to_string()])
+        );
+        assert_eq!(get_by_id(&db, plain)?.unwrap().queue().unwrap().revision, 1);
+        assert!(!has_unshuffled_key(&db, plain)?);
+        let queue = get_by_id(&db, unshuffled_match)?
+            .unwrap()
+            .queue()
+            .unwrap()
+            .clone();
+        assert_eq!(queue.revision, 2);
+        assert_eq!(queue.track_ids, vec!["a", "c"]);
+        assert!(!has_unshuffled_key(&db, unshuffled_match)?);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_stored_unshuffled_orders_are_rejected() -> anyhow::Result<()> {
+        let (mut db, user_id, session_id) = setup()?;
+        let set_unshuffled = |db: &mut DbAny, id: DbId, ids: &[&str]| -> anyhow::Result<()> {
+            db.exec_mut(
+                QueryBuilder::insert()
+                    .values_uniform([(
+                        UNSHUFFLED_TRACK_IDS_KEY,
+                        ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    )
+                        .into()])
+                    .ids(id)
+                    .query(),
+            )?;
+            Ok(())
+        };
+
+        let shuffled = create(
+            &mut db,
+            &shuffled_playback(&["a", "a", "b"], &["a", "b", "a"]),
+            user_id,
+            session_id,
+        )?;
+        assert!(get_by_id(&db, shuffled).is_ok());
+        set_unshuffled(&mut db, shuffled, &["a", "b", "b"])?;
+        assert!(
+            get_by_id(&db, shuffled).is_err(),
+            "each id must repeat as often"
+        );
+        set_unshuffled(&mut db, shuffled, &["a", "b"])?;
+        assert!(get_by_id(&db, shuffled).is_err());
+
+        let reported = db
+            .transaction_mut(|t| insert_reported(t, user_id, "external", "device", session_id, 1))?
+            .db_id
+            .unwrap();
+        set_unshuffled(&mut db, reported, &["track"])?;
+        assert!(
+            get_by_id(&db, reported).is_err(),
+            "an unshuffled order needs a queue"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn same_tracks_compares_ids_with_their_counts() {
+        let ids = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(same_tracks(&ids(&["a", "b", "a"]), &ids(&["a", "a", "b"])));
+        assert!(!same_tracks(&ids(&["a", "b", "a"]), &ids(&["a", "b", "b"])));
+        assert!(!same_tracks(&ids(&["a", "b"]), &ids(&["a", "b", "b"])));
+        assert!(!same_tracks(&ids(&["a"]), &ids(&["c"])));
     }
 
     #[test]

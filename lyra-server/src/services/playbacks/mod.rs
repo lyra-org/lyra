@@ -63,10 +63,16 @@ pub(crate) use lyra_db::playbacks::RepeatMode;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct QueueSnapshot {
+    /// The tracks in play order, with repeats; already shuffled when `unshuffled_track_ids` is set.
     pub(crate) track_ids: Vec<String>,
+    /// 0-based index of the current track in `track_ids`.
     pub(crate) current_index: u64,
     pub(crate) repeat_mode: RepeatMode,
-    pub(crate) shuffle_enabled: bool,
+    /// The order of `track_ids` before shuffling, set exactly while the queue is shuffled and null
+    /// otherwise. It holds the ids of `track_ids`, each as many times, in the order turning shuffle
+    /// off returns to. The server never shuffles a queue; clients send both orders.
+    #[serde(default)]
+    pub(crate) unshuffled_track_ids: Option<Vec<String>>,
 }
 
 impl QueueSnapshot {
@@ -76,7 +82,7 @@ impl QueueSnapshot {
             track_ids: vec![track_id],
             current_index: 0,
             repeat_mode: RepeatMode::None,
-            shuffle_enabled: false,
+            unshuffled_track_ids: None,
         }
     }
 
@@ -93,12 +99,13 @@ pub(crate) fn queue_from_playback(
         track_ids: stored.track_ids.clone(),
         current_index: stored.current_index,
         repeat_mode: stored.repeat_mode,
-        shuffle_enabled: stored.shuffle_enabled,
+        unshuffled_track_ids: stored.unshuffled_track_ids.clone(),
     };
     let current_index = usize::try_from(queue.current_index).ok();
     if queue.track_ids.is_empty()
         || queue.track_ids.len() > QUEUE_ITEM_HARD_CAP
         || current_index.is_none_or(|index| index >= queue.track_ids.len())
+        || !stored.has_valid_unshuffled_order()
     {
         return Err(PlaybackError::Internal(anyhow::anyhow!(
             "playback {} has invalid stored queue shape",
@@ -268,7 +275,7 @@ pub(crate) fn create_playback(
             track_ids: snapshot.track_ids,
             current_index: snapshot.current_index,
             repeat_mode: snapshot.repeat_mode,
-            shuffle_enabled: snapshot.shuffle_enabled,
+            unshuffled_track_ids: snapshot.unshuffled_track_ids,
         }),
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
@@ -863,6 +870,13 @@ pub(crate) fn validate_queue(
             snapshot.track_ids.len()
         )));
     }
+    if let Some(unshuffled_track_ids) = &snapshot.unshuffled_track_ids
+        && !lyra_db::playbacks::same_tracks(&snapshot.track_ids, unshuffled_track_ids)
+    {
+        return Err(PlaybackError::InvalidQueue(
+            "unshuffled_track_ids must hold the ids of track_ids, each as many times".to_string(),
+        ));
+    }
 
     let mut current_track_db_id = None;
     let mut validated_tracks = HashMap::new();
@@ -1060,7 +1074,11 @@ pub(crate) fn playable_queue(
                 .map(|index| queue.track_ids[*index].clone())
                 .collect(),
             repeat_mode: queue.repeat_mode,
-            shuffle_enabled: queue.shuffle_enabled,
+            unshuffled_track_ids: queue.unshuffled_track_ids.map(|ids| {
+                ids.into_iter()
+                    .filter(|id| playable.get(id.as_str()).is_some_and(Option::is_some))
+                    .collect()
+            }),
         },
         position_ms,
         pruned: kept.len() != queue.track_ids.len(),
@@ -1223,7 +1241,7 @@ pub(crate) fn replace_queue(
                 track_ids: snapshot.track_ids.clone(),
                 current_index: snapshot.current_index,
                 repeat_mode: snapshot.repeat_mode,
-                shuffle_enabled: snapshot.shuffle_enabled,
+                unshuffled_track_ids: snapshot.unshuffled_track_ids.clone(),
                 updated_at_ms: now_ms,
                 clear_current_session,
             },
@@ -1384,7 +1402,7 @@ mod tests {
                 track_ids: track_ids.iter().map(ToString::to_string).collect(),
                 current_index,
                 repeat_mode: RepeatMode::All,
-                shuffle_enabled: true,
+                unshuffled_track_ids: None,
             }),
             created_at_ms: 1,
             updated_at_ms: 1,
@@ -1400,7 +1418,7 @@ mod tests {
     #[test]
     fn queue_snapshot_rejects_unknown_fields() {
         let result = serde_json::from_str::<QueueSnapshot>(
-            r#"{"track_ids":["a"],"current_index":0,"repeat_mode":"none","shuffle_enabled":false,"position_ms":1}"#,
+            r#"{"track_ids":["a"],"current_index":0,"repeat_mode":"none","position_ms":1}"#,
         );
         assert!(result.is_err());
     }
@@ -1432,7 +1450,7 @@ mod tests {
                 track_ids: vec![first_track_id; QUEUE_ITEM_HARD_CAP],
                 current_index: (QUEUE_ITEM_HARD_CAP - 1) as u64,
                 repeat_mode: RepeatMode::None,
-                shuffle_enabled: false,
+                unshuffled_track_ids: None,
             },
         )?;
         assert_eq!(repeated.current_track_db_id, first_track_db_id);
@@ -1441,6 +1459,79 @@ mod tests {
             single_db.reads(),
             "duplicate public IDs must reuse their validated track"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unshuffled_orders_must_hold_the_queues_tracks() -> anyhow::Result<()> {
+        let (db, user_db_id, _, _, one, two) = setup()?;
+        let principal = Principal::from_parts(
+            user_db_id,
+            "user".to_string(),
+            "user".to_string(),
+            vec![lyra_db::Permission::Admin],
+            None,
+            HashSet::new(),
+        );
+        let validate = |unshuffled: Option<&[&String]>| {
+            validate_queue(
+                &db,
+                &principal,
+                QueueSnapshot {
+                    track_ids: vec![two.clone(), one.clone(), one.clone()],
+                    current_index: 0,
+                    repeat_mode: RepeatMode::None,
+                    unshuffled_track_ids: unshuffled
+                        .map(|ids| ids.iter().map(ToString::to_string).collect()),
+                },
+            )
+            .map(|validated| validated.snapshot.unshuffled_track_ids)
+        };
+        let invalid = |result: Result<_, PlaybackError>| {
+            matches!(result, Err(PlaybackError::InvalidQueue(_)))
+        };
+
+        assert_eq!(
+            validate(Some(&[&one, &one, &two]))?,
+            Some(vec![one.clone(), one.clone(), two.clone()])
+        );
+        assert_eq!(validate(None)?, None);
+        assert!(
+            invalid(validate(Some(&[&one, &two, &two]))),
+            "each id as many times"
+        );
+        assert!(invalid(validate(Some(&[&one, &two]))));
+        assert!(invalid(validate(Some(&[&one, &one, &two, &two]))));
+        assert!(invalid(validate(Some(&[]))));
+        Ok(())
+    }
+
+    #[test]
+    fn unshuffled_order_validation_reads_nothing_more() -> anyhow::Result<()> {
+        let (db, user_db_id, _, _, one, two) = setup()?;
+        let principal = Principal::from_parts(
+            user_db_id,
+            "user".to_string(),
+            "user".to_string(),
+            vec![lyra_db::Permission::Admin],
+            None,
+            HashSet::new(),
+        );
+        let reads = |unshuffled_track_ids| -> anyhow::Result<usize> {
+            let counting = CountingDb::new(&db);
+            validate_queue(
+                &counting,
+                &principal,
+                QueueSnapshot {
+                    track_ids: vec![two.clone(), one.clone()],
+                    current_index: 0,
+                    repeat_mode: RepeatMode::None,
+                    unshuffled_track_ids,
+                },
+            )?;
+            Ok(counting.reads())
+        };
+        assert_eq!(reads(Some(vec![one.clone(), two.clone()]))?, reads(None)?);
         Ok(())
     }
 
@@ -1617,7 +1708,7 @@ mod tests {
             track_ids: track_ids.iter().map(|id| id.to_string()).collect(),
             current_index,
             repeat_mode: RepeatMode::All,
-            shuffle_enabled: true,
+            unshuffled_track_ids: None,
         };
 
         let kept = store_queue_playback(
@@ -1709,6 +1800,54 @@ mod tests {
             4_000,
         )?;
         assert_eq!(view(&db, &none)?, None, "nothing left to play");
+        Ok(())
+    }
+
+    #[test]
+    fn the_playable_queue_drops_the_same_tracks_from_the_unshuffled_order() -> anyhow::Result<()> {
+        let ScopedListener {
+            mut db,
+            user_db_id,
+            tracks: [(_, one), (two_db_id, two)],
+            hidden: (_, hidden),
+            ..
+        } = scoped_listener()?;
+        let stored = store_queue_playback(
+            &mut db,
+            user_db_id,
+            &[&two, &hidden, &one],
+            0,
+            two_db_id,
+            lyra_db::PlaybackState::Paused,
+            0,
+        )?;
+        let playback_db_id = stored.db_id.expect("persisted playback");
+        let ids = |ids: &[&String]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+        db.transaction_mut(|t| {
+            lyra_db::playbacks::replace_queue_in_transaction(
+                t,
+                playback_db_id,
+                lyra_db::playbacks::QueueReplacement {
+                    expected_revision: 3,
+                    track_ids: ids(&[&two, &hidden, &one, &hidden]),
+                    current_index: 0,
+                    repeat_mode: RepeatMode::None,
+                    unshuffled_track_ids: Some(ids(&[&hidden, &one, &hidden, &two])),
+                    updated_at_ms: 2,
+                    clear_current_session: false,
+                },
+            )
+        })?;
+
+        let playback =
+            lyra_db::playbacks::get_by_id(&db, playback_db_id)?.expect("stored playback");
+        let queue = playable_queue(&db, user_db_id, &playback, 10)?.expect("playable queue");
+        assert!(queue.pruned);
+        assert_eq!(queue.snapshot.track_ids, ids(&[&two, &one]));
+        assert_eq!(
+            queue.snapshot.unshuffled_track_ids,
+            Some(ids(&[&one, &two]))
+        );
         Ok(())
     }
 

@@ -36,6 +36,7 @@ use super::bootstrap::{
 mod album_artists_rule;
 mod listen_totals;
 mod overlapping_libraries;
+mod queue_unshuffled_order;
 mod reported_session_key;
 mod repository_entry_digest;
 mod reread_audio_bitrate;
@@ -68,6 +69,7 @@ pub(crate) const STEPS: &[Step] = &[
     reread_rejected_audio::run,
     reread_audio_lyrics::run,
     reread_audio_bitrate::run,
+    queue_unshuffled_order::run,
 ];
 
 const STAMP_ALIAS: &str = "server";
