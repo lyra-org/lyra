@@ -427,6 +427,65 @@ impl ArtistCreditQuery {
     }
 }
 
+/// The most entries the `ids` filter takes, so that one default page holds every match.
+const IDS_FILTER_CAP: usize = DEFAULT_PAGE_LIMIT as usize;
+
+/// The `ids` filter of the catalog list endpoints.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub(crate) struct IdsQuery {
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Comma-separated public IDs, at most 100: keeps only the items they name, alongside the other filters. A repeated ID is kept once but counts toward the cap each time. An ID that doesn't name an item of this list the caller can see is left out rather than failing. A blank value or more than 100 IDs fails with 400."
+        )
+    )]
+    #[serde(default, deserialize_with = "deserialize_inc")]
+    ids: Option<Vec<String>>,
+}
+
+impl IdsQuery {
+    #[cfg(test)]
+    pub(crate) fn new(ids: &str) -> Self {
+        Self {
+            ids: Some(vec![ids.to_string()]),
+        }
+    }
+
+    /// The nodes the submitted IDs name, or `None` without `ids`. IDs naming no node are left
+    /// out; the catalog filter leaves out those of another kind or hidden from the viewer.
+    pub(crate) fn resolve(
+        self,
+        db: &impl lyra_db::DbAccess,
+    ) -> Result<Option<Vec<DbId>>, AppError> {
+        let Some(values) = self.ids else {
+            return Ok(None);
+        };
+        let mut submitted = values
+            .iter()
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .collect::<Vec<_>>();
+        if submitted.is_empty() {
+            return Err(AppError::bad_request("ids cannot be empty"));
+        }
+        if submitted.len() > IDS_FILTER_CAP {
+            return Err(AppError::bad_request(format!(
+                "ids cap exceeded: {} > {IDS_FILTER_CAP}",
+                submitted.len()
+            )));
+        }
+        submitted.sort_unstable();
+        submitted.dedup();
+        Ok(Some(
+            lyra_db::lookup::find_node_ids_by_ids(db, &submitted)?
+                .into_values()
+                .collect(),
+        ))
+    }
+}
+
 /// The entities of catalog `C` that the public `ids` name, in order. An ID naming nothing the
 /// viewer sees is not found as a `kind`, as a missing one is.
 pub(crate) fn visible_db_ids<C: crate::services::catalog::pipeline::Catalog>(
@@ -643,6 +702,87 @@ mod tests {
         );
         assert!(parse_text_query(Some("   ".to_string())).is_none());
         assert!(parse_text_query(None).is_none());
+    }
+
+    fn ids_status(db: &agdb::DbAny, ids: &str) -> axum::http::StatusCode {
+        match IdsQuery::new(ids).resolve(db) {
+            Ok(_) => axum::http::StatusCode::OK,
+            Err(err) => axum::response::IntoResponse::into_response(err).status(),
+        }
+    }
+
+    #[test]
+    fn ids_query_resolves_each_named_node_once_and_leaves_out_unknown_ids() -> anyhow::Result<()> {
+        let mut db = lyra_db::test_db::new_test_db()?;
+        let first = lyra_db::fixtures::insert_track(&mut db, "First")?;
+        let second = lyra_db::fixtures::insert_track(&mut db, "Second")?;
+        let public_id = |db_id| {
+            lyra_db::lookup::find_id_by_db_id(&db, db_id)?
+                .ok_or_else(|| anyhow::anyhow!("public id missing"))
+        };
+        let (first_id, second_id) = (public_id(first)?, public_id(second)?);
+
+        let mut resolved = IdsQuery::new(&format!(
+            " {first_id},{second_id}, ,{first_id},{},not a public id",
+            lyra_db::nanoid()
+        ))
+        .resolve(&db)
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?
+        .ok_or_else(|| anyhow::anyhow!("ids resolved to no filter"))?;
+        resolved.sort();
+        let mut expected = vec![first, second];
+        expected.sort();
+        assert_eq!(resolved, expected);
+
+        let none = IdsQuery::new(&lyra_db::nanoid())
+            .resolve(&db)
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(none, Some(Vec::new()));
+        assert_eq!(
+            IdsQuery::default()
+                .resolve(&db)
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ids_query_rejects_a_blank_value() -> anyhow::Result<()> {
+        let db = lyra_db::test_db::new_test_db()?;
+        for ids in ["", " ", ",", " , ,"] {
+            assert_eq!(
+                ids_status(&db, ids),
+                axum::http::StatusCode::BAD_REQUEST,
+                "{ids:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ids_query_caps_submitted_ids_before_duplicates_collapse() -> anyhow::Result<()> {
+        let db = lyra_db::test_db::new_test_db()?;
+        let id = lyra_db::nanoid();
+        let submitted = |count: usize| vec![id.as_str(); count].join(",");
+        assert_eq!(
+            ids_status(&db, &submitted(IDS_FILTER_CAP)),
+            axum::http::StatusCode::OK
+        );
+        assert_eq!(
+            ids_status(&db, &submitted(IDS_FILTER_CAP + 1)),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ids_query_reads_a_present_blank_value_as_given() {
+        let uri: axum::http::Uri = "/?ids=".parse().expect("valid uri");
+        let query = axum::extract::Query::<IdsQuery>::try_from_uri(&uri)
+            .expect("query parses")
+            .0;
+        assert_eq!(query, IdsQuery::new(""));
     }
 
     const VALUES: &[IncValue] = &[("a", &[]), ("b", &[]), ("c", &["a"]), ("d", &["a", "b"])];

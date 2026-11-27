@@ -105,6 +105,8 @@ struct ArtistListQuery {
         schemars(description = "Optional public library ID to scope returned artists.")
     )]
     library_id: Option<String>,
+    #[serde(flatten)]
+    ids: super::IdsQuery,
     #[cfg_attr(
         feature = "docgen",
         schemars(
@@ -132,6 +134,7 @@ pub(crate) struct ArtistListOptions {
     inc: Option<Vec<String>>,
     query: Option<String>,
     library_id: Option<String>,
+    ids: super::IdsQuery,
     sort_by: Option<Vec<String>>,
     sort_order: Option<String>,
     personal: catalog::PersonalFilter,
@@ -153,6 +156,7 @@ impl ArtistListOptions {
             inc,
             query: Some(query),
             library_id: None,
+            ids: super::IdsQuery::default(),
             sort_by: None,
             sort_order: None,
             personal,
@@ -329,6 +333,7 @@ pub(crate) fn artist_page(
         inc,
         query,
         library_id,
+        ids,
         sort_by,
         sort_order,
         personal,
@@ -346,6 +351,7 @@ pub(crate) fn artist_page(
 
     let viewer = catalog::Viewer::user(db, principal.clone())?;
     let filter = ArtistFilter {
+        ids: ids.resolve(db)?,
         library,
         personal,
         available,
@@ -395,6 +401,7 @@ async fn get_artists(
         inc,
         query,
         library_id,
+        ids,
         sort_by,
         sort_order,
         personal,
@@ -412,6 +419,7 @@ async fn get_artists(
                 inc,
                 query,
                 library_id,
+                ids,
                 sort_by,
                 sort_order,
                 personal,
@@ -464,7 +472,7 @@ async fn search_artist_covers(
 #[cfg(feature = "docgen")]
 fn list_artists_docs(op: TransformOperation) -> TransformOperation {
     op.summary("List artists").description(
-        "Returns artists as `{ items, total, offset }`, where `total` counts every artist the filters keep. Supported query parameters: `inc`, `query`, `library_id`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `tag`, `available`, `limit`, `offset`, `seed`. `available=true` keeps the artists whose `available` field is true, counting only their tracks that can play; `available=false` keeps the artists credited on a track that can't play, or on a release holding one, partly playable ones included, counting only such tracks. `min_rating` and `max_rating` filter artists by the authenticated user's inclusive personal rating range; either bound excludes unrated artists. `rated=true` keeps only artists the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only artists the user has favorited and `favorite=false` the rest. `listened=true` keeps only artists with at least one listened track among their credited tracks or releases and `listened=false` the rest. `tag` keeps only artists the user has tagged with that tag name. `library_id` scopes results to artists credited by releases or tracks belonging to that public library ID, and the `release_count`, `track_count`, `total_duration`, `listen_count` and `last_played_at` sort keys and the `release_count`, `track_count` and `total_duration_ms` fields to the releases in it and their tracks. `sort_by` supports `sort_name`, `name`, `date_created`, `last_played_at`, `listen_count`, `release_count`, `track_count`, `total_duration`, `rating` (the authenticated user's personal rating; unrated artists sort last in both directions), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the artist), `random`, and `id`; `sort_order` supports `ascending` and `descending`. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. `query` matches artist names and sort names, and the names of duplicates merged into the artist; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. Use `inc` to include relations and/or covers. When `inc=covers`, artist cover metadata includes a public image URL. When `inc=relations`, each artist carries its relations to artists the caller can see; add `relation_covers` to include public image metadata for related artists; `relation_covers` without `relations` fails with 400. An artist's tracks and releases are the track and release lists filtered by `artist_id`. The `credit` field is not present on artist-level responses; it only appears when artists are included via track or release endpoints.",
+        "Returns artists as `{ items, total, offset }`, where `total` counts every artist the filters keep. Supported query parameters: `inc`, `query`, `library_id`, `ids`, `sort_by`, `sort_order`, `rated`, `min_rating`, `max_rating`, `favorite`, `listened`, `tag`, `available`, `limit`, `offset`, `seed`. `ids` keeps only the artists named by up to 100 comma-separated public IDs, alongside the other filters, so one page at the default `limit` holds every match; an ID that doesn't name a artist the caller can see is left out rather than failing, a repeated ID is kept once but counts toward the cap each time, and a blank `ids` or more than 100 IDs fails with 400. `available=true` keeps the artists whose `available` field is true, counting only their tracks that can play; `available=false` keeps the artists credited on a track that can't play, or on a release holding one, partly playable ones included, counting only such tracks. `min_rating` and `max_rating` filter artists by the authenticated user's inclusive personal rating range; either bound excludes unrated artists. `rated=true` keeps only artists the user has rated and `rated=false` only those they have not; `rated=false` cannot be combined with a rating bound. `favorite=true` keeps only artists the user has favorited and `favorite=false` the rest. `listened=true` keeps only artists with at least one listened track among their credited tracks or releases and `listened=false` the rest. `tag` keeps only artists the user has tagged with that tag name. `library_id` scopes results to artists credited by releases or tracks belonging to that public library ID, and the `release_count`, `track_count`, `total_duration`, `listen_count` and `last_played_at` sort keys and the `release_count`, `track_count` and `total_duration_ms` fields to the releases in it and their tracks. `sort_by` supports `sort_name`, `name`, `date_created`, `last_played_at`, `listen_count`, `release_count`, `track_count`, `total_duration`, `rating` (the authenticated user's personal rating; unrated artists sort last in both directions), `rated_at` (when the authenticated user last set their rating), `favorited_at` (when they first favorited the artist), `random`, and `id`; `sort_order` supports `ascending` and `descending`. `limit` defaults to 100 and is capped at 500. `offset` skips that many items and defaults to 0; every page is read from the catalog as it is at that request, and an `offset` at or past the end returns no items. A `random` sort also returns its `seed`: send it back with later offsets to page through the same shuffle, or leave it out for a new one. `query` matches artist names and sort names, and the names of duplicates merged into the artist; each of its words must start a word, ignoring case, accents, apostrophes and punctuation; no character is an operator, and a word in a script written without spaces, such as Japanese, matches anywhere in a word. It defaults ordering to relevance: exact names rank first, then names starting with the query, then names holding every word, then names holding some, then matches only through related items. Use `inc` to include relations and/or covers. When `inc=covers`, artist cover metadata includes a public image URL. When `inc=relations`, each artist carries its relations to artists the caller can see; add `relation_covers` to include public image metadata for related artists; `relation_covers` without `relations` fails with 400. An artist's tracks and releases are the track and release lists filtered by `artist_id`. The `credit` field is not present on artist-level responses; it only appears when artists are included via track or release endpoints.",
     )
 }
 
@@ -1009,6 +1017,7 @@ mod tests {
                 inc: None,
                 query: Some("blue".to_string()),
                 library_id: None,
+                ids: Default::default(),
                 sort_by: None,
                 sort_order: None,
                 personal: catalog::PersonalFilter::default(),
@@ -1071,6 +1080,7 @@ mod tests {
                 inc: None,
                 query: None,
                 library_id: Some(visible_library_id),
+                ids: Default::default(),
                 sort_by: None,
                 sort_order: None,
                 personal: catalog::PersonalFilter::default(),
@@ -1137,6 +1147,7 @@ mod tests {
                 inc: None,
                 query: None,
                 library_id: None,
+                ids: Default::default(),
                 sort_by: None,
                 sort_order: None,
                 personal: catalog::PersonalFilter {
@@ -1161,6 +1172,7 @@ mod tests {
             inc: None,
             query: None,
             library_id: None,
+            ids: Default::default(),
             sort_by: sort_by.map(|value| vec![value.to_string()]),
             sort_order: sort_order.map(str::to_string),
             personal: catalog::PersonalFilter::default(),
@@ -1216,6 +1228,47 @@ mod tests {
             .await?,
             vec!["Lima", "Mike", "Charlie", "Beta", "beta", "Zulu"]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_artist_responses_ids_keep_the_named_artists_in_list_order() -> anyhow::Result<()>
+    {
+        let _guard = runtime_test_lock().await;
+        let _test_dir = initialize_test_runtime().await?;
+
+        let ids = {
+            let mut db = STATE.db.write().await;
+            let public_id = |db: &DbAny, db_id| -> anyhow::Result<String> {
+                lyra_db::lookup::find_id_by_db_id(db, db_id)?
+                    .ok_or_else(|| anyhow::anyhow!("public id missing"))
+            };
+            let charlie = insert_credited_artist(&mut db, "Charlie")?;
+            let alpha = insert_credited_artist(&mut db, "Alpha")?;
+            insert_credited_artist(&mut db, "Bravo")?;
+            let track = insert_track(&mut db, "Alpha Track")?;
+            [
+                public_id(&db, charlie)?,
+                public_id(&db, alpha)?,
+                public_id(&db, charlie)?,
+                public_id(&db, track)?,
+            ]
+            .join(",")
+        };
+        let principal = admin_principal(HashSet::new()).await;
+
+        let page = list_artist_responses(
+            &principal,
+            ArtistListOptions {
+                ids: super::super::IdsQuery::new(&ids),
+                ..list_options(None, None)
+            },
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let names: Vec<String> = page.items.into_iter().map(|artist| artist.name).collect();
+        assert_eq!(names, vec!["Alpha", "Charlie"]);
+        assert_eq!(page.total, 2);
         Ok(())
     }
 
@@ -1346,6 +1399,7 @@ mod tests {
                 inc: None,
                 query: None,
                 library_id: None,
+                ids: Default::default(),
                 sort_by: Some(vec!["name".to_string()]),
                 sort_order: Some("descending".to_string()),
                 personal: catalog::PersonalFilter::default(),
