@@ -973,6 +973,8 @@ pub(crate) struct PlayableQueue {
     pub(crate) revision: u64,
     pub(crate) snapshot: QueueSnapshot,
     pub(crate) position_ms: u64,
+    /// Whether tracks were left out, so the snapshot differs from the stored queue.
+    pub(crate) pruned: bool,
 }
 
 /// The playback's queue without the tracks missing or hidden from the user. When its current track
@@ -1061,6 +1063,7 @@ pub(crate) fn playable_queue(
             shuffle_enabled: queue.shuffle_enabled,
         },
         position_ms,
+        pruned: kept.len() != queue.track_ids.len(),
     }))
 }
 
@@ -1608,7 +1611,7 @@ mod tests {
         let paused = lyra_db::PlaybackState::Paused;
         let view = |db: &DbAny, playback: &lyra_db::playbacks::Playback| {
             playable_queue(db, user_db_id, playback, 10)
-                .map(|queue| queue.map(|queue| (queue.snapshot, queue.position_ms)))
+                .map(|queue| queue.map(|queue| (queue.snapshot, queue.position_ms, queue.pruned)))
         };
         let snapshot = |track_ids: &[&String], current_index: u64| QueueSnapshot {
             track_ids: track_ids.iter().map(|id| id.to_string()).collect(),
@@ -1633,7 +1636,7 @@ mod tests {
         );
         assert_eq!(
             view(&db, &kept)?,
-            Some((snapshot(&[&one, &two], 1), 4_000)),
+            Some((snapshot(&[&one, &two], 1), 4_000, true)),
             "a kept current track keeps its position"
         );
 
@@ -1648,7 +1651,7 @@ mod tests {
         )?;
         assert_eq!(
             view(&db, &next)?,
-            Some((snapshot(&[&one, &two], 1), 0)),
+            Some((snapshot(&[&one, &two], 1), 0, true)),
             "a dropped current track hands over to the next one, from its start"
         );
 
@@ -1663,7 +1666,7 @@ mod tests {
         )?;
         assert_eq!(
             view(&db, &back)?,
-            Some((snapshot(&[&one], 0), 0)),
+            Some((snapshot(&[&one], 0), 0, true)),
             "else to the last one before it"
         );
 
@@ -1676,7 +1679,10 @@ mod tests {
             lyra_db::PlaybackState::Completed,
             4_000,
         )?;
-        assert_eq!(view(&db, &completed)?, Some((snapshot(&[&one], 0), 0)));
+        assert_eq!(
+            view(&db, &completed)?,
+            Some((snapshot(&[&one], 0), 0, false))
+        );
 
         let elsewhere = store_queue_playback(
             &mut db,
@@ -1689,7 +1695,7 @@ mod tests {
         )?;
         assert_eq!(
             view(&db, &elsewhere)?,
-            Some((snapshot(&[&one, &two], 0), 0)),
+            Some((snapshot(&[&one, &two], 0), 0, false)),
             "a session of another track gives no position"
         );
 

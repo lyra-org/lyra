@@ -33,6 +33,10 @@ pub(super) struct QueueResponse {
     /// Where to resume the current track: the current track session's position now when it plays
     /// that track, else 0, as it is once the track completed.
     pub(super) position_ms: u64,
+    /// Whether the stored queue holds tracks missing or hidden from the caller, which this one
+    /// leaves out. Progress reports and handoffs go by the stored queue, so replace it with this one
+    /// at `revision` before either.
+    pub(super) pruned: bool,
 }
 
 impl From<playbacks::PlayableQueue> for QueueResponse {
@@ -41,6 +45,7 @@ impl From<playbacks::PlayableQueue> for QueueResponse {
             revision: queue.revision,
             snapshot: queue.snapshot,
             position_ms: queue.position_ms,
+            pruned: queue.pruned,
         }
     }
 }
@@ -130,7 +135,7 @@ pub(super) async fn replace_queue(
 #[cfg(feature = "docgen")]
 pub(super) fn get_queue_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get playback queue").description(
-        "Returns the latest queue as the caller can play it, with `position_ms` to resume its current track from. Tracks missing or hidden from the caller are left out; when that drops the current track, the next track kept becomes current, else the last one before it, from its start. A queue left with no track is not found. Pass `revision` to require an exact revision for handoff; the revision is the stored queue's.",
+        "Returns the latest queue as the caller can play it, with `position_ms` to resume its current track from. Tracks missing or hidden from the caller are left out; when that drops the current track, the next track kept becomes current, else the last one before it, from its start. A queue left with no track is not found. The revision is the stored queue's, which progress reports and handoffs go by: when `pruned` is true, replace the queue with the one returned at its `revision` before reporting progress or handing the playback off, and report a current track it changed under a new `play_id`. A handoff target given a `pruned` queue cannot complete the handoff, as replacing the queue fails it. Pass `revision` to require an exact revision for handoff.",
     ).response::<409, Json<QueueRevisionConflictResponse>>()
 }
 

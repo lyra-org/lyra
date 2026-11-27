@@ -502,6 +502,7 @@ async fn the_queue_gives_the_position_to_resume_its_current_track_from() -> anyh
     assert_eq!(queue.revision, 1);
     assert_eq!(queue.snapshot.current_index, 1);
     assert_eq!(queue.position_ms, 1_500);
+    assert!(!queue.pruned, "a fully playable queue is the stored one");
 
     {
         let mut db = STATE.db.write().await;
@@ -515,6 +516,122 @@ async fn the_queue_gives_the_position_to_resume_its_current_track_from() -> anyh
     assert_eq!(queue.snapshot.track_ids, vec![fixture.second_track_id]);
     assert_eq!(queue.snapshot.current_index, 0);
     assert_eq!(queue.position_ms, 1_500);
+    assert!(
+        queue.pruned,
+        "dropping a track other than the current one still prunes"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacing_a_pruned_queue_lets_progress_follow_it() -> anyhow::Result<()> {
+    let _guard = crate::services::testing::runtime_test_lock().await;
+    let fixture = setup_admin_with_tracks().await?;
+    let headers = fixture.headers;
+    let second_track_id = fixture.second_track_id;
+    let (_, Json(created)) = create_playback(
+        headers.clone(),
+        Json(PlaybackCreateRequest {
+            play_id: TEST_PLAY_ID.to_string(),
+            queue: QueueSnapshot {
+                track_ids: vec![fixture.first_track_id.clone(), second_track_id.clone()],
+                current_index: 0,
+                repeat_mode: playbacks::RepeatMode::None,
+                shuffle_enabled: false,
+            },
+            position_ms: Some(1_500),
+            duration_ms: Some(100_000),
+            state: Some(PlaybackState::Playing),
+            rate: None,
+            counts_as_listen: None,
+            connection_session_key: None,
+        }),
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+
+    {
+        let mut db = STATE.db.write().await;
+        let hidden = lyra_db::test_db::insert_library(&mut db, "Hidden", "/lyra-hidden")?;
+        let visible = lyra_db::test_db::insert_library(&mut db, "Visible", "/lyra-visible")?;
+        let first = lyra_db::lookup::find_node_id_by_id(&*db, &fixture.first_track_id)?.unwrap();
+        let second = lyra_db::lookup::find_node_id_by_id(&*db, &second_track_id)?.unwrap();
+        lyra_db::fixtures::connect(&mut db, hidden, first)?;
+        lyra_db::fixtures::connect(&mut db, visible, second)?;
+        lyra_db::libraries::grant_access(
+            &mut db,
+            fixture.user_db_id,
+            visible,
+            lyra_db::libraries::AccessKind::ReadWrite,
+        )?;
+        let user_role = lyra_db::roles::get_by_name(&db, lyra_db::roles::BUILTIN_USER_ROLE)?
+            .and_then(|role| role.db_id)
+            .unwrap();
+        lyra_db::roles::assign_role_to_user(&mut db, fixture.user_db_id, user_role)?;
+    }
+
+    let get = || {
+        queue::get_queue(
+            headers.clone(),
+            Path(created.id.clone()),
+            Query(queue::QueueGetQuery { revision: None }),
+        )
+    };
+    let Json(pruned) = get().await.map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert!(pruned.pruned);
+    assert_eq!(pruned.revision, 1);
+    assert_eq!(pruned.snapshot.track_ids, vec![second_track_id.clone()]);
+    assert_eq!(pruned.snapshot.current_index, 0);
+    assert_eq!(pruned.position_ms, 0);
+
+    let progress = |queue_revision, play_id: &str| {
+        report_progress(
+            headers.clone(),
+            Path(created.id.clone()),
+            Json(PlaybackProgressRequest {
+                play_id: play_id.to_string(),
+                queue_revision,
+                track_id: Some(second_track_id.clone()),
+                position_ms: Some(500),
+                duration_ms: Some(90_000),
+                state: Some(PlaybackState::Playing),
+                rate: None,
+                counts_as_listen: None,
+                connection_session_key: None,
+                handoff_token: None,
+            }),
+        )
+    };
+    let refused = match progress(1, NEXT_TEST_PLAY_ID).await {
+        Ok(_) => panic!("progress goes by the stored queue, whose current track is hidden"),
+        Err(error) => error.into_response().status(),
+    };
+    assert_eq!(refused, StatusCode::BAD_REQUEST);
+
+    let Json(replaced) = replace_queue(
+        headers.clone(),
+        Path(created.id.clone()),
+        Json(QueueReplaceRequest {
+            expected_revision: pruned.revision,
+            snapshot: pruned.snapshot.clone(),
+        }),
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert_eq!(replaced.revision, 2);
+    assert_eq!(replaced.snapshot, pruned.snapshot);
+    assert!(!replaced.pruned);
+    let Json(stored) = get().await.map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert!(!stored.pruned);
+
+    let Json(progressed) = progress(replaced.revision, NEXT_TEST_PLAY_ID)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert_eq!(progressed.queue_revision, Some(2));
+    assert_eq!(
+        progressed.current.as_ref().unwrap().track_id,
+        second_track_id
+    );
     Ok(())
 }
 
