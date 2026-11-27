@@ -75,6 +75,10 @@ A paged list endpoint takes `offset` and `limit` beside its filters and sort, an
   On catalog entities (tracks, releases, artists, genres), `inc` adds only related items bounded per
   item, holding only what the caller can see; a new one reads them through the catalog lookups
   plugins use (`services::catalog::lookups`).
+- A response references catalog entities it doesn't own by id, such as a playback queue's
+  `track_ids`, rather than adding an `inc` for their details. Clients resolve them in batches
+  through the `ids` filter of the entity's list endpoint, `GET /api/tracks?ids=`, which takes as
+  many ids as a default page holds, so one request returns every match.
 - Name order compares names first ignoring case, accents, apostrophes, and whether kana are
   hiragana, katakana or voiced, so `Édith` sorts among names starting with `e` and `バス` among
   names starting with `は`; names equal there keep a fixed order among themselves. Name ranges,
