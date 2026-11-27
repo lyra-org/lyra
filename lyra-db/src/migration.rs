@@ -33,44 +33,14 @@ use super::bootstrap::{
     DbKind,
 };
 
-mod album_artists_rule;
-mod listen_totals;
-mod overlapping_libraries;
-mod queue_unshuffled_order;
-mod reported_session_key;
-mod repository_entry_digest;
-mod reread_audio_bitrate;
-mod reread_audio_lyrics;
-mod reread_rejected_audio;
-mod secondary_release_types;
-mod sync_run_skipped_files;
-mod track_source_key;
-mod track_sources_root;
-mod unreferenced;
-
 /// The release before this version; its databases run every step in `STEPS`.
-pub(crate) const PREVIOUS_RELEASE: Option<&str> = Some("0.0.1");
+pub(crate) const PREVIOUS_RELEASE: Option<&str> = Some("0.0.2");
 
 pub(crate) type Step = fn(&mut DbAnyTransactionMut<'_>) -> anyhow::Result<()>;
 
 /// Rewrites stored data from the shape `PREVIOUS_RELEASE` left it in, one
 /// change at a time. Append only: databases record how many steps they ran.
-pub(crate) const STEPS: &[Step] = &[
-    reported_session_key::run,
-    listen_totals::run,
-    unreferenced::run,
-    track_source_key::run,
-    track_sources_root::run,
-    repository_entry_digest::run,
-    overlapping_libraries::run,
-    secondary_release_types::run,
-    album_artists_rule::run,
-    sync_run_skipped_files::run,
-    reread_rejected_audio::run,
-    reread_audio_lyrics::run,
-    reread_audio_bitrate::run,
-    queue_unshuffled_order::run,
-];
+pub(crate) const STEPS: &[Step] = &[];
 
 const STAMP_ALIAS: &str = "server";
 const VERSION_KEY: &str = "lyra_version";
