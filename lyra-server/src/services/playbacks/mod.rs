@@ -32,6 +32,7 @@ mod reported;
 mod reporting;
 mod saved;
 pub(crate) mod socket_claims;
+pub(crate) mod source;
 
 pub(crate) use active::list_active;
 pub(crate) use removal::{
@@ -57,7 +58,10 @@ pub(crate) use saved::{
 };
 
 pub(crate) const QUEUE_ITEM_HARD_CAP: usize = 1_000;
-pub(crate) use lyra_db::playbacks::RepeatMode;
+pub(crate) use lyra_db::playbacks::{
+    QueueSource,
+    RepeatMode,
+};
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -73,6 +77,13 @@ pub(crate) struct QueueSnapshot {
     /// off returns to. The server never shuffles a queue; clients send both orders.
     #[serde(default)]
     pub(crate) unshuffled_track_ids: Option<Vec<String>>,
+    /// What the queue plays from, for clients to show. `playlist`, `release`, `artist`, `genre` and
+    /// `label` name an entity by its public `id`, which a write needs to exist and be visible to
+    /// the caller; `favorites`, `search` and `mix` take no `id`. A write without one stores none.
+    /// A read gives null once the entity is gone or hidden from the caller, without setting
+    /// `pruned`.
+    #[serde(default)]
+    pub(crate) source: Option<QueueSource>,
 }
 
 impl QueueSnapshot {
@@ -83,6 +94,7 @@ impl QueueSnapshot {
             current_index: 0,
             repeat_mode: RepeatMode::None,
             unshuffled_track_ids: None,
+            source: None,
         }
     }
 
@@ -100,6 +112,7 @@ pub(crate) fn queue_from_playback(
         current_index: stored.current_index,
         repeat_mode: stored.repeat_mode,
         unshuffled_track_ids: stored.unshuffled_track_ids.clone(),
+        source: stored.source.clone(),
     };
     let current_index = usize::try_from(queue.current_index).ok();
     if queue.track_ids.is_empty()
@@ -276,6 +289,7 @@ pub(crate) fn create_playback(
             current_index: snapshot.current_index,
             repeat_mode: snapshot.repeat_mode,
             unshuffled_track_ids: snapshot.unshuffled_track_ids,
+            source: snapshot.source,
         }),
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
@@ -877,6 +891,9 @@ pub(crate) fn validate_queue(
             "unshuffled_track_ids must hold the ids of track_ids, each as many times".to_string(),
         ));
     }
+    if let Some(source) = &snapshot.source {
+        source::validate(db, principal, source)?;
+    }
 
     let mut current_track_db_id = None;
     let mut validated_tracks = HashMap::new();
@@ -994,10 +1011,12 @@ pub(crate) struct PlayableQueue {
 /// The playback's queue without the tracks missing or hidden from the user. When its current track
 /// is dropped, the next track kept becomes current, else the last one before it, from its start.
 /// The position is the current session's when that session plays the current track, and 0 once it
-/// completed. `None` when no track is kept.
+/// completed. The source is left out when the user doesn't see it, playlists through `playlists`.
+/// `None` when no track is kept.
 pub(crate) fn playable_queue(
     db: &impl lyra_db::DbAccess,
     user_db_id: DbId,
+    playlists: access::PlaylistView,
     playback: &lyra_db::playbacks::Playback,
     now_ms: u64,
 ) -> Result<Option<PlayableQueue>, PlaybackError> {
@@ -1079,6 +1098,7 @@ pub(crate) fn playable_queue(
                     .filter(|id| playable.get(id.as_str()).is_some_and(Option::is_some))
                     .collect()
             }),
+            source: source::readable(db, user_db_id, playlists, queue.source)?,
         },
         position_ms,
         pruned: kept.len() != queue.track_ids.len(),
@@ -1242,6 +1262,7 @@ pub(crate) fn replace_queue(
                 current_index: snapshot.current_index,
                 repeat_mode: snapshot.repeat_mode,
                 unshuffled_track_ids: snapshot.unshuffled_track_ids.clone(),
+                source: snapshot.source.clone(),
                 updated_at_ms: now_ms,
                 clear_current_session,
             },
@@ -1403,6 +1424,7 @@ mod tests {
                 current_index,
                 repeat_mode: RepeatMode::All,
                 unshuffled_track_ids: None,
+                source: None,
             }),
             created_at_ms: 1,
             updated_at_ms: 1,
@@ -1451,6 +1473,7 @@ mod tests {
                 current_index: (QUEUE_ITEM_HARD_CAP - 1) as u64,
                 repeat_mode: RepeatMode::None,
                 unshuffled_track_ids: None,
+                source: None,
             },
         )?;
         assert_eq!(repeated.current_track_db_id, first_track_db_id);
@@ -1483,6 +1506,7 @@ mod tests {
                     repeat_mode: RepeatMode::None,
                     unshuffled_track_ids: unshuffled
                         .map(|ids| ids.iter().map(ToString::to_string).collect()),
+                    source: None,
                 },
             )
             .map(|validated| validated.snapshot.unshuffled_track_ids)
@@ -1527,6 +1551,7 @@ mod tests {
                     current_index: 0,
                     repeat_mode: RepeatMode::None,
                     unshuffled_track_ids,
+                    source: None,
                 },
             )?;
             Ok(counting.reads())
@@ -1701,7 +1726,7 @@ mod tests {
         } = scoped_listener()?;
         let paused = lyra_db::PlaybackState::Paused;
         let view = |db: &DbAny, playback: &lyra_db::playbacks::Playback| {
-            playable_queue(db, user_db_id, playback, 10)
+            playable_queue(db, user_db_id, access::PlaylistView::Role, playback, 10)
                 .map(|queue| queue.map(|queue| (queue.snapshot, queue.position_ms, queue.pruned)))
         };
         let snapshot = |track_ids: &[&String], current_index: u64| QueueSnapshot {
@@ -1709,6 +1734,7 @@ mod tests {
             current_index,
             repeat_mode: RepeatMode::All,
             unshuffled_track_ids: None,
+            source: None,
         };
 
         let kept = store_queue_playback(
@@ -1721,7 +1747,8 @@ mod tests {
             4_000,
         )?;
         assert_eq!(
-            playable_queue(&db, user_db_id, &kept, 10)?.map(|queue| queue.revision),
+            playable_queue(&db, user_db_id, access::PlaylistView::Role, &kept, 10)?
+                .map(|queue| queue.revision),
             Some(3),
             "the revision is the stored queue's"
         );
@@ -1835,13 +1862,15 @@ mod tests {
                     unshuffled_track_ids: Some(ids(&[&hidden, &one, &hidden, &two])),
                     updated_at_ms: 2,
                     clear_current_session: false,
+                    source: None,
                 },
             )
         })?;
 
         let playback =
             lyra_db::playbacks::get_by_id(&db, playback_db_id)?.expect("stored playback");
-        let queue = playable_queue(&db, user_db_id, &playback, 10)?.expect("playable queue");
+        let queue = playable_queue(&db, user_db_id, access::PlaylistView::Role, &playback, 10)?
+            .expect("playable queue");
         assert!(queue.pruned);
         assert_eq!(queue.snapshot.track_ids, ids(&[&two, &one]));
         assert_eq!(

@@ -133,6 +133,7 @@ pub(crate) fn merge_release_into_inside_tx(
     lyra_db::favorites::retarget(db, loser, winner, RetargetLookup::Target)?;
     lyra_db::ratings::retarget(db, loser, winner, RetargetLookup::Target)?;
     lyra_db::tags::retarget(db, loser, winner, RetargetLookup::Target)?;
+    lyra_db::playbacks::retarget_sources(db, loser, winner)?;
 
     // The winner keeps its own covers and takes the loser's for the sources it lacks.
     lyra_db::covers::adopt_missing(db, winner, loser)?;

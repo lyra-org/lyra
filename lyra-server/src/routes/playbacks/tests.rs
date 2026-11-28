@@ -166,6 +166,7 @@ fn active_filter_requires_a_live_current_session() {
             current_index: 0,
             repeat_mode: playbacks::RepeatMode::None,
             unshuffled_track_ids: None,
+            source: None,
         }),
         created_at_ms: 1,
         updated_at_ms: 1,
@@ -382,6 +383,7 @@ async fn create_replace_queue_and_advance_current_track() -> anyhow::Result<()> 
                 current_index: 0,
                 repeat_mode: playbacks::RepeatMode::All,
                 unshuffled_track_ids: None,
+                source: None,
             },
             position_ms: Some(0),
             duration_ms: Some(100_000),
@@ -411,6 +413,7 @@ async fn create_replace_queue_and_advance_current_track() -> anyhow::Result<()> 
                 current_index: 1,
                 repeat_mode: playbacks::RepeatMode::All,
                 unshuffled_track_ids: None,
+                source: None,
             },
         }),
     )
@@ -582,6 +585,217 @@ async fn a_queue_is_shuffled_while_it_has_an_unshuffled_order() -> anyhow::Resul
 }
 
 #[tokio::test]
+async fn a_queue_keeps_the_source_it_plays_from() -> anyhow::Result<()> {
+    let _guard = crate::services::testing::runtime_test_lock().await;
+    let fixture = setup_admin_with_tracks().await?;
+    let headers = fixture.headers;
+    let track = fixture.first_track_id;
+    let (playlist, entities) = {
+        let mut db = STATE.db.write().await;
+        let release = lyra_db::fixtures::insert_release(&mut db, "Release")?;
+        let artist = lyra_db::fixtures::insert_artist(&mut db, "Artist")?;
+        lyra_db::genres::sync_release_genres(&mut *db, release, &["Rock".to_string()])?;
+        lyra_db::labels::sync_release_labels(
+            &mut db,
+            release,
+            &[lyra_db::labels::LabelInput {
+                name: "Label".to_string(),
+                catalog_number: None,
+                external_id: None,
+            }],
+        )?;
+        let playlist = lyra_db::playlists::create(
+            &mut db,
+            &lyra_db::Playlist {
+                db_id: None,
+                id: nanoid(),
+                name: "Mix".to_string(),
+                description: None,
+                is_public: None,
+                created_at_ms: None,
+                updated_at_ms: None,
+            },
+            fixture.user_db_id,
+        )?;
+        let genre = lyra_db::genres::find_by_name(&*db, "Rock")?.unwrap();
+        let label = lyra_db::labels::find_by_name(&*db, "Label")?.unwrap();
+        let empty_genre = lyra_db::genres::resolve_by_name(&mut *db, "Empty")?;
+        let empty_label = lyra_db::labels::resolve(
+            &mut db,
+            &lyra_db::labels::ResolveLabel {
+                name: "Empty",
+                external_id: None,
+            },
+        )?;
+        let entities = [
+            ("playlist", playlist),
+            ("release", release),
+            ("artist", artist),
+            ("genre", genre),
+            ("label", label),
+            ("genre", empty_genre),
+            ("label", empty_label),
+        ]
+        .into_iter()
+        .map(|(kind, db_id)| Ok((kind, resolve_id(&*db, db_id)?)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+        (playlist, entities)
+    };
+    let create = |source: serde_json::Value| {
+        let headers = headers.clone();
+        let track = track.clone();
+        async move {
+            let request = serde_json::from_value(serde_json::json!({
+                "play_id": nanoid(),
+                "track_ids": [track],
+                "current_index": 0,
+                "repeat_mode": "none",
+                "source": source,
+            }))?;
+            create_playback(headers, Json(request))
+                .await
+                .map(|(_, Json(created))| created.id)
+                .map_err(|error| anyhow::anyhow!("{}", error.into_response().status()))
+        }
+    };
+    let queue = |id: String| {
+        let headers = headers.clone();
+        async move {
+            let Json(queue) = queue::get_queue(
+                headers,
+                Path(id),
+                Query(queue::QueueGetQuery { revision: None }),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            anyhow::Ok(serde_json::to_value(&queue)?)
+        }
+    };
+
+    let (entities, empty) = entities.split_at(5);
+    for (kind, id) in entities {
+        let source = serde_json::json!({ "kind": kind, "id": id });
+        let created = create(source.clone()).await?;
+        assert_eq!(queue(created).await?["source"], source, "{kind}");
+    }
+    for kind in ["favorites", "search", "mix"] {
+        let created = create(serde_json::json!({ "kind": kind })).await?;
+        assert_eq!(
+            queue(created).await?["source"],
+            serde_json::json!({ "kind": kind })
+        );
+    }
+    let bad_request = StatusCode::BAD_REQUEST.to_string();
+    let release = &entities[1].1;
+    for (source, why) in [
+        (
+            serde_json::json!({ "kind": "playlist", "id": release }),
+            "the id names an entity of another kind",
+        ),
+        (
+            serde_json::json!({ "kind": "release", "id": "missing" }),
+            "the id names nothing",
+        ),
+        (
+            serde_json::json!({ "kind": "genre", "id": empty[0].1 }),
+            "the genre is on no release",
+        ),
+        (
+            serde_json::json!({ "kind": "label", "id": empty[1].1 }),
+            "the label is on no release",
+        ),
+    ] {
+        let error = create(source).await.expect_err(why);
+        assert_eq!(error.to_string(), bad_request, "{why}");
+    }
+    for (source, expected) in [
+        (
+            serde_json::json!({ "kind": "radio" }),
+            "unknown variant `radio`",
+        ),
+        (
+            serde_json::json!({ "kind": "release" }),
+            "missing field `id`",
+        ),
+        (
+            serde_json::json!({ "kind": "search", "id": release }),
+            "unknown field `id`",
+        ),
+    ] {
+        let error = create(source).await.expect_err(expected);
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    let playlist_id = entities[0].1.clone();
+    let created = create(serde_json::json!({ "kind": "playlist", "id": playlist_id })).await?;
+    let replace = |revision: u64, source: Option<serde_json::Value>| {
+        let mut body = serde_json::json!({
+            "expected_revision": revision,
+            "track_ids": [track],
+            "current_index": 0,
+            "repeat_mode": "none",
+        });
+        if let Some(source) = source {
+            body["source"] = source;
+        }
+        let headers = headers.clone();
+        let id = created.clone();
+        async move {
+            let Json(queue) = replace_queue(headers, Path(id), Json(serde_json::from_value(body)?))
+                .await
+                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            anyhow::Ok(serde_json::to_value(&queue)?)
+        }
+    };
+    let mix = serde_json::json!({ "kind": "mix" });
+    assert_eq!(replace(1, Some(mix.clone())).await?["source"], mix);
+    assert_eq!(
+        replace(2, None).await?["source"],
+        serde_json::Value::Null,
+        "a replacement without one has none"
+    );
+    let playlist_source = serde_json::json!({ "kind": "playlist", "id": playlist_id });
+    replace(3, Some(playlist_source.clone())).await?;
+    assert_eq!(
+        replace(4, Some(serde_json::Value::Null)).await?["source"],
+        serde_json::Value::Null,
+        "nor does one with null"
+    );
+    assert_eq!(replace(5, Some(playlist_source)).await?["revision"], 6);
+
+    lyra_db::playlists::delete(&mut *STATE.db.write().await, playlist)?;
+    let read = queue(created.clone()).await?;
+    assert_eq!(
+        read["source"],
+        serde_json::Value::Null,
+        "a deleted playlist"
+    );
+    assert_eq!(read["pruned"], false);
+    assert_eq!(read["revision"], 6);
+    {
+        let db = STATE.db.read().await;
+        let playback_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &created)?.unwrap();
+        assert!(
+            lyra_db::playbacks::get_by_id(&*db, playback_db_id)?
+                .unwrap()
+                .queue()
+                .unwrap()
+                .source
+                .is_none(),
+            "the playlist took the source with it"
+        );
+    }
+    let error = replace(
+        6,
+        Some(serde_json::json!({ "kind": "playlist", "id": playlist_id })),
+    )
+    .await
+    .expect_err("the playlist is gone");
+    assert!(error.to_string().contains("playlist not found"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_queue_gives_the_position_to_resume_its_current_track_from() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
     let fixture = setup_admin_with_tracks().await?;
@@ -598,6 +812,7 @@ async fn the_queue_gives_the_position_to_resume_its_current_track_from() -> anyh
                 current_index: 1,
                 repeat_mode: playbacks::RepeatMode::None,
                 unshuffled_track_ids: None,
+                source: None,
             },
             position_ms: Some(1_500),
             duration_ms: Some(100_000),
@@ -661,6 +876,7 @@ async fn replacing_a_pruned_queue_lets_progress_follow_it() -> anyhow::Result<()
                     second_track_id.clone(),
                     fixture.first_track_id.clone(),
                 ]),
+                source: None,
             },
             position_ms: Some(1_500),
             duration_ms: Some(100_000),

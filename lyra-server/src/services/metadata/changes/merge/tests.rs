@@ -24,6 +24,7 @@ use lyra_db::{
     },
     labels::ResolveLabel,
     metadata::layers::edges::LayerCreditInput,
+    playbacks::QueueSource,
     roots::{
         self,
         Root,
@@ -88,6 +89,43 @@ fn public_id(db: &DbAny, id: DbId) -> String {
 
 fn public_ids(db: &DbAny, ids: &[DbId]) -> Vec<String> {
     ids.iter().map(|&id| public_id(db, id)).collect()
+}
+
+/// A playback for each of `entities`, whose queue plays from it as `source` names it.
+fn playbacks_from(
+    db: &mut DbAny,
+    entities: &[DbId],
+    source: fn(String) -> QueueSource,
+) -> anyhow::Result<Vec<DbId>> {
+    let user = insert_user(db, &format!("listener-{}", nanoid()))?;
+    entities
+        .iter()
+        .map(|&entity| {
+            let id = public_id(db, entity);
+            lyra_db::fixtures::insert_sourced_playback(db, user, source(id))
+        })
+        .collect()
+}
+
+/// That each of the playbacks plays from `winner`, as `source` names it, the merges having moved
+/// their sources onto it.
+fn assert_sources_moved_to(
+    db: &DbAny,
+    playbacks: &[DbId],
+    winner: DbId,
+    source: fn(String) -> QueueSource,
+) -> anyhow::Result<()> {
+    for &playback in playbacks {
+        assert_eq!(
+            lyra_db::fixtures::queue_source(db, playback)?,
+            Some(source(public_id(db, winner)))
+        );
+    }
+    assert_eq!(
+        lyra_db::playbacks::count_sources_naming(db, winner)?,
+        playbacks.len() as u64
+    );
+    Ok(())
 }
 
 fn operation_error(error: ChangeSetError) -> ChangeError {
@@ -710,11 +748,14 @@ async fn chained_artist_merges_leave_one_of_each_row() -> anyhow::Result<()> {
         }
         artists
     };
+    let artist = |id| QueueSource::Artist { id };
+    let playbacks = playbacks_from(&mut *STATE.db.write().await, &[second, third], artist)?;
 
     merge_ids(&admin, second, &[third]).await?;
     merge_ids(&admin, first, &[second]).await?;
 
     let db = STATE.db.read().await;
+    assert_sources_moved_to(&db, &playbacks, first, artist)?;
     assert_eq!(nodes_of_kind(&db, "ExternalId")?, 1);
     assert_eq!(nodes_of_kind(&db, "ExternalIdAlias")?, 2);
     for value in ["a", "b", "c"] {
@@ -738,11 +779,14 @@ async fn chained_genre_merges_leave_one_of_each_row() -> anyhow::Result<()> {
         let third = resolve_with_id(&mut db, "Third", "c")?;
         [first, second, third]
     };
+    let genre = |id| QueueSource::Genre { id };
+    let playbacks = playbacks_from(&mut *STATE.db.write().await, &[second, third], genre)?;
 
     merge_ids(&admin, second, &[third]).await?;
     merge_ids(&admin, first, &[second]).await?;
 
     let mut db = STATE.db.write().await;
+    assert_sources_moved_to(&db, &playbacks, first, genre)?;
     assert_eq!(genre_count(&db)?, 1);
     assert_eq!(nodes_of_kind(&db, "GenreAlias")?, 2);
     assert_eq!(nodes_of_kind(&db, "ExternalId")?, 1);
@@ -777,11 +821,14 @@ async fn chained_label_merges_leave_one_of_each_row() -> anyhow::Result<()> {
         }
         <[DbId; 3]>::try_from(labels).expect("three labels")
     };
+    let label = |id| QueueSource::Label { id };
+    let playbacks = playbacks_from(&mut *STATE.db.write().await, &[second, third], label)?;
 
     merge_ids(&admin, second, &[third]).await?;
     merge_ids(&admin, first, &[second]).await?;
 
     let db = STATE.db.read().await;
+    assert_sources_moved_to(&db, &playbacks, first, label)?;
     assert_eq!(label_count(&db)?, 1);
     assert_eq!(nodes_of_kind(&db, "LabelAlias")?, 2);
     assert_eq!(nodes_of_kind(&db, "ExternalId")?, 1);
@@ -815,11 +862,14 @@ async fn chained_release_merges_leave_one_of_each_row() -> anyhow::Result<()> {
         }
         releases
     };
+    let release = |id| QueueSource::Release { id };
+    let playbacks = playbacks_from(&mut *STATE.db.write().await, &[second, third], release)?;
 
     merge_ids(&admin, second, &[third]).await?;
     merge_ids(&admin, first, &[second]).await?;
 
     let db = STATE.db.read().await;
+    assert_sources_moved_to(&db, &playbacks, first, release)?;
     assert_eq!(roots::member_ids(&*db, Root::Releases)?, [first]);
     assert_eq!(lyra_db::tracks::get_direct(&*db, first)?.len(), 3);
     assert_eq!(nodes_of_kind(&db, "ExternalId")?, 1);

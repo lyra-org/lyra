@@ -426,6 +426,17 @@ struct Playback {
     plugin: Option<String>,
     /// When the playback and its play last changed, in Unix milliseconds; now by default.
     updated: Option<u64>,
+    /// What the queue plays from.
+    source: Option<PlaybackQueueSource>,
+}
+
+/// A queue's source, naming its entity by fixture key.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaybackQueueSource {
+    kind: String,
+    /// The fixture key of the artist, release, playlist or genre an entity kind names.
+    target: Option<String>,
 }
 
 /// What the test receives as its chunk's first `...`: user and library ids, API key secrets, session
@@ -1438,6 +1449,31 @@ impl Fixture {
             live_until_ms: 0,
             created_at_ms: updated_at_ms,
         };
+        let source = playback
+            .source
+            .as_ref()
+            .map(|source| {
+                let id = source
+                    .target
+                    .as_deref()
+                    .map(|key| {
+                        let db_id = match keys.genres.get(key) {
+                            Some(name) => lyra_db::genres::find_by_name(db, name)?
+                                .with_context(|| format!("fixture genre `{key}` is stored"))?,
+                            None => keys.entity(key)?.0,
+                        };
+                        lyra_db::lookup::find_id_by_db_id(db, db_id)?
+                            .context("fixture source has a public id")
+                    })
+                    .transpose()?;
+                let mut json = serde_json::json!({ "kind": source.kind });
+                if let Some(id) = id {
+                    json["id"] = id.into();
+                }
+                serde_json::from_value::<lyra_db::playbacks::QueueSource>(json)
+                    .with_context(|| format!("fixture source of kind `{}`", source.kind))
+            })
+            .transpose()?;
         let stored = lyra_db::playbacks::Playback {
             db_id: None,
             id: lyra_db::nanoid(),
@@ -1447,6 +1483,7 @@ impl Fixture {
                 current_index: playback.current,
                 repeat_mode: lyra_db::playbacks::RepeatMode::None,
                 unshuffled_track_ids: None,
+                source,
             }),
             created_at_ms: updated_at_ms,
             updated_at_ms,

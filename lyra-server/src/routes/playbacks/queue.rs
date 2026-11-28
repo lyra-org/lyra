@@ -57,10 +57,16 @@ fn playable_queue(
     id: &str,
     current_ms: u64,
 ) -> Result<QueueResponse, AppError> {
-    playbacks::playable_queue(db, user_db_id, playback, current_ms)
-        .map_err(map_playback_error)?
-        .map(QueueResponse::from)
-        .ok_or_else(|| AppError::not_found(format!("playback not found: {id}")))
+    playbacks::playable_queue(
+        db,
+        user_db_id,
+        crate::services::auth::access::PlaylistView::Role,
+        playback,
+        current_ms,
+    )
+    .map_err(map_playback_error)?
+    .map(QueueResponse::from)
+    .ok_or_else(|| AppError::not_found(format!("playback not found: {id}")))
 }
 
 pub(super) async fn get_queue(
@@ -142,6 +148,6 @@ pub(super) fn get_queue_docs(op: TransformOperation) -> TransformOperation {
 #[cfg(feature = "docgen")]
 pub(super) fn replace_queue_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Replace playback queue").description(
-        "Atomically replaces the full queue when `expected_revision` matches and increments the server-controlled revision. A queue without `unshuffled_track_ids` is unshuffled. Returns the queue as `GET` does.",
+        "Atomically replaces the full queue when `expected_revision` matches and increments the server-controlled revision. A queue without `unshuffled_track_ids` is unshuffled, and one without `source` plays from none. Returns the queue as `GET` does.",
     ).response::<409, Json<QueueRevisionConflictResponse>>()
 }

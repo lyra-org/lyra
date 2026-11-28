@@ -59,6 +59,7 @@ use crate::{
             owners,
         },
         playback_sessions as playbacks,
+        playbacks::QueueSource,
         remote::{
             connections,
             constants::{
@@ -116,7 +117,11 @@ struct LatestQueueInfo {
     client_name: Option<String>,
     plugin_id: Option<String>,
     updated_at_ms: u64,
+    source: Option<QueueSource>,
 }
+
+/// [`QueueSource`] as Luau reads it.
+struct LuauQueueSource;
 
 #[derive(Clone, Debug, Deserialize)]
 struct SendCommandRequest {
@@ -134,6 +139,8 @@ enum SendCommandAction {
         placement: PlayPlacement,
         start_index: Option<u64>,
         start_position_ms: Option<u64>,
+        #[serde(default)]
+        source: Option<QueueSource>,
     },
     Pause,
     Unpause,
@@ -161,11 +168,13 @@ impl From<SendCommandAction> for RemoteCommand {
                 placement,
                 start_index,
                 start_position_ms,
+                source,
             } => Self::PlayTracks {
                 track_ids,
                 placement,
                 start_index,
                 start_position_ms,
+                source,
             },
             SendCommandAction::Pause => Self::Pause,
             SendCommandAction::Unpause => Self::Unpause,
@@ -593,11 +602,12 @@ impl PlaybackSessionsModule {
             client_name: latest.client_name,
             plugin_id: latest.plugin_id,
             updated_at_ms: latest.updated_at_ms,
+            source: latest.queue.snapshot.source,
         })
     }
 
     #[harmony(
-        description = "Sends a remote control command to a connection, returning once it is queued for the target, or for `handoff_queue` once the target applied it. Raises a `not_found` error when the source or target connection or its user is missing, or a `play_tracks` track is missing or hidden from the target's user; a `forbidden` error when the caller may not control the target; and a `conflict` error when the target did not declare the command. A request that doesn't match its `action`, a `play_tracks` command with no track ids, past `MAX_PLAY_TRACK_IDS` of them, or whose `start_index` is outside them, and a `set_volume` level that isn't a number, raise an `invalid` error, sending nothing; a value with no JSON form, such as a function, raises an error with no kind.",
+        description = "Sends a remote control command to a connection, returning once it is queued for the target, or for `handoff_queue` once the target applied it. Raises a `not_found` error when the source or target connection or its user is missing, or a `play_tracks` track or `source` entity is missing or hidden from the target's user; a `forbidden` error when the caller may not control the target; and a `conflict` error when the target did not declare the command. A request that doesn't match its `action`, a `play_tracks` command with no track ids, past `MAX_PLAY_TRACK_IDS` of them, whose `start_index` is outside them, or with a `source` and a placement other than `now`, and a `set_volume` level that isn't a number, raise an `invalid` error, sending nothing; a value with no JSON form, such as a function, raises an error with no kind.",
         args(request: SendCommandRequest)
     )]
     async fn send_command(
@@ -630,7 +640,9 @@ fn control_error(error: ControlError) -> luau::Error {
         ControlError::SourceNotFound
         | ControlError::TargetNotFound
         | ControlError::UserNotFound => kinded(ErrorKind::NotFound, error),
-        ControlError::TrackUnavailable => kinded(ErrorKind::NotFound, error),
+        ControlError::TrackUnavailable | ControlError::SourceUnavailable => {
+            kinded(ErrorKind::NotFound, error)
+        }
         ControlError::NotAuthorized => kinded(ErrorKind::Forbidden, error),
         ControlError::Unsupported(_) => kinded(ErrorKind::Conflict, error),
         ControlError::InvalidLevel | ControlError::InvalidPlayTracks(_) => {
@@ -717,10 +729,17 @@ pub(crate) fn render_luau_definition() -> std::result::Result<String, std::fmt::
             LuauRemoteAction::type_alias_descriptor(),
             LuauPlayPlacement::type_alias_descriptor(),
             TypeAliasDescriptor::new(
+                "QueueSource",
+                queue_source_type(),
+                Some(
+                    "What a playback queue plays from, tagged by `kind`: `playlist`, `release`, `artist`, `genre` and `label` name an entity by its public `id`; `favorites`, `search` and `mix` name none.",
+                ),
+            ),
+            TypeAliasDescriptor::new(
                 "SendCommandRequest",
                 send_command_request_type(),
                 Some(
-                    "A remote control command for the connection `connection_id`, as `list_connections` gives it, tagged by `action`. `play_tracks` takes public track ids in order and with repeats, at most `MAX_PLAY_TRACK_IDS`; `start_index` is the 0-based index in them to start from, by default the first, and `start_position_ms` where to start that track, by default its beginning. `set_volume`'s `level` is on a scale of 0 to 1, clamped to it. `handoff_queue` takes a durable playback id and its exact queue revision.",
+                    "A remote control command for the connection `connection_id`, as `list_connections` gives it, tagged by `action`. `play_tracks` takes public track ids in order and with repeats, at most `MAX_PLAY_TRACK_IDS`; `start_index` is the 0-based index in them to start from, by default the first, and `start_position_ms` where to start that track, by default its beginning. Its optional `source`, only with placement `now`, is what the tracks play from, which the target's queue takes; tracks added with `next` or `last` keep the source of the queue they join. `set_volume`'s `level` is on a scale of 0 to 1, clamped to it. `handoff_queue` takes a durable playback id and its exact queue revision.",
                 ),
             ),
         ],
@@ -867,9 +886,51 @@ impl DescribeInterface for LatestQueueInfo {
                 ty: u64::luau_type(),
                 description: Some("When the playback last changed."),
             },
+            FieldDescriptor {
+                name: "source",
+                ty: Option::<LuauQueueSource>::luau_type(),
+                description: Some("What the queue plays from; nil when it names none, or an entity gone or hidden from the caller."),
+            },
         ]);
         descriptor
     }
+}
+
+impl LuauTypeInfo for LuauQueueSource {
+    fn luau_type() -> LuauType {
+        LuauType::literal("QueueSource")
+    }
+}
+
+/// [`QueueSource`] as Luau reads it: one table type per kind, those naming an entity with its
+/// `id`.
+#[cfg(any(test, feature = "docgen"))]
+fn queue_source_type() -> LuauType {
+    let kind = |kind: &'static str, entity: bool| {
+        let mut fields = vec![FieldDescriptor {
+            name: "kind",
+            ty: LuauType::string_literal(kind),
+            description: None,
+        }];
+        if entity {
+            fields.push(FieldDescriptor {
+                name: "id",
+                ty: String::luau_type(),
+                description: None,
+            });
+        }
+        LuauType::object(fields)
+    };
+    LuauType::union(vec![
+        kind("playlist", true),
+        kind("release", true),
+        kind("artist", true),
+        kind("genre", true),
+        kind("label", true),
+        kind("favorites", false),
+        kind("search", false),
+        kind("mix", false),
+    ])
 }
 
 #[cfg(feature = "docgen")]
@@ -905,6 +966,7 @@ fn send_command_request_type() -> LuauType {
                 ("placement", LuauPlayPlacement::luau_type()),
                 ("start_index", Option::<u64>::luau_type()),
                 ("start_position_ms", Option::<u64>::luau_type()),
+                ("source", Option::<LuauQueueSource>::luau_type()),
             ],
         ),
         command("pause", vec![]),
@@ -1376,6 +1438,45 @@ mod tests {
         actions.sort_unstable();
         declared.sort_unstable();
         assert_eq!(declared, actions);
+    }
+
+    #[test]
+    fn queue_source_type_declares_every_kind_and_decodes_it() {
+        let LuauType::Union(members) = queue_source_type() else {
+            panic!("a union of the kinds");
+        };
+        let mut declared = Vec::new();
+        for member in members {
+            let LuauType::Object(fields) = member else {
+                panic!("a table type");
+            };
+            let json = fields
+                .iter()
+                .filter_map(|field| Some((field.name.to_string(), sample(&field.ty)?)))
+                .collect::<serde_json::Map<_, _>>();
+            let source: QueueSource = serde_json::from_value(serde_json::Value::Object(json))
+                .expect("a declared source decodes");
+            assert_eq!(
+                fields.iter().any(|field| field.name == "id"),
+                source.entity_id().is_some()
+            );
+            declared.push(source.kind());
+        }
+        let id = || "id".to_string();
+        let every = [
+            QueueSource::Playlist { id: id() },
+            QueueSource::Release { id: id() },
+            QueueSource::Artist { id: id() },
+            QueueSource::Genre { id: id() },
+            QueueSource::Label { id: id() },
+            QueueSource::Favorites {},
+            QueueSource::Search {},
+            QueueSource::Mix {},
+        ];
+        assert_eq!(
+            declared,
+            every.iter().map(QueueSource::kind).collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -73,6 +73,7 @@ async fn handle_command(cmd: ClientCommand, connection_id: ConnectionId) -> Resp
                 placement: c.placement,
                 start_index: c.start_index,
                 start_position_ms: c.start_position_ms,
+                source: c.source,
             },
         ),
         ClientCommand::Pause(c) => (c.id, c.target, RemoteCommand::Pause),

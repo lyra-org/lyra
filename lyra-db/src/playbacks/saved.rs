@@ -143,6 +143,7 @@ mod tests {
                 current_index: 0,
                 repeat_mode: RepeatMode::None,
                 unshuffled_track_ids: None,
+                source: None,
             }),
             created_at_ms: 1,
             updated_at_ms: 1,

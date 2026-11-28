@@ -62,6 +62,7 @@ current = 1
 position_ms = 4000
 client_name = "Lyra Web"
 updated = 1700000002000
+source = { kind = "release", target = "album" }
 
 # The newest queue, with nothing left to play.
 [[playbacks]]
@@ -78,3 +79,4 @@ tracks = ["one", "hidden"]
 client_name = "Tablet"
 plugin = "test"
 updated = 1700000000000
+source = { kind = "search" }

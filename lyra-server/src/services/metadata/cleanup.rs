@@ -244,14 +244,15 @@ fn select_merge_winner(
     artist_lookup: &HashMap<DbId, Artist>,
     artist_ids: &[DbId],
 ) -> anyhow::Result<DbId> {
-    // Layer edges are not effective references, so they never pick the winner; nor is waiting
-    // for a collection.
+    // Layer edges and the queues playing from an artist are not effective references, so they
+    // never pick the winner; nor is waiting for a collection.
     let mut edge_counts = edge_count_map(db, artist_ids)?;
     for (&artist_id, count) in &mut edge_counts {
         *count = count
             .saturating_sub(lyra_db::metadata::layers::edges::reference_count(
                 db, artist_id,
             )?)
+            .saturating_sub(lyra_db::playbacks::count_sources_naming(db, artist_id)?)
             .saturating_sub(u64::from(lyra_db::orphans::is_artist_candidate(
                 db, artist_id,
             )?));
@@ -367,6 +368,7 @@ pub(super) fn merge_artist_into(
     lyra_db::favorites::retarget(db, loser, winner, RetargetLookup::Owners)?;
     lyra_db::ratings::retarget(db, loser, winner, RetargetLookup::Owners)?;
     lyra_db::tags::retarget(db, loser, winner, RetargetLookup::Owners)?;
+    lyra_db::playbacks::retarget_sources(db, loser, winner)?;
     lyra_db::covers::adopt_missing(db, winner, loser)?;
     // `merge_artist_into` runs inside `deduplicate_artists_by_external_id`'s outer
     // `transaction_mut`; use the in-txn variant — agdb does not support reentrant transactions.
@@ -798,6 +800,65 @@ mod tests {
         };
         assert_eq!(tags(&db, alice)?, ["kept", "moved"]);
         assert_eq!(tags(&db, bob)?, ["bob"]);
+        Ok(())
+    }
+
+    #[test]
+    fn queues_playing_from_an_artist_neither_pick_the_winner_nor_stay_on_the_loser()
+    -> anyhow::Result<()> {
+        use lyra_db::playbacks::QueueSource;
+
+        let mut db = test_db::new_test_db()?;
+        let listener = test_db::insert_user(&mut db, "listener")?;
+        let artist = |db: &mut DbAny, credits: usize| -> anyhow::Result<DbId> {
+            let artist_id = lyra_db::fixtures::insert_artist(db, "Radiohead")?;
+            for _ in 0..credits {
+                let release = lyra_db::fixtures::insert_release(db, "Release")?;
+                test_db::connect_artist(db, release, artist_id)?;
+            }
+            lyra_db::external_ids::upsert(
+                db,
+                artist_id,
+                "musicbrainz",
+                "artist_id",
+                "mbid",
+                IdSource::Resolved,
+            )?;
+            Ok(artist_id)
+        };
+        let source = |db: &DbAny, artist_id| -> anyhow::Result<QueueSource> {
+            Ok(QueueSource::Artist {
+                id: lyra_db::lookup::find_id_by_db_id(db, artist_id)?.expect("public id"),
+            })
+        };
+        let winner = artist(&mut db, 2)?;
+        let loser = artist(&mut db, 0)?;
+        let mut playbacks = Vec::new();
+        for _ in 0..5 {
+            let loser_source = source(&db, loser)?;
+            playbacks.push(lyra_db::fixtures::insert_sourced_playback(
+                &mut db,
+                listener,
+                loser_source,
+            )?);
+        }
+        let edges = lyra_db::graph::edge_count_map(&db, &[winner, loser])?;
+        assert!(
+            edges[&loser] > edges[&winner],
+            "the queues alone would make the loser win"
+        );
+
+        assert_eq!(
+            deduplicate_artists_by_external_id(&mut db, &unique_artist_ids())?,
+            1
+        );
+        assert!(lyra_db::artists::get_by_id(&db, loser)?.is_none());
+        for playback in playbacks {
+            assert_eq!(
+                lyra_db::fixtures::queue_source(&db, playback)?,
+                Some(source(&db, winner)?)
+            );
+        }
         Ok(())
     }
 

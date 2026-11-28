@@ -18,6 +18,7 @@ assert(web.client_name == "Lyra Web" and web.plugin_id == nil, `from {web.client
 assert(#web.track_ids == 2 and web.track_ids[2] == ids.two, "only visible songs")
 assert(web.current_index == 1 and web.position_ms == 0, `at {web.current_index}, {web.position_ms}`)
 assert(web.updated_at_ms == 1700000002000, `updated {web.updated_at_ms}`)
+assert(web.source and web.source.kind == "release" and web.source.id == ids.album, "what the queue plays from")
 
 -- A save becomes the newest queue, stopped where the client left it.
 local phone = playback_sessions.save_queue({
@@ -31,6 +32,7 @@ assert(saved and saved.playback_id == phone, "the save is the newest queue")
 assert(#saved.track_ids == 3 and saved.track_ids[3] == ids.one, "the queue keeps its repeats")
 assert(saved.current_index == 2 and saved.position_ms == 1500, `at {saved.current_index}, {saved.position_ms}`)
 assert(saved.client_name == "Phone" and saved.plugin_id == "test", `from {saved.client_name} of {saved.plugin_id}`)
+assert(saved.source == nil, "a save names no source")
 
 -- The same client, however its name is spelled, saves to the same playback, within the song.
 local again = playback_sessions.save_queue({
@@ -71,6 +73,10 @@ local visible = playback_sessions.latest_queue()
 assert(visible and visible.playback_id == ids.tablet, "the tablet's queue is the newest")
 assert(#visible.track_ids == 1 and visible.track_ids[1] == ids.one, "only visible songs come back")
 assert(visible.position_ms == 700, `at {visible.position_ms}`)
+assert(
+	visible.source and visible.source.kind == "search" and visible.source.id == nil,
+	"the same queue keeps its source"
+)
 
 -- Removing a client's queue leaves the others; a second removal finds none.
 assert(playback_sessions.remove_queue("Tablet"), "the tablet had a queue")

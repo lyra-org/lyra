@@ -194,6 +194,7 @@ pub(crate) fn save_queue(
                 unshuffled_track_ids: (stored.track_ids == request.track_ids)
                     .then(|| stored.unshuffled_track_ids.clone())
                     .flatten(),
+                source: None,
             },
         )?;
         let replaced = lyra_db::playbacks::replace_queue_in_transaction(
@@ -205,6 +206,10 @@ pub(crate) fn save_queue(
                 current_index: validated.snapshot.current_index,
                 repeat_mode: validated.snapshot.repeat_mode,
                 unshuffled_track_ids: validated.snapshot.unshuffled_track_ids,
+                // Kept as stored, not checked again, while the tracks are the same.
+                source: (stored.track_ids == request.track_ids)
+                    .then(|| stored.source.clone())
+                    .flatten(),
                 updated_at_ms: request.now_ms,
                 clear_current_session: false,
             },
@@ -244,6 +249,7 @@ fn create_saved(
             current_index: request.current_index,
             repeat_mode: RepeatMode::None,
             unshuffled_track_ids: None,
+            source: None,
         },
     )?;
     if lyra_db::playbacks::count_for_user_up_to_limit(t, request.user_db_id)?
@@ -261,6 +267,7 @@ fn create_saved(
             current_index: validated.snapshot.current_index,
             repeat_mode: validated.snapshot.repeat_mode,
             unshuffled_track_ids: validated.snapshot.unshuffled_track_ids,
+            source: None,
         }),
         created_at_ms: request.now_ms,
         updated_at_ms: request.now_ms,
@@ -320,7 +327,14 @@ pub(crate) fn latest_playable(
         let Some(playback) = lyra_db::playbacks::get_by_id(db, projection.db_id)? else {
             continue;
         };
-        let Some(queue) = playable_queue(db, user_db_id, &playback, now_ms)? else {
+        let Some(queue) = playable_queue(
+            db,
+            user_db_id,
+            crate::services::auth::access::PlaylistView::Listener,
+            &playback,
+            now_ms,
+        )?
+        else {
             continue;
         };
         let session = match lyra_db::playbacks::get_current_session_id(db, projection.db_id)? {
@@ -490,12 +504,14 @@ mod tests {
     }
 
     #[test]
-    fn a_save_keeps_the_unshuffled_order_only_for_the_same_tracks() -> anyhow::Result<()> {
+    fn a_save_keeps_the_unshuffled_order_and_source_only_for_the_same_tracks() -> anyhow::Result<()>
+    {
         let mut saver = saver()?;
         let [(_, one), (_, two)] = saver.tracks.clone();
         let saved = save(&mut saver, "Phone", &[&two, &one], 0, 0, 10)?;
         let playback_db_id =
             lyra_db::lookup::find_node_id_by_id(&saver.db, &saved.playback_id)?.unwrap();
+        let source = lyra_db::playbacks::QueueSource::Mix {};
         saver.db.transaction_mut(|t| {
             lyra_db::playbacks::replace_queue_in_transaction(
                 t,
@@ -508,6 +524,7 @@ mod tests {
                     unshuffled_track_ids: Some(vec![one.clone(), two.clone()]),
                     updated_at_ms: 11,
                     clear_current_session: false,
+                    source: Some(source.clone()),
                 },
             )
         })?;
@@ -528,6 +545,7 @@ mod tests {
             Some(vec![one.clone(), two.clone()]),
             "the same tracks keep their unshuffled order"
         );
+        assert_eq!(moved.source, Some(source), "and their source");
 
         save(&mut saver, "Phone", &[&two, &one, &one], 1, 0, 30)?;
         let replaced = stored(&saver.db)?;
@@ -537,6 +555,12 @@ mod tests {
             replaced.unshuffled_track_ids, None,
             "other tracks leave the queue unshuffled"
         );
+        assert_eq!(replaced.source, None, "and without a source");
+
+        let fresh = save(&mut saver, "Tablet", &[&two], 0, 0, 40)?;
+        let fresh_db_id = lyra_db::lookup::find_node_id_by_id(&saver.db, &fresh.playback_id)?;
+        let fresh = lyra_db::playbacks::get_by_id(&saver.db, fresh_db_id.unwrap())?.unwrap();
+        assert_eq!(fresh.queue().unwrap().source, None, "a new save has none");
         Ok(())
     }
 

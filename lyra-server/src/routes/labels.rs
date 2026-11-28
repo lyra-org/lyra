@@ -134,19 +134,7 @@ async fn get_label(
         .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
     let label = labels::get_by_id(db, label_db_id)?
         .ok_or_else(|| AppError::not_found(format!("Label not found: {id}")))?;
-    let pairs = labels::get_releases_with_catalog(db, label_db_id)?;
-    let visible = lookups::visible::<Releases>(
-        db,
-        &viewer,
-        &pairs
-            .iter()
-            .map(|(release_db_id, _)| *release_db_id)
-            .collect::<Vec<_>>(),
-    )?;
-    let accessible_pairs = pairs
-        .into_iter()
-        .filter(|(release_db_id, _)| visible.contains(release_db_id))
-        .collect::<Vec<_>>();
+    let accessible_pairs = lookups::visible_label_releases(db, &viewer, label_db_id)?;
     if accessible_pairs.is_empty() {
         return Err(AppError::not_found(format!("Label not found: {id}")));
     }

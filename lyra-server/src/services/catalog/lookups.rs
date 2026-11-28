@@ -60,6 +60,25 @@ pub(crate) fn visible<C: Catalog>(
     visible_in::<C>(&Context::new(db, viewer)?, ids)
 }
 
+/// The label's releases the viewer can see, each with its catalog number. The viewer sees the
+/// label while it has any.
+pub(crate) fn visible_label_releases(
+    db: &DbAny,
+    viewer: &Viewer,
+    label_db_id: DbId,
+) -> Result<Vec<(DbId, Option<String>)>, CatalogError> {
+    let pairs = lyra_db::labels::get_releases_with_catalog(db, label_db_id)?;
+    let release_db_ids = pairs
+        .iter()
+        .map(|(release_db_id, _)| *release_db_id)
+        .collect::<Vec<_>>();
+    let visible = visible::<Releases>(db, viewer, &release_db_ids)?;
+    Ok(pairs
+        .into_iter()
+        .filter(|(release_db_id, _)| visible.contains(release_db_id))
+        .collect())
+}
+
 fn visible_in<C: Catalog>(cx: &Context<'_>, ids: &[DbId]) -> Result<HashSet<DbId>, CatalogError> {
     let table = C::table(&cx.index);
     let filter = C::id_filter(ids.to_vec());

@@ -21,10 +21,13 @@ use super::registry::{
     ConnectionSnapshot,
 };
 use crate::services::STATE;
+use crate::services::auth::Principal;
 use crate::services::playback_sessions as playbacks;
 use crate::services::playbacks::{
     self as queues,
+    QueueSource,
     bindings,
+    source::SourceError,
 };
 
 /// Who sends a remote control command.
@@ -39,12 +42,14 @@ pub(crate) enum Controller<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RemoteCommand {
     Play,
-    /// `track_ids` holds 1 to [`MAX_PLAY_TRACK_IDS`] ids, and `start_index` indexes it.
+    /// `track_ids` holds 1 to [`MAX_PLAY_TRACK_IDS`] ids, and `start_index` indexes it. A
+    /// `source` goes only with [`PlayPlacement::Now`].
     PlayTracks {
         track_ids: Vec<String>,
         placement: PlayPlacement,
         start_index: Option<u64>,
         start_position_ms: Option<u64>,
+        source: Option<QueueSource>,
     },
     Pause,
     Unpause,
@@ -89,6 +94,8 @@ pub(crate) enum ControlError {
     InvalidPlayTracks(String),
     #[error("a track is missing or not visible to the target's user")]
     TrackUnavailable,
+    #[error("the source is missing or not visible to the target's user")]
+    SourceUnavailable,
     #[error("source connection not found")]
     SourceNotFound,
     #[error("target connection not found")]
@@ -123,11 +130,13 @@ pub(crate) async fn send(
     }
     if let RemoteCommand::PlayTracks {
         track_ids,
+        placement,
         start_index,
+        source,
         ..
     } = &command
     {
-        check_play_tracks_shape(track_ids, *start_index)?;
+        check_play_tracks_shape(track_ids, *placement, *start_index, source.as_ref())?;
     }
     let (source, target) = resolve(controller, target).await?;
     let action = command.action();
@@ -156,12 +165,14 @@ pub(crate) async fn send(
             placement,
             start_index,
             start_position_ms,
+            source,
         } => ForwardedCommand::PlayTracks {
             from,
             track_ids,
             placement,
             start_index,
             start_position_ms,
+            source,
         },
         RemoteCommand::Pause => ForwardedCommand::Pause { from },
         RemoteCommand::Unpause => ForwardedCommand::Unpause { from },
@@ -182,11 +193,25 @@ pub(crate) async fn send(
         .ok_or(ControlError::UserNotFound)?;
     // Only after `resolve`, so a controller that may not command the target learns nothing about
     // the tracks it named.
-    if let ForwardedCommand::PlayTracks { track_ids, .. } = &forwarded
-        && !queues::tracks_accessible_to_user(&*db, target_user_db_id, track_ids)
-            .map_err(anyhow::Error::from)?
+    if let ForwardedCommand::PlayTracks {
+        track_ids, source, ..
+    } = &forwarded
     {
-        return Err(ControlError::TrackUnavailable);
+        if !queues::tracks_accessible_to_user(&*db, target_user_db_id, track_ids)
+            .map_err(anyhow::Error::from)?
+        {
+            return Err(ControlError::TrackUnavailable);
+        }
+        if let Some(source) = source {
+            let target_principal =
+                Principal::load(&*db, target_user_db_id)?.ok_or(ControlError::UserNotFound)?;
+            queues::source::validate(&*db, &target_principal, source).map_err(
+                |error| match error {
+                    SourceError::NotFound(..) => ControlError::SourceUnavailable,
+                    SourceError::Internal(error) => ControlError::Internal(error),
+                },
+            )?;
+        }
     }
     registry::send_to_connection(target.connection_id, OutgoingMessage::Command(forwarded)).await?;
     drop(db);
@@ -202,7 +227,9 @@ pub(crate) async fn send(
 
 fn check_play_tracks_shape(
     track_ids: &[String],
+    placement: PlayPlacement,
     start_index: Option<u64>,
+    source: Option<&QueueSource>,
 ) -> Result<(), ControlError> {
     if track_ids.is_empty() {
         return Err(ControlError::InvalidPlayTracks(
@@ -222,6 +249,11 @@ fn check_play_tracks_shape(
             "start_index {start_index} is outside track_ids length {}",
             track_ids.len()
         )));
+    }
+    if source.is_some() && placement != PlayPlacement::Now {
+        return Err(ControlError::InvalidPlayTracks(
+            "a source goes only with placement now, as added tracks keep the queue's".to_string(),
+        ));
     }
     Ok(())
 }
@@ -403,7 +435,117 @@ mod tests {
             placement: PlayPlacement::Next,
             start_index: None,
             start_position_ms: None,
+            source: None,
         }
+    }
+
+    fn play_now(track_ids: &[&str], source: Option<QueueSource>) -> RemoteCommand {
+        RemoteCommand::PlayTracks {
+            track_ids: track_ids.iter().map(ToString::to_string).collect(),
+            placement: PlayPlacement::Now,
+            start_index: None,
+            start_position_ms: None,
+            source,
+        }
+    }
+
+    #[tokio::test]
+    async fn play_tracks_needs_its_source_visible_to_the_target_user() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        fixture::init().await?;
+        let listener = fixture::listener("listener").await?;
+        let admin = fixture::user("admin").await?;
+        let mut speaker = fixture::connect(&listener, "speaker").await?;
+        let mut admins = fixture::connect(&admin, "speaker").await?;
+        declare(&speaker, &[RemoteAction::PlayTracks]).await;
+        declare(&admins, &[RemoteAction::PlayTracks]).await;
+        let track = fixture::track("Track").await?;
+        let release = {
+            let mut db = STATE.db.write().await;
+            let release_db_id = lyra_db::fixtures::insert_release(&mut db, "Hidden")?;
+            lyra_db::lookup::find_id_by_db_id(&*db, release_db_id)?.expect("release id")
+        };
+
+        let error = send(
+            Controller::User(&admin.principal.user_public_id),
+            &admins.public_id,
+            play_now(
+                &[&track],
+                Some(QueueSource::Playlist {
+                    id: release.clone(),
+                }),
+            ),
+        )
+        .await
+        .expect_err("a release is no playlist");
+        assert!(matches!(error, ControlError::SourceUnavailable));
+        assert!(admins.command_rx.try_recv().is_err());
+        send(
+            Controller::User(&admin.principal.user_public_id),
+            &admins.public_id,
+            play_now(
+                &[&track],
+                Some(QueueSource::Release {
+                    id: release.clone(),
+                }),
+            ),
+        )
+        .await?;
+        let Ok(OutgoingMessage::Command(ForwardedCommand::PlayTracks { source, .. })) =
+            admins.command_rx.try_recv()
+        else {
+            anyhow::bail!("the admin's speaker should receive the tracks");
+        };
+        assert_eq!(
+            source,
+            Some(QueueSource::Release {
+                id: release.clone(),
+            })
+        );
+
+        {
+            let mut db = STATE.db.write().await;
+            let library = lyra_db::test_db::insert_library(&mut db, "Open", "/tmp/lyra-open")?;
+            let track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &track)?.expect("track");
+            lyra_db::fixtures::connect(&mut db, library, track_db_id)?;
+            lyra_db::libraries::grant_access(
+                &mut db,
+                listener.db_id,
+                library,
+                lyra_db::libraries::AccessKind::ReadWrite,
+            )?;
+        }
+        let listener_controls = Controller::User(&listener.principal.user_public_id);
+        let error = send(
+            listener_controls,
+            &speaker.public_id,
+            play_now(
+                &[&track],
+                Some(QueueSource::Release {
+                    id: release.clone(),
+                }),
+            ),
+        )
+        .await
+        .expect_err("the listener can't see the release");
+        assert!(matches!(error, ControlError::SourceUnavailable));
+        assert_eq!(
+            error.to_string(),
+            "the source is missing or not visible to the target's user"
+        );
+        assert!(speaker.command_rx.try_recv().is_err());
+        send(
+            listener_controls,
+            &speaker.public_id,
+            play_now(&[&track], None),
+        )
+        .await?;
+        assert!(speaker.command_rx.try_recv().is_ok());
+
+        for connection in [speaker, admins] {
+            registry::unregister(connection.connection_id).await;
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -433,6 +575,7 @@ mod tests {
                 placement: PlayPlacement::Now,
                 start_index: Some(1),
                 start_position_ms: Some(2500),
+                source: Some(QueueSource::Search {}),
             },
         )
         .await?;
@@ -442,6 +585,7 @@ mod tests {
             placement,
             start_index,
             start_position_ms,
+            source,
         }) = speaker.command_rx.try_recv()?
         else {
             anyhow::bail!("speaker should receive the tracks");
@@ -450,6 +594,7 @@ mod tests {
         assert_eq!(track_ids, [track.clone(), track]);
         assert_eq!(placement, PlayPlacement::Now);
         assert_eq!((start_index, start_position_ms), (Some(1), Some(2500)));
+        assert_eq!(source, Some(QueueSource::Search {}));
 
         for connection in [remote, speaker] {
             registry::unregister(connection.connection_id).await;
@@ -483,8 +628,20 @@ mod tests {
                     placement: PlayPlacement::Now,
                     start_index: Some(1),
                     start_position_ms: None,
+                    source: None,
                 },
                 "start_index 1 is outside track_ids length 1".to_string(),
+            ),
+            (
+                RemoteCommand::PlayTracks {
+                    track_ids: vec![track.clone()],
+                    placement: PlayPlacement::Last,
+                    start_index: None,
+                    start_position_ms: None,
+                    source: Some(QueueSource::Favorites {}),
+                },
+                "a source goes only with placement now, as added tracks keep the queue's"
+                    .to_string(),
             ),
         ] {
             let error = send(controller, &speaker.public_id, command)

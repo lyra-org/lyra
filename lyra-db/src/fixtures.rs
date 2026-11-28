@@ -206,3 +206,69 @@ pub fn connect_credit(
     )?;
     Ok(())
 }
+
+/// A playback of the user's whose queue of one new track plays from `source`, with a paused
+/// session of that track.
+#[cfg(any(test, feature = "testing"))]
+pub fn insert_sourced_playback(
+    db: &mut DbAny,
+    user_db_id: DbId,
+    source: super::playbacks::QueueSource,
+) -> anyhow::Result<DbId> {
+    let track_db_id = insert_track(db, "Queued")?;
+    let track_id = super::lookup::find_id_by_db_id(db, track_db_id)?
+        .ok_or_else(|| anyhow::anyhow!("track {} has no public id", track_db_id.0))?;
+    let session_db_id = super::playback_sessions::create(
+        db,
+        &super::PlaybackSession {
+            db_id: None,
+            id: nanoid(),
+            client_name: None,
+            plugin_id: None,
+            position_ms: 0,
+            duration_ms: None,
+            played_ms: 0,
+            last_position_ms: 0,
+            state: super::PlaybackState::Paused,
+            play_id: nanoid(),
+            latency_allowance_used_ms: 0,
+            rate_permille: 1000,
+            counts_as_listen: true,
+            last_position_at_ms: 1,
+            updated_at_ms: 1,
+            live_until_ms: 1,
+            created_at_ms: 1,
+        },
+        track_db_id,
+        user_db_id,
+    )?;
+    super::playbacks::create(
+        db,
+        &super::playbacks::Playback {
+            db_id: None,
+            id: nanoid(),
+            source: super::playbacks::PlaybackSource::Queue(super::playbacks::Queue {
+                revision: 1,
+                track_ids: vec![track_id],
+                current_index: 0,
+                repeat_mode: super::playbacks::RepeatMode::None,
+                unshuffled_track_ids: None,
+                source: Some(source),
+            }),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        },
+        user_db_id,
+        session_db_id,
+    )
+}
+
+/// What the playback's queue plays from.
+#[cfg(any(test, feature = "testing"))]
+pub fn queue_source(
+    db: &DbAny,
+    playback_db_id: DbId,
+) -> anyhow::Result<Option<super::playbacks::QueueSource>> {
+    Ok(super::playbacks::get_by_id(db, playback_db_id)?
+        .and_then(|playback| playback.queue()?.source.clone()))
+}

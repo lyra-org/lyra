@@ -407,6 +407,7 @@ mod tests {
             "current_index",
             "repeat_mode",
             "unshuffled_track_ids",
+            "source",
         ] {
             assert!(
                 create_properties.get(field).is_some(),

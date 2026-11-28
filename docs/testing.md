@@ -221,6 +221,8 @@ client_name = "Phone" # optional client of that play
 plugin = "subsonic"   # optional; the plugin whose client `client_name` saved the queue, which
                       # leaves the play stopped and counting no listen, and takes no `state`
 updated = 1700000000000 # optional last change of the playback and its play, in unix milliseconds
+source = { kind = "release", target = "solo" } # optional; what the queue plays from, `target`
+                      # naming the artist, release, playlist or genre of an entity kind by key
 
 [[lyrics]]
 key = "fetched"      # optional; the entry's public id goes in `ids`

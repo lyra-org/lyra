@@ -4,6 +4,7 @@
 // www.meshiplaw.com/lyra.
 
 use crate::services::playback_sessions::PlaybackUpdatePayload;
+use crate::services::playbacks::QueueSource;
 use crate::services::remote::connections::Connection;
 use crate::services::remote::constants::{
     PlayPlacement,
@@ -84,6 +85,10 @@ pub(crate) struct PlayTracksCommand {
     pub(crate) start_index: Option<u64>,
     /// Where to start that track; its beginning by default.
     pub(crate) start_position_ms: Option<u64>,
+    /// What the tracks play from, as a playback queue's `source` names it, visible to the target's
+    /// user. Only with placement `now`: tracks added to a queue keep its source.
+    #[serde(default)]
+    pub(crate) source: Option<QueueSource>,
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
@@ -150,6 +155,11 @@ pub(crate) enum ForwardedCommand {
         /// Where to start that track; its beginning when absent.
         #[serde(skip_serializing_if = "Option::is_none")]
         start_position_ms: Option<u64>,
+        /// What the tracks play from, which the queue the target plays them in takes as its
+        /// `source`. Only with placement `now`; with `next` or `last` the target's queue keeps its
+        /// source, and a queue the target starts for them has none.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<QueueSource>,
     },
     Pause {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -351,6 +361,7 @@ mod tests {
             placement: PlayPlacement::Now,
             start_index: None,
             start_position_ms: Some(1000),
+            source: None,
         });
         assert_eq!(
             serde_json::to_value(&forwarded).unwrap(),

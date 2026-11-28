@@ -21,6 +21,8 @@ end
 
 assert(send({ track_ids = { ids.song, ids.song }, placement = "now", start_index = 1, start_position_ms = 2000 }))
 assert(send({ track_ids = { ids.song }, placement = "next" }))
+assert(send({ track_ids = { ids.song }, placement = "now", source = { kind = "release", id = ids.open } }))
+assert(send({ track_ids = { ids.song }, placement = "now", source = { kind = "favorites" } }))
 
 fails_with("missing field `track_ids`", "invalid", { placement = "now" })
 fails_with("missing field `placement`", "invalid", { track_ids = { ids.song } })
@@ -32,6 +34,26 @@ fails_with(
 	{ track_ids = table.create(playback_sessions.MAX_PLAY_TRACK_IDS + 1, ids.song), placement = "now" }
 )
 fails_with("start_index 1 is outside", "invalid", { track_ids = { ids.song }, placement = "now", start_index = 1 })
+fails_with(
+	"a source goes only with placement now",
+	"invalid",
+	{ track_ids = { ids.song }, placement = "last", source = { kind = "favorites" } }
+)
+fails_with("missing field `id`", "invalid", {
+	track_ids = { ids.song },
+	placement = "now",
+	source = { kind = "release" },
+})
+fails_with("unknown field `id`", "invalid", {
+	track_ids = { ids.song },
+	placement = "now",
+	source = { kind = "search", id = ids.open },
+})
+fails_with("unknown variant `radio`", "invalid", {
+	track_ids = { ids.song },
+	placement = "now",
+	source = { kind = "radio" },
+})
 
 -- A value with no JSON form never reaches the request's decoding, so it carries no kind.
 local function no_json_form(request: any): (boolean, any)
@@ -43,6 +65,17 @@ assert(not function_ok and errors.kind(function_err) == nil, tostring(function_e
 local unavailable = "a track is missing or not visible to the target's user"
 fails_with(unavailable, "not_found", { track_ids = { ids.song, ids.secret }, placement = "now" })
 fails_with(unavailable, "not_found", { track_ids = { "missing" }, placement = "now" })
+local hidden_source = "the source is missing or not visible to the target's user"
+fails_with(hidden_source, "not_found", {
+	track_ids = { ids.song },
+	placement = "now",
+	source = { kind = "release", id = ids.hidden },
+})
+fails_with(hidden_source, "not_found", {
+	track_ids = { ids.song },
+	placement = "now",
+	source = { kind = "artist", id = ids.open },
+})
 fails_with(
 	"target does not support command: play_tracks",
 	"conflict",

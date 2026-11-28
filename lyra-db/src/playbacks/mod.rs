@@ -45,6 +45,8 @@ const OWNER_EDGE_KEY: &str = "owner";
 const CURRENT_SESSION_EDGE_KEY: &str = "current_session";
 const PREVIOUS_SESSION_EDGE_KEY: &str = "previous_session";
 const UNSHUFFLED_TRACK_IDS_KEY: &str = "queue_unshuffled_track_ids";
+const LIST_SOURCE_KEY: &str = "queue_list_source";
+const SOURCE_EDGE_KEY: &str = "queue_source";
 pub const MAX_PLAYBACKS_PER_USER: usize = 10_000;
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
@@ -104,6 +106,140 @@ impl TryFrom<DbValue> for RepeatMode {
     }
 }
 
+/// What a queue plays from: an entity of the catalog by its public id, or a list without one.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QueueSource {
+    Playlist { id: String },
+    Release { id: String },
+    Artist { id: String },
+    Genre { id: String },
+    Label { id: String },
+    // Braced so that, as struct variants, they refuse an `id`.
+    Favorites {},
+    Search {},
+    Mix {},
+}
+
+impl QueueSource {
+    /// The kind, as `kind` spells it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Playlist { .. } => "playlist",
+            Self::Release { .. } => "release",
+            Self::Artist { .. } => "artist",
+            Self::Genre { .. } => "genre",
+            Self::Label { .. } => "label",
+            Self::Favorites {} => "favorites",
+            Self::Search {} => "search",
+            Self::Mix {} => "mix",
+        }
+    }
+
+    /// The public id of the entity the source names.
+    pub fn entity_id(&self) -> Option<&str> {
+        match self {
+            Self::Playlist { id }
+            | Self::Release { id }
+            | Self::Artist { id }
+            | Self::Genre { id }
+            | Self::Label { id } => Some(id),
+            Self::Favorites {} | Self::Search {} | Self::Mix {} => None,
+        }
+    }
+
+    /// The `DbElement` type of the entity the source names.
+    pub fn entity_type(&self) -> Option<&'static str> {
+        match self {
+            Self::Playlist { .. } => Some("Playlist"),
+            Self::Release { .. } => Some("Release"),
+            Self::Artist { .. } => Some("Artist"),
+            Self::Genre { .. } => Some("Genre"),
+            Self::Label { .. } => Some("Label"),
+            Self::Favorites {} | Self::Search {} | Self::Mix {} => None,
+        }
+    }
+
+    /// The source naming the entity `id`, of the `DbElement` type `entity_type`.
+    fn of_entity(entity_type: &str, id: String) -> Option<Self> {
+        Some(match entity_type {
+            "Playlist" => Self::Playlist { id },
+            "Release" => Self::Release { id },
+            "Artist" => Self::Artist { id },
+            "Genre" => Self::Genre { id },
+            "Label" => Self::Label { id },
+            _ => return None,
+        })
+    }
+}
+
+/// A source naming no entity, which the playback stores under [`LIST_SOURCE_KEY`]. One naming an
+/// entity is an edge to it instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, DbTypeMarker)]
+enum ListSource {
+    Favorites,
+    Search,
+    Mix,
+}
+
+impl ListSource {
+    fn of(source: &QueueSource) -> Option<Self> {
+        match source {
+            QueueSource::Favorites {} => Some(Self::Favorites),
+            QueueSource::Search {} => Some(Self::Search),
+            QueueSource::Mix {} => Some(Self::Mix),
+            _ => None,
+        }
+    }
+
+    fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Favorites => "favorites",
+            Self::Search => "search",
+            Self::Mix => "mix",
+        }
+    }
+}
+
+impl From<ListSource> for QueueSource {
+    fn from(source: ListSource) -> Self {
+        match source {
+            ListSource::Favorites => Self::Favorites {},
+            ListSource::Search => Self::Search {},
+            ListSource::Mix => Self::Mix {},
+        }
+    }
+}
+
+impl From<ListSource> for DbValue {
+    fn from(value: ListSource) -> Self {
+        Self::from(value.as_db_str())
+    }
+}
+
+impl From<&ListSource> for DbValue {
+    fn from(value: &ListSource) -> Self {
+        (*value).into()
+    }
+}
+
+impl TryFrom<DbValue> for ListSource {
+    type Error = DbError;
+
+    fn try_from(value: DbValue) -> Result<Self, Self::Error> {
+        match value.string()?.as_str() {
+            "favorites" => Ok(Self::Favorites),
+            "search" => Ok(Self::Search),
+            "mix" => Ok(Self::Mix),
+            value => Err(DbError::serialization(
+                agdb::DbErrorType::TypeError,
+                format!("invalid queue source '{value}'"),
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Playback {
     pub db_id: Option<DbId>,
@@ -141,6 +277,7 @@ pub struct Queue {
     pub repeat_mode: RepeatMode,
     /// The order of `track_ids` before shuffling, present exactly while the queue is shuffled.
     pub unshuffled_track_ids: Option<Vec<String>>,
+    pub source: Option<QueueSource>,
 }
 
 impl Queue {
@@ -182,6 +319,7 @@ struct PlaybackRecord {
     queue_current_index: Option<u64>,
     queue_repeat_mode: Option<RepeatMode>,
     queue_unshuffled_track_ids: Option<Vec<String>>,
+    queue_list_source: Option<ListSource>,
     created_at_ms: u64,
     updated_at_ms: u64,
 }
@@ -203,12 +341,22 @@ impl PlaybackRecord {
             queue_current_index: queue.map(|queue| queue.current_index),
             queue_repeat_mode: queue.map(|queue| queue.repeat_mode),
             queue_unshuffled_track_ids: queue.and_then(|queue| queue.unshuffled_track_ids.clone()),
+            queue_list_source: queue
+                .and_then(|queue| queue.source.as_ref())
+                .and_then(ListSource::of),
             created_at_ms: playback.created_at_ms,
             updated_at_ms: playback.updated_at_ms,
         }
     }
 
-    fn into_playback(self) -> anyhow::Result<Playback> {
+    /// The playback the record stores, whose queue plays from `entity_source` when the
+    /// playback's source edge names one.
+    fn into_playback(self, entity_source: Option<QueueSource>) -> anyhow::Result<Playback> {
+        let queue_source = match (self.queue_list_source, entity_source) {
+            (Some(_), Some(_)) => anyhow::bail!("playback {} has two queue sources", self.id),
+            (Some(source), None) => Some(source.into()),
+            (None, source) => source,
+        };
         let queue = match (
             self.queue_revision,
             self.queue_track_ids,
@@ -222,9 +370,14 @@ impl PlaybackRecord {
                     current_index,
                     repeat_mode,
                     unshuffled_track_ids: self.queue_unshuffled_track_ids,
+                    source: queue_source,
                 })
             }
-            (None, None, None, None) if self.queue_unshuffled_track_ids.is_none() => None,
+            (None, None, None, None)
+                if self.queue_unshuffled_track_ids.is_none() && queue_source.is_none() =>
+            {
+                None
+            }
             _ => anyhow::bail!("playback {} has incomplete queue fields", self.id),
         };
         if queue
@@ -312,6 +465,11 @@ pub fn insert(
         current_session_db_id,
         CURRENT_SESSION_EDGE_KEY,
     )?;
+    link_source_entity(
+        db,
+        playback_db_id,
+        playback.queue().and_then(|queue| queue.source.as_ref()),
+    )?;
     Ok(playback_db_id)
 }
 
@@ -330,6 +488,17 @@ fn insert_tagged_edge(
             .ids(edge_id)
             .query(),
     )?;
+    Ok(())
+}
+
+fn remove_tagged_edge(
+    db: &mut impl DbAccess,
+    playback_db_id: DbId,
+    key: &str,
+) -> Result<(), DbError> {
+    if let Some((edge_id, _)) = tagged_edge(db, playback_db_id, key)? {
+        db.exec_mut(QueryBuilder::remove().ids(edge_id).query())?;
+    }
     Ok(())
 }
 
@@ -358,9 +527,72 @@ fn tagged_edge(
 }
 
 pub fn get_by_id(db: &impl DbAccess, playback_db_id: DbId) -> anyhow::Result<Option<Playback>> {
-    super::graph::fetch_typed_by_id::<PlaybackRecord>(db, playback_db_id, "Playback")?
-        .map(PlaybackRecord::into_playback)
-        .transpose()
+    let Some(record) =
+        super::graph::fetch_typed_by_id::<PlaybackRecord>(db, playback_db_id, "Playback")?
+    else {
+        return Ok(None);
+    };
+    let entity_source = source_entity(db, playback_db_id)?;
+    record.into_playback(entity_source).map(Some)
+}
+
+/// The source the playback's source edge names; `None` without one, as once its entity is
+/// removed.
+fn source_entity(db: &impl DbAccess, playback_db_id: DbId) -> anyhow::Result<Option<QueueSource>> {
+    let Some((_, entity_db_id)) = tagged_edge(db, playback_db_id, SOURCE_EDGE_KEY)? else {
+        return Ok(None);
+    };
+    let mut fields = super::graph::select_fields(db, &[entity_db_id], &["db_element_id", "id"])?
+        .remove(&entity_db_id)
+        .ok_or_else(|| anyhow::anyhow!("queue source {} is missing", entity_db_id.0))?;
+    let entity_type = fields.take_text("db_element_id").unwrap_or_default();
+    let id = fields
+        .take_text("id")
+        .ok_or_else(|| anyhow::anyhow!("queue source {} has no public id", entity_db_id.0))?;
+    QueueSource::of_entity(&entity_type, id)
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("queue source {} is a {entity_type:?}", entity_db_id.0))
+}
+
+/// Links the playback to the entity `source` names, which must exist as its kind.
+fn link_source_entity(
+    db: &mut impl DbAccess,
+    playback_db_id: DbId,
+    source: Option<&QueueSource>,
+) -> anyhow::Result<()> {
+    let Some((entity_type, id)) =
+        source.and_then(|source| Some((source.entity_type()?, source.entity_id()?)))
+    else {
+        return Ok(());
+    };
+    let entity_db_id = match super::lookup::find_node_id_by_id(db, id)? {
+        Some(entity_db_id) if super::graph::is_kind(db, entity_db_id, entity_type)? => entity_db_id,
+        _ => anyhow::bail!("queue source {entity_type} not found: {id}"),
+    };
+    insert_tagged_edge(db, playback_db_id, entity_db_id, SOURCE_EDGE_KEY)?;
+    Ok(())
+}
+
+/// Moves the queue sources naming the entity `from` onto `to`, as merging `from` into `to` does.
+pub fn retarget_sources(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<()> {
+    super::graph::retarget_inbound(db, "Playback", from, to)
+}
+
+/// How many queues play from the entity. Their source edges are no reference to it.
+pub fn count_sources_naming(db: &impl DbAccess, entity_db_id: DbId) -> Result<u64, DbError> {
+    Ok(db
+        .exec(
+            QueryBuilder::search()
+                .to(entity_db_id)
+                .where_()
+                .edge()
+                .and()
+                .distance(CountComparison::Equal(1))
+                .and()
+                .keys(SOURCE_EDGE_KEY)
+                .query(),
+        )?
+        .result)
 }
 
 pub fn list_projections_for_user(
@@ -774,7 +1006,7 @@ pub fn link_current_session(
     current_session_db_id: DbId,
     updated_at_ms: u64,
 ) -> anyhow::Result<()> {
-    remove_current_session_edge(db, playback_db_id)?;
+    remove_tagged_edge(db, playback_db_id, CURRENT_SESSION_EDGE_KEY)?;
     insert_tagged_edge(
         db,
         playback_db_id,
@@ -840,9 +1072,7 @@ pub fn set_previous_session(
     playback_db_id: DbId,
     previous: Option<PreviousSession>,
 ) -> anyhow::Result<()> {
-    if let Some((edge_id, _)) = tagged_edge(db, playback_db_id, PREVIOUS_SESSION_EDGE_KEY)? {
-        db.exec_mut(QueryBuilder::remove().ids(edge_id).query())?;
-    }
+    remove_tagged_edge(db, playback_db_id, PREVIOUS_SESSION_EDGE_KEY)?;
     let Some(previous) = previous else {
         return Ok(());
     };
@@ -882,22 +1112,13 @@ pub fn touch(
     Ok(())
 }
 
-fn remove_current_session_edge(
-    db: &mut impl DbAccess,
-    playback_db_id: DbId,
-) -> Result<(), DbError> {
-    if let Some((edge_id, _)) = tagged_edge(db, playback_db_id, CURRENT_SESSION_EDGE_KEY)? {
-        db.exec_mut(QueryBuilder::remove().ids(edge_id).query())?;
-    }
-    Ok(())
-}
-
 pub struct QueueReplacement {
     pub expected_revision: u64,
     pub track_ids: Vec<String>,
     pub current_index: u64,
     pub repeat_mode: RepeatMode,
     pub unshuffled_track_ids: Option<Vec<String>>,
+    pub source: Option<QueueSource>,
     pub updated_at_ms: u64,
     pub clear_current_session: bool,
 }
@@ -922,6 +1143,7 @@ pub fn replace_queue_in_transaction(
         current_index,
         repeat_mode,
         unshuffled_track_ids,
+        source,
         updated_at_ms,
         clear_current_session,
     } = replacement;
@@ -945,23 +1167,33 @@ pub fn replace_queue_in_transaction(
     queue.current_index = current_index;
     queue.repeat_mode = repeat_mode;
     queue.unshuffled_track_ids = unshuffled_track_ids;
-    let clears_unshuffled = queue.unshuffled_track_ids.is_none();
+    queue.source = source.clone();
+    // An upsert leaves the keys of absent optional values as they were.
+    let mut cleared = Vec::new();
+    if queue.unshuffled_track_ids.is_none() {
+        cleared.push(UNSHUFFLED_TRACK_IDS_KEY);
+    }
+    if queue.source.as_ref().and_then(ListSource::of).is_none() {
+        cleared.push(LIST_SOURCE_KEY);
+    }
     playback.updated_at_ms = updated_at_ms;
     db.exec_mut(
         QueryBuilder::insert()
             .element(PlaybackRecord::from_playback(&playback))
             .query(),
     )?;
-    if clears_unshuffled {
+    if !cleared.is_empty() {
         db.exec_mut(
             QueryBuilder::remove()
-                .values([UNSHUFFLED_TRACK_IDS_KEY])
+                .values(cleared)
                 .ids(playback_db_id)
                 .query(),
         )?;
     }
+    remove_tagged_edge(db, playback_db_id, SOURCE_EDGE_KEY)?;
+    link_source_entity(db, playback_db_id, source.as_ref())?;
     if clear_current_session {
-        remove_current_session_edge(db, playback_db_id)?;
+        remove_tagged_edge(db, playback_db_id, CURRENT_SESSION_EDGE_KEY)?;
     }
     Ok(playback)
 }
@@ -1249,6 +1481,7 @@ mod tests {
                 current_index: 0,
                 repeat_mode: RepeatMode::None,
                 unshuffled_track_ids: None,
+                source: None,
             }),
             created_at_ms: 1,
             updated_at_ms: 1,
@@ -1519,6 +1752,7 @@ mod tests {
                 unshuffled_track_ids: None,
                 updated_at_ms: 2,
                 clear_current_session: true,
+                source: None,
             },
         )
         .unwrap_err();
@@ -1581,6 +1815,7 @@ mod tests {
                 unshuffled_track_ids: None,
                 updated_at_ms: 2,
                 clear_current_session: false,
+                source: None,
             },
         )?;
         assert_eq!(updated.queue().unwrap().revision, 2);
@@ -1596,6 +1831,7 @@ mod tests {
                 unshuffled_track_ids: None,
                 updated_at_ms: 3,
                 clear_current_session: false,
+                source: None,
             },
         )
         .expect_err("stale revision must fail");
@@ -1627,6 +1863,7 @@ mod tests {
                 unshuffled_track_ids: None,
                 updated_at_ms: 2,
                 clear_current_session: true,
+                source: None,
             },
         )?;
         assert_eq!(get_current_session_id(&db, playback_id)?, None);
@@ -1673,6 +1910,7 @@ mod tests {
             unshuffled_track_ids,
             updated_at_ms: 2,
             clear_current_session: false,
+            source: None,
         }
     }
 
@@ -1782,6 +2020,241 @@ mod tests {
             get_by_id(&db, reported).is_err(),
             "an unshuffled order needs a queue"
         );
+        Ok(())
+    }
+
+    fn source_replacement(expected_revision: u64, source: Option<QueueSource>) -> QueueReplacement {
+        QueueReplacement {
+            source,
+            ..shuffle_replacement(expected_revision, None)
+        }
+    }
+
+    fn sourced_playback(source: QueueSource) -> Playback {
+        let mut sourced = playback();
+        if let PlaybackSource::Queue(queue) = &mut sourced.source {
+            queue.source = Some(source);
+        }
+        sourced
+    }
+
+    fn public_id(db: &DbAny, db_id: DbId) -> anyhow::Result<String> {
+        Ok(crate::lookup::find_id_by_db_id(db, db_id)?.expect("public id"))
+    }
+
+    fn stored_source(db: &DbAny, playback_id: DbId) -> anyhow::Result<Option<QueueSource>> {
+        Ok(get_by_id(db, playback_id)?
+            .unwrap()
+            .queue()
+            .unwrap()
+            .source
+            .clone())
+    }
+
+    /// The entity the playback's source edge reaches, and whether it stores a list source.
+    fn stored_shape(db: &DbAny, playback_id: DbId) -> anyhow::Result<(Option<DbId>, bool)> {
+        Ok((
+            tagged_edge(db, playback_id, SOURCE_EDGE_KEY)?.map(|(_, entity)| entity),
+            crate::test_db::stored_keys(db, playback_id)?.contains(LIST_SOURCE_KEY),
+        ))
+    }
+
+    #[test]
+    fn a_source_carries_an_id_exactly_for_an_entity_kind() {
+        let parse = |json: serde_json::Value| serde_json::from_value::<QueueSource>(json);
+        let release = QueueSource::Release {
+            id: "r".to_string(),
+        };
+        let json = serde_json::json!({ "kind": "release", "id": "r" });
+        assert_eq!(serde_json::to_value(&release).unwrap(), json);
+        assert_eq!(parse(json).unwrap(), release);
+        let json = serde_json::json!({ "kind": "favorites" });
+        assert_eq!(
+            serde_json::to_value(QueueSource::Favorites {}).unwrap(),
+            json
+        );
+        assert_eq!(parse(json).unwrap(), QueueSource::Favorites {});
+        for invalid in [
+            serde_json::json!({ "kind": "release" }),
+            serde_json::json!({ "kind": "search", "id": "r" }),
+            serde_json::json!({ "kind": "release", "id": "r", "name": "R" }),
+            serde_json::json!({ "kind": "radio" }),
+        ] {
+            assert!(parse(invalid.clone()).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn an_entity_source_is_an_edge_and_a_list_source_a_value() -> anyhow::Result<()> {
+        let (mut db, user_id, session_id) = setup()?;
+        let release = crate::fixtures::insert_release(&mut db, "Release")?;
+        let artist = crate::fixtures::insert_artist(&mut db, "Artist")?;
+        let release_source = QueueSource::Release {
+            id: public_id(&db, release)?,
+        };
+        let artist_source = QueueSource::Artist {
+            id: public_id(&db, artist)?,
+        };
+        let playback_id = create(
+            &mut db,
+            &sourced_playback(release_source.clone()),
+            user_id,
+            session_id,
+        )?;
+        assert_eq!(stored_source(&db, playback_id)?, Some(release_source));
+        assert_eq!(stored_shape(&db, playback_id)?, (Some(release), false));
+
+        replace_queue(
+            &mut db,
+            playback_id,
+            source_replacement(1, Some(QueueSource::Favorites {})),
+        )?;
+        assert_eq!(
+            stored_source(&db, playback_id)?,
+            Some(QueueSource::Favorites {})
+        );
+        assert_eq!(stored_shape(&db, playback_id)?, (None, true));
+
+        replace_queue(
+            &mut db,
+            playback_id,
+            source_replacement(2, Some(artist_source.clone())),
+        )?;
+        assert_eq!(stored_source(&db, playback_id)?, Some(artist_source));
+        assert_eq!(stored_shape(&db, playback_id)?, (Some(artist), false));
+
+        replace_queue(&mut db, playback_id, source_replacement(3, None))?;
+        assert_eq!(stored_source(&db, playback_id)?, None);
+        assert_eq!(stored_shape(&db, playback_id)?, (None, false));
+        Ok(())
+    }
+
+    #[test]
+    fn a_source_reads_as_none_once_its_entity_is_removed() -> anyhow::Result<()> {
+        let (mut db, user_id, session_id) = setup()?;
+        let release = crate::fixtures::insert_release(&mut db, "Release")?;
+        let source = QueueSource::Release {
+            id: public_id(&db, release)?,
+        };
+        let playback_id = create(&mut db, &sourced_playback(source), user_id, session_id)?;
+        db.exec_mut(QueryBuilder::remove().ids(release).query())?;
+        assert_eq!(stored_source(&db, playback_id)?, None);
+
+        let artist = crate::fixtures::insert_artist(&mut db, "Artist")?;
+        let source = QueueSource::Artist {
+            id: public_id(&db, artist)?,
+        };
+        let playback_id = create(&mut db, &sourced_playback(source), user_id, session_id)?;
+        delete(&mut db, playback_id)?;
+        assert!(
+            crate::graph::is_kind(&db, artist, "Artist")?,
+            "the entity outlives the playback"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_source_must_name_an_entity_of_its_kind() -> anyhow::Result<()> {
+        let (mut db, user_id, session_id) = setup()?;
+        let release = crate::fixtures::insert_release(&mut db, "Release")?;
+        let release_id = public_id(&db, release)?;
+        for source in [
+            QueueSource::Artist {
+                id: release_id.clone(),
+            },
+            QueueSource::Playlist {
+                id: "missing".to_string(),
+            },
+        ] {
+            assert!(create(&mut db, &sourced_playback(source), user_id, session_id).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_stored_sources_are_rejected() -> anyhow::Result<()> {
+        let (mut db, user_id, session_id) = setup()?;
+        let set_list = |db: &mut DbAny, id: DbId, value: &str| -> anyhow::Result<()> {
+            db.exec_mut(
+                QueryBuilder::insert()
+                    .values_uniform([(LIST_SOURCE_KEY, value).into()])
+                    .ids(id)
+                    .query(),
+            )?;
+            Ok(())
+        };
+        let release = crate::fixtures::insert_release(&mut db, "Release")?;
+        let source = QueueSource::Release {
+            id: public_id(&db, release)?,
+        };
+
+        let listed = create(&mut db, &playback(), user_id, session_id)?;
+        set_list(&mut db, listed, "radio")?;
+        assert!(get_by_id(&db, listed).is_err(), "an unknown list source");
+        set_list(&mut db, listed, "playlist")?;
+        assert!(
+            get_by_id(&db, listed).is_err(),
+            "an entity kind is never a value"
+        );
+
+        let linked = create(&mut db, &sourced_playback(source), user_id, session_id)?;
+        set_list(&mut db, linked, "search")?;
+        assert!(get_by_id(&db, linked).is_err(), "a queue has one source");
+
+        let track_linked = create(&mut db, &playback(), user_id, session_id)?;
+        let track = insert_track(&mut db, "Track")?;
+        insert_tagged_edge(&mut db, track_linked, track, SOURCE_EDGE_KEY)?;
+        assert!(
+            get_by_id(&db, track_linked).is_err(),
+            "a track is no source"
+        );
+
+        let reported = db
+            .transaction_mut(|t| insert_reported(t, user_id, "external", "device", session_id, 1))?
+            .db_id
+            .unwrap();
+        set_list(&mut db, reported, "search")?;
+        assert!(get_by_id(&db, reported).is_err(), "a source needs a queue");
+        db.exec_mut(
+            QueryBuilder::remove()
+                .values([LIST_SOURCE_KEY])
+                .ids(reported)
+                .query(),
+        )?;
+        insert_tagged_edge(&mut db, reported, release, SOURCE_EDGE_KEY)?;
+        assert!(
+            get_by_id(&db, reported).is_err(),
+            "so does an entity source"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retargeting_moves_sources_to_the_winner() -> anyhow::Result<()> {
+        let (mut db, user_id, session_id) = setup()?;
+        let winner = crate::fixtures::insert_artist(&mut db, "Winner")?;
+        let loser = crate::fixtures::insert_artist(&mut db, "Loser")?;
+        let source = QueueSource::Artist {
+            id: public_id(&db, loser)?,
+        };
+        let first = create(
+            &mut db,
+            &sourced_playback(source.clone()),
+            user_id,
+            session_id,
+        )?;
+        let second = create(&mut db, &sourced_playback(source), user_id, session_id)?;
+        assert_eq!(count_sources_naming(&db, loser)?, 2);
+
+        db.transaction_mut(|t| retarget_sources(t, loser, winner))?;
+        let moved = QueueSource::Artist {
+            id: public_id(&db, winner)?,
+        };
+        for playback_id in [first, second] {
+            assert_eq!(stored_source(&db, playback_id)?, Some(moved.clone()));
+        }
+        assert_eq!(count_sources_naming(&db, loser)?, 0);
+        assert_eq!(count_sources_naming(&db, winner)?, 2);
         Ok(())
     }
 

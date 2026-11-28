@@ -413,6 +413,7 @@ fn merge_genre_into(
     let linked = lyra_db::genres::get_releases(t, loser)?;
     let owners = owners(t, loser, &linked)?;
     edges::retarget_genre(t, winner, loser)?;
+    lyra_db::playbacks::retarget_sources(t, loser, winner)?;
     // A locked release keeps what is stored through the apply below, so its link moves.
     for &release in &linked {
         if release_locked(t, release)? {
@@ -439,6 +440,7 @@ fn merge_label_into(
     // The apply below can collect the loser with its last link, so what it holds moves first.
     lyra_db::external_ids::absorb_inside_tx(t, winner, loser)?;
     lyra_db::labels::absorb_aliases(t, winner, loser)?;
+    lyra_db::playbacks::retarget_sources(t, loser, winner)?;
     for &release in &linked {
         if release_locked(t, release)? {
             lyra_db::labels::move_release_link(t, release, winner, loser)?;
