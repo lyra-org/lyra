@@ -1186,9 +1186,13 @@ async fn same_track_handoff_completes_on_exact_tokened_progress() -> anyhow::Res
     .await
     .err()
     .expect("another connection session cannot apply the handoff");
-    assert_eq!(
-        wrong_target_progress.into_response().status(),
-        StatusCode::CONFLICT
+    let refused = conflict_body(wrong_target_progress).await?;
+    assert_eq!(refused["code"], "handoff_refused");
+    assert!(
+        refused["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()),
+        "{refused}"
     );
     let Json(handed) = report_progress(
         fixture.headers,
@@ -1683,7 +1687,8 @@ async fn reported_playback_shares_collection_and_rejects_queue_operations() -> a
     assert_eq!(detail.id, id);
     assert!(serde_json::to_value(&detail)?["queue_revision"].is_null());
 
-    let queue_status = match queue::get_queue(
+    let unavailable = serde_json::json!({ "code": "queue_unavailable" });
+    let queue_error = match queue::get_queue(
         fixture.headers.clone(),
         Path(id.clone()),
         Query(queue::QueueGetQuery { revision: None }),
@@ -1691,10 +1696,10 @@ async fn reported_playback_shares_collection_and_rejects_queue_operations() -> a
     .await
     {
         Ok(_) => panic!("reported playback must not have a fabricated queue"),
-        Err(error) => error.into_response().status(),
+        Err(error) => error,
     };
-    assert_eq!(queue_status, StatusCode::CONFLICT);
-    let replace_status = match replace_queue(
+    assert_eq!(conflict_body(queue_error).await?, unavailable);
+    let replace_error = match replace_queue(
         fixture.headers.clone(),
         Path(id.clone()),
         Json(QueueReplaceRequest {
@@ -1705,10 +1710,10 @@ async fn reported_playback_shares_collection_and_rejects_queue_operations() -> a
     .await
     {
         Ok(_) => panic!("queue replacement must not convert reported playback"),
-        Err(error) => error.into_response().status(),
+        Err(error) => error,
     };
-    assert_eq!(replace_status, StatusCode::CONFLICT);
-    let progress_status = match report_progress(
+    assert_eq!(conflict_body(replace_error).await?, unavailable);
+    let progress_error = match report_progress(
         fixture.headers.clone(),
         Path(id.clone()),
         Json(PlaybackProgressRequest {
@@ -1727,9 +1732,9 @@ async fn reported_playback_shares_collection_and_rejects_queue_operations() -> a
     .await
     {
         Ok(_) => panic!("native progress must require a server-managed queue"),
-        Err(error) => error.into_response().status(),
+        Err(error) => error,
     };
-    assert_eq!(progress_status, StatusCode::CONFLICT);
+    assert_eq!(conflict_body(progress_error).await?, unavailable);
 
     let other_user_id = {
         let mut db = STATE.db.write().await;
@@ -1909,7 +1914,11 @@ async fn progress_with_a_new_play_id_starts_a_new_track_session() -> anyhow::Res
     let body: serde_json::Value = serde_json::from_slice(&body)?;
     assert_eq!(body["code"], "play_conflict");
     assert_eq!(body["play_id"], TEST_PLAY_ID);
-    assert!(body.get("playback_id").is_none());
+    assert_eq!(
+        body.as_object().map(|body| body.len()),
+        Some(2),
+        "a play conflict names only the play: {body}"
+    );
     assert_eq!(current_session_id(&created.id).await?, next_session);
 
     let error = report_progress(
@@ -1933,6 +1942,116 @@ async fn conflict_body(error: AppError) -> anyhow::Result<serde_json::Value> {
     );
     let body = to_bytes(response.into_body(), 64 * 1024).await?;
     Ok(serde_json::from_slice(&body)?)
+}
+
+#[test]
+fn every_playback_conflict_is_json_with_its_code() {
+    let body = |error: AppError| {
+        futures::executor::block_on(conflict_body(error)).expect("a JSON conflict body")
+    };
+    for (error, expected) in [
+        (
+            PlaybackError::LimitReached,
+            serde_json::json!({ "code": "playback_limit_reached" }),
+        ),
+        (
+            PlaybackError::QueueUnavailable,
+            serde_json::json!({ "code": "queue_unavailable" }),
+        ),
+        (
+            PlaybackError::RevisionExhausted,
+            serde_json::json!({ "code": "queue_revision_exhausted" }),
+        ),
+        (
+            PlaybackError::RevisionConflict {
+                expected_revision: 1,
+                current_revision: 2,
+            },
+            serde_json::json!({
+                "code": "queue_revision_conflict",
+                "expected_revision": 1,
+                "current_revision": 2,
+            }),
+        ),
+        (
+            PlaybackError::Session(sessions::PlaybackServiceError::PlayConflict(
+                "play".to_string(),
+            )),
+            serde_json::json!({ "code": "play_conflict", "play_id": "play" }),
+        ),
+        (
+            PlaybackError::AlreadyCreated {
+                play_id: "play".to_string(),
+                playback_id: "playback".to_string(),
+            },
+            serde_json::json!({
+                "code": "playback_already_created",
+                "play_id": "play",
+                "playback_id": "playback",
+            }),
+        ),
+    ] {
+        assert_eq!(body(map_playback_error(error)), expected);
+    }
+    assert_eq!(
+        body(PlaybackConflict::HandoffFailed.into()),
+        serde_json::json!({ "code": "handoff_failed" })
+    );
+    assert_eq!(
+        body(
+            PlaybackConflict::HandoffRefused(HandoffRefused {
+                message: "expired".to_string(),
+            })
+            .into()
+        ),
+        serde_json::json!({ "code": "handoff_refused", "message": "expired" })
+    );
+}
+
+#[tokio::test]
+async fn a_queue_at_the_last_revision_cannot_be_replaced() -> anyhow::Result<()> {
+    let _guard = crate::services::testing::runtime_test_lock().await;
+    let fixture = setup_admin_with_tracks().await?;
+    let (_, Json(created)) = create_playback(
+        fixture.headers.clone(),
+        Json(PlaybackCreateRequest {
+            play_id: TEST_PLAY_ID.to_string(),
+            queue: QueueSnapshot::single(fixture.first_track_id.clone()),
+            position_ms: Some(0),
+            duration_ms: Some(100_000),
+            state: Some(PlaybackState::Playing),
+            rate: None,
+            counts_as_listen: None,
+            connection_session_key: None,
+        }),
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    {
+        let mut db = STATE.db.write().await;
+        let playback_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &created.id)?.unwrap();
+        db.exec_mut(
+            agdb::QueryBuilder::insert()
+                .values_uniform([("queue_revision", u64::MAX).into()])
+                .ids(playback_db_id)
+                .query(),
+        )?;
+    }
+    let error = replace_queue(
+        fixture.headers,
+        Path(created.id),
+        Json(QueueReplaceRequest {
+            expected_revision: u64::MAX,
+            snapshot: QueueSnapshot::single(fixture.second_track_id),
+        }),
+    )
+    .await
+    .expect_err("the revision can go no higher");
+    assert_eq!(
+        conflict_body(error).await?,
+        serde_json::json!({ "code": "queue_revision_exhausted" })
+    );
+    Ok(())
 }
 
 #[tokio::test]

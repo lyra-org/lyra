@@ -160,10 +160,32 @@ struct PlaybackResponse {
     controller: Option<Option<Connection>>,
 }
 
+/// A 409 of the playback endpoints, told apart by `code`.
+#[derive(Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+enum PlaybackConflict {
+    QueueRevisionConflict(QueueRevisionConflict),
+    PlayConflict(PlayConflict),
+    PlaybackAlreadyCreated(PlaybackAlreadyCreated),
+    PlaybackLimitReached,
+    QueueUnavailable,
+    QueueRevisionExhausted,
+    HandoffRefused(HandoffRefused),
+    HandoffFailed,
+}
+
+impl From<PlaybackConflict> for AppError {
+    fn from(conflict: PlaybackConflict) -> Self {
+        Self::json_conflict(
+            serde_json::to_value(conflict).expect("playback conflict must serialize"),
+        )
+    }
+}
+
+/// The queue is at `current_revision`, not the `expected_revision` the request named.
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Serialize)]
-struct QueueRevisionConflictResponse {
-    code: String,
+struct QueueRevisionConflict {
     expected_revision: u64,
     current_revision: u64,
 }
@@ -172,38 +194,69 @@ struct QueueRevisionConflictResponse {
 /// replaced.
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Serialize)]
-struct PlayConflictResponse {
-    code: String,
+struct PlayConflict {
     play_id: String,
 }
 
 /// The play already created a playback, which `playback_id` names.
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Serialize)]
-struct PlaybackAlreadyCreatedResponse {
-    code: String,
+struct PlaybackAlreadyCreated {
     play_id: String,
     playback_id: String,
+}
+
+/// The report's `handoff_token` can't be claimed, for the reason `message` gives.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+struct HandoffRefused {
+    message: String,
 }
 
 /// The 409 bodies of a create, told apart by `code`.
 #[cfg(feature = "docgen")]
 #[derive(schemars::JsonSchema)]
-#[serde(untagged)]
+#[serde(tag = "code", rename_all = "snake_case")]
 #[expect(dead_code, reason = "describes the response schema only")]
-enum CreateConflictResponse {
-    Play(PlayConflictResponse),
-    AlreadyCreated(PlaybackAlreadyCreatedResponse),
+enum PlaybackCreateConflict {
+    PlayConflict(PlayConflict),
+    PlaybackAlreadyCreated(PlaybackAlreadyCreated),
+    PlaybackLimitReached,
+}
+
+/// The 409 bodies of a queue read, told apart by `code`.
+#[cfg(feature = "docgen")]
+#[derive(schemars::JsonSchema)]
+#[serde(tag = "code", rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes the response schema only")]
+enum QueueGetConflict {
+    QueueRevisionConflict(QueueRevisionConflict),
+    QueueUnavailable,
+}
+
+/// The 409 bodies of a queue replacement, told apart by `code`.
+#[cfg(feature = "docgen")]
+#[derive(schemars::JsonSchema)]
+#[serde(tag = "code", rename_all = "snake_case")]
+#[expect(dead_code, reason = "describes the response schema only")]
+#[expect(clippy::enum_variant_names, reason = "the variants spell the codes")]
+enum QueueReplaceConflict {
+    QueueRevisionConflict(QueueRevisionConflict),
+    QueueUnavailable,
+    QueueRevisionExhausted,
 }
 
 /// The 409 bodies of a progress report, told apart by `code`.
 #[cfg(feature = "docgen")]
 #[derive(schemars::JsonSchema)]
-#[serde(untagged)]
+#[serde(tag = "code", rename_all = "snake_case")]
 #[expect(dead_code, reason = "describes the response schema only")]
-enum ProgressConflictResponse {
-    QueueRevision(QueueRevisionConflictResponse),
-    Play(PlayConflictResponse),
+enum PlaybackProgressConflict {
+    QueueRevisionConflict(QueueRevisionConflict),
+    QueueUnavailable,
+    PlayConflict(PlayConflict),
+    HandoffRefused(HandoffRefused),
+    HandoffFailed,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -312,35 +365,24 @@ fn map_playback_error(error: PlaybackError) -> AppError {
     match error {
         PlaybackError::InvalidQueue(message) => AppError::bad_request(message),
         PlaybackError::NotFound => AppError::not_found("playback not found"),
-        PlaybackError::QueueUnavailable => {
-            AppError::conflict("playback has no server-managed queue")
-        }
+        PlaybackError::QueueUnavailable => PlaybackConflict::QueueUnavailable.into(),
         PlaybackError::RevisionConflict {
             expected_revision,
             current_revision,
         } => revision_conflict(expected_revision, current_revision),
-        PlaybackError::RevisionExhausted => AppError::conflict("queue revision exhausted"),
-        PlaybackError::LimitReached => AppError::conflict("playback limit reached"),
+        PlaybackError::RevisionExhausted => PlaybackConflict::QueueRevisionExhausted.into(),
+        PlaybackError::LimitReached => PlaybackConflict::PlaybackLimitReached.into(),
         PlaybackError::Session(sessions::PlaybackServiceError::PlayConflict(play_id)) => {
-            AppError::json_conflict(
-                serde_json::to_value(PlayConflictResponse {
-                    code: "play_conflict".to_string(),
-                    play_id,
-                })
-                .expect("play conflict response must serialize"),
-            )
+            PlaybackConflict::PlayConflict(PlayConflict { play_id }).into()
         }
         PlaybackError::AlreadyCreated {
             play_id,
             playback_id,
-        } => AppError::json_conflict(
-            serde_json::to_value(PlaybackAlreadyCreatedResponse {
-                code: "playback_already_created".to_string(),
-                play_id,
-                playback_id,
-            })
-            .expect("playback already created response must serialize"),
-        ),
+        } => PlaybackConflict::PlaybackAlreadyCreated(PlaybackAlreadyCreated {
+            play_id,
+            playback_id,
+        })
+        .into(),
         PlaybackError::Session(error) => error.into(),
         PlaybackError::Database(error) => anyhow::Error::from(error).into(),
         PlaybackError::Internal(error) => error.into(),
@@ -348,14 +390,11 @@ fn map_playback_error(error: PlaybackError) -> AppError {
 }
 
 fn revision_conflict(expected_revision: u64, current_revision: u64) -> AppError {
-    AppError::json_conflict(
-        serde_json::to_value(QueueRevisionConflictResponse {
-            code: "queue_revision_conflict".to_string(),
-            expected_revision,
-            current_revision,
-        })
-        .expect("queue revision conflict response must serialize"),
-    )
+    PlaybackConflict::QueueRevisionConflict(QueueRevisionConflict {
+        expected_revision,
+        current_revision,
+    })
+    .into()
 }
 
 fn require_queue_revision(playback: &lyra_db::playbacks::Playback) -> Result<u64, AppError> {
@@ -552,9 +591,9 @@ async fn delete_playback(
 #[cfg(feature = "docgen")]
 fn create_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Create playback").description(
-        "Creates a durable user-owned playback with the complete initial queue at revision 1. The playback keeps the `play_id` it was created with for its whole life, and a create repeating that `play_id`, such as a retry after a lost response, gets a `playback_already_created` 409 whose `playback_id` names the playback, before the queue or the playback limit is checked. A `play_id` that otherwise already has a track session gets a `play_conflict` 409.",
+        "Creates a durable user-owned playback with the complete initial queue at revision 1. The playback keeps the `play_id` it was created with for its whole life, and a create repeating that `play_id`, such as a retry after a lost response, gets a `playback_already_created` 409 whose `playback_id` names the playback, before the queue or the playback limit is checked. A `play_id` that otherwise already has a track session gets a `play_conflict` 409, and a user with as many playbacks as they may keep a `playback_limit_reached` 409.",
     )
-    .response::<409, Json<CreateConflictResponse>>()
+    .response::<409, Json<PlaybackCreateConflict>>()
 }
 
 #[cfg(feature = "docgen")]

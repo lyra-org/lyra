@@ -118,7 +118,7 @@ pub(super) async fn report_progress(
                 request.queue_revision,
             )
             .await
-            .map_err(AppError::conflict)?,
+            .map_err(|message| PlaybackConflict::HandoffRefused(HandoffRefused { message }))?,
         )
     } else {
         None
@@ -192,7 +192,7 @@ pub(super) async fn report_progress(
     if let Some(committed_progress) = committed_progress
         && !committed_progress.finish().await
     {
-        return Err(AppError::conflict("handoff failed while applying progress"));
+        return Err(PlaybackConflict::HandoffFailed.into());
     }
     dispatch_playback_update(&update.session, update.event);
     Ok(Json(response))
@@ -201,6 +201,7 @@ pub(super) async fn report_progress(
 #[cfg(feature = "docgen")]
 pub(super) fn progress_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Report playback progress").description(
-        "Reports track-scoped state against an exact queue revision of the stored queue, which may hold tracks `GET /api/me/playbacks/{id}/queue` leaves out; replace the queue with that answer first when it is `pruned`. A `play_id` other than the current track session's starts a new session and pauses the replaced one at its last reported position; a `play_id` whose session was replaced gets a `play_conflict` 409 for as long as the server keeps that session (a few minutes after it goes idle), and so does the `play_id` of a queue a plugin saved, since resuming one starts a new play; a stale `queue_revision` gets a `queue_revision_conflict` 409. A target handling handoff_queue continues the command's `play_id` and completes the handoff by including its opaque handoff_token and connection_session_key here after applying the queue.",
-    ).response::<409, Json<ProgressConflictResponse>>()
+        "Reports track-scoped state against an exact queue revision of the stored queue, which may hold tracks `GET /api/me/playbacks/{id}/queue` leaves out; replace the queue with that answer first when it is `pruned`. A `play_id` other than the current track session's starts a new session and pauses the replaced one at its last reported position; a `play_id` whose session was replaced gets a `play_conflict` 409 for as long as the server keeps that session (a few minutes after it goes idle), and so does the `play_id` of a queue a plugin saved, since resuming one starts a new play; a stale `queue_revision` gets a `queue_revision_conflict` 409. A target handling handoff_queue continues the command's `play_id` and completes the handoff by including its opaque handoff_token and connection_session_key here after applying the queue. A playback without a server-managed queue gets a `queue_unavailable` 409. A handoff_token this report can't claim gets a `handoff_refused` 409, whose `message` says why, before anything changes. A `handoff_failed` 409 comes after the report was saved, so the report may still have taken effect: moved the position, started a track session and paused the one it replaced, or recorded a listen. The server then pauses the reported play only while it is still playing as the playback's current session at the same queue revision, unchanged since the report and driven by no connection.",
+    )
+    .response::<409, Json<PlaybackProgressConflict>>()
 }

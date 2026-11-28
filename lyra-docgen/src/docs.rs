@@ -422,20 +422,76 @@ mod tests {
                 .is_some(),
             "playback progress schema must expose the handoff application token"
         );
-        let already_created = &json["components"]["schemas"]["PlaybackAlreadyCreatedResponse"];
-        assert!(
-            ["code", "play_id", "playback_id"]
-                .iter()
-                .all(|field| already_created["required"]
-                    .as_array()
-                    .is_some_and(|required| required.contains(&(*field).into()))),
+        let schemas = &json["components"]["schemas"];
+        let required = |schema: &serde_json::Value| -> Vec<String> {
+            serde_json::from_value(schema["required"].clone()).unwrap_or_default()
+        };
+        assert_eq!(
+            required(&schemas["PlaybackAlreadyCreated"]),
+            ["play_id", "playback_id"],
             "a repeated create names its playback"
         );
-        assert!(
-            json["components"]["schemas"]["PlayConflictResponse"]["properties"]
-                .get("playback_id")
-                .is_none()
-        );
+        assert_eq!(required(&schemas["PlayConflict"]), ["play_id"]);
+        for (path, method, codes) in [
+            (
+                "/api/me/playbacks",
+                "post",
+                &[
+                    "play_conflict",
+                    "playback_already_created",
+                    "playback_limit_reached",
+                ][..],
+            ),
+            (
+                "/api/me/playbacks/{id}/queue",
+                "get",
+                &["queue_revision_conflict", "queue_unavailable"][..],
+            ),
+            (
+                "/api/me/playbacks/{id}/queue",
+                "put",
+                &[
+                    "queue_revision_conflict",
+                    "queue_unavailable",
+                    "queue_revision_exhausted",
+                ][..],
+            ),
+            (
+                "/api/me/playbacks/{id}/progress",
+                "post",
+                &[
+                    "queue_revision_conflict",
+                    "queue_unavailable",
+                    "play_conflict",
+                    "handoff_refused",
+                    "handoff_failed",
+                ][..],
+            ),
+        ] {
+            let content = json["paths"][path][method]["responses"]["409"]["content"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{method} {path} declares a 409"));
+            assert_eq!(
+                content.keys().collect::<Vec<_>>(),
+                ["application/json"],
+                "{method} {path}"
+            );
+            let reference = content["application/json"]["schema"]["$ref"]
+                .as_str()
+                .expect("a named schema");
+            let name = reference.trim_start_matches("#/components/schemas/");
+            let declared = schemas[name]["oneOf"]
+                .as_array()
+                .expect("one body per code")
+                .iter()
+                .map(|body| {
+                    body["properties"]["code"]["const"]
+                        .as_str()
+                        .expect("a code")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(declared, codes, "{method} {path}");
+        }
     }
 
     #[test]
