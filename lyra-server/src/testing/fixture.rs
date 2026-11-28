@@ -1487,6 +1487,7 @@ impl Fixture {
             }),
             created_at_ms: updated_at_ms,
             updated_at_ms,
+            created_play_id: None,
         };
         db.transaction_mut(|t| {
             let session_db_id = crate::services::playback_sessions::insert_session(

@@ -50,6 +50,7 @@ pub(crate) use self::fake_dispatch::{
 };
 #[cfg(test)]
 pub(crate) use self::test_state::{
+    admin_principal,
     create_session,
     for_each_db_gap,
     init_default_test_state,
@@ -594,6 +595,19 @@ mod test_state {
         Ok(crate::services::auth::resolve_principal(
             &db, user_db_id, user,
         ))
+    }
+
+    /// An admin's principal for an existing user, which sees every track.
+    pub(crate) fn admin_principal(
+        db: &impl lyra_db::DbAccess,
+        user_db_id: DbId,
+    ) -> crate::services::auth::Principal {
+        crate::services::auth::Principal::for_user(
+            db,
+            user_db_id,
+            vec![lyra_db::Permission::Admin],
+            std::collections::HashSet::new(),
+        )
     }
 
     pub(crate) async fn create_session(

@@ -255,6 +255,7 @@ pub fn insert_sourced_playback(
                 unshuffled_track_ids: None,
                 source: Some(source),
             }),
+            created_play_id: None,
             created_at_ms: 1,
             updated_at_ms: 1,
         },

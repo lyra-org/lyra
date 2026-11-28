@@ -177,6 +177,25 @@ struct PlayConflictResponse {
     play_id: String,
 }
 
+/// The play already created a playback, which `playback_id` names.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+struct PlaybackAlreadyCreatedResponse {
+    code: String,
+    play_id: String,
+    playback_id: String,
+}
+
+/// The 409 bodies of a create, told apart by `code`.
+#[cfg(feature = "docgen")]
+#[derive(schemars::JsonSchema)]
+#[serde(untagged)]
+#[expect(dead_code, reason = "describes the response schema only")]
+enum CreateConflictResponse {
+    Play(PlayConflictResponse),
+    AlreadyCreated(PlaybackAlreadyCreatedResponse),
+}
+
 /// The 409 bodies of a progress report, told apart by `code`.
 #[cfg(feature = "docgen")]
 #[derive(schemars::JsonSchema)]
@@ -311,6 +330,17 @@ fn map_playback_error(error: PlaybackError) -> AppError {
                 .expect("play conflict response must serialize"),
             )
         }
+        PlaybackError::AlreadyCreated {
+            play_id,
+            playback_id,
+        } => AppError::json_conflict(
+            serde_json::to_value(PlaybackAlreadyCreatedResponse {
+                code: "playback_already_created".to_string(),
+                play_id,
+                playback_id,
+            })
+            .expect("playback already created response must serialize"),
+        ),
         PlaybackError::Session(error) => error.into(),
         PlaybackError::Database(error) => anyhow::Error::from(error).into(),
         PlaybackError::Internal(error) => error.into(),
@@ -434,17 +464,15 @@ async fn create_playback(
     let rate_permille = request.rate.map(sessions::rate_permille).transpose()?;
     let current_ms = now_ms()?;
     let mut db = STATE.db.write().await;
-    let user_db_id = auth.principal.require(&db)?;
-    let queue = playbacks::validate_queue(&*db, &auth.principal, request.queue)
-        .map_err(map_playback_error)?;
+    auth.principal.require(&db)?;
     let update = playbacks::create_playback(
         &mut db,
+        &auth.principal,
         playbacks::CreatePlaybackRequest {
             id: nanoid(),
             play_id: request.play_id,
-            user_db_id,
             client_name: auth.client_name,
-            queue,
+            queue: request.queue,
             mutation: PlaybackMutation {
                 position_ms: request.position_ms,
                 duration_ms: request.duration_ms,
@@ -524,9 +552,9 @@ async fn delete_playback(
 #[cfg(feature = "docgen")]
 fn create_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Create playback").description(
-        "Creates a durable user-owned playback with the complete initial queue at revision 1. A `play_id` that already has a track session gets a `play_conflict` 409.",
+        "Creates a durable user-owned playback with the complete initial queue at revision 1. The playback keeps the `play_id` it was created with for its whole life, and a create repeating that `play_id`, such as a retry after a lost response, gets a `playback_already_created` 409 whose `playback_id` names the playback, before the queue or the playback limit is checked. A `play_id` that otherwise already has a track session gets a `play_conflict` 409.",
     )
-    .response::<409, Json<PlayConflictResponse>>()
+    .response::<409, Json<CreateConflictResponse>>()
 }
 
 #[cfg(feature = "docgen")]

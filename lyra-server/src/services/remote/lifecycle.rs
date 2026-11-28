@@ -236,17 +236,15 @@ mod tests {
             let track_id = lyra_db::lookup::find_id_by_db_id(&*db, track_db_id)?.expect("track id");
             let bob_public_id =
                 lyra_db::lookup::find_id_by_db_id(&*db, bob_db_id)?.expect("bob's id");
+            let principal = crate::services::testing::admin_principal(&*db, bob_db_id);
             crate::services::playbacks::create_playback(
                 &mut db,
+                &principal,
                 crate::services::playbacks::CreatePlaybackRequest {
                     id: lyra_db::nanoid(),
                     play_id: lyra_db::nanoid(),
-                    user_db_id: bob_db_id,
                     client_name: None,
-                    queue: crate::services::playbacks::ValidatedQueue {
-                        snapshot: crate::services::playbacks::QueueSnapshot::single(track_id),
-                        current_track_db_id: track_db_id,
-                    },
+                    queue: crate::services::playbacks::QueueSnapshot::single(track_id),
                     mutation: playbacks::PlaybackMutation {
                         position_ms: Some(0),
                         duration_ms: Some(200_000),
@@ -305,17 +303,15 @@ mod tests {
         let play = |db: &mut agdb::DbAny, now_ms: u64| -> anyhow::Result<_> {
             let track_db_id = lyra_db::fixtures::insert_track(db, "Track")?;
             let track_id = lyra_db::lookup::find_id_by_db_id(&*db, track_db_id)?.expect("track id");
+            let principal = crate::services::testing::admin_principal(&*db, alice_db_id);
             Ok(crate::services::playbacks::create_playback(
                 db,
+                &principal,
                 crate::services::playbacks::CreatePlaybackRequest {
                     id: lyra_db::nanoid(),
                     play_id: lyra_db::nanoid(),
-                    user_db_id: alice_db_id,
                     client_name: None,
-                    queue: crate::services::playbacks::ValidatedQueue {
-                        snapshot: crate::services::playbacks::QueueSnapshot::single(track_id),
-                        current_track_db_id: track_db_id,
-                    },
+                    queue: crate::services::playbacks::QueueSnapshot::single(track_id),
                     mutation: playbacks::PlaybackMutation {
                         position_ms: Some(0),
                         duration_ms: Some(200_000),

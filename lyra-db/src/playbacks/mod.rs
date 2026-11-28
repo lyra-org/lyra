@@ -245,6 +245,8 @@ pub struct Playback {
     pub db_id: Option<DbId>,
     pub id: String,
     pub source: PlaybackSource,
+    /// The play a client created the playback with, kept for the playback's life.
+    pub created_play_id: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -320,6 +322,9 @@ struct PlaybackRecord {
     queue_repeat_mode: Option<RepeatMode>,
     queue_unshuffled_track_ids: Option<Vec<String>>,
     queue_list_source: Option<ListSource>,
+    /// Shares the `play_id` index with the sessions and listens of plays.
+    #[agdb(rename = "play_id")]
+    created_play_id: Option<String>,
     created_at_ms: u64,
     updated_at_ms: u64,
 }
@@ -344,6 +349,7 @@ impl PlaybackRecord {
             queue_list_source: queue
                 .and_then(|queue| queue.source.as_ref())
                 .and_then(ListSource::of),
+            created_play_id: playback.created_play_id.clone(),
             created_at_ms: playback.created_at_ms,
             updated_at_ms: playback.updated_at_ms,
         }
@@ -396,6 +402,7 @@ impl PlaybackRecord {
             db_id: self.db_id,
             id: self.id,
             source,
+            created_play_id: self.created_play_id,
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.updated_at_ms,
         })
@@ -524,6 +531,15 @@ fn tagged_edge(
         .into_iter()
         .find(|element| element.id.0 < 0 && element.to.0 > 0)
         .map(|element| (element.id, element.to)))
+}
+
+/// The user's playback a client created with `play_id`, found through the `play_id` index.
+pub fn find_created_by_play_id(
+    db: &impl DbAccess,
+    user_db_id: DbId,
+    play_id: &str,
+) -> anyhow::Result<Option<DbId>> {
+    super::graph::find_owned_by_index(db, "play_id", play_id, "Playback", user_db_id)
 }
 
 pub fn get_by_id(db: &impl DbAccess, playback_db_id: DbId) -> anyhow::Result<Option<Playback>> {
@@ -1485,6 +1501,7 @@ mod tests {
             }),
             created_at_ms: 1,
             updated_at_ms: 1,
+            created_play_id: None,
         }
     }
 
@@ -2255,6 +2272,61 @@ mod tests {
         }
         assert_eq!(count_sources_naming(&db, loser)?, 0);
         assert_eq!(count_sources_naming(&db, winner)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_without_a_play_id_reads() -> anyhow::Result<()> {
+        let (mut db, user_id, session_id) = setup()?;
+        let mut stored = playback();
+        stored.created_play_id = Some(nanoid());
+        let playback_id = create(&mut db, &stored, user_id, session_id)?;
+        db.exec_mut(
+            QueryBuilder::remove()
+                .values(["play_id"])
+                .ids(playback_id)
+                .query(),
+        )?;
+        let read = get_by_id(&db, playback_id)?.unwrap();
+        assert_eq!(read.created_play_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_playback_is_found_by_the_play_id_it_was_created_with() -> anyhow::Result<()> {
+        let (mut db, user_id, session_id) = setup()?;
+        let other_id = crate::users::create(&mut db, &test_user("other")?)?;
+        let play_id = nanoid();
+        let mut created = playback();
+        created.created_play_id = Some(play_id.clone());
+        let playback_id = create(&mut db, &created, user_id, session_id)?;
+        create(&mut db, &playback(), user_id, session_id)?;
+
+        assert_eq!(
+            find_created_by_play_id(&db, user_id, &play_id)?,
+            Some(playback_id)
+        );
+        assert_eq!(find_created_by_play_id(&db, other_id, &play_id)?, None);
+        assert_eq!(find_created_by_play_id(&db, user_id, &nanoid())?, None);
+        let session = crate::playback_sessions::get_by_id(&db, session_id)?.unwrap();
+        assert_eq!(
+            find_created_by_play_id(&db, user_id, &session.play_id)?,
+            None,
+            "a session's play is not a playback's"
+        );
+
+        replace_queue(&mut db, playback_id, source_replacement(1, None))?;
+        assert_eq!(
+            get_by_id(&db, playback_id)?.unwrap().created_play_id,
+            Some(play_id.clone()),
+            "the play id outlives queue replacements"
+        );
+        assert_eq!(
+            find_created_by_play_id(&db, user_id, &play_id)?,
+            Some(playback_id)
+        );
+        delete(&mut db, playback_id)?;
+        assert_eq!(find_created_by_play_id(&db, user_id, &play_id)?, None);
         Ok(())
     }
 

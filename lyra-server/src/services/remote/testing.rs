@@ -116,15 +116,14 @@ pub(crate) async fn drive_new_playback(
     let track_db_id = lyra_db::fixtures::insert_track(&mut db, "Track")?;
     let track_id =
         lyra_db::lookup::find_id_by_db_id(&*db, track_db_id)?.expect("track has a public id");
-    let queue = playbacks::validate_queue(&*db, &user.principal, QueueSnapshot::single(track_id))?;
     let update = playbacks::create_playback(
         &mut db,
+        &user.principal,
         playbacks::CreatePlaybackRequest {
             id: lyra_db::nanoid(),
             play_id: play_id(),
-            user_db_id: user.db_id,
             client_name: None,
-            queue,
+            queue: QueueSnapshot::single(track_id),
             mutation: PlaybackMutation {
                 position_ms: Some(0),
                 duration_ms: Some(100_000),

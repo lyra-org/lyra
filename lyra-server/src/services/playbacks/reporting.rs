@@ -216,7 +216,6 @@ mod tests {
         QueueSnapshot,
         ReportOutcome,
         ReportedPlaybackRequest,
-        ValidatedQueue,
         create_playback,
         report_reported_playback,
     };
@@ -240,19 +239,17 @@ mod tests {
     ) -> anyhow::Result<PlaybackRecord> {
         let track_db_id = insert_track(db, "Track")?;
         let user_public_id = lyra_db::lookup::find_id_by_db_id(db, user_db_id)?.expect("user id");
+        let principal = crate::services::testing::admin_principal(&*db, user_db_id);
         Ok(create_playback(
             db,
+            &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),
                 play_id: lyra_db::nanoid(),
-                user_db_id,
                 client_name: None,
-                queue: ValidatedQueue {
-                    snapshot: QueueSnapshot::single(
-                        lyra_db::lookup::find_id_by_db_id(db, track_db_id)?.expect("track id"),
-                    ),
-                    current_track_db_id: track_db_id,
-                },
+                queue: QueueSnapshot::single(
+                    lyra_db::lookup::find_id_by_db_id(db, track_db_id)?.expect("track id"),
+                ),
                 mutation: playing(position_ms),
                 now_ms,
                 reporting_connection: Some(ReportingConnection {
@@ -373,17 +370,15 @@ mod tests {
         let track_id = lyra_db::lookup::find_id_by_db_id(&db, track_db_id)?.expect("track id");
         let play_id = lyra_db::nanoid();
         // 190 s into a 200 s track, the binding's window ends 10 s plus the grace later.
+        let principal = crate::services::testing::admin_principal(&db, user_db_id);
         let created = create_playback(
             &mut db,
+            &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),
                 play_id: play_id.clone(),
-                user_db_id,
                 client_name: None,
-                queue: ValidatedQueue {
-                    snapshot: QueueSnapshot::single(track_id),
-                    current_track_db_id: track_db_id,
-                },
+                queue: QueueSnapshot::single(track_id),
                 mutation: playing(190_000),
                 now_ms: 1_000,
                 reporting_connection: Some(ReportingConnection {

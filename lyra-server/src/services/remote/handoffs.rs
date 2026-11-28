@@ -616,17 +616,15 @@ mod tests {
         let track_db_id = lyra_db::fixtures::insert_track(&mut db, "Handoff Track")?;
         let track_public_id = lyra_db::lookup::find_id_by_db_id(&db, track_db_id)?
             .expect("test track must have a public ID");
+        let principal = crate::services::testing::admin_principal(&*db, user_db_id);
         let update = playbacks::create_playback(
             &mut db,
+            &principal,
             playbacks::CreatePlaybackRequest {
                 id: "playback".to_string(),
                 play_id: lyra_db::nanoid(),
-                user_db_id,
                 client_name: None,
-                queue: playbacks::ValidatedQueue {
-                    snapshot: playbacks::QueueSnapshot::single(track_public_id),
-                    current_track_db_id: track_db_id,
-                },
+                queue: playbacks::QueueSnapshot::single(track_public_id),
                 mutation: playback_sessions::PlaybackMutation::default(),
                 now_ms: 1,
                 reporting_connection: None,

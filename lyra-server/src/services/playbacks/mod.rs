@@ -194,6 +194,12 @@ pub(crate) enum PlaybackError {
     RevisionExhausted,
     #[error("playback limit reached")]
     LimitReached,
+    /// The user already has a playback created with this play.
+    #[error("play {play_id} already created playback {playback_id}")]
+    AlreadyCreated {
+        play_id: String,
+        playback_id: String,
+    },
     #[error(transparent)]
     Session(#[from] playback_sessions::PlaybackServiceError),
     #[error(transparent)]
@@ -232,9 +238,8 @@ impl ReportingConnection {
 pub(crate) struct CreatePlaybackRequest {
     pub(crate) id: String,
     pub(crate) play_id: String,
-    pub(crate) user_db_id: DbId,
     pub(crate) client_name: Option<String>,
-    pub(crate) queue: ValidatedQueue,
+    pub(crate) queue: QueueSnapshot,
     pub(crate) mutation: playback_sessions::PlaybackMutation,
     pub(crate) now_ms: u64,
     pub(crate) reporting_connection: Option<ReportingConnection>,
@@ -262,45 +267,70 @@ pub(crate) struct CompensateProgressRequest {
     pub(crate) now_ms: u64,
 }
 
+/// Fails with [`PlaybackError::AlreadyCreated`] when the user has a playback created with
+/// `play_id`.
+fn require_play_creates_no_playback(
+    db: &impl lyra_db::DbAccess,
+    user_db_id: DbId,
+    play_id: &str,
+) -> Result<(), PlaybackError> {
+    let Some(playback_db_id) =
+        lyra_db::playbacks::find_created_by_play_id(db, user_db_id, play_id)?
+    else {
+        return Ok(());
+    };
+    let playback = lyra_db::playbacks::get_by_id(db, playback_db_id)?
+        .ok_or_else(|| anyhow::anyhow!("playback created by play {play_id} vanished"))?;
+    Err(PlaybackError::AlreadyCreated {
+        play_id: play_id.to_string(),
+        playback_id: playback.id,
+    })
+}
+
+/// Creates `principal`'s playback of the queue, which it must see. A user who
+/// has a playback created with the same play gets [`PlaybackError::AlreadyCreated`], before the
+/// queue or the playback limit is checked.
 pub(crate) fn create_playback(
     db: &mut DbAny,
+    principal: &Principal,
     request: CreatePlaybackRequest,
 ) -> Result<PlaybackUpdate, PlaybackError> {
     let CreatePlaybackRequest {
         id,
         play_id,
-        user_db_id,
         client_name,
         queue,
         mutation,
         now_ms,
         reporting_connection,
     } = request;
-    let ValidatedQueue {
-        snapshot,
-        current_track_db_id,
-    } = queue;
-    let playback = lyra_db::playbacks::Playback {
-        db_id: None,
-        id,
-        source: lyra_db::playbacks::PlaybackSource::Queue(lyra_db::playbacks::Queue {
-            revision: 1,
-            track_ids: snapshot.track_ids,
-            current_index: snapshot.current_index,
-            repeat_mode: snapshot.repeat_mode,
-            unshuffled_track_ids: snapshot.unshuffled_track_ids,
-            source: snapshot.source,
-        }),
-        created_at_ms: now_ms,
-        updated_at_ms: now_ms,
-    };
-
     let transition = db.transaction_mut(|t| {
+        let user_db_id = principal.require(t).map_err(anyhow::Error::from)?;
+        require_play_creates_no_playback(t, user_db_id, &play_id)?;
+        let ValidatedQueue {
+            snapshot,
+            current_track_db_id,
+        } = validate_queue(t, principal, queue)?;
         if lyra_db::playbacks::count_for_user_up_to_limit(t, user_db_id)?
             >= lyra_db::playbacks::MAX_PLAYBACKS_PER_USER
         {
             return Err(PlaybackError::LimitReached);
         }
+        let mut playback = lyra_db::playbacks::Playback {
+            db_id: None,
+            id,
+            source: lyra_db::playbacks::PlaybackSource::Queue(lyra_db::playbacks::Queue {
+                revision: 1,
+                track_ids: snapshot.track_ids,
+                current_index: snapshot.current_index,
+                repeat_mode: snapshot.repeat_mode,
+                unshuffled_track_ids: snapshot.unshuffled_track_ids,
+                source: snapshot.source,
+            }),
+            created_play_id: Some(play_id.clone()),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
         let session = playback_sessions::start_playback_in_transaction(
             t,
             playback_sessions::StartPlaybackRequest {
@@ -320,7 +350,6 @@ pub(crate) fn create_playback(
             user_db_id,
             session.playback.playback_session_id,
         )?;
-        let mut playback = playback.clone();
         playback.db_id = Some(playback_db_id);
         Ok::<_, PlaybackError>(reporting::Transition {
             playback,
@@ -1428,6 +1457,7 @@ mod tests {
             }),
             created_at_ms: 1,
             updated_at_ms: 1,
+            created_play_id: None,
         };
         let playback_db_id = db.transaction_mut(|t| {
             let session_db_id =
@@ -1564,18 +1594,16 @@ mod tests {
     fn initial_reported_position_is_not_counted_as_observed_activity() -> anyhow::Result<()> {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state()?;
-        let (mut db, user_db_id, first_track_db_id, _, first_track_id, _) = setup()?;
+        let (mut db, user_db_id, _, _, first_track_id, _) = setup()?;
+        let principal = crate::services::testing::admin_principal(&db, user_db_id);
         let update = create_playback(
             &mut db,
+            &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),
                 play_id: lyra_db::nanoid(),
-                user_db_id,
                 client_name: None,
-                queue: ValidatedQueue {
-                    snapshot: QueueSnapshot::single(first_track_id),
-                    current_track_db_id: first_track_db_id,
-                },
+                queue: QueueSnapshot::single(first_track_id),
                 mutation: playback_sessions::PlaybackMutation {
                     position_ms: Some(30_000),
                     duration_ms: Some(100_000),
@@ -1595,6 +1623,53 @@ mod tests {
     }
 
     #[test]
+    fn a_play_creates_one_playback_whatever_a_repeat_asks_for() -> anyhow::Result<()> {
+        let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
+        crate::services::testing::init_default_test_state()?;
+        let (mut db, user_db_id, _, _, track_id, _) = setup()?;
+        let principal = crate::services::testing::admin_principal(&db, user_db_id);
+        let play_id = lyra_db::nanoid();
+        let request = |queue| CreatePlaybackRequest {
+            id: lyra_db::nanoid(),
+            play_id: play_id.clone(),
+            client_name: None,
+            queue,
+            mutation: playback_sessions::PlaybackMutation::default(),
+            now_ms: 1,
+            reporting_connection: None,
+        };
+        let created = create_playback(
+            &mut db,
+            &principal,
+            request(QueueSnapshot::single(track_id.clone())),
+        )?;
+
+        for queue in [
+            QueueSnapshot::single(track_id),
+            QueueSnapshot {
+                track_ids: Vec::new(),
+                ..QueueSnapshot::single(String::new())
+            },
+        ] {
+            match create_playback(&mut db, &principal, request(queue)) {
+                Err(PlaybackError::AlreadyCreated {
+                    play_id: repeated,
+                    playback_id,
+                }) => assert_eq!(
+                    (repeated, playback_id),
+                    (play_id.clone(), created.playback.id.clone())
+                ),
+                other => panic!("a repeat creates nothing: {:?}", other.err()),
+            }
+        }
+        assert_eq!(
+            lyra_db::playbacks::count_for_user_up_to_limit(&db, user_db_id)?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_play_continued_without_the_flag_keeps_counting_as_declared() -> anyhow::Result<()> {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state()?;
@@ -1602,17 +1677,15 @@ mod tests {
         // A realistic time; listens need starts after 2010.
         let t0 = 1_800_000_000_000;
         let play_id = lyra_db::nanoid();
+        let principal = crate::services::testing::admin_principal(&db, user_db_id);
         let created = create_playback(
             &mut db,
+            &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),
                 play_id: play_id.clone(),
-                user_db_id,
                 client_name: None,
-                queue: ValidatedQueue {
-                    snapshot: QueueSnapshot::single(track_id),
-                    current_track_db_id: track_db_id,
-                },
+                queue: QueueSnapshot::single(track_id),
                 mutation: playback_sessions::PlaybackMutation {
                     position_ms: Some(0),
                     state: Some(lyra_db::PlaybackState::Playing),
@@ -1667,17 +1740,15 @@ mod tests {
         let (mut db, user_db_id, track_db_id, _, track_id, _) = setup()?;
         make_admin(&mut db, user_db_id)?;
         let play_id = lyra_db::nanoid();
+        let principal = crate::services::testing::admin_principal(&db, user_db_id);
         let created = create_playback(
             &mut db,
+            &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),
                 play_id: play_id.clone(),
-                user_db_id,
                 client_name: None,
-                queue: ValidatedQueue {
-                    snapshot: QueueSnapshot::single(track_id),
-                    current_track_db_id: track_db_id,
-                },
+                queue: QueueSnapshot::single(track_id),
                 mutation: playback_sessions::PlaybackMutation::default(),
                 now_ms: 1,
                 reporting_connection: None,
@@ -1932,17 +2003,15 @@ mod tests {
             first_track_id,
             second_track_id,
         ) = setup()?;
+        let principal = crate::services::testing::admin_principal(&db, user_db_id);
         let created = create_playback(
             &mut db,
+            &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),
                 play_id: lyra_db::nanoid(),
-                user_db_id,
                 client_name: None,
-                queue: ValidatedQueue {
-                    snapshot: QueueSnapshot::single(first_track_id),
-                    current_track_db_id: first_track_db_id,
-                },
+                queue: QueueSnapshot::single(first_track_id),
                 mutation: playback_sessions::PlaybackMutation::default(),
                 now_ms: 1,
                 reporting_connection: None,
@@ -1983,25 +2052,16 @@ mod tests {
     fn replacing_queue_pauses_displaced_session_at_last_reported_position() -> anyhow::Result<()> {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state()?;
-        let (
-            mut db,
-            user_db_id,
-            first_track_db_id,
-            second_track_db_id,
-            first_track_id,
-            second_track_id,
-        ) = setup()?;
+        let (mut db, user_db_id, _, second_track_db_id, first_track_id, second_track_id) = setup()?;
+        let principal = crate::services::testing::admin_principal(&db, user_db_id);
         let created = create_playback(
             &mut db,
+            &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),
                 play_id: lyra_db::nanoid(),
-                user_db_id,
                 client_name: None,
-                queue: ValidatedQueue {
-                    snapshot: QueueSnapshot::single(first_track_id),
-                    current_track_db_id: first_track_db_id,
-                },
+                queue: QueueSnapshot::single(first_track_id),
                 mutation: playback_sessions::PlaybackMutation {
                     position_ms: Some(1_000),
                     duration_ms: Some(100_000),

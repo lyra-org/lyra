@@ -170,6 +170,7 @@ fn active_filter_requires_a_live_current_session() {
         }),
         created_at_ms: 1,
         updated_at_ms: 1,
+        created_play_id: None,
     };
     let current = playbacks::CurrentSession {
         track_db_id: DbId(3),
@@ -1908,6 +1909,7 @@ async fn progress_with_a_new_play_id_starts_a_new_track_session() -> anyhow::Res
     let body: serde_json::Value = serde_json::from_slice(&body)?;
     assert_eq!(body["code"], "play_conflict");
     assert_eq!(body["play_id"], TEST_PLAY_ID);
+    assert!(body.get("playback_id").is_none());
     assert_eq!(current_session_id(&created.id).await?, next_session);
 
     let error = report_progress(
@@ -1919,6 +1921,111 @@ async fn progress_with_a_new_play_id_starts_a_new_track_session() -> anyhow::Res
     .err()
     .expect("a malformed play_id is rejected");
     assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+async fn conflict_body(error: AppError) -> anyhow::Result<serde_json::Value> {
+    let response = error.into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.headers().get(CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let body = to_bytes(response.into_body(), 64 * 1024).await?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+#[tokio::test]
+async fn a_repeated_create_names_the_playback_its_play_created() -> anyhow::Result<()> {
+    let _guard = crate::services::testing::runtime_test_lock().await;
+    let fixture = setup_admin_with_tracks().await?;
+    let create = |play_id: &str, track_ids: Vec<String>| {
+        create_playback(
+            fixture.headers.clone(),
+            Json(PlaybackCreateRequest {
+                play_id: play_id.to_string(),
+                queue: QueueSnapshot {
+                    track_ids,
+                    ..QueueSnapshot::single(String::new())
+                },
+                position_ms: Some(0),
+                duration_ms: Some(100_000),
+                state: Some(PlaybackState::Playing),
+                rate: None,
+                counts_as_listen: None,
+                connection_session_key: None,
+            }),
+        )
+    };
+    let (_, Json(created)) = create(TEST_PLAY_ID, vec![fixture.first_track_id.clone()])
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let repeated = |track_ids: Vec<String>| async {
+        let error = create(TEST_PLAY_ID, track_ids)
+            .await
+            .err()
+            .expect("the play already created a playback");
+        conflict_body(error).await
+    };
+    let expected = serde_json::json!({
+        "code": "playback_already_created",
+        "play_id": TEST_PLAY_ID,
+        "playback_id": created.id,
+    });
+    assert_eq!(
+        repeated(vec![fixture.second_track_id.clone()]).await?,
+        expected
+    );
+    assert_eq!(
+        repeated(vec![]).await?,
+        expected,
+        "the play is checked before the queue"
+    );
+
+    let Json(_) = report_progress(
+        fixture.headers.clone(),
+        Path(created.id.clone()),
+        Json(PlaybackProgressRequest {
+            play_id: NEXT_TEST_PLAY_ID.to_string(),
+            queue_revision: 1,
+            track_id: None,
+            position_ms: Some(1_000),
+            duration_ms: Some(100_000),
+            state: Some(PlaybackState::Playing),
+            rate: None,
+            counts_as_listen: None,
+            connection_session_key: None,
+            handoff_token: None,
+        }),
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    {
+        let mut db = STATE.db.write().await;
+        let replaced =
+            lyra_db::playback_sessions::find_by_play_id(&*db, fixture.user_db_id, TEST_PLAY_ID)?
+                .expect("the replaced session is kept for a while");
+        lyra_db::playback_sessions::delete(&mut db, replaced)?;
+    }
+    assert_eq!(
+        repeated(vec![fixture.first_track_id.clone()]).await?,
+        expected,
+        "the playback still knows its play once that play's session is gone"
+    );
+
+    let error = create(NEXT_TEST_PLAY_ID, vec![fixture.first_track_id.clone()])
+        .await
+        .err()
+        .expect("a play that only continued a playback has a session");
+    assert_eq!(
+        conflict_body(error).await?,
+        serde_json::json!({ "code": "play_conflict", "play_id": NEXT_TEST_PLAY_ID }),
+    );
+
+    let Json(page) = list_playbacks(fixture.headers.clone(), Query(PlaybackQuery::default()))
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert_eq!(page.total, 1, "no repeat created a playback");
     Ok(())
 }
 

@@ -162,6 +162,7 @@ pub fn insert_reported(
         }),
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
+        created_play_id: None,
     };
     let id = insert(db, &playback, user_db_id, current_session_db_id)?;
     db.exec_mut(

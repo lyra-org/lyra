@@ -271,6 +271,7 @@ fn create_saved(
         }),
         created_at_ms: request.now_ms,
         updated_at_ms: request.now_ms,
+        created_play_id: None,
     };
     let playback_db_id = lyra_db::playbacks::insert(t, &playback, request.user_db_id, session_id)?;
     lyra_db::playbacks::claim_saved(

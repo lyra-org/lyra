@@ -422,6 +422,20 @@ mod tests {
                 .is_some(),
             "playback progress schema must expose the handoff application token"
         );
+        let already_created = &json["components"]["schemas"]["PlaybackAlreadyCreatedResponse"];
+        assert!(
+            ["code", "play_id", "playback_id"]
+                .iter()
+                .all(|field| already_created["required"]
+                    .as_array()
+                    .is_some_and(|required| required.contains(&(*field).into()))),
+            "a repeated create names its playback"
+        );
+        assert!(
+            json["components"]["schemas"]["PlayConflictResponse"]["properties"]
+                .get("playback_id")
+                .is_none()
+        );
     }
 
     #[test]
