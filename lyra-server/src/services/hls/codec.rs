@@ -52,6 +52,10 @@ impl HlsOutputConfig {
 }
 
 impl HlsCodecProfile {
+    pub(crate) fn segment_name(&self, index: u64) -> String {
+        format!("segment-{index:05}.{}", self.segment_extension)
+    }
+
     pub(crate) fn from_requested(codec: Option<AudioCodec>) -> Result<Self, HlsError> {
         match codec.unwrap_or(AudioCodec::Aac) {
             AudioCodec::Aac => Ok(Self {

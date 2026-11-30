@@ -21,6 +21,7 @@ use rand::{
     rngs::SysRng,
 };
 use std::{
+    borrow::Cow,
     collections::{
         HashMap,
         HashSet,
@@ -47,6 +48,7 @@ use tokio::sync::{
 
 use super::HlsError;
 use super::codec::{
+    HLS_START_NUMBER,
     HlsOutputConfig,
     build_hls_output,
 };
@@ -150,6 +152,18 @@ impl HlsJobKey {
 
     pub(crate) fn track_public_id(&self) -> &str {
         &self.track_public_id
+    }
+
+    /// The file in the job directory whose presence means the published segment `segment` is
+    /// complete: the segment itself, except for an fMP4 init segment, which the transcode creates
+    /// empty as it starts and closes before it publishes the first media segment.
+    pub(crate) fn ready_marker<'a>(&self, segment: &'a str) -> Cow<'a, str> {
+        let profile = self.output.profile;
+        if profile.init_filename == Some(segment) {
+            Cow::Owned(profile.segment_name(u64::from(HLS_START_NUMBER)))
+        } else {
+            Cow::Borrowed(segment)
+        }
     }
 }
 

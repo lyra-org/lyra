@@ -229,8 +229,7 @@ fn build_hls_media_playlist(
     for segment_index in 0..segment_count {
         let segment_start_ms = segment_index * segment_ms;
         let segment_duration_ms = duration_ms.saturating_sub(segment_start_ms).min(segment_ms);
-        let segment_name = format!("segment-{segment_index:05}.{}", profile.segment_extension);
-        let segment_uri = build_hls_segment_uri(session_id, &segment_name);
+        let segment_uri = build_hls_segment_uri(session_id, &profile.segment_name(segment_index));
         let _ = writeln!(
             playlist,
             "#EXTINF:{:.6},",
@@ -383,8 +382,12 @@ async fn get_hls_segment(
 
     let segment_path = segment_dir.join(segment);
     let segment_wait_started = Instant::now();
-    let segment_ready =
-        wait_for_generated_segment(&segment_path, hls_segment_wait_timeout(segment)).await?;
+    let ready_marker = job_key.ready_marker(segment);
+    let segment_ready = wait_for_generated_segment(
+        &segment_dir.join(ready_marker.as_ref()),
+        hls_segment_wait_timeout(segment),
+    )
+    .await?;
     let segment_wait_ms = segment_wait_started.elapsed().as_millis() as u64;
     if !segment_ready {
         let requested_segment_index = parse_hls_segment_index(segment);
@@ -396,6 +399,7 @@ async fn get_hls_segment(
             track_public_id = %job_key.track_public_id(),
             %session_id,
             segment,
+            %ready_marker,
             segment_wait_ms,
             playlist_segment_count,
             requested_segment_index,
@@ -627,6 +631,73 @@ mod tests {
             .await
             .expect("segment body read");
         assert_eq!(&body[..], b"public-bytes");
+
+        reset_hls_state_for_test().await;
+    }
+
+    #[tokio::test]
+    async fn get_hls_segment_holds_an_init_segment_until_the_first_media_segment() {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::shutdown::reset();
+        reset_hls_state_for_test().await;
+
+        let session_id = "init-session".to_string();
+        let test_dir = unique_test_dir("lyra-hls-init-segment-test");
+        tokio::fs::create_dir_all(&test_dir)
+            .await
+            .expect("test dir created");
+        tokio::fs::write(test_dir.join("init.mp4"), b"")
+            .await
+            .expect("empty init segment created");
+
+        let profile =
+            HlsCodecProfile::from_requested(Some(AudioCodec::Flac)).expect("flac profile");
+        let job_key = HlsJobKey::new(
+            "track-pub-813".to_string(),
+            crate::services::playback_sources::SourceVersion::fixed("source-pub-9992"),
+            None,
+            None,
+            HlsOutputConfig::new(profile, None, None, None),
+        );
+        let mut job = build_test_job(test_dir.clone(), test_dir.join("index.m3u8"));
+        job.session_ids.insert(session_id.clone());
+        HLS_JOBS.write().await.insert(job_key.clone(), job);
+        HLS_SESSIONS.write().await.insert(
+            session_id.clone(),
+            HlsSession {
+                playlist_segment_count: 1,
+                job_key,
+                last_access: Instant::now(),
+                holder: crate::services::hls::state::HlsSessionHolder::Public,
+            },
+        );
+
+        let request = tokio::spawn(get_hls_segment(
+            HeaderMap::new(),
+            Path((session_id, "init.mp4".to_string())),
+        ));
+        tokio::time::sleep(HLS_FILE_POLL_INTERVAL * 4).await;
+        assert!(
+            !request.is_finished(),
+            "the init segment was served before the first media segment"
+        );
+
+        tokio::fs::write(test_dir.join("init.mp4"), b"init-bytes")
+            .await
+            .expect("init segment written");
+        tokio::fs::write(test_dir.join("segment-00000.m4s"), b"segment-bytes")
+            .await
+            .expect("first media segment published");
+        let response = match request.await.expect("request task finished") {
+            Ok(response) => response,
+            Err(_) => panic!("init segment request should succeed"),
+        };
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("init body read");
+        assert_eq!(&body[..], b"init-bytes");
 
         reset_hls_state_for_test().await;
     }

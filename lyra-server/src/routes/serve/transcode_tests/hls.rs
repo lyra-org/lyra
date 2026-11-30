@@ -123,8 +123,7 @@ impl Library {
         Ok(playlist)
     }
 
-    /// The rendition of `track` in `codec`. Its init segment, if any, is fetched once the first
-    /// media segment is out, as the transcode writes it in full only then.
+    /// The rendition of `track` in `codec`.
     async fn hls(&self, track: Track, codec: &str) -> anyhow::Result<Rendition> {
         let playlist = self.hls_playlist(track, codec).await?;
         let mut init_uri = None;
@@ -414,7 +413,6 @@ async fn copied_opus_segments_decode_as_the_source() -> anyhow::Result<()> {
 /// A client fetches the init segment as soon as it exists; the transcode creates it when it
 /// starts and fills it once the first media segment is done.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "an fMP4 init segment is served while the transcode has created it but not yet written it"]
 async fn an_init_segment_is_served_only_once_written() -> anyhow::Result<()> {
     let library = Library::of(&[LONG]).await?;
     let checked = async {
