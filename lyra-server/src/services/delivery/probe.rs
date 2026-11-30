@@ -212,6 +212,50 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires FFmpeg C APIs")]
+    fn own_codec_encodes_are_taken_at_common_rates() {
+        for codec in [
+            AudioCodec::Mp3,
+            AudioCodec::Aac,
+            AudioCodec::Vorbis,
+            AudioCodec::Opus,
+        ] {
+            for (source_hz, channels) in [(44_100, 1), (44_100, 2), (48_000, 1), (48_000, 2)] {
+                let sample_rate_hz = codec
+                    .encoded_sample_rate_hz(source_hz, None)
+                    .expect("the codec encodes the rate");
+                for rate_control in [
+                    RateControl::TargetBitrate { bitrate_kbps: 192 },
+                    RateControl::TargetBitrate { bitrate_kbps: 96 },
+                    RateControl::resolve(codec, 128, Some(channels), true),
+                ] {
+                    let encode = OwnEncode {
+                        codec,
+                        sample_rate_hz,
+                        channels,
+                        rate_control: Some(rate_control),
+                    };
+                    let probe = encode
+                        .probe()
+                        .unwrap_or_else(|| panic!("{encode:?} is refused"));
+                    match rate_control {
+                        RateControl::TargetBitrate { bitrate_kbps } => assert!(
+                            probe
+                                .bitrate_bps
+                                .is_some_and(|bps| bps > 0 && bps <= bitrate_kbps * 1000),
+                            "{encode:?}: {probe:?}"
+                        ),
+                        RateControl::Quality(_) => {
+                            assert_eq!(probe.bitrate_bps, None, "{encode:?}")
+                        }
+                        RateControl::Abr { .. } => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_memo_forgets_past_its_capacity() {
         let encode = |sample_rate_hz| OwnEncode {
             codec: AudioCodec::Mp3,

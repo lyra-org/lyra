@@ -1054,9 +1054,16 @@ impl EncodingTranscode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::transcoding::capacity::{
-        Limits,
-        TranscodeCapacity,
+    use crate::services::transcoding::{
+        capacity::{
+            Limits,
+            TranscodeCapacity,
+        },
+        testing::{
+            Clip,
+            Input,
+            Signal,
+        },
     };
     use lyra_ffmpeg::{
         AudioCodec,
@@ -1673,6 +1680,277 @@ mod tests {
             panic!("a new key starts an encode");
         };
         assert!(failed.finished().await.is_err());
+        drop(capacity.try_acquire(one, &Caller::User("listener".to_string()))?);
+        Ok(())
+    }
+
+    /// A WAV of a 44.1 kHz stereo sweep of `seconds` seconds.
+    fn sweep_wav(seconds: usize) -> (Input, Vec<u8>) {
+        let input = Input {
+            name: "the fed sweep",
+            clip: Clip {
+                signal: Signal::Sweep,
+                rate: 44_100,
+                channels: 2,
+                frames: 44_100 * seconds,
+            },
+        };
+        let data: Vec<u8> = input
+            .clip
+            .quantized(16)
+            .into_iter()
+            .flat_map(|sample| (sample as i16).to_le_bytes())
+            .collect();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + data.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        wav.extend(1_u16.to_le_bytes());
+        wav.extend(2_u16.to_le_bytes());
+        wav.extend(44_100_u32.to_le_bytes());
+        wav.extend((44_100_u32 * 4).to_le_bytes());
+        wav.extend(4_u16.to_le_bytes());
+        wav.extend(16_u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((data.len() as u32).to_le_bytes());
+        wav.extend(data);
+        (input, wav)
+    }
+
+    /// A FIFO at `path` that an encode reads `wav` from: the bytes before `held_from` at once,
+    /// and the rest once the returned sender sends, or is dropped.
+    fn gated_input(path: &Path, wav: Vec<u8>, held_from: usize) -> std::sync::mpsc::Sender<()> {
+        use rustix::fs::{
+            CWD,
+            Mode,
+        };
+
+        rustix::fs::mkfifoat(CWD, path, Mode::RUSR | Mode::WUSR).expect("the FIFO is made");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let path = path.to_path_buf();
+        std::thread::spawn(move || -> io::Result<()> {
+            let mut fifo = OpenOptions::new().write(true).open(path)?;
+            fifo.write_all(&wav[..held_from])?;
+            let _ = released.recv();
+            // The encode may stop reading before the end, which fails this write.
+            fifo.write_all(&wav[held_from..])
+        });
+        release
+    }
+
+    /// A WAV header and this many seconds of its audio.
+    fn held_from(seconds: usize) -> usize {
+        44 + 44_100 * 4 * seconds
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_stream_reads_as_it_is_written_decodes_as_the_kept_transcode()
+    -> anyhow::Result<()> {
+        use futures::StreamExt;
+
+        use crate::services::transcoding::testing::{
+            Fidelity,
+            Length,
+            MAX_PRIMING,
+            assert_audio,
+            decode,
+            probe,
+        };
+
+        const M4A: &str = "mov,mp4,m4a,3gp,3g2,mj2";
+        let dir = tempfile::tempdir()?;
+        let cache = Arc::new(TranscodeCache::with_budget(LARGE, ABANDONED_ENCODE_GRACE));
+        let (input, wav) = sweep_wav(10);
+        for (format, codec, container, probed_codec, rate, length, fidelity) in [
+            (
+                AudioFormat::Mp3,
+                AudioCodec::Mp3,
+                "mp3",
+                "mp3",
+                44_100,
+                Length::Padded(MAX_PRIMING),
+                Fidelity::Lossy(25.0),
+            ),
+            (
+                AudioFormat::Flac,
+                AudioCodec::Flac,
+                "flac",
+                "flac",
+                44_100,
+                Length::Exact,
+                Fidelity::Exact(16),
+            ),
+            (
+                AudioFormat::Wav,
+                AudioCodec::PcmS16Le,
+                "wav",
+                "pcm_s16le",
+                44_100,
+                Length::Exact,
+                Fidelity::Exact(16),
+            ),
+            (
+                AudioFormat::Ogg,
+                AudioCodec::Vorbis,
+                "ogg",
+                "vorbis",
+                44_100,
+                Length::Exact,
+                Fidelity::Lossy(30.0),
+            ),
+            (
+                AudioFormat::Opus,
+                AudioCodec::Opus,
+                "ogg",
+                "opus",
+                48_000,
+                Length::Exact,
+                Fidelity::Lossy(30.0),
+            ),
+            (
+                AudioFormat::Aac,
+                AudioCodec::Aac,
+                "aac",
+                "aac",
+                44_100,
+                Length::Padded(MAX_PRIMING),
+                Fidelity::Lossy(30.0),
+            ),
+            (
+                AudioFormat::M4a,
+                AudioCodec::Aac,
+                M4A,
+                "aac",
+                44_100,
+                Length::Padded(0),
+                Fidelity::Lossy(30.0),
+            ),
+            (
+                AudioFormat::M4a,
+                AudioCodec::Alac,
+                M4A,
+                "alac",
+                44_100,
+                Length::Exact,
+                Fidelity::Exact(16),
+            ),
+            (
+                AudioFormat::Webm,
+                AudioCodec::Opus,
+                "matroska,webm",
+                "opus",
+                48_000,
+                Length::Exact,
+                Fidelity::Lossy(30.0),
+            ),
+        ] {
+            let key = format!("{format:?}-{codec:?}");
+            let fifo = dir.path().join(format!("{key}.wav"));
+            // Enough audio for the encode to start writing before it waits for the rest.
+            let release = gated_input(&fifo, wav.clone(), held_from(7));
+            let spec = EncodeSpec {
+                extension: format.extension(),
+                configure: Box::new(move |output| {
+                    output.streaming().audio_format(format).codec(codec)
+                }),
+                ..mp3_spec(fifo.to_string_lossy().into_owned(), 128)
+            };
+            let mut encoding = start(&cache, dir.path(), &key, spec);
+            tokio::time::timeout(Duration::from_secs(30), encoding.started()).await??;
+            let job = Arc::clone(&encoding.reader.job);
+            let mut stream = Box::pin(encoding.into_stream());
+            let mut streamed = tokio::time::timeout(Duration::from_secs(30), stream.next())
+                .await?
+                .expect("the stream has a first chunk")?
+                .to_vec();
+            assert!(
+                matches!(*job.progress.borrow(), Progress::Encoding { .. }),
+                "{key}: the encode waits for the rest of its input"
+            );
+
+            drop(release);
+            while let Some(chunk) =
+                tokio::time::timeout(Duration::from_secs(30), stream.next()).await?
+            {
+                streamed.extend_from_slice(&chunk?);
+            }
+            let mut kept = Vec::new();
+            cache
+                .find_ready(&CacheKey::of(&key))?
+                .expect("the transcode is kept")
+                .file
+                .read_to_end(&mut kept)
+                .await?;
+            let streamed_path = dir.path().join(format!("{key}-streamed"));
+            std::fs::write(&streamed_path, &streamed)?;
+            let kept_path = dir.path().join(format!("{key}-kept"));
+            std::fs::write(&kept_path, &kept)?;
+
+            let probed = probe(&kept_path);
+            assert_eq!(
+                (
+                    probed.container.as_str(),
+                    probed.codec.as_str(),
+                    probed.sample_rate,
+                    probed.channels
+                ),
+                (container, probed_codec, rate, 2),
+                "{key}"
+            );
+            let kept = decode(&kept_path);
+            assert_audio(
+                &key,
+                &kept,
+                &input,
+                (0, input.clip.frames),
+                length,
+                fidelity,
+            );
+            let streamed = decode(&streamed_path);
+            assert!(
+                streamed.samples == kept.samples,
+                "{key}: what was read as it was written decodes to {} frames, the kept \
+                 transcode to {}",
+                streamed.frames(),
+                kept.frames()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_encode_whose_write_fails_ends_and_leaves_nothing_behind() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Arc::new(TranscodeCache::with_budget(LARGE, ABANDONED_ENCODE_GRACE));
+        let capacity = Arc::new(TranscodeCapacity::default());
+        let one = Limits {
+            global: 1,
+            per_user: 0,
+        };
+        let (_, wav) = sweep_wav(10);
+        let fifo = dir.path().join("failing.wav");
+        // Enough audio for the encode to start writing before it waits for the rest.
+        let release = gated_input(&fifo, wav, held_from(7));
+        let mut encoding = start_with(
+            &cache,
+            dir.path(),
+            "failing",
+            flac_spec(fifo.to_string_lossy().into_owned()),
+            || capacity.try_acquire(one, &Caller::User("listener".to_string())),
+        );
+        tokio::time::timeout(Duration::from_secs(30), encoding.started()).await??;
+        let job = Arc::clone(&encoding.reader.job);
+        assert!(matches!(*job.progress.borrow(), Progress::Encoding { .. }));
+
+        // The cache refuses every write that grows the file from here on.
+        job.settled.store(true, Ordering::Release);
+        drop(release);
+
+        let result = tokio::time::timeout(Duration::from_secs(30), encoding.finished()).await?;
+        assert!(result.is_err(), "the encode fails once a write does");
+        assert!(cache.entries().is_empty());
+        assert!(!job.part_path.exists());
+        assert_eq!(cache.encoding_bytes.load(Ordering::Acquire), 0);
         drop(capacity.try_acquire(one, &Caller::User("listener".to_string()))?);
         Ok(())
     }
