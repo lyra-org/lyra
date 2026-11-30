@@ -10,5 +10,9 @@ lyra-ffmpeg = { path = "../lyra-ffmpeg" }
 base64 = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+rustix = { workspace = true }
+tempfile = { workspace = true }
+
 [lints]
 workspace = true
