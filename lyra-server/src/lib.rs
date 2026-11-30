@@ -31,6 +31,7 @@ mod config;
 mod plugins;
 mod routes;
 mod services;
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
 pub use services::boot::BuildInfo;

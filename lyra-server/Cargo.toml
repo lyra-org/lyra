@@ -19,6 +19,8 @@ docgen = [
 	"dep:asyncapi-rust",
 	"dep:schemars",
 ]
+# Exposes `testing`, the plugin test harness `lyra-harmony-test` runs on.
+testing = []
 
 [dependencies]
 harmony-core = { path = "../harmony-core" }

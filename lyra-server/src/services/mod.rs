@@ -70,6 +70,7 @@ pub(crate) mod shutdown;
 pub(crate) mod state;
 mod system;
 pub(crate) mod tags;
+#[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing;
 pub(crate) mod timestamps;
 pub(crate) mod tracks;

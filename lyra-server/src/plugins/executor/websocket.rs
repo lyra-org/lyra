@@ -108,6 +108,7 @@ pub(crate) struct ApiWebSocketSender {
 
 impl ApiWebSocketSender {
     /// A sender no client reads, for tests that stand in for a client.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn unconnected() -> Self {
         Self {
             outbound: tokio::sync::mpsc::channel(1).0,

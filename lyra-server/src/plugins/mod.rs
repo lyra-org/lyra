@@ -48,6 +48,7 @@ pub(crate) mod supervisor;
 #[cfg(feature = "docgen")]
 mod surfaces;
 pub(crate) mod tags;
+#[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing;
 pub(crate) mod tracks;
 pub(crate) mod types;

@@ -211,6 +211,7 @@ fn id3v2_lyrics(tag: &Id3v2Tag) -> (Vec<LyricsTag>, bool) {
 }
 
 /// A file's container, codec and audio properties, read the way a scan reads them.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn read_source_format(path: &std::path::Path) -> anyhow::Result<SourceFormat> {
     let read = read_tagged_file(path, false)
         .with_context(|| format!("failed to read file: {}", path.display()))?;

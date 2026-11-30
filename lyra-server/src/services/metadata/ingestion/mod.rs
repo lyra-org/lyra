@@ -17,16 +17,18 @@ use std::{
     },
 };
 
+#[cfg(any(test, feature = "testing"))]
+use agdb::DbAny;
 use agdb::{
-    DbAny,
     DbAnyTransactionMut,
     DbId,
 };
 
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use self::grouping::album_groups;
 pub(crate) use self::grouping::{
     MetadataGroup,
     SourceDirGroup,
-    album_groups,
     albums_left_by,
     group_by_source_dir,
     metadata_groups,
@@ -124,6 +126,7 @@ pub(crate) fn coalesce_group_tracks(
 
 /// Applies `metadata` as the whole of a read, in a write of its own: every file in it loses the
 /// sources it didn't yield. A scan applies its batches with [`apply_read_batch`] instead.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn apply_whole_read(
     db: &mut DbAny,
     library_db_id: DbId,

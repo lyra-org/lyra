@@ -15,8 +15,9 @@ use std::{
 };
 
 use anyhow::Result;
+#[cfg(any(test, feature = "testing"))]
+use harmony_core::CallContext;
 use harmony_core::{
-    CallContext,
     FilesystemSourceLoader,
     ModuleSpec,
     SourceLoader,
@@ -51,9 +52,11 @@ use super::{
 
 /// How long a chunk [`PluginExecutor::start_plugin_source`] runs may take, as long as a plugin's
 /// entrypoint may.
+#[cfg(any(test, feature = "testing"))]
 const PLUGIN_SOURCE_RUN_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl PluginExecutor {
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn with_filesystem_sources(
         manifests: Arc<[PluginManifest]>,
         server_info: crate::plugins::server::ServerInfo,
@@ -107,6 +110,7 @@ impl PluginExecutor {
         Ok((runtime, discovered.errors))
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(super) fn with_loader<L>(
         manifests: Arc<[PluginManifest]>,
         server_info: crate::plugins::server::ServerInfo,
@@ -317,6 +321,7 @@ impl PluginExecutor {
     }
 
     /// Runs `source` with `args` as its `...`, as a dispatch acting for its `auth`.
+    #[cfg(any(test, feature = "testing"))]
     pub(super) fn start_plugin_source(
         &self,
         run: super::PluginSourceRun,

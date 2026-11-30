@@ -23,6 +23,8 @@ pub(crate) use self::actor::{
     PluginExecutorHandle,
 };
 pub(crate) use self::call_chain::CallChain;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use self::messages::PluginSourceRun;
 use self::messages::TaskIdKey;
 pub(crate) use self::messages::{
     ApiFallbackResponse,
@@ -32,7 +34,6 @@ pub(crate) use self::messages::{
     ApiResponseKind,
     IdLinkDispatchContext,
     MetadataDispatchContext,
-    PluginSourceRun,
     WebSocketStartRequest,
     WebSocketState,
 };
@@ -71,6 +72,7 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(any(test, feature = "testing"))]
 use harmony_core::ModuleId;
 use harmony_core::{
     CallContext,
@@ -167,6 +169,7 @@ fn watcher_context(plugin: Option<Arc<str>>) -> CallContext {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 fn plugin_origin(plugin_id: impl Into<Arc<str>>, path: impl Into<Arc<str>>) -> ChunkOrigin {
     let plugin = plugin_id.into();
     let path = path.into();

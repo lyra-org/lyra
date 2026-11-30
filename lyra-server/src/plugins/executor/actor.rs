@@ -34,6 +34,8 @@ use harmony_core::{
 use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(test, feature = "testing"))]
+use super::PluginSourceRun;
 use super::messages::PluginExecutorCommand;
 use super::{
     ApiHandlerRequest,
@@ -43,7 +45,6 @@ use super::{
     MixHandlerRequest,
     MixHandlerResult,
     PluginExecutor,
-    PluginSourceRun,
     SimilarReleasesDispatchRequest,
     SimilarReleasesDispatchResult,
     WebSocketStartRequest,
@@ -480,6 +481,7 @@ impl PluginExecutorHandle {
     }
 
     /// Resolves once the chunk finishes.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) async fn run_source(&self, request: PluginSourceRun) -> Result<()> {
         self.request_async(|reply| PluginExecutorCommand::RunPluginSource { request, reply })
             .await
@@ -759,6 +761,7 @@ fn handle_plugin_executor_command(
                 tracing::warn!(error = %error, "plugin bookmark on_update dispatch failed");
             }
         }
+        #[cfg(any(test, feature = "testing"))]
         PluginExecutorCommand::RunPluginSource { request, reply } => {
             runtime.start_plugin_source(request, reply, permit);
         }

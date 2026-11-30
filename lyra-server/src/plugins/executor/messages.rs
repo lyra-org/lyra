@@ -137,18 +137,21 @@ pub(super) enum PluginExecutorCommand {
     FavoriteUpdate(crate::services::favorites::FavoriteUpdatePayload),
     RatingUpdate(crate::services::ratings::RatingUpdatePayload),
     BookmarkUpdate(crate::services::bookmarks::BookmarkUpdatePayload),
+    #[cfg(any(test, feature = "testing"))]
     RunPluginSource {
         request: PluginSourceRun,
         reply: tokio::sync::oneshot::Sender<Result<()>>,
     },
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub(crate) type PluginSourceArgs = dyn FnOnce(&harmony_luau::Vm, &harmony_luau::ChunkOrigin) -> Result<Vec<harmony_luau::Value>>
     + Send
     + Sync;
 
 /// A chunk run as a plugin's code without its entrypoint, dispatching as `auth`, the way a
 /// Luau test runs. It runs beside dispatched handlers, so it can reach handlers it registers.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) struct PluginSourceRun {
     pub(crate) plugin_id: String,
     pub(crate) path: String,

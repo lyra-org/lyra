@@ -152,6 +152,7 @@ pub(super) enum CallbackReply {
         cancellation: super::DispatchCancellation,
         max_candidates: usize,
     },
+    #[cfg(any(test, feature = "testing"))]
     Source(tokio::sync::oneshot::Sender<Result<()>>),
 }
 
@@ -171,6 +172,7 @@ impl CallbackReply {
             Self::Refresh(reply, _) => reply.is_closed(),
             Self::Api { reply, .. } => reply.is_closed(),
             Self::Mix { reply, .. } => reply.is_closed(),
+            #[cfg(any(test, feature = "testing"))]
             Self::Source(reply) => reply.is_closed(),
             Self::Similar {
                 reply,
@@ -186,6 +188,7 @@ impl CallbackReply {
             Self::Refresh(reply, _) => reply.closed().await,
             Self::Api { reply, .. } => reply.closed().await,
             Self::Mix { reply, .. } => reply.closed().await,
+            #[cfg(any(test, feature = "testing"))]
             Self::Source(reply) => reply.closed().await,
             Self::Similar {
                 reply,
@@ -255,6 +258,7 @@ impl CallbackReply {
                     result.and_then(|values| super::mix::parse_mix_result(&mixer_id, values));
                 let _ = reply.send(result);
             }
+            #[cfg(any(test, feature = "testing"))]
             Self::Source(reply) => {
                 let _ = reply.send(result.map(|_| ()));
             }
