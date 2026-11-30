@@ -3,6 +3,7 @@ name = "lyra-ffmpeg"
 version.workspace = true
 edition = "2024"
 license-file = "../LICENSE"
+publish = false
 
 [dependencies]
 ffmpeg-sys-next = { workspace = true }

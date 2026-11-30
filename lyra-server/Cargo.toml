@@ -4,6 +4,7 @@ version.workspace = true
 edition = "2024"
 default-run = "lyra"
 license-file = "../LICENSE"
+publish = false
 
 [[bin]]
 name = "lyra"

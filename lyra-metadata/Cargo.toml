@@ -3,6 +3,7 @@ name = "lyra-metadata"
 version.workspace = true
 edition = "2024"
 license-file = "../LICENSE"
+publish = false
 
 [dependencies]
 celes = "2.8.2"

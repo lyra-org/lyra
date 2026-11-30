@@ -3,6 +3,7 @@ name = "lyra-harmony-test"
 version.workspace = true
 edition = "2024"
 license-file = "../LICENSE"
+publish = false
 
 [[bin]]
 name = "lyra-harmony-test"
