@@ -42,12 +42,11 @@ pub(crate) struct TlsFiles {
     pub(crate) key: PathBuf,
 }
 
-/// Identity of the build running the server, supplied by the binary so that
-/// a new commit relinks the binary instead of recompiling this crate.
+/// Identity of the build running the server.
 #[derive(Clone, Debug, Default)]
-pub struct BuildInfo {
+pub(crate) struct BuildInfo {
     /// Short commit hash, or `unknown` when the build could not resolve one.
-    pub commit_hash: String,
+    pub(crate) commit_hash: String,
 }
 
 impl BuildInfo {
