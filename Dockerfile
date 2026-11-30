@@ -96,10 +96,12 @@ FROM build-env AS clippy
 
 # Pre-check dependencies. Stubs may fail; that's expected.
 RUN cargo clippy --locked --workspace --all-targets || true
+RUN cargo clippy --locked -p lyra-server || true
 
 COPY . .
 RUN find harmony-* lyra-* -name '*.rs' -exec touch {} +
 RUN cargo clippy --locked --workspace --all-targets -- -D warnings
+RUN cargo clippy --locked -p lyra-server -- -D warnings
 
 FROM build-env AS deps
 
