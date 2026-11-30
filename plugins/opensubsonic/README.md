@@ -1,6 +1,6 @@
 # OpenSubsonic Compatibility
 
-Serves the [OpenSubsonic API](https://opensubsonic.netlify.app/) at `/rest`, so Subsonic and
+Serves the [OpenSubsonic API](https://opensubsonic.github.io/) at `/rest`, so Subsonic and
 OpenSubsonic clients can connect to Lyra. Point a client at your Lyra server's address.
 
 ## Signing in
@@ -18,7 +18,7 @@ that uses it.
 
 ## Supported methods
 
-Lyra serves these [methods](https://opensubsonic.netlify.app/docs/endpoints/), grouped as the
+Lyra serves these [methods](https://opensubsonic.github.io/docs/endpoints/), grouped as the
 specification groups them. Others fail with error 0.
 
 - **Bookmarks:** [`createBookmark`](#bookmarks), [`deleteBookmark`](#bookmarks),
