@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Writes the transcoding test inputs into this directory and records how in PROVENANCE.md.
+
+The signals are the ones `services::transcoding::testing::signal` synthesizes; keep the two in
+step. Run from anywhere: `python3 generate.py`. Needs ffmpeg, ffprobe, lame, flac, wavpack and
+speexenc on PATH.
+"""
+
+import math
+import os
+import shlex
+import struct
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# The sweep's starting frequency on each channel, in file order; each sweeps up to four times it.
+SWEEP_F0 = [200.0, 300.0, 450.0, 60.0, 650.0, 800.0]
+SWEEP_AMPLITUDE = 0.5
+MELODY = [60, 64, 67, 72, 62, 65, 69, 74, 57, 60, 64, 69, 55, 59, 62, 67, 53, 57, 60, 65]
+NOTE_SECONDS = 0.4
+MELODY_AMPLITUDE = 0.3
+NOISE_SEED = 0x2545F491
+
+
+def sweep(t, channel, duration):
+    f0 = SWEEP_F0[channel]
+    f1 = 4.0 * f0
+    phase = (
+        2.0 * math.pi * (f0 * t + (f1 - f0) * t * t / (2.0 * duration))
+        + math.pi / 2.0
+        + 0.5 * channel
+    )
+    return SWEEP_AMPLITUDE * math.sin(phase)
+
+
+def melody(t, notes):
+    index = math.floor(t / NOTE_SECONDS)
+    note = notes[index % len(notes)]
+    frequency = 440.0 * 2.0 ** ((note - 69) / 12.0)
+    local = t - index * NOTE_SECONDS
+    envelope = max(0.0, min(1.0, local / 0.01, (NOTE_SECONDS - local) / 0.01))
+    w = 2.0 * math.pi * frequency * local
+    return (
+        MELODY_AMPLITUDE
+        * envelope
+        * (math.sin(w) + 0.5 * math.sin(2.0 * w) + 0.25 * math.sin(3.0 * w))
+        / 1.75
+    )
+
+
+def quantize(value, bits):
+    return math.floor(value * float(1 << (bits - 1)) + 0.5)
+
+
+def noise_samples(frames, channels):
+    state = NOISE_SEED
+    out = []
+    for _ in range(frames * channels):
+        state ^= (state << 13) & 0xFFFFFFFF
+        state ^= state >> 17
+        state ^= (state << 5) & 0xFFFFFFFF
+        value = (state >> 16) & 0xFFFF
+        if value >= 0x8000:
+            value -= 0x10000
+        out.append(value >> 1)
+    return out
+
+
+def signal_samples(kind, rate, channels, frames):
+    """Interleaved samples in [-1, 1) of `kind` at `rate`."""
+    duration = frames / rate
+    out = []
+    for n in range(frames):
+        t = n / rate
+        for channel in range(channels):
+            if kind == "sweep":
+                out.append(sweep(t, channel, duration))
+            elif kind == "melody":
+                out.append(melody(t, MELODY))
+            else:
+                raise ValueError(kind)
+    return out
+
+
+def raw_pcm(kind, rate, channels, frames, sample_format):
+    """Interleaved little-endian PCM of `kind` in `sample_format` (s16, s24, s32, f32 or u8)."""
+    if kind == "noise":
+        assert sample_format == "s16"
+        return struct.pack(f"<{frames * channels}h", *noise_samples(frames, channels))
+    values = signal_samples(kind, rate, channels, frames)
+    if sample_format == "s16":
+        return struct.pack(f"<{len(values)}h", *(quantize(v, 16) for v in values))
+    if sample_format == "s24":
+        return b"".join(struct.pack("<i", quantize(v, 24))[:3] for v in values)
+    if sample_format == "s32":
+        return struct.pack(f"<{len(values)}i", *(quantize(v, 32) for v in values))
+    if sample_format == "f32":
+        return struct.pack(f"<{len(values)}f", *values)
+    if sample_format == "u8":
+        return bytes(quantize(v, 8) + 128 for v in values)
+    raise ValueError(sample_format)
+
+
+FFMPEG_RAW = {"s16": "s16le", "s24": "s24le", "s32": "s32le", "f32": "f32le", "u8": "u8"}
+LAYOUTS = {1: "mono", 2: "stereo", 6: "5.1"}
+
+
+def ffmpeg_input(raw, rate, channels, sample_format):
+    return [
+        "ffmpeg", "-nostdin", "-y", "-v", "error",
+        "-f", FFMPEG_RAW[sample_format], "-ar", str(rate), "-ch_layout", LAYOUTS[channels],
+        "-i", raw,
+    ]
+
+
+FFMPEG_OUTPUT = ["-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact"]
+
+
+# name: (signal, rate, channels, frames, raw format, encoder, encoder arguments)
+FIXTURES = {
+    "pcm-s16.wav": ("sweep", 44100, 2, 4410, "s16", "ffmpeg", ["-c:a", "pcm_s16le"]),
+    "pcm-s24.wav": ("sweep", 44100, 2, 4410, "s24", "ffmpeg", ["-c:a", "pcm_s24le"]),
+    "pcm-s32.wav": ("sweep", 22050, 1, 2205, "s32", "ffmpeg", ["-c:a", "pcm_s32le"]),
+    "pcm-f32.wav": ("sweep", 22050, 1, 2205, "f32", "ffmpeg", ["-c:a", "pcm_f32le"]),
+    "pcm-u8.wav": ("sweep", 22050, 1, 2205, "u8", "ffmpeg", ["-c:a", "pcm_u8"]),
+    "pcm-51.wav": ("sweep", 22050, 6, 2205, "s16", "ffmpeg", ["-c:a", "pcm_s16le"]),
+    "pcm-s16.aiff": ("sweep", 44100, 2, 4410, "s16", "ffmpeg", ["-c:a", "pcm_s16be"]),
+    "pcm-s24.aiff": ("sweep", 22050, 1, 2205, "s24", "ffmpeg", ["-c:a", "pcm_s24be"]),
+    "pcm-sowt.aifc": ("sweep", 22050, 1, 2205, "s16", "ffmpeg", ["-c:a", "pcm_s16le", "-f", "aiff"]),
+    "flac-16.flac": ("sweep", 44100, 2, 44100, "s16", "flac", []),
+    "flac-24-96k.flac": ("sweep", 96000, 2, 24000, "s24", "flac", []),
+    "flac-24-192k.flac": ("sweep", 192000, 2, 48000, "s24", "flac", []),
+    "flac-51.flac": ("sweep", 48000, 6, 12000, "s16", "flac", []),
+    "noise.flac": ("noise", 44100, 1, 11025, "s16", "flac", []),
+    "sweep-long.flac": ("sweep", 22050, 1, 154350, "s16", "flac", []),
+    "alac-16.m4a": ("sweep", 44100, 2, 22050, "s16", "ffmpeg", ["-c:a", "alac", "-f", "ipod"]),
+    "alac-24.m4a": ("sweep", 48000, 2, 6000, "s24", "ffmpeg", ["-c:a", "alac", "-sample_fmt", "s32p", "-f", "ipod"]),
+    "wavpack.wv": ("sweep", 44100, 2, 22050, "s16", "wavpack", []),
+    "mp3-cbr.mp3": ("sweep", 44100, 2, 44100, "s16", "lame", ["-b", "128", "--cbr"]),
+    "mp3-vbr.mp3": ("sweep", 44100, 2, 44100, "s16", "lame", ["-V", "4"]),
+    "noise.mp3": ("noise", 44100, 1, 44100, "s16", "lame", ["-b", "96", "--cbr"]),
+    "aac.aac": ("sweep", 44100, 2, 44100, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "128k", "-f", "adts"]),
+    "aac.m4a": ("sweep", 44100, 2, 44100, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "128k", "-metadata", "title=fixture", "-f", "ipod"]),
+    "aac-51.m4a": ("sweep", 48000, 6, 24000, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "256k", "-f", "ipod"]),
+    "vorbis-mono.ogg": ("sweep", 44100, 1, 44100, "s16", "ffmpeg", ["-c:a", "libvorbis", "-q:a", "4", "-f", "ogg"]),
+    "vorbis-stereo.ogg": ("sweep", 44100, 2, 44100, "s16", "ffmpeg", ["-c:a", "libvorbis", "-q:a", "4", "-f", "ogg"]),
+    "vorbis-51.ogg": ("sweep", 48000, 6, 24000, "s16", "ffmpeg", ["-c:a", "libvorbis", "-q:a", "2", "-f", "ogg"]),
+    "opus-stereo.opus": ("sweep", 48000, 2, 48000, "s16", "ffmpeg", ["-c:a", "libopus", "-b:a", "96k", "-f", "ogg"]),
+    "opus-51.opus": ("sweep", 48000, 6, 24000, "s16", "ffmpeg", ["-c:a", "libopus", "-b:a", "192k", "-mapping_family", "1", "-apply_phase_inv", "0", "-f", "ogg"]),
+    "speex.spx": ("sweep", 16000, 1, 16000, "s16", "speexenc", ["-w"]),
+    "melody.flac": ("melody", 11025, 1, 88200, "s16", "flac", []),
+    "melody.opus": ("melody", 48000, 2, 624000, "s16", "ffmpeg", ["-c:a", "libopus", "-b:a", "24k", "-f", "ogg"]),
+}
+
+
+def run(command, log):
+    log.append(" ".join(shlex.quote(part) for part in command))
+    subprocess.run(command, check=True)
+
+
+def wav_header(rate, channels, data_len):
+    return (
+        b"RIFF" + struct.pack("<I", 36 + data_len) + b"WAVEfmt "
+        + struct.pack("<IHHIIHH", 16, 1, channels, rate, rate * channels * 2, channels * 2, 16)
+        + b"data" + struct.pack("<I", data_len)
+    )
+
+
+def encode(name, spec, scratch):
+    signal, rate, channels, frames, sample_format, encoder, args = spec
+    raw = os.path.join(scratch, name + ".raw")
+    with open(raw, "wb") as file:
+        file.write(raw_pcm(signal, rate, channels, frames, sample_format))
+    out = os.path.join(HERE, name)
+    commands = []
+    if encoder == "ffmpeg":
+        run(ffmpeg_input(raw, rate, channels, sample_format) + FFMPEG_OUTPUT + args + [out], commands)
+    elif encoder == "flac":
+        bits = {"s16": "16", "s24": "24"}[sample_format]
+        run([
+            "flac", "--silent", "--force", "-8", "--no-padding", "--no-seektable",
+            "--force-raw-format", "--endian=little", "--sign=signed",
+            f"--channels={channels}", f"--bps={bits}", f"--sample-rate={rate}",
+            "-o", out, raw,
+        ], commands)
+    elif encoder == "lame":
+        mode = "m" if channels == 1 else "j"
+        run([
+            "lame", "--quiet", "-r", "-s", str(rate / 1000), "--bitwidth", "16",
+            "--signed", "--little-endian", "-m", mode, *args, raw, out,
+        ], commands)
+    elif encoder == "wavpack":
+        run([
+            "wavpack", "-q", "-y", f"--raw-pcm={rate},16s,{channels},le", raw, "-o", out,
+        ], commands)
+    elif encoder == "speexenc":
+        wav = raw + ".wav"
+        with open(raw, "rb") as source, open(wav, "wb") as target:
+            data = source.read()
+            target.write(wav_header(rate, channels, len(data)) + data)
+        run(["speexenc", *args, wav, out], commands)
+    else:
+        raise ValueError(encoder)
+    if name == "aac.m4a":
+        add_itunsmpb(out, frames)
+        commands.append(f"then an iTunSMPB freeform atom, written by {os.path.basename(__file__)}")
+    return commands
+
+
+def boxes(data, start, end):
+    position = start
+    while position < end:
+        size, kind = struct.unpack(">I4s", data[position:position + 8])
+        yield position, size, kind
+        position += size
+
+
+def find_box(data, start, end, kind):
+    for position, size, found in boxes(data, start, end):
+        if found == kind:
+            return position, size
+    raise ValueError(f"no {kind!r} box")
+
+
+def add_itunsmpb(path, frames):
+    """Adds iTunes' gapless atom beside the edit list FFmpeg writes, from its packet count."""
+    packets = int(subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-count_packets",
+         "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip())
+    delay = 1024
+    padding = packets * 1024 - delay - frames
+    value = f" 00000000 {delay:08X} {padding:08X} {frames:016X}" + " 00000000" * 8
+    with open(path, "rb") as file:
+        data = bytearray(file.read())
+    moov, moov_size = find_box(data, 0, len(data), b"moov")
+    mdat, _ = find_box(data, 0, len(data), b"mdat")
+    assert mdat < moov, "chunk offsets would move"
+    udta, udta_size = find_box(data, moov + 8, moov + moov_size, b"udta")
+    meta, meta_size = find_box(data, udta + 8, udta + udta_size, b"meta")
+    ilst, ilst_size = find_box(data, meta + 12, meta + meta_size, b"ilst")
+
+    def box(kind, payload):
+        return struct.pack(">I", 8 + len(payload)) + kind + payload
+
+    atom = box(b"----", (
+        box(b"mean", b"\0\0\0\0com.apple.iTunes")
+        + box(b"name", b"\0\0\0\0iTunSMPB")
+        + box(b"data", b"\0\0\0\x01\0\0\0\0" + value.encode())
+    ))
+    data[ilst + ilst_size:ilst + ilst_size] = atom
+    for position in (moov, udta, meta, ilst):
+        size = struct.unpack(">I", data[position:position + 4])[0]
+        data[position:position + 4] = struct.pack(">I", size + len(atom))
+    with open(path, "wb") as file:
+        file.write(data)
+
+
+def version(command):
+    result = subprocess.run(command, capture_output=True, text=True)
+    return (result.stdout or result.stderr).strip().splitlines()[0]
+
+
+def main():
+    versions = {
+        "python": sys.version.split()[0],
+        "ffmpeg": version(["ffmpeg", "-version"]),
+        "lame": version(["lame", "--version"]),
+        "flac": version(["flac", "--version"]),
+        "wavpack": version(["wavpack", "--version"]),
+        "speexenc": version(["speexenc", "--version"]),
+    }
+    lines = [
+        "# Transcoding test inputs",
+        "",
+        f"Written by `{os.path.basename(__file__)}` from the signals it describes; tests never run it.",
+        "Raw PCM is synthesized by the script and written to a scratch file first.",
+        "",
+        "## Tools",
+        "",
+        *(f"- {tool}: {text}" for tool, text in versions.items()),
+        "",
+        "## Files",
+        "",
+    ]
+    with tempfile.TemporaryDirectory() as scratch:
+        for name, spec in FIXTURES.items():
+            signal, rate, channels, frames, sample_format, _, _ = spec
+            commands = encode(name, spec, scratch)
+            lines.append(
+                f"### {name}\n\n{signal}, {rate} Hz, {channels} channels, {frames} frames, "
+                f"raw {sample_format}\n"
+            )
+            lines.extend(
+                f"    {command.replace(scratch + '/', '').replace(HERE + '/', '')}"
+                for command in commands
+            )
+            lines.append("")
+    with open(os.path.join(HERE, "PROVENANCE.md"), "w") as file:
+        file.write("\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()
