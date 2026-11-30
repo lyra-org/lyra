@@ -1,0 +1,290 @@
+// This Source Code Form is subject to the terms of the Lyra Public License,
+// v1.0. If a copy of the Lyra Public License was not distributed with this file,
+// You can obtain one here:
+// www.meshiplaw.com/lyra.
+
+//! What the stream, download and HLS routes deliver for each input and request, read back with
+//! FFmpeg's programs and checked against the signals the inputs were made from.
+
+mod hls;
+mod inputs;
+mod knobs;
+mod outputs;
+mod ranges;
+mod routers;
+
+use std::path::PathBuf;
+
+use axum::http::{
+    HeaderMap,
+    Method,
+    header::CONTENT_TYPE,
+};
+
+use crate::{
+    services::{
+        STATE,
+        auth::caller::Caller,
+        delivery::{
+            DeliveryTarget,
+            ServeTrackOptions,
+            TrackAccess,
+        },
+        testing::{
+            RuntimeTestGuard,
+            runtime_test_lock,
+        },
+        transcoding::testing::{
+            Decoded,
+            Fidelity,
+            Input,
+            Length,
+            MAX_FRAME,
+            MAX_PRIMING,
+            Probed,
+            assert_audio,
+            assets,
+            decode,
+            find_input,
+            probe,
+            snr_db,
+        },
+    },
+    testing::Fixture,
+};
+
+/// A track of the library a test serves from: `input`, or the part of it between two offsets in
+/// milliseconds, as a cue sheet places a track.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Track {
+    pub(super) input: &'static str,
+    pub(super) range_ms: Option<(u64, u64)>,
+}
+
+pub(super) const fn whole(input: &'static str) -> Track {
+    Track {
+        input,
+        range_ms: None,
+    }
+}
+
+pub(super) const fn part(input: &'static str, start_ms: u64, end_ms: u64) -> Track {
+    Track {
+        input,
+        range_ms: Some((start_ms, end_ms)),
+    }
+}
+
+impl Track {
+    pub(super) fn input(&self) -> &'static Input {
+        find_input(self.input)
+    }
+
+    /// The first frame and frame count of the track's audio in its input.
+    pub(super) fn frames(&self) -> (usize, usize) {
+        let clip = self.input().clip;
+        match self.range_ms {
+            None => (0, clip.frames),
+            Some((start_ms, end_ms)) => {
+                let frame = |ms: u64| (ms * u64::from(clip.rate)).div_ceil(1000) as usize;
+                (frame(start_ms), frame(end_ms) - frame(start_ms))
+            }
+        }
+    }
+
+    fn key(&self) -> String {
+        match self.range_ms {
+            None => self.input.to_string(),
+            Some((start_ms, end_ms)) => format!("{}@{start_ms}-{end_ms}", self.input),
+        }
+    }
+}
+
+/// The services runtime over a library holding `tracks`, for one test.
+pub(super) struct Library {
+    _guard: RuntimeTestGuard,
+    dir: PathBuf,
+    ids: Vec<(String, String)>,
+}
+
+impl Library {
+    pub(super) async fn of(tracks: &[Track]) -> anyhow::Result<Self> {
+        let guard = runtime_test_lock().await;
+        let dir = super::tests::initialize_test_runtime().await?;
+        let fixture: Fixture = serde_json::from_value(serde_json::json!({
+            "libraries": [{ "key": "music", "name": "Music" }],
+            "releases": [{ "key": "release", "title": "Release", "library": "music" }],
+            "tracks": tracks
+                .iter()
+                .map(|track| {
+                    let clip = track.input().clip;
+                    let mut entry = serde_json::json!({
+                        "key": track.key(),
+                        "title": track.key(),
+                        "release": "release",
+                        "file": track.input,
+                        "duration_ms": (clip.seconds() * 1000.0).round() as u64,
+                    });
+                    if let Some((start_ms, end_ms)) = track.range_ms {
+                        entry["start_ms"] = start_ms.into();
+                        entry["end_ms"] = end_ms.into();
+                        entry["duration_ms"] = (end_ms - start_ms).into();
+                    }
+                    entry
+                })
+                .collect::<Vec<_>>(),
+        }))?;
+        let (seeded, _) = fixture
+            .in_directory(&assets())
+            .seed(&mut *STATE.db.write().await)?;
+        let ids = tracks
+            .iter()
+            .map(|track| {
+                let id = seeded.id(&track.key()).expect("the track is seeded");
+                (track.key(), id.to_string())
+            })
+            .collect();
+        Ok(Self {
+            _guard: guard,
+            dir,
+            ids,
+        })
+    }
+
+    pub(super) fn id(&self, track: Track) -> &str {
+        let key = track.key();
+        &self
+            .ids
+            .iter()
+            .find(|(seeded, _)| *seeded == key)
+            .unwrap_or_else(|| panic!("{key} is not in the library"))
+            .1
+    }
+
+    /// Where a test keeps what it was served.
+    pub(super) fn scratch(&self, name: &str) -> PathBuf {
+        let dir = self.dir.join("served");
+        std::fs::create_dir_all(&dir).expect("the scratch directory is made");
+        dir.join(name)
+    }
+
+    /// `track` served to `target` with `options`, as a public plugin route serves it.
+    pub(super) async fn serve(
+        &self,
+        track: Track,
+        options: ServeTrackOptions,
+        target: DeliveryTarget,
+    ) -> anyhow::Result<Delivered> {
+        let label = format!("{} {options:?} {target:?}", track.key());
+        let response = super::track_response(
+            &Method::GET,
+            &HeaderMap::new(),
+            self.id(track),
+            &TrackAccess::PublicPluginRoute(Caller::User("listener".to_string())),
+            options,
+            target,
+            false,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{label}: {error:?}"))?;
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        Ok(self.delivered(label, content_type, body.to_vec()))
+    }
+
+    /// `body`, as FFmpeg reads it.
+    pub(super) fn delivered(
+        &self,
+        label: String,
+        content_type: String,
+        body: Vec<u8>,
+    ) -> Delivered {
+        let path = self.scratch(&format!(
+            "served-{}",
+            SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::write(&path, &body).expect("the delivery is written");
+        Delivered {
+            label,
+            content_type,
+            probed: probe(&path),
+            decoded: decode(&path),
+            body,
+        }
+    }
+}
+
+static SERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// What a request was served, and how FFmpeg reads it.
+pub(super) struct Delivered {
+    pub(super) label: String,
+    pub(super) content_type: String,
+    pub(super) body: Vec<u8>,
+    pub(super) probed: Probed,
+    pub(super) decoded: Decoded,
+}
+
+pub(super) fn request(format: &str, codec: Option<&str>) -> ServeTrackOptions {
+    ServeTrackOptions {
+        format: Some(format.to_string()),
+        codec: codec.map(str::to_string),
+        ..ServeTrackOptions::default()
+    }
+}
+
+impl Delivered {
+    /// Checks the container, codec, sample rate and channel count.
+    pub(super) fn assert_stream(
+        &self,
+        container: &str,
+        codec: &str,
+        sample_rate: u32,
+        channels: usize,
+    ) {
+        let probed = &self.probed;
+        assert_eq!(
+            (
+                probed.container.as_str(),
+                probed.codec.as_str(),
+                probed.sample_rate,
+                probed.channels
+            ),
+            (container, codec, sample_rate, channels),
+            "{}",
+            self.label
+        );
+    }
+
+    /// Checks the bits per sample the stream records.
+    pub(super) fn assert_bits(&self, bits: u32) {
+        assert_eq!(self.probed.bits, Some(bits), "{}", self.label);
+    }
+
+    pub(super) fn assert_content_type(&self, content_type: &str) {
+        assert_eq!(self.content_type, content_type, "{}", self.label);
+    }
+
+    /// Checks the decoded audio against `track`'s, resampled to the delivery's rate.
+    pub(super) fn assert_audio(&self, track: Track, length: Length, fidelity: Fidelity) {
+        assert_audio(
+            &self.label,
+            &self.decoded,
+            track.input(),
+            track.frames(),
+            length,
+            fidelity,
+        );
+    }
+}

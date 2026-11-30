@@ -7,6 +7,8 @@ mod download;
 mod hls;
 mod ranged_file;
 mod stream;
+#[cfg(test)]
+mod transcode_tests;
 mod transcoded;
 
 pub use download::download_routes;
@@ -771,18 +773,10 @@ pub(crate) mod tests {
         let flac = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/assets/metadata/integration_track.flac");
         let adts = test_dir.join("track.aac");
-        lyra_ffmpeg::FfmpegContext::builder()
-            .input(flac.to_string_lossy())
-            .output(
-                lyra_ffmpeg::Output::new(&adts)
-                    .streaming()
-                    .audio_format(lyra_ffmpeg::AudioFormat::Aac)
-                    .codec(lyra_ffmpeg::AudioCodec::Aac)
-                    .audio_bitrate_kbps(128),
-            )
-            .build()?
-            .start()?
-            .wait()?;
+        std::fs::copy(
+            crate::services::transcoding::testing::find_input("aac.aac").path(),
+            &adts,
+        )?;
         let track_id = prepare_track_from(&test_dir, adts, flac).await?;
         let headers =
             create_user_with_permissions("adts-downloader", vec![Permission::Download]).await?;

@@ -8,6 +8,8 @@
 
 pub(crate) mod cache;
 pub(crate) mod capacity;
+#[cfg(test)]
+pub(crate) mod testing;
 
 /// Empties the transcode cache directory left by a previous run and starts the sweeper for the
 /// current generation's cache.

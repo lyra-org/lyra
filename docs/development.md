@@ -3,7 +3,9 @@
 Install [rustup](https://rustup.rs/) before working from a checkout. Cargo uses
 [`rust-toolchain.toml`](../rust-toolchain.toml) to select and install the pinned Rust release and Clippy.
 Local builds also require FFmpeg 8 development libraries, Clang, pkg-config, and
-C/C++ build tools; the [Dockerfile](../Dockerfile) records the Linux build dependencies.
+C/C++ build tools; the [Dockerfile](../Dockerfile) records the Linux build dependencies. The
+server's tests also need FFmpeg's `ffmpeg` and `ffprobe` programs on `PATH`, which read transcoded
+audio back, and fail without them.
 
 Plugin test traces are stored with [Git LFS](https://git-lfs.com/). Run `git lfs install` once
 before cloning, or `git lfs pull` in a checkout made without it; otherwise the traces are pointer

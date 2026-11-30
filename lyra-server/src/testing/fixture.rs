@@ -479,6 +479,12 @@ impl OpenConnections {
 }
 
 impl Seeded {
+    /// The public id of the entity, library, lyrics entry or playback seeded under `key`.
+    #[cfg(test)]
+    pub(crate) fn id(&self, key: &str) -> Option<&str> {
+        self.ids.get(key).map(String::as_str)
+    }
+
     /// Registers what the fixture seeded outside the database, which needs it unlocked: the
     /// identifier schemes, so seeded identifiers read as a provider's do, and the connections,
     /// whose ids it records for the test. When a connection can't register, the ones before it
