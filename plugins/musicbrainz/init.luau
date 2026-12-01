@@ -372,11 +372,11 @@ local function first_credit_name(credits: { ReleaseArtistCredit }?): string?
 	return nonempty(if first_credit then first_credit.name else nil)
 end
 
-local function redirect_url(entity: string, id: string?): string
+local function redirect_url(entity: string, id: string?): string?
 	if id then
 		return `{BASE_URL}/{entity}/{id}`
 	end
-	return ""
+	return nil
 end
 
 local function search_ids(ids: { [string]: string? }): JsonValue
