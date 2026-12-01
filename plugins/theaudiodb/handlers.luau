@@ -73,11 +73,11 @@ local function audiodb_url(path: string): string
 	return `{BASE_URL}/{path}`
 end
 
-local function build_redirect_url(entity: string, id: string?): string
+local function build_redirect_url(entity: string, id: string?): string?
 	if id ~= nil and id ~= "" then
 		return audiodb_url(`{entity}/{id}`)
 	end
-	return BASE_URL
+	return nil
 end
 
 local function single_id_map(key: string, value: string?): JsonObject?
