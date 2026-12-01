@@ -233,9 +233,12 @@ struct DeviceLoginPreviewResponse {
     client_name: Option<String>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Address the device login began from.")
+        schemars(
+            description = "Address the device login began from: an IPv4 address or an IPv6 /64. \
+                           Null when the server doesn't know it."
+        )
     )]
-    address: String,
+    address: Option<String>,
     #[cfg_attr(
         feature = "docgen",
         schemars(description = "Creation time as an RFC3339 timestamp.")
@@ -618,7 +621,7 @@ async fn preview_device_login_approval(
     let preview = device_logins::lookup(&auth.principal, &body.code)?;
     Ok(Json(DeviceLoginPreviewResponse {
         client_name: preview.client_name,
-        address: preview.client.to_string(),
+        address: preview.client.known(),
         created_at: crate::services::timestamps::unix_ms_to_rfc3339_i64(preview.created_at_ms),
         expires_at: crate::services::timestamps::unix_ms_to_rfc3339_i64(preview.expires_at_ms),
     }))
@@ -2107,7 +2110,7 @@ mod tests {
         .await
         .expect("previews");
         assert_eq!(preview.client_name.as_deref(), Some("Living Room"));
-        assert_ne!(preview.address, "unknown");
+        assert!(preview.address.is_some());
         assert_eq!(preview.created_at, begun.created_at);
 
         assert_eq!(

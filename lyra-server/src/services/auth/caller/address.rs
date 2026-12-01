@@ -33,6 +33,11 @@ impl ClientAddress {
         };
         Self(Some(grouped))
     }
+
+    /// The address as [`Display`](fmt::Display) writes it, or `None` when it's unknown.
+    pub(crate) fn known(self) -> Option<String> {
+        self.0.is_some().then(|| self.to_string())
+    }
 }
 
 impl fmt::Display for ClientAddress {
@@ -64,5 +69,14 @@ mod tests {
         assert_eq!(address("::ffff:203.0.113.7"), address("203.0.113.7"));
         assert_eq!(address("2001:db8:1:2::9").to_string(), "2001:db8:1:2::/64");
         assert_eq!(address("203.0.113.7").to_string(), "203.0.113.7");
+    }
+
+    #[test]
+    fn only_a_known_address_is_given() {
+        assert_eq!(
+            address("203.0.113.7").known().as_deref(),
+            Some("203.0.113.7")
+        );
+        assert_eq!(ClientAddress::default().known(), None);
     }
 }
