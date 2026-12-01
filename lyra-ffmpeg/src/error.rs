@@ -3,8 +3,6 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use std::ffi::CStr;
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("failed to open input: {0}")]
@@ -78,9 +76,9 @@ pub fn ffmpeg_operation_error(operation: &'static str, code: i32) -> Error {
 }
 
 pub fn av_error_string(err: i32) -> String {
-    let mut buf = [0i8; 256];
-    unsafe {
-        ffmpeg_sys_next::av_strerror(err, buf.as_mut_ptr(), buf.len());
-        CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
-    }
+    let mut buf = [0u8; 256];
+    // SAFETY: a buffer writable for the length passed.
+    unsafe { ffmpeg_sys_next::av_strerror(err, buf.as_mut_ptr().cast(), buf.len()) };
+    let len = buf.iter().position(|&byte| byte == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..len]).into_owned()
 }
