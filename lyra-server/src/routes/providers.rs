@@ -157,7 +157,12 @@ impl From<SearchEntityType> for EntityType {
 #[non_exhaustive]
 pub struct ReleaseSearchResult {
     pub title: String,
-    pub redirect_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(description = "The hit's page at the provider, when it has one.")
+    )]
+    pub redirect_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artist_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,7 +191,12 @@ pub struct ReleaseSearchResult {
 #[derive(Serialize)]
 pub struct TrackSearchResult {
     pub title: String,
-    pub redirect_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(description = "The hit's page at the provider, when it has one.")
+    )]
+    pub redirect_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artist_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -217,7 +227,12 @@ pub struct TrackSearchResult {
 #[non_exhaustive]
 pub struct ArtistSearchResult {
     pub title: String,
-    pub redirect_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(description = "The hit's page at the provider, when it has one.")
+    )]
+    pub redirect_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artist_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -660,7 +675,7 @@ fn search_provider_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Search provider").description(
         "Invokes a provider's search handler for a given entity type and query.\n\n\
         Request body: `{ type: \"release\"|\"artist\"|\"track\", q: string }`.\n\
-        `raw` always contains the original provider payload, and `title` is normalized from provider keys in priority order: `title`, `album_title`, `track_title`, `artist_name`, `name`.\n\n\
+        `raw` always contains the original provider payload, and `title` is the first non-empty provider key of `title`, then `release_title` and `track_title` for releases, `track_title` for tracks or `artist_name` for artists, then `name`. Hits with none of them are left out.\n\n\
         Set `include_cover_urls=true` to resolve `cover_url` for release and artist results via provider cover handlers. Requires ManageMetadata permission.",
     )
 }

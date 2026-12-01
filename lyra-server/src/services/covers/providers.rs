@@ -93,7 +93,7 @@ pub(crate) enum NormalizedProviderSearchResult {
 
 pub(crate) struct NormalizedProviderReleaseSearchResult {
     pub(crate) title: String,
-    pub(crate) redirect_url: String,
+    pub(crate) redirect_url: Option<String>,
     pub(crate) artist_name: Option<String>,
     pub(crate) release_date: Option<String>,
     pub(crate) genres: Option<Vec<String>>,
@@ -107,7 +107,7 @@ pub(crate) struct NormalizedProviderReleaseSearchResult {
 
 pub(crate) struct NormalizedProviderArtistSearchResult {
     pub(crate) title: String,
-    pub(crate) redirect_url: String,
+    pub(crate) redirect_url: Option<String>,
     pub(crate) artist_name: Option<String>,
     pub(crate) sort_name: Option<String>,
     pub(crate) description: Option<String>,
@@ -118,7 +118,7 @@ pub(crate) struct NormalizedProviderArtistSearchResult {
 
 pub(crate) struct NormalizedProviderTrackSearchResult {
     pub(crate) title: String,
-    pub(crate) redirect_url: String,
+    pub(crate) redirect_url: Option<String>,
     pub(crate) artist_name: Option<String>,
     pub(crate) release_title: Option<String>,
     pub(crate) sort_title: Option<String>,
@@ -209,17 +209,19 @@ fn as_ids(value: &Value) -> Option<HashMap<String, String>> {
     }
 }
 
-fn required_title(value: &Value, keys: &[&str]) -> String {
-    first_string_value(value, keys).unwrap_or_else(|| "Unknown".to_string())
-}
-
-fn required_redirect_url(value: &Value) -> String {
-    first_string_value(value, &["redirect_url", "url", "link", "href"]).unwrap_or_default()
+fn search_hit_title(entity_type: EntityType, value: &Value) -> Option<String> {
+    let keys: &[&str] = match entity_type {
+        EntityType::Artist => &["title", "artist_name", "name"],
+        EntityType::Track => &["title", "track_title", "name"],
+        EntityType::Release => &["title", "release_title", "track_title", "name"],
+    };
+    first_string_value(value, keys)
 }
 
 fn normalize_provider_search_result(
     entity_type: EntityType,
     value: Value,
+    title: String,
     include_cover_url: bool,
     resolved_cover_url: Option<String>,
 ) -> NormalizedProviderSearchResult {
@@ -229,13 +231,13 @@ fn normalize_provider_search_result(
     } else {
         None
     };
-    let redirect_url = required_redirect_url(&value);
+    let redirect_url = first_string_value(&value, &["redirect_url", "url", "link", "href"]);
 
     match entity_type {
         EntityType::Artist => {
             NormalizedProviderSearchResult::Artist(NormalizedProviderArtistSearchResult {
-                title: required_title(&value, &["title", "artist_name", "name"]),
-                redirect_url: redirect_url.clone(),
+                title,
+                redirect_url,
                 artist_name: first_string_value(&value, &["artist_name", "name"]),
                 sort_name: first_string_value(&value, &["sort_name"]),
                 description: first_string_value(&value, &["description"]),
@@ -246,8 +248,8 @@ fn normalize_provider_search_result(
         }
         EntityType::Track => {
             NormalizedProviderSearchResult::Track(NormalizedProviderTrackSearchResult {
-                title: required_title(&value, &["title", "track_title", "name"]),
-                redirect_url: redirect_url.clone(),
+                title,
+                redirect_url,
                 artist_name: first_string_value(&value, &["artist_name", "artist", "name"]),
                 release_title: first_string_value(&value, &["release_title"]),
                 sort_title: first_string_value(&value, &["sort_title"]),
@@ -278,7 +280,7 @@ fn normalize_provider_search_result(
         }
         EntityType::Release => {
             NormalizedProviderSearchResult::Release(NormalizedProviderReleaseSearchResult {
-                title: required_title(&value, &["title", "release_title", "track_title", "name"]),
+                title,
                 redirect_url,
                 artist_name: first_string_value(&value, &["artist_name", "artist", "name"]),
                 release_date: value
@@ -358,6 +360,13 @@ pub(crate) async fn search_provider(
     };
     let mut normalized = Vec::with_capacity(values.len());
     for value in values {
+        let Some(title) = search_hit_title(entity_type, &value) else {
+            tracing::warn!(
+                provider = provider_id,
+                "dropped a provider search hit without a title"
+            );
+            continue;
+        };
         let resolved_cover_url = if let Some(schemes) = &schemes {
             let external_ids = search_hit_external_ids(schemes, &provider_id, &value);
             if external_ids.is_empty() {
@@ -389,6 +398,7 @@ pub(crate) async fn search_provider(
         normalized.push(normalize_provider_search_result(
             entity_type,
             value,
+            title,
             include_cover_urls,
             resolved_cover_url,
         ));
@@ -1185,6 +1195,26 @@ mod tests {
             json!("release-123")
         );
         assert_eq!(refreshed["cover_options"]["bypass_cache"], json!(true));
+    }
+
+    #[test]
+    fn a_search_hit_needs_a_title_but_not_a_link() {
+        let untitled = json!({ "redirect_url": "https://example.test/a", "ids": { "id": "a" } });
+        assert_eq!(search_hit_title(EntityType::Release, &untitled), None);
+        assert_eq!(
+            search_hit_title(EntityType::Release, &json!({ "title": "" })),
+            None
+        );
+
+        let unlinked = json!({ "name": "Artist", "ids": { "id": "b" } });
+        let title = search_hit_title(EntityType::Artist, &unlinked).expect("titled");
+        let NormalizedProviderSearchResult::Artist(hit) =
+            normalize_provider_search_result(EntityType::Artist, unlinked, title, false, None)
+        else {
+            panic!("expected an artist hit");
+        };
+        assert_eq!(hit.title, "Artist");
+        assert_eq!(hit.redirect_url, None);
     }
 
     #[test]
