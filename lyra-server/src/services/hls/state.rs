@@ -34,6 +34,10 @@ use std::{
     sync::{
         Arc,
         LazyLock,
+        atomic::{
+            AtomicBool,
+            Ordering,
+        },
     },
     time::{
         Duration,
@@ -49,6 +53,7 @@ use tokio::sync::{
 use super::HlsError;
 use super::codec::{
     HLS_START_NUMBER,
+    HlsCodecProfile,
     HlsOutputConfig,
     build_hls_output,
 };
@@ -95,6 +100,9 @@ pub(crate) struct HlsJob {
     pub(crate) dir_path: PathBuf,
     pub(crate) playlist_path: PathBuf,
     pub(crate) transcode_handle: Arc<Mutex<Option<FfmpegHandle>>>,
+    /// Set once the transcode has stopped, by finishing, failing or being taken away, so the
+    /// files it wrote are all it will write.
+    pub(crate) transcode_stopped: Arc<AtomicBool>,
     pub(crate) session_ids: HashSet<String>,
     pub(crate) idle_since: Option<Instant>,
 }
@@ -103,10 +111,12 @@ pub(crate) struct HlsJob {
 const TRANSCODE_PERMIT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Holds `permit` until the transcode in `handle` stops or is taken away, so an HLS job that is
-/// only serving finished segments no longer counts against the transcoding limit.
+/// only serving finished segments no longer counts against the transcoding limit, then sets
+/// `stopped`.
 async fn release_permit_when_stopped(
     permit: crate::services::transcoding::capacity::TranscodePermit,
     handle: std::sync::Weak<Mutex<Option<FfmpegHandle>>>,
+    stopped: Arc<AtomicBool>,
 ) {
     loop {
         tokio::time::sleep(TRANSCODE_PERMIT_POLL_INTERVAL).await;
@@ -123,6 +133,7 @@ async fn release_permit_when_stopped(
         }
     }
     drop(permit);
+    stopped.store(true, Ordering::Release);
 }
 
 pub(crate) fn generate_hls_session_id() -> String {
@@ -152,6 +163,10 @@ impl HlsJobKey {
 
     pub(crate) fn track_public_id(&self) -> &str {
         &self.track_public_id
+    }
+
+    pub(crate) fn profile(&self) -> HlsCodecProfile {
+        self.output.profile
     }
 
     /// The file in the job directory whose presence means the published segment `segment` is
@@ -301,14 +316,17 @@ async fn create_hls_job(input_path: &str, job_key: &HlsJobKey) -> Result<HlsJob,
     };
 
     let transcode_handle = Arc::new(Mutex::new(Some(transcode_handle)));
+    let transcode_stopped = Arc::new(AtomicBool::new(false));
     tokio::spawn(release_permit_when_stopped(
         transcode_permit,
         Arc::downgrade(&transcode_handle),
+        transcode_stopped.clone(),
     ));
     Ok(HlsJob {
         dir_path: job_dir,
         playlist_path,
         transcode_handle,
+        transcode_stopped,
         session_ids: HashSet::new(),
         idle_since: Some(Instant::now()),
     })
@@ -493,6 +511,7 @@ pub(crate) mod test_helpers {
             dir_path,
             playlist_path,
             transcode_handle: Arc::new(Mutex::new(None)),
+            transcode_stopped: Arc::new(AtomicBool::new(false)),
             session_ids: HashSet::new(),
             idle_since: None,
         }

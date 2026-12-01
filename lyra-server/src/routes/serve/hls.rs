@@ -28,6 +28,10 @@ use std::{
     fmt::Write as _,
     io::ErrorKind,
     path::Path as FsPath,
+    sync::atomic::{
+        AtomicBool,
+        Ordering,
+    },
     time::{
         Duration,
         Instant,
@@ -141,21 +145,34 @@ fn sanitize_segment_name(segment: &str) -> Result<&str, AppError> {
     Ok(segment)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SegmentWait {
+    Ready,
+    /// The transcode stopped without writing the file.
+    TranscodeStopped,
+    TimedOut,
+}
+
 async fn wait_for_generated_segment(
     segment_path: &FsPath,
     timeout: Duration,
-) -> Result<bool, std::io::Error> {
+    transcode_stopped: &AtomicBool,
+) -> Result<SegmentWait, std::io::Error> {
     let deadline = Instant::now() + timeout;
     loop {
+        let stopped = transcode_stopped.load(Ordering::Acquire);
         match tokio::fs::metadata(segment_path).await {
-            Ok(metadata) if metadata.is_file() => return Ok(true),
+            Ok(metadata) if metadata.is_file() => return Ok(SegmentWait::Ready),
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
 
+        if stopped {
+            return Ok(SegmentWait::TranscodeStopped);
+        }
         if Instant::now() >= deadline {
-            return Ok(false);
+            return Ok(SegmentWait::TimedOut);
         }
 
         sleep(HLS_FILE_POLL_INTERVAL).await;
@@ -183,6 +200,14 @@ fn parse_hls_segment_index(segment: &str) -> Option<u64> {
     let stem = segment.strip_prefix("segment-")?;
     let digits = stem.split_once('.')?.0;
     digits.parse().ok()
+}
+
+/// Whether `segment` is a name the session's playlist lists: its init segment or one of its
+/// `segment_count` media segments.
+fn is_listed_hls_segment(profile: HlsCodecProfile, segment: &str, segment_count: u64) -> bool {
+    profile.init_filename == Some(segment)
+        || parse_hls_segment_index(segment)
+            .is_some_and(|index| index < segment_count && profile.segment_name(index) == segment)
 }
 
 fn is_initial_hls_segment(segment: &str) -> bool {
@@ -365,6 +390,9 @@ async fn get_hls_segment(
         )
     };
     require_session_access(&holder, job_key.track_public_id()).await?;
+    if !is_listed_hls_segment(job_key.profile(), segment, playlist_segment_count) {
+        return Err(AppError::not_found("HLS segment not found"));
+    }
     HLS_SESSIONS
         .write()
         .await
@@ -372,24 +400,44 @@ async fn get_hls_segment(
         .ok_or_else(|| AppError::not_found("HLS session not found"))?
         .last_access = Instant::now();
 
-    let segment_dir = {
+    let (segment_dir, transcode_stopped) = {
         let jobs = HLS_JOBS.read().await;
-        jobs.get(&job_key)
-            .ok_or_else(|| AppError::not_found("HLS session not found"))?
-            .dir_path
-            .clone()
+        let job = jobs
+            .get(&job_key)
+            .ok_or_else(|| AppError::not_found("HLS session not found"))?;
+        (job.dir_path.clone(), job.transcode_stopped.clone())
     };
 
     let segment_path = segment_dir.join(segment);
     let segment_wait_started = Instant::now();
     let ready_marker = job_key.ready_marker(segment);
-    let segment_ready = wait_for_generated_segment(
+    let segment_wait = wait_for_generated_segment(
         &segment_dir.join(ready_marker.as_ref()),
         hls_segment_wait_timeout(segment),
+        &transcode_stopped,
     )
     .await?;
     let segment_wait_ms = segment_wait_started.elapsed().as_millis() as u64;
-    if !segment_ready {
+    if segment_wait == SegmentWait::TranscodeStopped {
+        let job_replaced = HLS_JOBS
+            .read()
+            .await
+            .get(&job_key)
+            .is_none_or(|job| job.dir_path != segment_dir);
+        if job_replaced {
+            return Err(AppError::not_found("HLS session not found"));
+        }
+        tracing::warn!(
+            track_public_id = %job_key.track_public_id(),
+            %session_id,
+            segment,
+            %ready_marker,
+            playlist_segment_count,
+            "HLS transcode stopped without generating a listed segment"
+        );
+        return Err(anyhow::anyhow!("HLS transcode stopped without generating the segment").into());
+    }
+    if segment_wait == SegmentWait::TimedOut {
         let requested_segment_index = parse_hls_segment_index(segment);
         let final_advertised_segment_missing = requested_segment_index
             .map(|segment_index| segment_index + 1 == playlist_segment_count)
@@ -451,7 +499,7 @@ fn hls_playlist_docs(op: TransformOperation) -> TransformOperation {
 #[cfg(feature = "docgen")]
 fn hls_segment_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get HLS segment").description(
-        "Serves a public HLS segment generated from `/api/stream/{track_id}/hls.m3u8`.",
+        "Serves a public HLS segment generated from `/api/stream/{track_id}/hls.m3u8`: the init segment or a media segment its playlist lists, waiting while the transcode is still writing it. Any other name is not found. The init segment and the first media segment answer 503 when the transcode has yet to write them after a while, and a listed segment the transcode stopped without writing fails with 500.",
     )
 }
 
@@ -494,6 +542,7 @@ mod tests {
             HeaderMap,
             StatusCode,
         },
+        response::IntoResponse,
     };
     use lyra_ffmpeg::AudioCodec;
     use std::time::{
@@ -531,10 +580,14 @@ mod tests {
                 .expect("segment written");
         });
 
-        let ready = wait_for_generated_segment(&segment_path, Duration::from_secs(2))
-            .await
-            .expect("segment wait succeeded");
-        assert!(ready, "segment should become available");
+        let ready = wait_for_generated_segment(
+            &segment_path,
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+        )
+        .await
+        .expect("segment wait succeeded");
+        assert_eq!(ready, SegmentWait::Ready, "segment should become available");
 
         let _ = tokio::fs::remove_dir_all(&test_dir).await;
     }
@@ -608,7 +661,7 @@ mod tests {
             sessions.insert(
                 session_id.clone(),
                 HlsSession {
-                    playlist_segment_count: 1,
+                    playlist_segment_count: 2,
                     job_key,
                     last_access: Instant::now(),
                     holder: crate::services::hls::state::HlsSessionHolder::Public,
@@ -698,6 +751,138 @@ mod tests {
             .await
             .expect("init body read");
         assert_eq!(&body[..], b"init-bytes");
+
+        reset_hls_state_for_test().await;
+    }
+    #[test]
+    fn only_the_playlists_segment_names_are_listed() {
+        let flac = HlsCodecProfile::from_requested(Some(AudioCodec::Flac)).expect("flac profile");
+        assert!(is_listed_hls_segment(flac, "init.mp4", 2));
+        assert!(is_listed_hls_segment(flac, "segment-00000.m4s", 2));
+        assert!(is_listed_hls_segment(flac, "segment-00001.m4s", 2));
+        assert!(!is_listed_hls_segment(flac, "segment-00002.m4s", 2));
+        assert!(!is_listed_hls_segment(flac, "segment-00000.m4s.tmp", 2));
+        assert!(!is_listed_hls_segment(flac, "segment-0.m4s", 2));
+        assert!(!is_listed_hls_segment(flac, "segment-00000.ts", 2));
+        assert!(!is_listed_hls_segment(flac, "index.m3u8", 2));
+
+        let aac = HlsCodecProfile::from_requested(Some(AudioCodec::Aac)).expect("aac profile");
+        assert!(is_listed_hls_segment(aac, "segment-00000.ts", 1));
+        assert!(!is_listed_hls_segment(aac, "init.mp4", 1));
+    }
+
+    /// Registers a public session `session_id` on a job over `dir` with `segment_count` FLAC
+    /// segments, returning the job's transcode-stopped flag.
+    async fn insert_flac_session(
+        session_id: &str,
+        dir: &std::path::Path,
+        segment_count: u64,
+    ) -> std::sync::Arc<AtomicBool> {
+        let profile =
+            HlsCodecProfile::from_requested(Some(AudioCodec::Flac)).expect("flac profile");
+        let job_key = HlsJobKey::new(
+            format!("track-{session_id}"),
+            crate::services::playback_sources::SourceVersion::fixed("source-pub-9993"),
+            None,
+            None,
+            HlsOutputConfig::new(profile, None, None, None),
+        );
+        let mut job = build_test_job(dir.to_path_buf(), dir.join("index.m3u8"));
+        job.session_ids.insert(session_id.to_string());
+        let stopped = job.transcode_stopped.clone();
+        HLS_JOBS.write().await.insert(job_key.clone(), job);
+        HLS_SESSIONS.write().await.insert(
+            session_id.to_string(),
+            HlsSession {
+                playlist_segment_count: segment_count,
+                job_key,
+                last_access: Instant::now(),
+                holder: crate::services::hls::state::HlsSessionHolder::Public,
+            },
+        );
+        stopped
+    }
+
+    async fn request_segment(session_id: &str, segment: &str) -> Result<Response<Body>, AppError> {
+        get_hls_segment(
+            HeaderMap::new(),
+            Path((session_id.to_string(), segment.to_string())),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn get_hls_segment_refuses_names_the_playlist_does_not_list() {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::shutdown::reset();
+        reset_hls_state_for_test().await;
+
+        let test_dir = unique_test_dir("lyra-hls-unlisted-segment-test");
+        tokio::fs::create_dir_all(&test_dir)
+            .await
+            .expect("test dir created");
+        for name in ["segment-00000.m4s.tmp", "segment-00001.m4s", "index.m3u8"] {
+            tokio::fs::write(test_dir.join(name), b"bytes")
+                .await
+                .expect("file created");
+        }
+        insert_flac_session("unlisted-session", &test_dir, 1).await;
+
+        for name in ["segment-00000.m4s.tmp", "segment-00001.m4s", "index.m3u8"] {
+            let started = Instant::now();
+            match request_segment("unlisted-session", name).await {
+                Ok(_) => panic!("{name} was served"),
+                Err(err) => assert_eq!(
+                    err.into_response().status(),
+                    StatusCode::NOT_FOUND,
+                    "{name}"
+                ),
+            }
+            assert!(
+                started.elapsed() < HLS_SEGMENT_WAIT_TIMEOUT,
+                "{name} waited"
+            );
+        }
+
+        reset_hls_state_for_test().await;
+    }
+
+    #[tokio::test]
+    async fn get_hls_segment_fails_once_the_transcode_stops_without_the_segment() {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::shutdown::reset();
+        reset_hls_state_for_test().await;
+
+        let test_dir = unique_test_dir("lyra-hls-stopped-transcode-test");
+        tokio::fs::create_dir_all(&test_dir)
+            .await
+            .expect("test dir created");
+        tokio::fs::write(test_dir.join("segment-00000.m4s"), b"first")
+            .await
+            .expect("first segment published");
+        let stopped = insert_flac_session("stopped-session", &test_dir, 2).await;
+
+        let request = tokio::spawn(request_segment("stopped-session", "segment-00001.m4s"));
+        tokio::time::sleep(HLS_FILE_POLL_INTERVAL * 4).await;
+        assert!(
+            !request.is_finished(),
+            "a running transcode's segment is waited for"
+        );
+        stopped.store(true, Ordering::Release);
+        let started = Instant::now();
+        match request.await.expect("request task finished") {
+            Ok(_) => panic!("a segment the transcode never wrote was served"),
+            Err(err) => assert_eq!(
+                err.into_response().status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            ),
+        }
+        assert!(started.elapsed() < HLS_SEGMENT_WAIT_TIMEOUT);
+
+        let response = request_segment("stopped-session", "segment-00000.m4s")
+            .await
+            .expect("a written segment is served after the transcode stops");
+        assert_eq!(response.status(), StatusCode::OK);
 
         reset_hls_state_for_test().await;
     }
