@@ -192,7 +192,7 @@ impl DeviceLogin {
 
     fn extend(&mut self, now: Instant) {
         self.expires_at = now + DEVICE_LOGIN_TTL;
-        self.expires_at_ms = expires_at_ms();
+        self.expires_at_ms = expires_at_ms(lyra_db::users::now_ms());
     }
 }
 
@@ -241,8 +241,8 @@ impl Requests {
     }
 }
 
-fn expires_at_ms() -> i64 {
-    lyra_db::users::now_ms().saturating_add(DEVICE_LOGIN_TTL.as_millis() as i64)
+fn expires_at_ms(from_ms: i64) -> i64 {
+    from_ms.saturating_add(DEVICE_LOGIN_TTL.as_millis() as i64)
 }
 
 fn generate_code() -> String {
@@ -302,7 +302,7 @@ fn begin_with(
 
     let now = Instant::now();
     let created_at_ms = lyra_db::users::now_ms();
-    let expires_at_ms = expires_at_ms();
+    let expires_at_ms = expires_at_ms(created_at_ms);
     let secret = random_hex_secret::<SECRET_BYTES>();
 
     let generation = STATE.generation();
@@ -782,6 +782,10 @@ mod tests {
         let (user_db_id, principal) = insert_user("flow-owner", &[]).await?;
 
         let begun = begin_letters()?;
+        assert_eq!(
+            begun.expires_at_ms - begun.created_at_ms,
+            DEVICE_LOGIN_TTL.as_millis() as i64
+        );
         assert!(matches!(
             claim(&begun.secret).await?,
             DeviceLoginClaim::Pending
