@@ -1637,6 +1637,34 @@ mod tests {
     }
 
     #[test]
+    fn reported_expiry_waits_for_the_retention_after_the_current_play_last_changed()
+    -> anyhow::Result<()> {
+        let (mut db, user_id, session_id) = setup()?;
+        let paused_at = REPORTED_PLAYBACK_RETENTION_MS + 10;
+        let mut session = crate::playback_sessions::get_by_id(&db, session_id)?.unwrap();
+        session.state = PlaybackState::Paused;
+        session.updated_at_ms = paused_at;
+        session.live_until_ms = paused_at;
+        db.transaction_mut(|t| crate::playback_sessions::update(t, &session))?;
+        db.transaction_mut(|t| insert_reported(t, user_id, "external", "device", session_id, 1))?;
+
+        let held_until = paused_at + REPORTED_PLAYBACK_RETENTION_MS;
+        assert!(get_reported(&db, user_id, "external", "device", held_until)?.is_some());
+        assert!(
+            db.transaction_mut(|t| expire_reported(t, held_until))?
+                .is_empty(),
+            "a play paused long after the last observation holds the context from the pause"
+        );
+        assert!(get_reported(&db, user_id, "external", "device", held_until + 1)?.is_none());
+        assert_eq!(
+            db.transaction_mut(|t| expire_reported_for_user(t, user_id, held_until + 1))?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
     fn eviction_keeps_a_playbacks_current_session_until_the_playback_goes() -> anyhow::Result<()> {
         let (mut db, user_id, session_id) = setup()?;
         let root_id = create(&mut db, &playback(), user_id, session_id)?;

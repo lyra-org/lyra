@@ -491,9 +491,105 @@ mod tests {
             Some((PlaybackState::Paused, 11_000, 2_000)),
             "the replaced playback pauses where it had reached when it was replaced"
         );
+        let first_session = lyra_db::playback_sessions::get_by_id(&db, first.playback_session_id)?
+            .expect("the replaced session stays");
+        assert_eq!(
+            first_session.live_until_ms, 2_000,
+            "it stopped being live then"
+        );
         assert_eq!(
             paused_at(&second),
             Some((PlaybackState::Paused, 23_000, 5_000))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_play_paused_by_a_closed_connection_is_live_again_only_once_reported() -> anyhow::Result<()>
+    {
+        let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
+        crate::services::testing::init_default_test_state()?;
+        let mut db = lyra_db::test_db::new_test_db()?;
+        let user = test_user("alice")?;
+        let user_public_id = user.id.clone();
+        let user_db_id = lyra_db::users::create(&mut db, &user)?;
+        let owner = lyra_db::users::get_by_id(&db, user_db_id)?.expect("user");
+        let principal = crate::services::testing::admin_principal(&db, user_db_id);
+        let track_db_id = insert_track(&mut db, "Track")?;
+        let track_id = lyra_db::lookup::find_id_by_db_id(&db, track_db_id)?.expect("track id");
+        let created = create_playback(
+            &mut db,
+            &principal,
+            CreatePlaybackRequest {
+                id: lyra_db::nanoid(),
+                play_id: lyra_db::nanoid(),
+                client_name: None,
+                queue: QueueSnapshot::single(track_id),
+                mutation: playing(20_000),
+                now_ms: 1_000,
+                reporting_connection: Some(ReportingConnection {
+                    user_public_id: user_public_id.clone(),
+                    session_key: "device:1".to_string(),
+                }),
+            },
+        )?;
+        let active = |db: &DbAny, now_ms| -> anyhow::Result<usize> {
+            Ok(super::super::active::list_active(
+                db,
+                &principal,
+                std::slice::from_ref(&owner),
+                false,
+                now_ms,
+            )?
+            .len())
+        };
+        assert_eq!(active(&db, 3_000)?, 1);
+        let epoch = binding_epoch(&user_public_id, "device:1");
+
+        let (paused, _) = pause_disconnected_connection(
+            &mut db,
+            &user_public_id,
+            "device:1",
+            epoch,
+            &HashSet::new(),
+            4_000,
+        )?;
+
+        assert_eq!(paused.len(), 1);
+        let session =
+            lyra_db::playback_sessions::get_by_id(&db, created.session.playback_session_id)?
+                .expect("the paused session stays");
+        assert_eq!(session.state, PlaybackState::Paused);
+        assert_eq!(
+            session.live_until_ms, 4_000,
+            "nobody is left to resume it, so its window ends at the pause"
+        );
+        assert_eq!(
+            active(&db, 4_001)?,
+            0,
+            "the closed client's play is not active"
+        );
+
+        let playback_db_id = created.playback.db_id.expect("stored playback");
+        crate::services::playbacks::report_progress(
+            &mut db,
+            crate::services::playbacks::ReportProgressRequest {
+                playback_db_id,
+                play_id: session.play_id,
+                user_db_id,
+                client_name: None,
+                queue_revision: created.playback.queue().expect("queue-backed").revision,
+                current_track_db_id: track_db_id,
+                mutation: playing(22_000),
+                now_ms: 10_000,
+                require_full_queue_access: false,
+                reporting_connection: None,
+            },
+        )?;
+        assert_eq!(
+            active(&db, 10_001)?,
+            1,
+            "a report of the play gives it a window by its state again"
         );
         Ok(())
     }

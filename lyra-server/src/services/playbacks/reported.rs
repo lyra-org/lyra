@@ -163,8 +163,8 @@ pub(crate) async fn pause_after_socket_close(releases: Vec<socket_claims::Releas
 
 /// Pauses the playback the plugin reports for the user's player session, as a closed connection
 /// of Lyra's own clients pauses its playback: the playing current session at `now_ms`. The session
-/// it replaced was paused when it was replaced. Returns the sessions it paused; the playback stays,
-/// so the player can resume it.
+/// it replaced was paused when it was replaced. Returns the sessions it paused; the playback stays
+/// until it expires, so the player can resume it.
 fn disconnect_reported_session(
     db: &mut DbAny,
     plugin_id: &str,

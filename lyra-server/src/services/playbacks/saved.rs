@@ -114,7 +114,7 @@ fn move_saved_session(
     session.last_position_ms = position_ms;
     session.last_position_at_ms = now_ms;
     session.updated_at_ms = now_ms;
-    playback_sessions::update_session(db, &mut session)?;
+    playback_sessions::update_session(db, &mut session, playback_sessions::Reporter::Present)?;
     Ok(())
 }
 

@@ -123,7 +123,11 @@ mod tests {
         {
             let mut db = STATE.db.write().await;
             db.transaction_mut(|t| {
-                crate::services::playback_sessions::update_session(t, &mut session)
+                crate::services::playback_sessions::update_session(
+                    t,
+                    &mut session,
+                    crate::services::playback_sessions::Reporter::Present,
+                )
             })?;
         }
         assert!(!is_playing().await?, "a live paused session plays nothing");
@@ -133,7 +137,11 @@ mod tests {
         {
             let mut db = STATE.db.write().await;
             db.transaction_mut(|t| {
-                crate::services::playback_sessions::update_session(t, &mut session)
+                crate::services::playback_sessions::update_session(
+                    t,
+                    &mut session,
+                    crate::services::playback_sessions::Reporter::Present,
+                )
             })?;
         }
         assert!(

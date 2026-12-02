@@ -19,6 +19,7 @@ mod updates;
 mod workflow;
 
 pub(crate) use self::workflow::{
+    Reporter,
     advanced_in,
     current_position_ms,
     evicted_records,
@@ -54,14 +55,14 @@ pub(crate) use updates::{
 /// The grace a playing play stays live past the later of its last report and its planned end, and
 /// a buffering one past its last report.
 const LIVE_GRACE_MS: u64 = 5 * 60 * 1000;
-/// How long a paused play stays live after its last report.
+/// How long a paused play stays live after its last report, while its reporter is still there.
 const PAUSED_LIVE_MS: u64 = 30 * 60 * 1000;
 /// When a play is live, for API and plugin documentation; it states [`LIVE_GRACE_MS`] and
 /// [`PAUSED_LIVE_MS`]. A macro so `concat!` can splice it into literal descriptions.
 #[cfg(any(test, feature = "docgen"))]
 macro_rules! live_window_description {
     () => {
-        "A play is live while it plays until five minutes after the later of its last report and its planned end, when its last reported position reaches its duration at its rate; while paused until thirty minutes after its last report; and while buffering until five minutes after its last report. A stopped or completed play is not live."
+        "A play is live while it plays until five minutes after the later of its last report and its planned end, when its last reported position reaches its duration at its rate; while paused until thirty minutes after its last report; and while buffering until five minutes after its last report. A play paused because its reporter went away, as when its connection or the plugin websocket holding it closed, stops being live at that pause, until a report of it. A stopped or completed play is not live."
     };
 }
 #[cfg(feature = "docgen")]
@@ -71,7 +72,7 @@ pub(crate) use live_window_description;
 #[cfg(any(test, feature = "docgen"))]
 macro_rules! reported_context_expiry_description {
     () => {
-        "A reported context expires once its current play is no longer live and five minutes have passed since its last accepted current observation."
+        "A reported context expires once its current play is no longer live and five minutes have passed both since its last accepted current observation and since its current play last changed, as when it paused because its player went away."
     };
 }
 #[cfg(feature = "docgen")]
@@ -481,7 +482,7 @@ mod tests {
             live_until_ms: 0,
             created_at_ms: 0,
         };
-        playback.live_until_ms = live_until_ms(&playback);
+        playback.live_until_ms = live_until_ms(&playback, Reporter::Present);
         playback
     }
 
@@ -490,7 +491,7 @@ mod tests {
         let mut playback = playing_session(10_000, 1_000);
         // A report without a position leaves the position's time alone.
         playback.updated_at_ms = 5_000;
-        playback.live_until_ms = live_until_ms(&playback);
+        playback.live_until_ms = live_until_ms(&playback, Reporter::Present);
         assert_eq!(current_position_ms(&playback, 11_000), 20_000);
         let planned_end_ms = 1_000 + 290_000;
         let last_live_ms = planned_end_ms + LIVE_GRACE_MS;
@@ -515,7 +516,7 @@ mod tests {
             ..playing_session(0, reported_at_ms)
         };
         let playback = PlaybackSession {
-            live_until_ms: live_until_ms(&playback),
+            live_until_ms: live_until_ms(&playback, Reporter::Present),
             ..playback
         };
         let planned_end_ms = reported_at_ms + 20 * MINUTE_MS;
@@ -559,7 +560,7 @@ mod tests {
                 ..playing_session(5 * MINUTE_MS, 0)
             };
             assert_eq!(
-                live_until_ms(&playback),
+                live_until_ms(&playback, Reporter::Present),
                 planned_end_ms + LIVE_GRACE_MS,
                 "at {rate_permille}"
             );
@@ -571,7 +572,7 @@ mod tests {
         let reported_at_ms = 1_000_000;
         let near_end = playing_session(300_000, reported_at_ms);
         assert_eq!(
-            live_until_ms(&near_end),
+            live_until_ms(&near_end, Reporter::Present),
             reported_at_ms + LIVE_GRACE_MS,
             "a play reported at its end stays live five minutes after the report"
         );
@@ -579,7 +580,10 @@ mod tests {
             duration_ms: None,
             ..playing_session(0, reported_at_ms)
         };
-        assert_eq!(live_until_ms(&unknown), reported_at_ms + LIVE_GRACE_MS);
+        assert_eq!(
+            live_until_ms(&unknown, Reporter::Present),
+            reported_at_ms + LIVE_GRACE_MS
+        );
         for (state, live_until) in [
             (PlaybackState::Paused, reported_at_ms + PAUSED_LIVE_MS),
             (PlaybackState::Buffering, reported_at_ms + LIVE_GRACE_MS),
@@ -590,7 +594,7 @@ mod tests {
                 state,
                 ..playing_session(0, reported_at_ms)
             };
-            playback.live_until_ms = live_until_ms(&playback);
+            playback.live_until_ms = live_until_ms(&playback, Reporter::Present);
             assert_eq!(playback.live_until_ms, live_until, "{state}");
             assert_eq!(
                 playback.is_live(reported_at_ms),
@@ -616,6 +620,19 @@ mod tests {
     }
 
     #[test]
+    fn a_play_its_reporter_left_stops_being_live_at_the_change() {
+        let mut playback = PlaybackSession {
+            state: PlaybackState::Paused,
+            ..playing_session(30_000, 60_000)
+        };
+        assert_eq!(live_until_ms(&playback, Reporter::Left), 60_000);
+        assert!(live_until_ms(&playback, Reporter::Present) > 60_000);
+        playback.live_until_ms = live_until_ms(&playback, Reporter::Left);
+        assert!(playback.is_live(60_000));
+        assert!(!playback.is_live(60_001));
+    }
+
+    #[test]
     fn the_live_window_follows_each_mutation() {
         let mut playback = PlaybackSession {
             duration_ms: Some(1_200_000),
@@ -630,7 +647,10 @@ mod tests {
             },
             60_000,
         );
-        assert_eq!(live_until_ms(&playback), 60_000 + PAUSED_LIVE_MS);
+        assert_eq!(
+            live_until_ms(&playback, Reporter::Present),
+            60_000 + PAUSED_LIVE_MS
+        );
         apply_playback_mutation(
             &mut playback,
             &PlaybackMutation {
@@ -641,7 +661,7 @@ mod tests {
             100_000,
         );
         assert_eq!(
-            live_until_ms(&playback),
+            live_until_ms(&playback, Reporter::Present),
             100_000 + (1_200_000 - 60_000) / 2 + LIVE_GRACE_MS,
             "playing resumes from the paused position, at the new rate"
         );

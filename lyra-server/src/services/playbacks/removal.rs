@@ -192,7 +192,11 @@ mod tests {
             let mut session = lyra_db::playback_sessions::get_by_id(&db, session_db_id)?.unwrap();
             session.updated_at_ms = updated_at_ms;
             db.transaction_mut(|t| {
-                crate::services::playback_sessions::update_session(t, &mut session)?;
+                crate::services::playback_sessions::update_session(
+                    t,
+                    &mut session,
+                    crate::services::playback_sessions::Reporter::Present,
+                )?;
                 lyra_db::playbacks::touch(t, playback_db_id, updated_at_ms)
             })?;
             Ok(playback_db_id)

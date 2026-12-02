@@ -149,8 +149,11 @@ disconnect(oldest)
 check(entries[oldest.entry.session_id], nil, "the evicted session is released")
 local reporter = playback.reporter(oldest.entry.session_id)
 assert(reporter and reporter.ended, "the evicted session ended")
-local playing = playback_sessions.list_playbacks()[1]
-assert(playing and playing.state == "paused", "the host pauses what the evicted session played")
+check(
+	#playback_sessions.list_playbacks(),
+	0,
+	"the host pauses what the evicted session played, which nobody is left to resume"
+)
 local groups = syncplay.handlers["GET /SyncPlay/List"](context("device-3", fixture.api_keys.phone))
 check(#groups.body, 0, "the evicted session left its group")
 disconnect(second)

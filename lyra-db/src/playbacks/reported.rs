@@ -33,19 +33,28 @@ pub(super) const MAX_REPORTED_PLAYBACKS_PER_USER: usize = 100;
 )]
 pub struct ReportedPlaybackLimitReached;
 
-/// How long a reported playback outlasts its last current observation however its current play
-/// stands, so a report resuming a stopped play still reaches it.
+/// How long a reported playback outlasts both its last current observation and its current play's
+/// last change however that play stands, so a report resuming a stopped play, or one the server
+/// paused when its player went away, still reaches it.
 pub const REPORTED_PLAYBACK_RETENTION_MS: u64 = 5 * 60 * 1_000;
 
 /// Whether a reported playback last observed at `updated_at_ms` lapsed by `now_ms`: its retention
-/// passed and its current play, if any, is no longer live.
+/// passed since that observation and since its current play, if any, last changed, and that play
+/// is no longer live.
 pub fn reported_lapsed(
     updated_at_ms: u64,
     current: Option<&PlaybackSessionListProjection>,
     now_ms: u64,
 ) -> bool {
     updated_at_ms < now_ms.saturating_sub(REPORTED_PLAYBACK_RETENTION_MS)
-        && !current.is_some_and(|current| current.is_live(now_ms))
+        && !current.is_some_and(|current| current_holds(current, now_ms))
+}
+
+/// Whether a reported playback's current play keeps it at `now_ms`: while that play is live, and
+/// for the retention after it last changed.
+fn current_holds(current: &PlaybackSessionListProjection, now_ms: u64) -> bool {
+    current.is_live(now_ms)
+        || current.updated_at_ms >= now_ms.saturating_sub(REPORTED_PLAYBACK_RETENTION_MS)
 }
 
 /// [`reported_lapsed`] for the stored reported playback, reading its current session.
@@ -235,8 +244,8 @@ pub fn expire_reported(
     remove_expired(db, candidates, now_ms)
 }
 
-/// Removes the candidates, reported playbacks past their retention, whose current play is no
-/// longer live.
+/// Removes the candidates, reported playbacks observed before their retention, that
+/// [`reported_lapsed`].
 fn remove_expired(
     db: &mut impl DbAccess,
     candidates: Vec<DbId>,
@@ -250,7 +259,7 @@ fn remove_expired(
         let current_session_db_id = current_ids.get(&id).copied();
         if current_session_db_id
             .and_then(|session_db_id| sessions.get(&session_db_id))
-            .is_some_and(|current| current.is_live(now_ms))
+            .is_some_and(|current| current_holds(current, now_ms))
         {
             continue;
         }

@@ -79,7 +79,7 @@ playback_sessions.hold_session(socket, session_key)
 sockets:close(socket)
 playback.end_session(session_key)
 assert(listed() == nil, "a disconnected session is gone")
-assert(host_state() == "paused", `the host pauses its playback, got {host_state()}`)
+assert(host_state() == nil, `the host pauses its playback, which nobody is left to resume, got {host_state()}`)
 playback.end_session("unknown-session")
 
 -- Without a socket holding the session, nothing pauses it on the session's behalf.

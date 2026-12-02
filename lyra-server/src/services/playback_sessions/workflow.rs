@@ -158,12 +158,26 @@ fn time_to_advance(advanced_ms: u64, rate_permille: u32) -> u64 {
     advanced_ms.saturating_mul(u64::from(NORMAL_RATE_PERMILLE)) / u64::from(rate_permille.max(1))
 }
 
+/// Whether anyone is left to report a session's play, which decides its live window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reporter {
+    /// The play's reporter made the change, or is still there to make the next one.
+    Present,
+    /// The play's reporter went away, so nobody is left to resume it where it was reported.
+    Left,
+}
+
 /// The last moment the play counts as live, from its state as last changed: a playing one until
 /// [`LIVE_GRACE_MS`] after the later of its last report and its planned end, when its
 /// position reaches its duration at its rate; a paused one until [`PAUSED_LIVE_MS`]
 /// after its last report; a buffering one until [`LIVE_GRACE_MS`] after it. A terminal
-/// play stopped being live at its last report. Every change to a session stores it anew.
-pub(crate) fn live_until_ms(playback: &PlaybackSession) -> u64 {
+/// play stopped being live at its last report, and so did a play whose reporter
+/// [left](Reporter::Left), as one paused when its connection closed. Every change to a session
+/// stores it anew, so the next report of a left play gives it a window by its state again.
+pub(crate) fn live_until_ms(playback: &PlaybackSession, reporter: Reporter) -> u64 {
+    if reporter == Reporter::Left {
+        return playback.updated_at_ms;
+    }
     match playback.state {
         PlaybackState::Playing => {
             let planned_end_ms = playback.duration_ms.map_or(0, |duration_ms| {
@@ -190,16 +204,17 @@ pub(crate) fn insert_session(
     track_db_id: DbId,
     user_db_id: DbId,
 ) -> anyhow::Result<DbId> {
-    session.live_until_ms = live_until_ms(session);
+    session.live_until_ms = live_until_ms(session, Reporter::Present);
     lyra_db::playback_sessions::insert(db, session, track_db_id, user_db_id)
 }
 
-/// Stores a change to the stored session with its live window anew.
+/// Stores a change to the stored session with its live window anew, as `reporter` leaves it.
 pub(crate) fn update_session(
     db: &mut impl lyra_db::DbAccess,
     session: &mut PlaybackSession,
+    reporter: Reporter,
 ) -> anyhow::Result<()> {
-    session.live_until_ms = live_until_ms(session);
+    session.live_until_ms = live_until_ms(session, reporter);
     lyra_db::playback_sessions::update(db, session)
 }
 
@@ -575,14 +590,15 @@ fn owned_session_id(
     Ok(playback_session_id)
 }
 
-/// Stores the change to the user's session and returns its record.
+/// Stores the change to the user's session, as `reporter` leaves it, and returns its record.
 fn store_change(
     db: &mut impl lyra_db::DbAccess,
     playback_session_id: DbId,
     user_db_id: DbId,
     mut playback: PlaybackSession,
+    reporter: Reporter,
 ) -> ServiceResult<PlaybackRecord> {
-    map_internal(update_session(db, &mut playback))?;
+    map_internal(update_session(db, &mut playback, reporter))?;
     let track_db_id = map_internal(lyra_db::playback_sessions::get_track_id(
         db,
         playback_session_id,
@@ -620,7 +636,13 @@ pub(crate) fn report_playback_in_transaction(
     }
 
     apply_playback_mutation(&mut playback, &mutation, now_ms);
-    let playback = store_change(db, playback_session_id, user_db_id, playback)?;
+    let playback = store_change(
+        db,
+        playback_session_id,
+        user_db_id,
+        playback,
+        Reporter::Present,
+    )?;
     let recorded_listen = record_listen(db, &playback, now_ms)?;
     Ok(TransactionPlaybackUpdate {
         event: event_for_state(playback.playback.state, active_event),
@@ -632,7 +654,7 @@ pub(crate) fn report_playback_in_transaction(
 /// Pauses `playback`, a stored session whose reporter went away, where it had reached at
 /// `left_at_ms`: its position advanced at its rate since its last report, as
 /// [`current_position_ms`] gives it. The time since that report credits it nothing, so being left
-/// records no listen.
+/// records no listen, and its live window ends at the pause.
 pub(crate) fn pause_left_playback_in_transaction(
     db: &mut impl lyra_db::DbAccess,
     mut playback: PlaybackSession,
@@ -653,7 +675,13 @@ pub(crate) fn pause_left_playback_in_transaction(
     playback.last_position_at_ms = now_ms;
     playback.state = PlaybackState::Paused;
     playback.updated_at_ms = now_ms;
-    let playback = store_change(db, playback_session_id, user_db_id, playback)?;
+    let playback = store_change(
+        db,
+        playback_session_id,
+        user_db_id,
+        playback,
+        Reporter::Left,
+    )?;
     Ok(Some(TransactionPlaybackUpdate {
         event: event_for_state(playback.playback.state, ActiveEvent::Progress),
         playback,

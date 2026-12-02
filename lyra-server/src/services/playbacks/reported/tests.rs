@@ -1726,6 +1726,10 @@ async fn a_close_pauses_the_current_session_after_a_replacement_paused_the_previ
         "B pauses where it had reached at the close, credited nothing for it"
     );
     assert_eq!(paused[0].playback.latency_allowance_used_ms, 0);
+    assert!(
+        !stored(&db, &started_b)?.is_live(5_001),
+        "nobody is left to resume B, so it stops being live at the close"
+    );
     let root = lyra_db::playbacks::get_reported(&db, user, "demo", "device:1", 5_000)?
         .expect("the playback stays for the player to resume");
     assert_eq!(root.updated_at_ms, 2_000);
@@ -1753,6 +1757,55 @@ async fn a_close_pauses_the_current_session_after_a_replacement_paused_the_previ
     )?
     .expect("the player resumes");
     assert_eq!(resumed.playback_session_id, started_b.playback_session_id);
+    assert_eq!(resumed.playback.state, PlaybackState::Playing);
+    assert!(
+        resumed.playback.is_live(6_001),
+        "the resume makes B live again"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_player_reconnecting_soon_after_a_close_resumes_its_play() -> anyhow::Result<()> {
+    let (mut db, _guard) = new_scoped_test_db().await?;
+    let user = insert_user(&mut db, "alice")?;
+    let track = insert_track(&mut db, "Long", 20 * 60_000)?;
+    let socket = claim_device(&db, "demo", user);
+    let report = |db: &mut DbAny, state, event, now_ms| {
+        report_playback_session(
+            db,
+            ReportedPlaybackRequest {
+                plugin_id: "demo",
+                user_db_id: user,
+                session_key: "device:1",
+                track_db_id: track,
+                play_id: Some("long-play"),
+                client_name: None,
+                mutation: PlaybackMutation {
+                    duration_ms: Some(20 * 60_000),
+                    state: Some(state),
+                    ..PlaybackMutation::default()
+                },
+                now_ms,
+                active_event: event,
+            },
+        )
+    };
+    let started = report(&mut db, PlaybackState::Playing, ActiveEvent::Started, T0)?
+        .expect("the start is applied");
+
+    // Six minutes in, past the context's retention since its only observation.
+    let (paused, _) = close_socket(&mut db, socket, T0 + 6 * 60_000)?;
+    assert_eq!(paused.len(), 1);
+
+    let resumed = report(
+        &mut db,
+        PlaybackState::Playing,
+        ActiveEvent::Progress,
+        T0 + 6 * 60_000 + 30_000,
+    )?
+    .expect("the reconnected player's report resumes its play");
+    assert_eq!(resumed.playback_session_id, started.playback_session_id);
     assert_eq!(resumed.playback.state, PlaybackState::Playing);
     Ok(())
 }
