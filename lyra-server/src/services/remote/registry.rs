@@ -30,7 +30,10 @@ use super::handoffs::{
     ExpectedSourceBinding,
     PendingHandoffs,
 };
-use super::messages::OutgoingMessage;
+use super::messages::{
+    ForwardedCommand,
+    OutgoingMessage,
+};
 use crate::services::playback_sessions;
 use crate::services::playbacks::bindings;
 
@@ -268,6 +271,8 @@ pub(super) async fn send_to_connection(
         .map_err(|_| ControlError::TargetBusy)
 }
 
+/// Begins a handoff whose command the caller queues.
+#[cfg(test)]
 pub(super) async fn insert_handoff(
     source_id: Option<ConnectionId>,
     target_id: ConnectionId,
@@ -276,50 +281,114 @@ pub(super) async fn insert_handoff(
     queue_revision: u64,
 ) -> Result<(String, super::handoffs::HandoffCompletion, Arc<Notify>), String> {
     let mut registry = REGISTRY.write().await;
-    if source_id.is_some_and(|source_id| !registry.connections.contains_key(&source_id)) {
-        return Err("source connection not found".to_string());
-    }
-    if !registry.connections.contains_key(&target_id) {
-        return Err("target connection not found".to_string());
-    }
-    let source_binding = source_id
-        .and_then(|source_id| registry.connections.get(&source_id))
-        .and_then(|source| {
-            let key = bindings::ConnectionKey::new(&source.user_public_id, &source.session_key);
-            bindings::snapshot_current(&key).map(|snapshot| ExpectedSourceBinding {
-                user_public_id: source.user_public_id.clone(),
-                session_key: source.session_key.clone(),
-                snapshot,
-            })
-        });
-    registry.pending_handoffs.begin(
+    let registry = &mut *registry;
+    admit_handoff(registry, source_id, target_id)?;
+    let source_binding = source_binding(registry, source_id, &playback_id);
+    Ok(registry.pending_handoffs.insert(
         source_id,
         source_binding,
         target_id,
         user_public_id,
         playback_id,
         queue_revision,
-    )
+    ))
 }
 
-pub(super) async fn queue_handoff_command(
-    token: &str,
+/// The revision and play a handoff's commit hands the target, and what else it leaves for its
+/// caller.
+pub(super) struct CommittedHandoff<T> {
+    pub(super) queue_revision: u64,
+    pub(super) play_id: Option<String>,
+    pub(super) after: T,
+}
+
+/// Starts a handoff of `playback_id` to the target under one registry write: admits it, checks the
+/// target still declares `handoff_queue`, holds room on its command channel, runs `commit`, fails
+/// the playback's pending handoffs at any other revision, and queues the command. Nothing is
+/// committed unless the target takes the handoff and has room for it and its command, and nothing
+/// waits between the commit and the queued command, so a cancelled caller leaves either neither or
+/// both.
+pub(super) async fn dispatch_handoff<T>(
+    source_id: Option<ConnectionId>,
     target_id: ConnectionId,
-    msg: OutgoingMessage,
-) -> Result<(), String> {
-    let registry = REGISTRY.write().await;
-    let pending_target = registry.pending_handoffs.pending_target(token)?;
-    if pending_target != target_id {
-        return Err("handoff command target changed".to_string());
-    }
-    let handle = registry
+    user_public_id: String,
+    playback_id: String,
+    commit: impl FnOnce() -> Result<CommittedHandoff<T>, String>,
+) -> Result<(String, super::handoffs::HandoffCompletion, Arc<Notify>, T), ControlError> {
+    let mut registry = REGISTRY.write().await;
+    let registry = &mut *registry;
+    admit_handoff(registry, source_id, target_id).map_err(ControlError::Handoff)?;
+    let target = registry
         .connections
         .get(&target_id)
-        .ok_or_else(|| format!("target connection {target_id} not found"))?;
-    handle
-        .command_tx
-        .try_send(msg)
-        .map_err(|_| "could not queue message for target connection".to_string())
+        .ok_or_else(|| ControlError::Handoff("target connection not found".to_string()))?;
+    if !target
+        .supported_commands
+        .contains(&RemoteAction::HandoffQueue)
+    {
+        return Err(ControlError::Unsupported(RemoteAction::HandoffQueue));
+    }
+    let permit = target.command_tx.clone().try_reserve_owned().map_err(|_| {
+        ControlError::Handoff("could not queue message for target connection".to_string())
+    })?;
+    let CommittedHandoff {
+        queue_revision,
+        play_id,
+        after,
+    } = commit().map_err(ControlError::Handoff)?;
+    registry
+        .pending_handoffs
+        .fail_for_playback_revision(&playback_id, queue_revision);
+    let source_binding = source_binding(registry, source_id, &playback_id);
+    let from = source_id
+        .and_then(|source_id| registry.connections.get(&source_id))
+        .map(|source| source.public_id.clone());
+    let (token, completion_rx, timeout_cancel) = registry.pending_handoffs.insert(
+        source_id,
+        source_binding,
+        target_id,
+        user_public_id,
+        playback_id.clone(),
+        queue_revision,
+    );
+    permit.send(OutgoingMessage::Command(ForwardedCommand::HandoffQueue {
+        from,
+        playback_id,
+        queue_revision,
+        play_id,
+        handoff_token: token.clone(),
+    }));
+    Ok((token, completion_rx, timeout_cancel, after))
+}
+
+fn admit_handoff(
+    registry: &ConnectionRegistry,
+    source_id: Option<ConnectionId>,
+    target_id: ConnectionId,
+) -> Result<(), String> {
+    if source_id.is_some_and(|source_id| !registry.connections.contains_key(&source_id)) {
+        return Err("source connection not found".to_string());
+    }
+    if !registry.connections.contains_key(&target_id) {
+        return Err("target connection not found".to_string());
+    }
+    registry.pending_handoffs.admit(target_id)
+}
+
+/// The source connection's current binding to the handed-off playback, which a completed handoff
+/// clears while unchanged. A binding to another playback the source drives stays.
+fn source_binding(
+    registry: &ConnectionRegistry,
+    source_id: Option<ConnectionId>,
+    playback_id: &str,
+) -> Option<ExpectedSourceBinding> {
+    let source = registry.connections.get(&source_id?)?;
+    let key = bindings::ConnectionKey::new(&source.user_public_id, &source.session_key);
+    bindings::snapshot_current(&key, playback_id).map(|snapshot| ExpectedSourceBinding {
+        user_public_id: source.user_public_id.clone(),
+        session_key: source.session_key.clone(),
+        snapshot,
+    })
 }
 
 pub(super) async fn claim_handoff_progress(

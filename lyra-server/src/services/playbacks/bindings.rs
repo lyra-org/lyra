@@ -238,8 +238,13 @@ pub(crate) fn clear_for_user(user_public_id: &str) {
     notify_binding_changes(changed);
 }
 
-pub(crate) fn snapshot_current(key: &ConnectionKey<'_>) -> Option<CurrentBindingSnapshot> {
-    let binding = get(key)?;
+/// The connection's current binding while it is to a track session of the playback `playback_id`.
+pub(crate) fn snapshot_current(
+    key: &ConnectionKey<'_>,
+    playback_id: &str,
+) -> Option<CurrentBindingSnapshot> {
+    let binding =
+        get(key).filter(|binding| binding.current_playback_id.as_deref() == Some(playback_id))?;
     Some(CurrentBindingSnapshot {
         playback_session_id: binding.current_playback_session_id?,
         playback_session_public_id: binding.current_playback_session_public_id?,

@@ -163,7 +163,8 @@ fn time_to_advance(advanced_ms: u64, rate_permille: u32) -> u64 {
 pub(crate) enum Reporter {
     /// The play's reporter made the change, or is still there to make the next one.
     Present,
-    /// The play's reporter went away, so nobody is left to resume it where it was reported.
+    /// Nobody is left to resume the play where it was reported: its reporter went away, or its
+    /// track is gone.
     Left,
 }
 
@@ -171,8 +172,8 @@ pub(crate) enum Reporter {
 /// [`LIVE_GRACE_MS`] after the later of its last report and its planned end, when its
 /// position reaches its duration at its rate; a paused one until [`PAUSED_LIVE_MS`]
 /// after its last report; a buffering one until [`LIVE_GRACE_MS`] after it. A terminal
-/// play stopped being live at its last report, and so did a play whose reporter
-/// [left](Reporter::Left), as one paused when its connection closed. Every change to a session
+/// play stopped being live at its last report, and so did one nobody is
+/// [left](Reporter::Left) to resume, as one paused when its connection closed. Every change to a session
 /// stores it anew, so the next report of a left play gives it a window by its state again.
 pub(crate) fn live_until_ms(playback: &PlaybackSession, reporter: Reporter) -> u64 {
     if reporter == Reporter::Left {
@@ -687,6 +688,29 @@ pub(crate) fn pause_left_playback_in_transaction(
         playback,
         recorded_listen: None,
     }))
+}
+
+/// Pauses `playback`, a stored session of the user's whose track is gone, at its last reported
+/// position. Nobody can report a play of a missing track again, so its live window ends at the
+/// pause; with no track, nothing is credited and no update is announced.
+pub(crate) fn pause_trackless_playback_in_transaction(
+    db: &mut impl lyra_db::DbAccess,
+    mut playback: PlaybackSession,
+    user_db_id: DbId,
+    now_ms: u64,
+) -> ServiceResult<()> {
+    if !matches!(
+        playback.state,
+        PlaybackState::Playing | PlaybackState::Buffering
+    ) {
+        return Ok(());
+    }
+    owned_session_id(db, &playback, user_db_id)?;
+    let now_ms = now_ms.max(playback.updated_at_ms);
+    playback.state = PlaybackState::Paused;
+    playback.last_position_at_ms = now_ms;
+    playback.updated_at_ms = now_ms;
+    map_internal(update_session(db, &mut playback, Reporter::Left))
 }
 
 /// Pauses `playback`, a stored session, at its last reported position.

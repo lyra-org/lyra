@@ -1151,7 +1151,8 @@ async fn same_track_handoff_completes_on_exact_tokened_progress() -> anyhow::Res
     let target_id = registered.connection_id;
     let continued_play_id = {
         let db = STATE.db.read().await;
-        playbacks::validate_handoff_queue(&db, fixture.user_db_id, &created.id, 2)?
+        let now_ms = crate::services::playback_sessions::now_ms()?;
+        playbacks::plan_handoff_queue(&*db, fixture.user_db_id, &created.id, 2, now_ms)?.play_id
     };
     assert_eq!(
         continued_play_id.as_deref(),
@@ -1258,7 +1259,8 @@ async fn changed_track_handoff_progress_creates_session_and_completes() -> anyho
 
     {
         let db = STATE.db.read().await;
-        playbacks::validate_handoff_queue(&db, fixture.user_db_id, &created.id, 2)?
+        let now_ms = crate::services::playback_sessions::now_ms()?;
+        playbacks::plan_handoff_queue(&*db, fixture.user_db_id, &created.id, 2, now_ms)?.play_id
     };
     let registered = remote_registry::register(
         fixture.user_public_id.clone(),
@@ -1601,7 +1603,7 @@ async fn stale_revision_is_rejected_before_handoff_is_queued() -> anyhow::Result
     let error = handoffs::dispatch_and_wait(None, &target, &created.id, 1)
         .await
         .expect_err("the registered handoff must reject the stale revision before queueing");
-    assert!(error.contains("current 2"));
+    assert!(error.to_string().contains("current 2"));
     let mut command_rx = registered.command_rx;
     assert!(matches!(
         command_rx.try_recv(),

@@ -26,6 +26,7 @@ pub(crate) use self::workflow::{
     insert_session,
     pause_left_playback_in_transaction,
     pause_playback_in_transaction,
+    pause_trackless_playback_in_transaction,
     report_playback_in_transaction,
     resolve_merged_track_ids_for_play_count,
     start_playback_in_transaction,

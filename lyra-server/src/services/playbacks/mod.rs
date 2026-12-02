@@ -1134,14 +1134,39 @@ pub(crate) fn playable_queue(
     }))
 }
 
-/// Checks that the playback can be handed off at `expected_revision` and returns the id of its
-/// current play, which the target continues.
-pub(crate) fn validate_handoff_queue(
-    db: &DbAny,
+/// What handing a playback off takes, checked with nothing changed yet.
+pub(crate) struct HandoffPlan {
+    playback_db_id: DbId,
+    user_db_id: DbId,
+    revision: u64,
+    /// The current play, which the target continues unless the playable queue drops its track.
+    pub(crate) play_id: Option<String>,
+    /// The playable queue to store first, when the stored one holds tracks the user can't play.
+    playable: Option<ValidatedQueue>,
+    now_ms: u64,
+}
+
+/// The queue a handoff hands over, as [`HandoffPlan::commit`] left it.
+pub(crate) struct HandoffQueue {
+    /// The revision the target reads and reports at.
+    pub(crate) revision: u64,
+    /// The current play, which the target continues; `None` when the target starts one.
+    pub(crate) play_id: Option<String>,
+    /// The playable queue stored in place of one holding tracks the user can't play.
+    pub(crate) pruned: Option<ReplaceQueueUpdate>,
+}
+
+/// Checks that the playback can be handed off at `expected_revision`, changing nothing. A queue
+/// holding tracks missing or hidden from the user is planned to be replaced, as its next revision,
+/// by the one [`playable_queue`] gives, so the target reads a queue it can complete the handoff
+/// with; a queue left with no track can't be handed off.
+pub(crate) fn plan_handoff_queue(
+    db: &impl lyra_db::DbAccess,
     user_db_id: DbId,
     playback_id: &str,
     expected_revision: u64,
-) -> Result<Option<String>, HandoffValidationError> {
+    now_ms: u64,
+) -> Result<HandoffPlan, HandoffValidationError> {
     let playback_db_id = lyra_db::lookup::find_node_id_by_id(db, playback_id)?
         .ok_or(HandoffValidationError::NotFound)?;
     let Some(playback) = lyra_db::playbacks::get_by_id(db, playback_db_id)? else {
@@ -1160,13 +1185,6 @@ pub(crate) fn validate_handoff_queue(
             current_revision,
         });
     }
-    let queue = queue_from_playback(&playback)
-        .map_err(|error| HandoffValidationError::Internal(anyhow::anyhow!(error.to_string())))?;
-    if !tracks_accessible_to_user(db, user_db_id, &queue.track_ids)
-        .map_err(|error| HandoffValidationError::Internal(anyhow::anyhow!(error.to_string())))?
-    {
-        return Err(HandoffValidationError::Inaccessible);
-    }
     let current = match lyra_db::playbacks::get_current_session_id(db, playback_db_id)? {
         Some(session_id) => lyra_db::playback_sessions::get_by_id(db, session_id)?,
         None => None,
@@ -1177,7 +1195,67 @@ pub(crate) fn validate_handoff_queue(
     {
         return Err(HandoffValidationError::NotPlaying);
     }
-    Ok(current.map(|session| session.play_id))
+    let playable = playable_queue(
+        db,
+        user_db_id,
+        access::PlaylistView::Role,
+        &playback,
+        now_ms,
+    )
+    .map_err(|error| HandoffValidationError::Internal(anyhow::anyhow!(error)))?
+    .ok_or(HandoffValidationError::Inaccessible)?;
+    let playable = if playable.pruned {
+        let current_track_id =
+            &playable.snapshot.track_ids[playable.snapshot.current_index as usize];
+        let current_track_db_id = lyra_db::lookup::find_node_id_by_id(db, current_track_id)?
+            .ok_or_else(|| anyhow::anyhow!("playable track {current_track_id} has no node"))?;
+        Some(ValidatedQueue {
+            snapshot: playable.snapshot,
+            current_track_db_id,
+        })
+    } else {
+        None
+    };
+    Ok(HandoffPlan {
+        playback_db_id,
+        user_db_id,
+        revision: current_revision,
+        play_id: current.map(|session| session.play_id),
+        playable,
+        now_ms,
+    })
+}
+
+impl HandoffPlan {
+    /// Stores the planned playable queue, under the guard the plan was checked under. When it drops
+    /// the current track, that track's play is paused and detached as any queue replacement leaves
+    /// it, and the target starts a new play.
+    pub(crate) fn commit(self, db: &mut DbAny) -> Result<HandoffQueue, PlaybackError> {
+        let Some(playable) = self.playable else {
+            return Ok(HandoffQueue {
+                revision: self.revision,
+                play_id: self.play_id,
+                pruned: None,
+            });
+        };
+        let replaced = replace_queue(
+            db,
+            self.playback_db_id,
+            self.user_db_id,
+            self.revision,
+            playable,
+            self.now_ms,
+        )?;
+        Ok(HandoffQueue {
+            revision: replaced
+                .playback
+                .queue()
+                .ok_or(PlaybackError::QueueUnavailable)?
+                .revision,
+            play_id: self.play_id.filter(|_| replaced.detached_session.is_none()),
+            pruned: Some(replaced),
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1255,10 +1333,11 @@ pub(crate) fn replace_queue(
                         None
                     }
                     Some(session) => {
-                        let update = if lyra_db::playback_sessions::get_track_id(t, session_id)?
-                            .is_some()
-                            && lyra_db::playback_sessions::get_user_id(t, session_id)?
-                                == Some(user_db_id)
+                        let update = if lyra_db::playback_sessions::get_user_id(t, session_id)?
+                            != Some(user_db_id)
+                        {
+                            None
+                        } else if lyra_db::playback_sessions::get_track_id(t, session_id)?.is_some()
                         {
                             playback_sessions::pause_playback_in_transaction(
                                 t,
@@ -1267,6 +1346,12 @@ pub(crate) fn replace_queue(
                                 now_ms,
                             )?
                         } else {
+                            playback_sessions::pause_trackless_playback_in_transaction(
+                                t,
+                                session.clone(),
+                                user_db_id,
+                                now_ms,
+                            )?;
                             None
                         };
                         Some(DetachedSession {
@@ -1756,7 +1841,7 @@ mod tests {
         )?;
         let playback_id = created.playback.id.clone();
         assert_eq!(
-            validate_handoff_queue(&db, user_db_id, &playback_id, 1)?,
+            plan_handoff_queue(&db, user_db_id, &playback_id, 1, 1)?.play_id,
             Some(play_id.clone()),
             "a live play is continued"
         );
@@ -1780,7 +1865,7 @@ mod tests {
             },
         )?;
         assert!(matches!(
-            validate_handoff_queue(&db, user_db_id, &playback_id, 1),
+            plan_handoff_queue(&db, user_db_id, &playback_id, 1, 3),
             Err(HandoffValidationError::NotPlaying)
         ));
         Ok(())
@@ -1898,6 +1983,173 @@ mod tests {
             4_000,
         )?;
         assert_eq!(view(&db, &none)?, None, "nothing left to play");
+        Ok(())
+    }
+
+    #[test]
+    fn a_handoff_stores_the_queue_its_target_can_play() -> anyhow::Result<()> {
+        let ScopedListener {
+            mut db,
+            user_db_id,
+            tracks: [(_, one), (two_db_id, two)],
+            hidden: (hidden_db_id, hidden),
+            ..
+        } = scoped_listener()?;
+        let playing = lyra_db::PlaybackState::Playing;
+        let stored_queue = |db: &DbAny, playback: &lyra_db::playbacks::Playback| {
+            let playback = lyra_db::playbacks::get_by_id(db, playback.db_id.unwrap())?
+                .expect("stored playback");
+            let queue = playback.queue().expect("queue-backed").clone();
+            anyhow::Ok((queue.revision, queue.track_ids, queue.current_index))
+        };
+        let current_session = |db: &DbAny, playback: &lyra_db::playbacks::Playback| {
+            lyra_db::playbacks::get_current_session_id(db, playback.db_id.unwrap())
+        };
+
+        let whole =
+            store_queue_playback(&mut db, user_db_id, &[&one, &two], 1, two_db_id, playing, 0)?;
+        let handoff = plan_handoff_queue(&db, user_db_id, &whole.id, 3, 10)?.commit(&mut db)?;
+        assert_eq!(
+            handoff.revision, 3,
+            "a playable queue is handed off as it is"
+        );
+        assert!(handoff.pruned.is_none());
+        assert!(handoff.play_id.is_some());
+
+        let kept = store_queue_playback(
+            &mut db,
+            user_db_id,
+            &[&one, &hidden, &two],
+            2,
+            two_db_id,
+            playing,
+            0,
+        )?;
+        let session_id = current_session(&db, &kept)?;
+        let play_id = lyra_db::playback_sessions::get_by_id(&db, session_id.unwrap())?
+            .unwrap()
+            .play_id;
+        let handoff = plan_handoff_queue(&db, user_db_id, &kept.id, 3, 10)?.commit(&mut db)?;
+        assert_eq!(
+            handoff.revision, 4,
+            "the playable queue is the next revision"
+        );
+        assert_eq!(
+            handoff.play_id,
+            Some(play_id),
+            "the kept current play continues"
+        );
+        assert!(
+            handoff
+                .pruned
+                .as_ref()
+                .is_some_and(|pruned| pruned.detached_session.is_none())
+        );
+        assert_eq!(
+            stored_queue(&db, &kept)?,
+            (4, vec![one.clone(), two.clone()], 1)
+        );
+        assert_eq!(current_session(&db, &kept)?, session_id);
+        let read = playable_queue(
+            &db,
+            user_db_id,
+            access::PlaylistView::Role,
+            &lyra_db::playbacks::get_by_id(&db, kept.db_id.unwrap())?.unwrap(),
+            10,
+        )?
+        .expect("a playable queue");
+        assert!(
+            !read.pruned,
+            "the target reads the queue it can complete with"
+        );
+
+        let dropped = store_queue_playback(
+            &mut db,
+            user_db_id,
+            &[&one, &hidden, &two],
+            1,
+            hidden_db_id,
+            playing,
+            0,
+        )?;
+        let session_id = current_session(&db, &dropped)?.expect("a current session");
+        let handoff = plan_handoff_queue(&db, user_db_id, &dropped.id, 3, 10)?.commit(&mut db)?;
+        assert_eq!(handoff.revision, 4);
+        assert_eq!(handoff.play_id, None, "the target starts a new play");
+        let detached = handoff
+            .pruned
+            .and_then(|pruned| pruned.detached_session)
+            .expect("the dropped track's play is detached");
+        assert_eq!(detached.playback_session_id, session_id);
+        assert_eq!(
+            stored_queue(&db, &dropped)?,
+            (4, vec![one.clone(), two.clone()], 1)
+        );
+        assert_eq!(current_session(&db, &dropped)?, None);
+        assert_eq!(
+            lyra_db::playback_sessions::get_by_id(&db, session_id)?.map(|session| session.state),
+            Some(lyra_db::PlaybackState::Paused),
+            "as a queue replacement leaves a replaced current track's play"
+        );
+
+        let nothing =
+            store_queue_playback(&mut db, user_db_id, &[&hidden], 0, hidden_db_id, playing, 0)?;
+        assert!(matches!(
+            plan_handoff_queue(&db, user_db_id, &nothing.id, 3, 10),
+            Err(HandoffValidationError::Inaccessible)
+        ));
+        assert_eq!(
+            stored_queue(&db, &nothing)?,
+            (3, vec![hidden.clone()], 0),
+            "a refused handoff changes nothing"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_the_queue_of_a_deleted_current_track_pauses_its_play() -> anyhow::Result<()> {
+        let ScopedListener {
+            mut db,
+            user_db_id,
+            tracks: [(one_db_id, one), (two_db_id, two)],
+            ..
+        } = scoped_listener()?;
+        let playback = store_queue_playback(
+            &mut db,
+            user_db_id,
+            &[&one, &two],
+            1,
+            two_db_id,
+            lyra_db::PlaybackState::Playing,
+            4_000,
+        )?;
+        let playback_db_id = playback.db_id.expect("persisted playback");
+        let session_id = lyra_db::playbacks::get_current_session_id(&db, playback_db_id)?
+            .expect("a current session");
+        db.exec_mut(QueryBuilder::remove().ids(two_db_id).query())?;
+
+        let replaced = replace_queue(
+            &mut db,
+            playback_db_id,
+            user_db_id,
+            3,
+            ValidatedQueue {
+                snapshot: QueueSnapshot::single(one),
+                current_track_db_id: one_db_id,
+            },
+            10,
+        )?;
+
+        let detached = replaced.detached_session.expect("the play is detached");
+        assert_eq!(detached.playback_session_id, session_id);
+        assert!(
+            detached.update.is_none(),
+            "a play of no track announces nothing"
+        );
+        let session = lyra_db::playback_sessions::get_by_id(&db, session_id)?.expect("session");
+        assert_eq!(session.state, lyra_db::PlaybackState::Paused);
+        assert_eq!(session.position_ms, 4_000, "it keeps its last position");
+        assert!(!session.is_live(11), "nobody can resume it");
         Ok(())
     }
 

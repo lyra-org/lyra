@@ -34,8 +34,8 @@ pub(super) struct QueueResponse {
     /// that track, else 0, as it is once the track completed.
     pub(super) position_ms: u64,
     /// Whether the stored queue holds tracks missing or hidden from the caller, which this one
-    /// leaves out. Progress reports and handoffs go by the stored queue, so replace it with this one
-    /// at `revision` before either.
+    /// leaves out. Progress reports go by the stored queue, so replace it with this one at
+    /// `revision` before reporting.
     pub(super) pruned: bool,
 }
 
@@ -141,7 +141,7 @@ pub(super) async fn replace_queue(
 #[cfg(feature = "docgen")]
 pub(super) fn get_queue_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get playback queue").description(
-        "Returns the latest queue as the caller can play it, with `position_ms` to resume its current track from. Tracks missing or hidden from the caller are left out, of `unshuffled_track_ids` too; when that drops the current track, the next track kept becomes current, else the last one before it, from its start. A queue left with no track is not found. The revision is the stored queue's, which progress reports and handoffs go by: when `pruned` is true, replace the queue with the one returned at its `revision` before reporting progress or handing the playback off, and report a current track it changed under a new `play_id`. A handoff target given a `pruned` queue cannot complete the handoff, as replacing the queue fails it. Pass `revision` to require an exact revision for handoff; another revision gets a `queue_revision_conflict` 409. A playback without a server-managed queue gets a `queue_unavailable` 409.",
+        "Returns the latest queue as the caller can play it, with `position_ms` to resume its current track from. Tracks missing or hidden from the caller are left out, of `unshuffled_track_ids` too; when that drops the current track, the next track kept becomes current, else the last one before it, from its start. A queue left with no track is not found. The revision is the stored queue's, which progress reports go by: when `pruned` is true, replace the queue with the one returned at its `revision` before reporting progress, and report a current track it changed under a new `play_id`. A handoff needs no such replacement: handing off a queue that holds tracks the user can't play stores this queue as its next revision first, and hands that revision off. A track hidden after the handoff starts can still leave its target a `pruned` queue, which it cannot complete the handoff with, as replacing the queue fails it. Pass `revision` to require an exact revision for handoff; another revision gets a `queue_revision_conflict` 409. A playback without a server-managed queue gets a `queue_unavailable` 409.",
     )
     .response::<409, Json<QueueGetConflict>>()
 }

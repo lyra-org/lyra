@@ -156,8 +156,7 @@ pub(crate) async fn send(
                 &playback_id,
                 queue_revision,
             )
-            .await
-            .map_err(ControlError::Handoff);
+            .await;
         }
         RemoteCommand::Play => ForwardedCommand::Play { from },
         RemoteCommand::PlayTracks {
@@ -727,6 +726,254 @@ mod tests {
         assert!(admins.command_rx.try_recv().is_err());
 
         for connection in [speaker, admins] {
+            registry::unregister(connection.connection_id).await;
+        }
+        Ok(())
+    }
+
+    /// A playback of a kept and a missing track, `current_index` current, driven by the user's
+    /// `remote` connection; returns its id, its current play and the kept track.
+    async fn playing_with_a_missing_track(
+        alice: &fixture::TestUser,
+        current_index: u64,
+    ) -> anyhow::Result<(String, String, String)> {
+        let mut db = STATE.db.write().await;
+        let mut track = |title: &str| -> anyhow::Result<(agdb::DbId, String)> {
+            let track_db_id = lyra_db::fixtures::insert_track(&mut db, title)?;
+            Ok((
+                track_db_id,
+                lyra_db::lookup::find_id_by_db_id(&*db, track_db_id)?.expect("public id"),
+            ))
+        };
+        let (_, kept) = track("Kept")?;
+        let (missing_db_id, missing) = track("Missing")?;
+        let play_id = lyra_db::nanoid();
+        let created = crate::services::playbacks::create_playback(
+            &mut db,
+            &alice.principal,
+            crate::services::playbacks::CreatePlaybackRequest {
+                id: lyra_db::nanoid(),
+                play_id: play_id.clone(),
+                client_name: None,
+                queue: crate::services::playbacks::QueueSnapshot {
+                    track_ids: vec![kept.clone(), missing],
+                    current_index,
+                    ..crate::services::playbacks::QueueSnapshot::single(kept.clone())
+                },
+                mutation: crate::services::playback_sessions::PlaybackMutation {
+                    position_ms: Some(0),
+                    duration_ms: Some(100_000),
+                    state: Some(lyra_db::PlaybackState::Playing),
+                    ..Default::default()
+                },
+                now_ms: crate::services::playback_sessions::now_ms()?,
+                reporting_connection: Some(crate::services::playbacks::ReportingConnection {
+                    user_public_id: alice.principal.user_public_id.clone(),
+                    session_key: "remote".to_string(),
+                }),
+            },
+        )?;
+        db.exec_mut(agdb::QueryBuilder::remove().ids(missing_db_id).query())?;
+        Ok((created.playback.id, play_id, kept))
+    }
+
+    /// The stored queue's revision and tracks.
+    async fn stored_queue(playback_id: &str) -> anyhow::Result<(u64, Vec<String>)> {
+        let db = STATE.db.read().await;
+        let playback_db_id =
+            lyra_db::lookup::find_node_id_by_id(&*db, playback_id)?.expect("playback");
+        let queue = lyra_db::playbacks::get_by_id(&*db, playback_db_id)?
+            .expect("playback")
+            .queue()
+            .expect("queue-backed")
+            .clone();
+        Ok((queue.revision, queue.track_ids))
+    }
+
+    /// Hands the playback, driven by `remote`, off to `speaker` from revision 1 and returns the
+    /// revision and play the speaker is given, failing the handoff afterwards.
+    async fn hand_off(
+        remote: &registry::RegisterResult,
+        speaker: &mut registry::RegisterResult,
+        playback_id: &str,
+    ) -> anyhow::Result<(u64, Option<String>)> {
+        let handoff = tokio::spawn({
+            let target = speaker.public_id.clone();
+            let playback_id = playback_id.to_string();
+            let source = remote.connection_id;
+            async move {
+                send(
+                    Controller::Connection(source),
+                    &target,
+                    RemoteCommand::HandoffQueue {
+                        playback_id,
+                        queue_revision: 1,
+                    },
+                )
+                .await
+            }
+        });
+        let Some(OutgoingMessage::Command(ForwardedCommand::HandoffQueue {
+            queue_revision,
+            play_id,
+            ..
+        })) = speaker.command_rx.recv().await
+        else {
+            anyhow::bail!("speaker should receive the handoff");
+        };
+        assert_eq!(handoffs::fail_for_playback(playback_id).await, 1);
+        assert!(handoff.await?.is_err());
+        Ok((queue_revision, play_id))
+    }
+
+    #[tokio::test]
+    async fn a_handoff_of_a_queue_with_missing_tracks_hands_off_the_playable_queue()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        fixture::init().await?;
+        let alice = fixture::user("alice").await?;
+        let remote = fixture::connect(&alice, "remote").await?;
+        let mut speaker = fixture::connect(&alice, "speaker").await?;
+        declare(&speaker, &[RemoteAction::HandoffQueue]).await;
+        let remote_session = || {
+            bindings::get(&fixture::connection_key(&alice, "remote"))
+                .and_then(|binding| binding.current_playback_session_id)
+        };
+
+        let (playback_id, play_id, kept) = playing_with_a_missing_track(&alice, 0).await?;
+        assert!(remote_session().is_some());
+        assert_eq!(
+            hand_off(&remote, &mut speaker, &playback_id).await?,
+            (2, Some(play_id)),
+            "the speaker reads the playable queue and continues the play"
+        );
+        assert_eq!(stored_queue(&playback_id).await?, (2, vec![kept]));
+
+        let (playback_id, _, kept) = playing_with_a_missing_track(&alice, 1).await?;
+        assert!(remote_session().is_some());
+        assert_eq!(
+            hand_off(&remote, &mut speaker, &playback_id).await?,
+            (2, None),
+            "with its current track gone, the speaker starts a new play"
+        );
+        assert_eq!(stored_queue(&playback_id).await?, (2, vec![kept]));
+        assert_eq!(
+            remote_session(),
+            None,
+            "the dropped track's play is no longer the remote's"
+        );
+
+        for connection in [remote, speaker] {
+            registry::unregister(connection.connection_id).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_handoff_leaves_the_queue_and_its_play_as_they_were() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        fixture::init().await?;
+        let alice = fixture::user("alice").await?;
+        let remote = fixture::connect(&alice, "remote").await?;
+        let mut speaker = fixture::connect(&alice, "speaker").await?;
+        let speaker_id = speaker.public_id.clone();
+        declare(&speaker, &[RemoteAction::HandoffQueue, RemoteAction::Pause]).await;
+        let (playback_id, _, _) = playing_with_a_missing_track(&alice, 1).await?;
+        let remote_binding = || {
+            bindings::get(&fixture::connection_key(&alice, "remote"))
+                .map(|binding| binding.current_binding_epoch)
+        };
+        let bound = remote_binding();
+        assert!(bound.is_some());
+        let hand_off = || {
+            send(
+                Controller::Connection(remote.connection_id),
+                &speaker_id,
+                RemoteCommand::HandoffQueue {
+                    playback_id: playback_id.clone(),
+                    queue_revision: 1,
+                },
+            )
+        };
+
+        // The speaker's command channel is full.
+        while send(
+            Controller::Connection(remote.connection_id),
+            &speaker_id,
+            RemoteCommand::Pause,
+        )
+        .await
+        .is_ok()
+        {}
+        let refused = hand_off().await;
+        assert!(
+            matches!(&refused, Err(ControlError::Handoff(message)) if message == "could not queue message for target connection"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            stored_queue(&playback_id).await?.0,
+            1,
+            "the queue is unchanged"
+        );
+        assert_eq!(remote_binding(), bound, "the remote still drives its play");
+
+        // The speaker withdrew handoff_queue after `send` resolved it as the target.
+        while speaker.command_rx.try_recv().is_ok() {}
+        declare(&speaker, &[RemoteAction::Pause]).await;
+        let withdrawn = registry::dispatch_handoff(
+            Some(remote.connection_id),
+            speaker.connection_id,
+            alice.principal.user_public_id.clone(),
+            playback_id.clone(),
+            || -> Result<registry::CommittedHandoff<()>, String> {
+                unreachable!("a target without handoff_queue commits nothing")
+            },
+        );
+        let refused = withdrawn.await;
+        assert!(
+            matches!(
+                &refused,
+                Err(ControlError::Unsupported(RemoteAction::HandoffQueue))
+            ),
+            "{:?}",
+            refused.err()
+        );
+        declare(&speaker, &[RemoteAction::HandoffQueue, RemoteAction::Pause]).await;
+        assert_eq!(
+            stored_queue(&playback_id).await?.0,
+            1,
+            "the queue is unchanged"
+        );
+        assert_eq!(remote_binding(), bound, "the remote still drives its play");
+
+        // The speaker holds as many pending handoffs as it may.
+        for index in 0..4 {
+            handoffs::begin(
+                None,
+                speaker.connection_id,
+                alice.principal.user_public_id.clone(),
+                format!("other-{index}"),
+                1,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?;
+        }
+        let refused = hand_off().await;
+        assert!(
+            matches!(&refused, Err(ControlError::Handoff(message)) if message == "too many pending handoffs for target"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            stored_queue(&playback_id).await?.0,
+            1,
+            "the queue is unchanged"
+        );
+        assert_eq!(remote_binding(), bound, "the remote still drives its play");
+
+        for index in 0..4 {
+            handoffs::fail_for_playback(&format!("other-{index}")).await;
+        }
+        for connection in [remote, speaker] {
             registry::unregister(connection.connection_id).await;
         }
         Ok(())

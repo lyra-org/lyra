@@ -15,10 +15,7 @@ use tokio::sync::{
 };
 
 use super::{
-    messages::{
-        ForwardedCommand,
-        OutgoingMessage,
-    },
+    control::ControlError,
     registry::{
         self,
         ConnectionId,
@@ -32,7 +29,6 @@ use crate::{
         playbacks::{
             self,
             bindings,
-            validate_handoff_queue,
         },
     },
 };
@@ -83,15 +79,8 @@ impl PendingHandoffs {
         }
     }
 
-    pub(super) fn begin(
-        &mut self,
-        source_id: Option<ConnectionId>,
-        source_binding: Option<ExpectedSourceBinding>,
-        target_id: ConnectionId,
-        user_public_id: String,
-        playback_id: String,
-        queue_revision: u64,
-    ) -> Result<(String, HandoffCompletion, Arc<Notify>), String> {
+    /// Whether another handoff to the target fits.
+    pub(super) fn admit(&self, target_id: ConnectionId) -> Result<(), String> {
         if self.entries.len() >= MAX_PENDING_HANDOFFS {
             return Err("too many pending handoffs".to_string());
         }
@@ -104,6 +93,40 @@ impl PendingHandoffs {
         {
             return Err("too many pending handoffs for target".to_string());
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn begin(
+        &mut self,
+        source_id: Option<ConnectionId>,
+        source_binding: Option<ExpectedSourceBinding>,
+        target_id: ConnectionId,
+        user_public_id: String,
+        playback_id: String,
+        queue_revision: u64,
+    ) -> Result<(String, HandoffCompletion, Arc<Notify>), String> {
+        self.admit(target_id)?;
+        Ok(self.insert(
+            source_id,
+            source_binding,
+            target_id,
+            user_public_id,
+            playback_id,
+            queue_revision,
+        ))
+    }
+
+    /// Adds a pending handoff [`PendingHandoffs::admit`] let in.
+    pub(super) fn insert(
+        &mut self,
+        source_id: Option<ConnectionId>,
+        source_binding: Option<ExpectedSourceBinding>,
+        target_id: ConnectionId,
+        user_public_id: String,
+        playback_id: String,
+        queue_revision: u64,
+    ) -> (String, HandoffCompletion, Arc<Notify>) {
         let token = loop {
             let token = lyra_db::nanoid();
             if !self.entries.contains_key(&token) {
@@ -126,9 +149,10 @@ impl PendingHandoffs {
                 completion_tx,
             },
         );
-        Ok((token, completion_rx, timeout_cancel))
+        (token, completion_rx, timeout_cancel)
     }
 
+    #[cfg(test)]
     pub(super) fn pending_target(&self, token: &str) -> Result<ConnectionId, String> {
         let pending = self
             .entries
@@ -298,6 +322,8 @@ impl PendingHandoffs {
     }
 }
 
+/// Begins a handoff whose command the test sends itself.
+#[cfg(test)]
 pub(crate) async fn begin(
     source_id: Option<ConnectionId>,
     target_id: ConnectionId,
@@ -313,16 +339,20 @@ pub(crate) async fn begin(
         queue_revision,
     )
     .await?;
-    let expiry_token = token.clone();
+    expire_after_timeout(token.clone(), timeout_cancel);
+    Ok((token, completion_rx))
+}
+
+/// Fails the pending handoff once [`HANDOFF_TIMEOUT`] passes, unless it settles first.
+fn expire_after_timeout(token: String, timeout_cancel: Arc<Notify>) {
     tokio::spawn(async move {
         tokio::select! {
             () = tokio::time::sleep(HANDOFF_TIMEOUT) => {
-                registry::fail_handoff(&expiry_token, "handoff timed out").await;
+                registry::fail_handoff(&token, "handoff timed out").await;
             }
             () = timeout_cancel.notified() => {}
         }
     });
-    Ok((token, completion_rx))
 }
 
 pub(crate) struct ProgressClaim {
@@ -553,55 +583,67 @@ pub(crate) async fn hold_registry_write_lock_for_test() -> impl Drop {
     registry::hold_write_lock_for_test().await
 }
 
+/// Hands the playback off to `target` at `queue_revision`, the sender's, and waits for the target
+/// to complete it. A queue holding tracks the user can't play is stored as the target can play it
+/// first, as [`playbacks::plan_handoff_queue`] plans, and handed off at that next revision. A
+/// refused handoff changes nothing; once its command is queued, a stored playable queue stays
+/// whether or not the target completes the handoff. A track hidden after this, before the target
+/// reads the queue, still fails the handoff.
 pub(crate) async fn dispatch_and_wait(
     source: Option<&ConnectionSnapshot>,
     target: &ConnectionSnapshot,
     playback_id: &str,
     queue_revision: u64,
-) -> Result<(), String> {
-    let (handoff_token, completion_rx) = begin(
-        source.map(|source| source.connection_id),
-        target.connection_id,
-        target.user_public_id.clone(),
-        playback_id.to_string(),
-        queue_revision,
-    )
-    .await?;
-    let current_play_id = {
-        let db = STATE.db.read().await;
-        match owner_db_id(&*db, &target.user_public_id) {
-            Ok(Some(user_db_id)) => {
-                validate_handoff_queue(&db, user_db_id, playback_id, queue_revision)
-                    .map_err(|error| error.to_string())
-            }
-            Ok(None) => Err("user not found".to_string()),
-            Err(error) => Err(error.to_string()),
+) -> Result<(), ControlError> {
+    let now_ms =
+        playback_sessions::now_ms().map_err(|error| ControlError::Handoff(error.to_string()))?;
+    // Held from the check through queueing the command, so no queue change lands in between.
+    let mut db = STATE.db.write_outside_catalog().await;
+    let plan = match owner_db_id(&*db, &target.user_public_id) {
+        Ok(Some(user_db_id)) => {
+            playbacks::plan_handoff_queue(&*db, user_db_id, playback_id, queue_revision, now_ms)
+                .map_err(|error| error.to_string())
         }
-    };
-    let play_id = match current_play_id {
-        Ok(play_id) => play_id,
-        Err(message) => {
-            registry::fail_handoff(&handoff_token, message.clone()).await;
-            return Err(message);
-        }
-    };
-    let command = OutgoingMessage::Command(ForwardedCommand::HandoffQueue {
-        from: source.map(|source| source.public_id.clone()),
-        playback_id: playback_id.to_string(),
-        queue_revision,
-        play_id,
-        handoff_token: handoff_token.clone(),
-    });
-    if let Err(error) =
-        registry::queue_handoff_command(&handoff_token, target.connection_id, command).await
-    {
-        registry::fail_handoff(&handoff_token, error.clone()).await;
-        return Err(error);
+        Ok(None) => Err("user not found".to_string()),
+        Err(error) => Err(error.to_string()),
     }
+    .map_err(ControlError::Handoff)?;
+    let (handoff_token, completion_rx, timeout_cancel, detached_update) =
+        registry::dispatch_handoff(
+            source.map(|source| source.connection_id),
+            target.connection_id,
+            target.user_public_id.clone(),
+            playback_id.to_string(),
+            || {
+                let handoff = plan.commit(&mut db).map_err(|error| error.to_string())?;
+                let detached = handoff
+                    .pruned
+                    .and_then(|pruned| pruned.detached_session)
+                    .and_then(|detached| {
+                        bindings::clear_session(
+                            detached.playback_session_id,
+                            &detached.playback_session_public_id,
+                        );
+                        detached.update
+                    });
+                Ok(registry::CommittedHandoff {
+                    queue_revision: handoff.revision,
+                    play_id: handoff.play_id,
+                    after: detached,
+                })
+            },
+        )
+        .await?;
+    drop(db);
+    if let Some(update) = detached_update {
+        playback_sessions::dispatch_playback_update(&update.playback, update.event);
+    }
+    expire_after_timeout(handoff_token, timeout_cancel);
     match completion_rx.await {
         Ok(result) => result,
         Err(_) => Err("handoff completion channel closed".to_string()),
     }
+    .map_err(ControlError::Handoff)
 }
 
 #[cfg(test)]
@@ -833,6 +875,91 @@ mod tests {
         crate::services::playbacks::bindings::clear(&target_scope);
         registry::unregister(registered.connection_id).await;
         drop(registered.command_rx);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_completed_handoff_keeps_the_sources_binding_to_another_playback()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        for connection in registry::list_connections().await {
+            registry::unregister(connection.connection_id).await;
+        }
+        let applied = durable_applied_progress().await?;
+        let register = async |session_key: &str| {
+            registry::register(
+                applied.user_public_id.clone(),
+                None,
+                session_key.to_string(),
+                tokio::sync::watch::channel(None).0,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))
+        };
+        let source = register("source-session").await?;
+        let target = register("target-session").await?;
+        let source_scope = crate::services::playbacks::bindings::ConnectionKey::new(
+            &applied.user_public_id,
+            "source-session",
+        );
+        // The source drives another playback than the one it hands off.
+        let other_session_id = DbId(
+            applied
+                .expected_session
+                .db_id
+                .expect("persisted playback session")
+                .0
+                + 10_000,
+        );
+        crate::services::playbacks::bindings::bind_current(
+            &source_scope,
+            "other-playback",
+            other_session_id,
+            &lyra_db::PlaybackSession {
+                id: "other-session".to_string(),
+                ..applied.expected_session.clone()
+            },
+            1,
+        );
+        let bound_epoch = crate::services::playbacks::bindings::get(&source_scope)
+            .map(|binding| binding.current_binding_epoch);
+        let (token, completion_rx) = begin(
+            Some(source.connection_id),
+            target.connection_id,
+            applied.user_public_id.clone(),
+            applied.playback_public_id.clone(),
+            applied.queue_revision,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        let committed = claim_progress(
+            &token,
+            &applied.user_public_id,
+            "target-session",
+            &applied.playback_public_id,
+            applied.queue_revision,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?
+        .commit(applied.clone());
+
+        assert!(committed.finish().await);
+        assert!(completion_rx.await?.is_ok());
+        assert_eq!(
+            crate::services::playbacks::bindings::get(&source_scope)
+                .map(|binding| binding.current_binding_epoch),
+            bound_epoch,
+            "the source still drives its other playback"
+        );
+        let target_scope = crate::services::playbacks::bindings::ConnectionKey::new(
+            &applied.user_public_id,
+            "target-session",
+        );
+        crate::services::playbacks::bindings::clear(&target_scope);
+        crate::services::playbacks::bindings::clear(&source_scope);
+        registry::unregister(source.connection_id).await;
+        registry::unregister(target.connection_id).await;
         Ok(())
     }
 

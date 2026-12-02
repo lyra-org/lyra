@@ -113,6 +113,8 @@ pub(crate) struct HandoffQueueCommand {
     pub(crate) id: String,
     pub(crate) target: String,
     pub(crate) playback_id: String,
+    /// The sender's exact queue revision. A queue holding tracks the user can't play is first
+    /// stored as the user can play it, as the next revision, which the target is handed instead.
     pub(crate) queue_revision: u64,
 }
 
@@ -195,8 +197,11 @@ pub(crate) enum ForwardedCommand {
         #[serde(skip_serializing_if = "Option::is_none")]
         from: Option<String>,
         playback_id: String,
+        /// The revision to read the queue at and report progress against.
         queue_revision: u64,
         /// The current track's play, which the target continues by reporting progress with it.
+        /// Absent when there is none to continue, as when the handoff's queue dropped the track the
+        /// sender played, and the target starts a new play.
         #[serde(skip_serializing_if = "Option::is_none")]
         play_id: Option<String>,
         /// Opaque correlation token whose exact progress report completes the handoff.
