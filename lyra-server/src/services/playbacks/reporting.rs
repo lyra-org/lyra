@@ -6,6 +6,8 @@
 //! The steps every playback report shares, whether one of Lyra's own clients or a plugin makes
 //! it, and what follows when a reporter goes away.
 
+use std::collections::HashSet;
+
 use agdb::{
     DbAny,
     DbId,
@@ -130,8 +132,8 @@ pub(super) fn stored_session(
     )
 }
 
-/// Pauses each playing session at its time, as a reporter that went away leaves it; returns the
-/// sessions it paused.
+/// Pauses each playing session where it had reached at its time, as a reporter that went away
+/// leaves it, crediting nothing since its last report; returns the sessions it paused.
 pub(super) fn pause_left_sessions(
     db: &mut DbAny,
     user_db_id: DbId,
@@ -143,25 +145,30 @@ pub(super) fn pause_left_sessions(
             continue;
         }
         let update = db.transaction_mut(|t| {
-            playback_sessions::pause_playback_in_transaction(t, session, user_db_id, pause_at_ms)
+            playback_sessions::pause_left_playback_in_transaction(
+                t,
+                session,
+                user_db_id,
+                pause_at_ms,
+            )
         })?;
-        if let Some(update) = update {
-            update.announce_recorded_listen();
-            paused.push(update.playback);
-        }
+        paused.extend(update.map(|update| update.playback));
     }
     Ok(paused)
 }
 
 /// Pauses the playback a closed connection of Lyra's own clients drove, and unbinds it, unless a
 /// report rebound its session key since it closed with the binding epoch `binding_epoch_at_close`.
-/// Plugin sessions sharing the session key are left alone. Does nothing once the user is gone;
+/// A track session another of the user's open connections, by their session keys
+/// `open_session_keys`, still drives as its current one keeps playing, and plugin sessions sharing
+/// the session key are left alone. Does nothing once the user is gone;
 /// deleting a user clears its bindings.
 pub(crate) fn pause_disconnected_connection(
     db: &mut DbAny,
     user_public_id: &str,
     session_key: &str,
     binding_epoch_at_close: Option<u64>,
+    open_session_keys: &HashSet<String>,
     now_ms: u64,
 ) -> Result<(Vec<PlaybackRecord>, Vec<EvictedPlaybackRecord>), PlaybackError> {
     let Some(user_db_id) = lyra_db::users::find_db_id_by_public_id(db, user_public_id)? else {
@@ -178,7 +185,10 @@ pub(crate) fn pause_disconnected_connection(
             };
             Ok(stored_session(db, id)?
                 .map(|(session, _)| session)
-                .filter(|session| Some(session.id.as_str()) == public_id))
+                .filter(|session| Some(session.id.as_str()) == public_id)
+                .filter(|session| {
+                    !bindings::driven_elsewhere(&key, open_session_keys, id, &session.id, now_ms)
+                }))
         };
         let current = bound(
             binding.current_playback_session_id,
@@ -295,15 +305,25 @@ mod tests {
         let native = drive(&mut db, user_db_id, "device:1", 20_000, 2_000)?;
         let epoch = binding_epoch(&user_public_id, "device:1");
 
-        let (paused, evicted) =
-            pause_disconnected_connection(&mut db, &user_public_id, "device:1", epoch, 4_000)?;
+        let (paused, evicted) = pause_disconnected_connection(
+            &mut db,
+            &user_public_id,
+            "device:1",
+            epoch,
+            &HashSet::new(),
+            4_000,
+        )?;
 
         assert!(evicted.is_empty());
         assert_eq!(paused.len(), 1);
         assert_eq!(paused[0].playback_session_id, native.playback_session_id);
         assert_eq!(paused[0].playback.state, PlaybackState::Paused);
-        assert_eq!(paused[0].playback.position_ms, 20_000);
-        assert_eq!(paused[0].playback.played_ms, 0);
+        assert_eq!(
+            paused[0].playback.position_ms, 22_000,
+            "it pauses where it had reached at the close"
+        );
+        assert_eq!(paused[0].playback.played_ms, 0, "the close credits nothing");
+        assert_eq!(paused[0].playback.latency_allowance_used_ms, 0);
         assert_eq!(paused[0].playback.updated_at_ms, 4_000);
         assert!(bindings::get(&ConnectionKey::new(&user_public_id, "device:1")).is_none());
         let plugin_session =
@@ -314,6 +334,121 @@ mod tests {
             PlaybackState::Playing,
             "a plugin session sharing the session key is not the connection's"
         );
+        Ok(())
+    }
+
+    /// Creates a playback reported under `device:1` and reports its play under `device:2` too,
+    /// binding both keys to its track session; returns that session.
+    fn drive_from_two_keys(
+        db: &mut DbAny,
+        user_public_id: &str,
+        user_db_id: DbId,
+    ) -> anyhow::Result<DbId> {
+        let track_db_id = insert_track(db, "Track")?;
+        let track_id = lyra_db::lookup::find_id_by_db_id(db, track_db_id)?.expect("track id");
+        let principal = crate::services::testing::admin_principal(db, user_db_id);
+        let reporting = |session_key: &str| {
+            Some(ReportingConnection {
+                user_public_id: user_public_id.to_string(),
+                session_key: session_key.to_string(),
+            })
+        };
+        let play_id = lyra_db::nanoid();
+        let created = create_playback(
+            db,
+            &principal,
+            CreatePlaybackRequest {
+                id: lyra_db::nanoid(),
+                play_id: play_id.clone(),
+                client_name: None,
+                queue: QueueSnapshot::single(track_id),
+                mutation: playing(10_000),
+                now_ms: 1_000,
+                reporting_connection: reporting("device:1"),
+            },
+        )?;
+        crate::services::playbacks::report_progress(
+            db,
+            crate::services::playbacks::ReportProgressRequest {
+                playback_db_id: created.playback.db_id.expect("stored playback"),
+                play_id,
+                user_db_id,
+                client_name: None,
+                queue_revision: created.playback.queue().expect("queue-backed").revision,
+                current_track_db_id: track_db_id,
+                mutation: playing(11_000),
+                now_ms: 2_000,
+                require_full_queue_access: false,
+                reporting_connection: reporting("device:2"),
+            },
+        )?;
+        Ok(created.session.playback_session_id)
+    }
+
+    #[test]
+    fn a_closed_connection_leaves_a_play_another_open_connection_drives() -> anyhow::Result<()> {
+        let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
+        crate::services::testing::init_default_test_state()?;
+        let mut db = lyra_db::test_db::new_test_db()?;
+        let user = test_user("alice")?;
+        let user_public_id = user.id.clone();
+        let user_db_id = lyra_db::users::create(&mut db, &user)?;
+        let session_id = drive_from_two_keys(&mut db, &user_public_id, user_db_id)?;
+
+        let epoch = binding_epoch(&user_public_id, "device:1");
+        let (paused, _) = pause_disconnected_connection(
+            &mut db,
+            &user_public_id,
+            "device:1",
+            epoch,
+            &HashSet::from(["device:2".to_string()]),
+            3_000,
+        )?;
+        assert!(paused.is_empty(), "device:2 still drives the play");
+        let session = lyra_db::playback_sessions::get_by_id(&db, session_id)?.expect("session");
+        assert_eq!(session.state, PlaybackState::Playing);
+        assert!(session.is_live(3_001));
+        assert!(bindings::get(&ConnectionKey::new(&user_public_id, "device:1")).is_none());
+
+        let epoch = binding_epoch(&user_public_id, "device:2");
+        let (paused, _) = pause_disconnected_connection(
+            &mut db,
+            &user_public_id,
+            "device:2",
+            epoch,
+            &HashSet::new(),
+            4_000,
+        )?;
+        assert_eq!(paused.len(), 1, "the last connection driving it leaves it");
+        assert_eq!(paused[0].playback_session_id, session_id);
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_with_no_open_connection_keeps_no_play_from_pausing() -> anyhow::Result<()> {
+        let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
+        crate::services::testing::init_default_test_state()?;
+        let mut db = lyra_db::test_db::new_test_db()?;
+        let user = test_user("alice")?;
+        let user_public_id = user.id.clone();
+        let user_db_id = lyra_db::users::create(&mut db, &user)?;
+        let session_id = drive_from_two_keys(&mut db, &user_public_id, user_db_id)?;
+
+        let epoch = binding_epoch(&user_public_id, "device:1");
+        let (paused, _) = pause_disconnected_connection(
+            &mut db,
+            &user_public_id,
+            "device:1",
+            epoch,
+            &HashSet::from(["device:3".to_string()]),
+            3_000,
+        )?;
+        assert_eq!(
+            paused.len(),
+            1,
+            "device:2 was only named by reports, with no socket to drive the play"
+        );
+        assert_eq!(paused[0].playback_session_id, session_id);
         Ok(())
     }
 
@@ -330,8 +465,14 @@ mod tests {
         let second = drive(&mut db, user_db_id, "device:1", 20_000, 2_000)?;
         let epoch = binding_epoch(&user_public_id, "device:1");
 
-        let (paused, _) =
-            pause_disconnected_connection(&mut db, &user_public_id, "device:1", epoch, 5_000)?;
+        let (paused, _) = pause_disconnected_connection(
+            &mut db,
+            &user_public_id,
+            "device:1",
+            epoch,
+            &HashSet::new(),
+            5_000,
+        )?;
 
         let paused_at = |session: &PlaybackRecord| {
             paused
@@ -347,12 +488,12 @@ mod tests {
         };
         assert_eq!(
             paused_at(&first),
-            Some((PlaybackState::Paused, 10_000, 2_000)),
-            "the replaced playback pauses when it was replaced"
+            Some((PlaybackState::Paused, 11_000, 2_000)),
+            "the replaced playback pauses where it had reached when it was replaced"
         );
         assert_eq!(
             paused_at(&second),
-            Some((PlaybackState::Paused, 20_000, 5_000))
+            Some((PlaybackState::Paused, 23_000, 5_000))
         );
         Ok(())
     }
@@ -416,6 +557,7 @@ mod tests {
             &user_public_id,
             "device:1",
             epoch,
+            &HashSet::new(),
             after_first_window,
         )?;
         assert_eq!(paused.len(), 1, "the closed connection pauses its play");

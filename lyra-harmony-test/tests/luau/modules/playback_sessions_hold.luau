@@ -48,7 +48,10 @@ assert(#paused == 1, `only the held session pauses, got {#paused} updates`)
 assert(paused[1].track_id == fixture.ids.song)
 assert(paused[1].state == "paused", `paused, got {paused[1].state}`)
 assert(paused[1].event == "progress", `a progress update, got {paused[1].event}`)
-assert(paused[1].position_ms == 1000, `at its last reported position, got {paused[1].position_ms}`)
+assert(
+	paused[1].position_ms >= 1000 and paused[1].position_ms < 11000,
+	`where it had reached since its last report, got {paused[1].position_ms}`
+)
 
 -- A closed socket holds nothing.
 playback_sessions.hold_session(kitchen, "hall")

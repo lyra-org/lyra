@@ -8,7 +8,10 @@
 //! session replaced are edges in the database.
 
 use std::{
-    collections::HashMap,
+    collections::{
+        HashMap,
+        HashSet,
+    },
     sync::{
         Arc,
         RwLock,
@@ -274,6 +277,30 @@ pub(crate) fn clear_current_if_unchanged(
     false
 }
 
+/// Whether another of the user's open connections, one whose session key `open_session_keys`
+/// holds, drives the track session: binds it as its current one, while its play is live. A key
+/// reports name without a connection behind it drives nothing.
+pub(crate) fn driven_elsewhere(
+    key: &ConnectionKey<'_>,
+    open_session_keys: &HashSet<String>,
+    playback_session_id: DbId,
+    playback_session_public_id: &str,
+    now_ms: u64,
+) -> bool {
+    let key = key.owned();
+    let handle = bindings();
+    let bindings = handle.read().expect("connection bindings RwLock poisoned");
+    bindings.iter().any(|(other, binding)| {
+        *other != key
+            && other.user_public_id == key.user_public_id
+            && open_session_keys.contains(&other.session_key)
+            && binding.current_playback_session_id == Some(playback_session_id)
+            && binding.current_playback_session_public_id.as_deref()
+                == Some(playback_session_public_id)
+            && binding.is_live(now_ms)
+    })
+}
+
 /// Runs `f` unless a connection drives the track session, holding the bindings meanwhile.
 pub(crate) fn with_no_current_binding_for_session<T>(
     playback_session_id: DbId,
@@ -390,7 +417,7 @@ pub(crate) fn holds_session(playback_session_id: DbId, now_ms: u64) -> bool {
 }
 
 /// The public ids of the playbacks a connection drives now.
-pub(crate) fn driven_playback_ids() -> std::collections::HashSet<String> {
+pub(crate) fn driven_playback_ids() -> HashSet<String> {
     let handle = bindings();
     let bindings = handle.read().expect("connection bindings RwLock poisoned");
     bindings

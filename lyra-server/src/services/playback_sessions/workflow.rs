@@ -553,42 +553,35 @@ pub(crate) fn report_playback(
     Ok(update.playback)
 }
 
-/// Applies the report to `playback`, a stored session.
-pub(crate) fn report_playback_in_transaction(
-    db: &mut impl lyra_db::DbAccess,
-    request: ReportPlaybackRequest,
-    mut playback: PlaybackSession,
-) -> ServiceResult<TransactionPlaybackUpdate> {
-    let ReportPlaybackRequest {
-        user_db_id: expected_user_db_id,
-        mutation,
-        now_ms,
-        active_event,
-    } = request;
+/// The id of `playback`, a stored session, while it is the user's.
+fn owned_session_id(
+    db: &impl lyra_db::DbAccess,
+    playback: &PlaybackSession,
+    user_db_id: DbId,
+) -> ServiceResult<DbId> {
     let playback_session_id = playback.db_id.ok_or_else(|| {
         PlaybackServiceError::internal(anyhow::anyhow!("reported playback session is not stored"))
     })?;
-    let playback_user_db_id = map_internal(lyra_db::playback_sessions::get_user_id(
+    if map_internal(lyra_db::playback_sessions::get_user_id(
         db,
         playback_session_id,
-    ))?;
-    if playback_user_db_id != Some(expected_user_db_id) {
+    ))? != Some(user_db_id)
+    {
         return Err(PlaybackServiceError::not_found(format!(
             "playback session not found: {}",
             playback_session_id.0
         )));
     }
-    if mutation
-        .counts_as_listen
-        .is_some_and(|counts_as_listen| counts_as_listen != playback.counts_as_listen)
-    {
-        return Err(PlaybackServiceError::CountsAsListenConflict {
-            play_id: playback.play_id,
-            counts_as_listen: playback.counts_as_listen,
-        });
-    }
+    Ok(playback_session_id)
+}
 
-    apply_playback_mutation(&mut playback, &mutation, now_ms);
+/// Stores the change to the user's session and returns its record.
+fn store_change(
+    db: &mut impl lyra_db::DbAccess,
+    playback_session_id: DbId,
+    user_db_id: DbId,
+    mut playback: PlaybackSession,
+) -> ServiceResult<PlaybackRecord> {
     map_internal(update_session(db, &mut playback))?;
     let track_db_id = map_internal(lyra_db::playback_sessions::get_track_id(
         db,
@@ -600,19 +593,72 @@ pub(crate) fn report_playback_in_transaction(
             playback_session_id.0
         ))
     })?;
-    let playback = require_playback_record(
-        db,
-        playback_session_id,
-        track_db_id,
-        expected_user_db_id,
-        playback,
-    )?;
+    require_playback_record(db, playback_session_id, track_db_id, user_db_id, playback)
+}
+
+/// Applies the report to `playback`, a stored session.
+pub(crate) fn report_playback_in_transaction(
+    db: &mut impl lyra_db::DbAccess,
+    request: ReportPlaybackRequest,
+    mut playback: PlaybackSession,
+) -> ServiceResult<TransactionPlaybackUpdate> {
+    let ReportPlaybackRequest {
+        user_db_id,
+        mutation,
+        now_ms,
+        active_event,
+    } = request;
+    let playback_session_id = owned_session_id(db, &playback, user_db_id)?;
+    if mutation
+        .counts_as_listen
+        .is_some_and(|counts_as_listen| counts_as_listen != playback.counts_as_listen)
+    {
+        return Err(PlaybackServiceError::CountsAsListenConflict {
+            play_id: playback.play_id,
+            counts_as_listen: playback.counts_as_listen,
+        });
+    }
+
+    apply_playback_mutation(&mut playback, &mutation, now_ms);
+    let playback = store_change(db, playback_session_id, user_db_id, playback)?;
     let recorded_listen = record_listen(db, &playback, now_ms)?;
     Ok(TransactionPlaybackUpdate {
         event: event_for_state(playback.playback.state, active_event),
         playback,
         recorded_listen,
     })
+}
+
+/// Pauses `playback`, a stored session whose reporter went away, where it had reached at
+/// `left_at_ms`: its position advanced at its rate since its last report, as
+/// [`current_position_ms`] gives it. The time since that report credits it nothing, so being left
+/// records no listen.
+pub(crate) fn pause_left_playback_in_transaction(
+    db: &mut impl lyra_db::DbAccess,
+    mut playback: PlaybackSession,
+    user_db_id: DbId,
+    left_at_ms: u64,
+) -> ServiceResult<Option<TransactionPlaybackUpdate>> {
+    if !matches!(
+        playback.state,
+        PlaybackState::Playing | PlaybackState::Buffering
+    ) {
+        return Ok(None);
+    }
+    let playback_session_id = owned_session_id(db, &playback, user_db_id)?;
+    let now_ms = left_at_ms.max(playback.updated_at_ms);
+    let position_ms = current_position_ms(&playback, now_ms);
+    playback.position_ms = position_ms;
+    playback.last_position_ms = position_ms;
+    playback.last_position_at_ms = now_ms;
+    playback.state = PlaybackState::Paused;
+    playback.updated_at_ms = now_ms;
+    let playback = store_change(db, playback_session_id, user_db_id, playback)?;
+    Ok(Some(TransactionPlaybackUpdate {
+        event: event_for_state(playback.playback.state, ActiveEvent::Progress),
+        playback,
+        recorded_listen: None,
+    }))
 }
 
 /// Pauses `playback`, a stored session, at its last reported position.

@@ -1722,8 +1722,10 @@ async fn a_close_pauses_the_current_session_after_a_replacement_paused_the_previ
     assert_eq!(paused[0].playback_session_id, started_b.playback_session_id);
     assert_eq!(
         state(&paused[0].playback),
-        (PlaybackState::Paused, 20_000, 0, 5_000)
+        (PlaybackState::Paused, 23_000, 0, 5_000),
+        "B pauses where it had reached at the close, credited nothing for it"
     );
+    assert_eq!(paused[0].playback.latency_allowance_used_ms, 0);
     let root = lyra_db::playbacks::get_reported(&db, user, "demo", "device:1", 5_000)?
         .expect("the playback stays for the player to resume");
     assert_eq!(root.updated_at_ms, 2_000);

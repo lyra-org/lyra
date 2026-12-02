@@ -97,6 +97,13 @@ async fn pause_playback_of_disconnected_connection(closed: &ClosedConnection) {
         }
     };
 
+    // Read after the connection left the registry, so of two connections closing together, the
+    // later one to leave finds the other gone and pauses what they both drove.
+    let open_session_keys = registry::list_user_connections(&handle.user_public_id)
+        .await
+        .into_iter()
+        .map(|connection| connection.session_key)
+        .collect::<HashSet<_>>();
     let update = {
         let mut db = STATE.db.write().await;
         crate::services::playbacks::pause_disconnected_connection(
@@ -104,6 +111,7 @@ async fn pause_playback_of_disconnected_connection(closed: &ClosedConnection) {
             &handle.user_public_id,
             &handle.session_key,
             closed.binding_epoch,
+            &open_session_keys,
             now_ms,
         )
     };
