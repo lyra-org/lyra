@@ -53,13 +53,15 @@ use super::{
     find_subscription,
 };
 
-/// Whether a repository-managed plugin has a newer release to install.
+/// Whether a repository-managed plugin has a release to replace it with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UpdateStatus {
-    /// No release newer than the installed one runs on this server, or
-    /// pinned.
+    /// No release to replace the installed one with runs on this server,
+    /// or pinned.
     UpToDate,
-    /// A newer release runs on this server.
+    /// A release that runs on this server replaces the installed one: a
+    /// newer version, or the same version at another release while this
+    /// server refuses the installed one for its requirement on the server.
     UpdateAvailable,
     /// No release the repository offers the plugin runs on this server;
     /// `requires` is the server requirement that excludes it.
@@ -69,9 +71,21 @@ pub(crate) enum UpdateStatus {
 }
 
 impl UpdateStatus {
-    pub(super) fn compare(installed: &Version, offered: &Offered) -> Self {
+    /// Where the plugin installed at `record` stands against `offered`;
+    /// `refused` when this server refuses the installed plugin for its
+    /// requirement on the server and `offered` comes from the source it was
+    /// installed from. An offered release always runs on this server.
+    pub(super) fn compare(record: &SourceRecord, refused: bool, offered: &Offered) -> Self {
         match offered {
-            Ok(offered) if offered.version > *installed => Self::UpdateAvailable,
+            Ok(offered) if offered.version > record.version => Self::UpdateAvailable,
+            Ok(offered)
+                if refused
+                    && !record.pinned
+                    && offered.version == record.version
+                    && offered.commit != record.commit =>
+            {
+                Self::UpdateAvailable
+            }
             Ok(_) => Self::UpToDate,
             Err(Unoffered::Incompatible { requires }) => Self::Incompatible {
                 requires: requires.clone(),
@@ -81,6 +95,20 @@ impl UpdateStatus {
             },
         }
     }
+}
+
+/// Whether this server refuses the installed plugin `id`, among the
+/// `installed` manifests, for its requirement on the server; not when its
+/// manifest cannot be read.
+pub(super) fn refused_for_server(installed: &[PluginManifest], id: &str) -> bool {
+    installed
+        .iter()
+        .find(|manifest| manifest.id == id)
+        .is_some_and(|manifest| {
+            !manifest
+                .host_requirement
+                .matches(crate::plugins::plugin_host().version())
+        })
 }
 
 /// The release a repository offers one plugin on this server.
@@ -261,7 +289,7 @@ pub(super) fn stored_scope_grants(offered: &OfferedRelease) -> Vec<repo_db::Plug
         .collect()
 }
 
-/// Why an update to a newer release waits for an admin.
+/// Why an update waits for an admin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Hold {
     /// The release lets plugins reach more than they could before, in
@@ -353,7 +381,7 @@ pub(crate) struct Requirement {
     pub(crate) requires: String,
 }
 
-/// A newer release an update would install, for [`holds`].
+/// A release an update would install, for [`holds`].
 pub(super) struct Candidate<'a> {
     pub(super) id: &'a str,
     pub(super) release: &'a OfferedRelease,
@@ -635,7 +663,8 @@ fn cycle_through(
 }
 
 /// The manifests of the plugins in `plugins_dir`, as installed on disk;
-/// unreadable ones are left out.
+/// unreadable ones, and those in a directory their id does not name, which
+/// the runtime refuses, are left out.
 pub(crate) fn installed_manifests(plugins_dir: &Path) -> Vec<PluginManifest> {
     let Ok(entries) = std::fs::read_dir(plugins_dir) else {
         return Vec::new();
@@ -646,7 +675,8 @@ pub(crate) fn installed_manifests(plugins_dir: &Path) -> Vec<PluginManifest> {
         .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .filter_map(|entry| {
             let config = std::fs::read_to_string(entry.path().join(PLUGIN_CONFIG_FILENAME)).ok()?;
-            PluginManifest::from_json(&config, &host).ok()
+            let manifest = PluginManifest::from_json(&config, &host).ok()?;
+            (entry.file_name() == manifest.id.as_str()).then_some(manifest)
         })
         .collect()
 }
@@ -674,7 +704,11 @@ pub(crate) fn installed_statuses(
 ) -> HashMap<String, InstalledStatus> {
     let mut statuses: HashMap<String, InstalledStatus> = records
         .iter()
-        .map(|(id, record)| (id.clone(), offered_status(id, record, subscriptions)))
+        .map(|(id, record)| {
+            let status =
+                offered_status(id, record, refused_for_server(installed, id), subscriptions);
+            (id.clone(), status)
+        })
         .collect();
     let candidates: Vec<Candidate<'_>> = statuses
         .iter()
@@ -697,6 +731,7 @@ pub(crate) fn installed_statuses(
 fn offered_status(
     plugin_id: &str,
     record: &SourceRecord,
+    refused: bool,
     subscriptions: &[Subscription],
 ) -> InstalledStatus {
     let status = |status| InstalledStatus {
@@ -729,7 +764,7 @@ fn offered_status(
     };
     let offered = stored_offer(entry);
     InstalledStatus {
-        status: UpdateStatus::compare(&record.version, &offered),
+        status: UpdateStatus::compare(record, refused, &offered),
         offered: offered.ok(),
         hold: None,
     }

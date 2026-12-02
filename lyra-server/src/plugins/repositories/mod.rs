@@ -95,6 +95,7 @@ use status::{
     approved_risk,
     holds,
     listed_offer,
+    refused_for_server,
     stored_dependencies,
     stored_error,
     stored_offer,
@@ -436,7 +437,16 @@ async fn list(
         .map_err(map_resolve_error)
 }
 
-fn catalog_status(installed_dir: &Path, offered: &Offered) -> CatalogStatus {
+/// Where the plugin installed in `installed_dir` stands against `offered`;
+/// `refused` when this server refuses it for its requirement on the server,
+/// which counts only when `offers_installed` says `offered` comes from the
+/// source its record names.
+fn catalog_status(
+    installed_dir: &Path,
+    refused: bool,
+    offers_installed: impl FnOnce(&SourceRecord) -> bool,
+    offered: &Offered,
+) -> CatalogStatus {
     if !installed_dir.is_dir() {
         return CatalogStatus::Available;
     }
@@ -450,7 +460,8 @@ fn catalog_status(installed_dir: &Path, offered: &Offered) -> CatalogStatus {
             });
         }
     };
-    CatalogStatus::Installed(UpdateStatus::compare(&record.version, offered))
+    let refused = refused && offers_installed(&record);
+    CatalogStatus::Installed(UpdateStatus::compare(&record, refused, offered))
 }
 
 /// A subscribed repository with the releases it last offered.
@@ -652,6 +663,7 @@ fn catalog_plugins(
         .iter()
         .filter_map(|(entry, offer)| Some(Reach::Release(&entry.plugin_id, offer.as_ref().ok()?)))
         .collect();
+    let manifests = installed;
     let installed: Vec<Reach<'_>> = installed.iter().map(Reach::Installed).collect();
     let official_repository = is_official_origin(origin, git_ref);
     offers
@@ -665,7 +677,16 @@ fn catalog_plugins(
                 scopes: Vec::new(),
                 access: None,
                 release: None,
-                status: catalog_status(&plugins_dir.join(&entry.plugin_id), offer),
+                status: catalog_status(
+                    &plugins_dir.join(&entry.plugin_id),
+                    refused_for_server(manifests, &entry.plugin_id),
+                    |record| {
+                        record.git_ref.as_deref() == git_ref
+                            && is_same_origin(&record.origin, origin)
+                            && lists_installed(&entry.subpath, &entry.source_origin, record)
+                    },
+                    offer,
+                ),
                 source_origin: entry.source_origin.clone(),
                 official: official_repository && entry.source_origin.is_none(),
                 error: None,
@@ -1342,7 +1363,7 @@ pub(crate) struct IncompatiblePlugin {
     pub(crate) requires: String,
 }
 
-/// An installed plugin whose newer release waits for an admin.
+/// An installed plugin whose update waits for an admin.
 #[derive(Debug, Clone)]
 pub(crate) struct HeldPlugin {
     pub(crate) id: String,
@@ -1350,7 +1371,7 @@ pub(crate) struct HeldPlugin {
     pub(crate) hold: Hold,
 }
 
-/// An installed plugin with a newer release that was found but not
+/// An installed plugin with an update that was found but not
 /// installed.
 #[derive(Debug, Clone)]
 pub(crate) struct AvailableUpdate {
@@ -1364,7 +1385,7 @@ pub(crate) struct UpdateReport {
     pub(crate) up_to_date: Vec<String>,
     pub(crate) incompatible: Vec<IncompatiblePlugin>,
     pub(crate) held: Vec<HeldPlugin>,
-    /// Newer releases left uninstalled because automatic installs are off.
+    /// Updates left uninstalled because automatic installs are off.
     pub(crate) available: Vec<AvailableUpdate>,
     pub(crate) failed: Vec<FailedInstall>,
 }
@@ -1372,7 +1393,7 @@ pub(crate) struct UpdateReport {
 /// Which installed plugins an update takes up.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum UpdateSelection<'a> {
-    /// Every repository-managed plugin, to newer releases that need no
+    /// Every repository-managed plugin, to the updates that need no
     /// approval: one letting plugins reach new scopes or HTTP hosts is held.
     All,
     /// The named plugins, each only to the release its status showed,
@@ -1410,7 +1431,7 @@ fn lists_installed(subpath: &Option<String>, via: &Option<String>, record: &Sour
     via.is_none() && *subpath == record.subpath
 }
 
-/// Finds the candidate a plugin with a newer release is reinstalled from.
+/// Finds the candidate a plugin with an update is reinstalled from.
 fn find_update<'a>(
     resolved: &'a ResolvedRepository,
     plugin_id: &str,
@@ -1447,9 +1468,9 @@ enum UpdateOutcome {
     Incompatible {
         requires: String,
     },
-    /// A newer release, before [`settle_updates`] judges its holds;
-    /// `approved` when the request named it.
-    Newer {
+    /// A release to update to, before [`settle_updates`] judges its
+    /// holds; `approved` when the request named it.
+    Available {
         release: OfferedRelease,
         approved: bool,
     },
@@ -1460,8 +1481,8 @@ enum UpdateOutcome {
     /// Not listed, or what it is offered is unknown.
     Unknown,
     Failed(String),
-    /// Downloaded at its newer release, or attempted so that it fails with
-    /// the reason; `approved` as it was when [`UpdateOutcome::Newer`].
+    /// Downloaded at the release it updates to, or attempted so that it fails with
+    /// the reason; `approved` as it was when [`UpdateOutcome::Available`].
     Changed {
         approved: bool,
     },
@@ -1482,13 +1503,15 @@ struct UpdateSource {
     repository: ResolvedRepository,
 }
 
-/// What updating the plugin `id`, installed at `record`, comes to when its
-/// repository offers `offered`, under `selection`, before holds. A plugin
-/// `selection` approved at a release other than the one offered fails, even
-/// when the offer is not newer.
+/// What updating the plugin `id`, installed at `record` and `refused` by this
+/// server for its requirement on the server or not, comes to when its
+/// repository offers `offered`, under `selection`, before holds. A plugin `selection`
+/// approved at a release other than the one offered fails, even when the
+/// offer would not replace it.
 fn update_outcome(
     id: &str,
     record: &SourceRecord,
+    refused: bool,
     offered: Offered,
     selection: UpdateSelection<'_>,
 ) -> UpdateOutcome {
@@ -1507,7 +1530,7 @@ fn update_outcome(
     {
         return UpdateOutcome::Failed(error);
     }
-    let release = match (UpdateStatus::compare(&record.version, &offered), offered) {
+    let release = match (UpdateStatus::compare(record, refused, &offered), offered) {
         (UpdateStatus::UpToDate, _) => return UpdateOutcome::UpToDate,
         (UpdateStatus::Incompatible { requires }, _) => {
             return UpdateOutcome::Incompatible { requires };
@@ -1515,18 +1538,20 @@ fn update_outcome(
         (UpdateStatus::UpdateAvailable, Ok(release)) => release,
         _ => return UpdateOutcome::Unknown,
     };
-    UpdateOutcome::Newer {
+    UpdateOutcome::Available {
         release,
         approved: approved.is_some(),
     }
 }
 
 /// Lists the repository and decides, by [`update_outcome`], what updating
-/// each plugin in `installed` comes to.
+/// each plugin in `installed`, whose manifests are among `manifests`, comes
+/// to.
 async fn list_update_source(
     client: &reqwest::Client,
     spec: &RepoSpec,
     installed: &[&(String, SourceRecord)],
+    manifests: &[PluginManifest],
     selection: UpdateSelection<'_>,
 ) -> Result<ListedSource, ResolveError> {
     let listing = list_plugins(client, spec, &crate::plugins::plugin_host()).await?;
@@ -1541,7 +1566,13 @@ async fn list_update_source(
                         record,
                     )
             }) {
-                Some(plugin) => update_outcome(id, record, listed_offer(plugin), selection),
+                Some(plugin) => update_outcome(
+                    id,
+                    record,
+                    refused_for_server(manifests, id),
+                    listed_offer(plugin),
+                    selection,
+                ),
                 None => UpdateOutcome::Unknown,
             };
             (id.clone(), outcome)
@@ -1550,7 +1581,7 @@ async fn list_update_source(
     Ok(ListedSource { listing, outcomes })
 }
 
-/// Judges the newer releases `sources` list together, by [`holds`] over
+/// Judges the updates `sources` list together, by [`holds`] over
 /// the `manifests` on disk: each is held or to be downloaded. Plugins
 /// whose offer is unknown are attempted, so they fail with the reason,
 /// when `attempt_unknown` is set, and otherwise left alone.
@@ -1565,7 +1596,7 @@ fn settle_updates<'a>(
             .iter()
             .flat_map(|source| &source.outcomes)
             .filter_map(|(id, outcome)| match outcome {
-                UpdateOutcome::Newer { release, approved } => Some(Candidate {
+                UpdateOutcome::Available { release, approved } => Some(Candidate {
                     id,
                     release,
                     approved: *approved,
@@ -1577,7 +1608,7 @@ fn settle_updates<'a>(
     };
     for (id, outcome) in sources.iter_mut().flat_map(|source| &mut source.outcomes) {
         *outcome = match std::mem::replace(outcome, UpdateOutcome::Unknown) {
-            UpdateOutcome::Newer { release, approved } => match held.get(id) {
+            UpdateOutcome::Available { release, approved } => match held.get(id) {
                 Some(hold) => UpdateOutcome::Held {
                     release,
                     hold: hold.clone(),
@@ -1658,7 +1689,7 @@ fn managed_plugin_ids(plugins_dir: &Path) -> Result<BTreeSet<String>, PluginRepo
 /// Updates the `selection` of installed plugins. An explicitly empty
 /// selection is rejected. Pinned plugins are up to date by construction and
 /// are not resolved. Each distinct origin and ref is listed once, and only
-/// the plugins it offers a newer release of are downloaded and reinstalled,
+/// the plugins it offers an update of are downloaded and reinstalled,
 /// unless that release is held. A plugin failing holds only the releases
 /// that need it, and the rest install together. The runtime reloads once,
 /// and only when something was reinstalled.
@@ -1730,7 +1761,7 @@ async fn update_plugins_in(
             listed.insert(key, Err(error.clone()));
             continue;
         }
-        let result = list_update_source(&client, &spec, group, selection)
+        let result = list_update_source(&client, &spec, group, &manifests, selection)
             .await
             .map_err(|error| update_failure(error, &mut limited_hosts));
         listed.insert(key, result);
@@ -1761,7 +1792,7 @@ async fn update_plugins_in(
                 .as_ref()
                 .ok()?;
             match source.outcomes.get(id)? {
-                UpdateOutcome::Newer { release, .. } => {
+                UpdateOutcome::Available { release, .. } => {
                     Some((id.as_str(), (release.clone(), record.origin.as_str())))
                 }
                 _ => None,
@@ -1775,7 +1806,7 @@ async fn update_plugins_in(
         &manifests,
         true,
     );
-    // Judged once holds are settled, over the newer releases that proceed.
+    // Judged once holds are settled, over the updates that proceed.
     if let UpdateSelection::Approved(..) = selection {
         let proceeding = |id: &str| {
             listed.values().any(|source| {
@@ -1865,7 +1896,7 @@ fn take_outcome<'a>(
             error: error.clone(),
         }),
         UpdateOutcome::Unknown => {}
-        UpdateOutcome::Newer { approved, .. } | UpdateOutcome::Changed { approved } => {
+        UpdateOutcome::Available { approved, .. } | UpdateOutcome::Changed { approved } => {
             match find_update(&source.repository, id, record) {
                 Ok(candidate) => pending.push(PendingInstall {
                     candidate,
@@ -2598,6 +2629,60 @@ mod tests {
         assert!(report.failed.is_empty(), "{report:?}");
         let updated: Vec<_> = report.updated.iter().map(|u| u.version.as_str()).collect();
         assert_eq!(updated, ["2.0.0"]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn updates_replace_installs_refused_for_the_server_with_a_release_of_their_version()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::plugins::testing::init_default_test_state()?;
+        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        let mut scoped: serde_json::Value =
+            serde_json::from_str(&manifest_json("changed", "1.0.0", HOST_REQUIREMENT))?;
+        scoped["scopes"] = serde_json::json!(["lyra.metadata"]);
+        let forge = catalog_forge(HOST_REQUIREMENT, HOST_REQUIREMENT, scoped.to_string()).await?;
+        let plugins_dir = tempfile::TempDir::new()?;
+        install_records(plugins_dir.path(), &forge.origin, &[("changed", "1.0.0")])?;
+        subscribe(&forge.origin, &[]).await?;
+        let r2 = "2".repeat(40);
+
+        let report = update_plugins_in(plugins_dir.path(), UpdateSelection::All).await?;
+        assert_eq!(report.up_to_date, ["changed"], "{report:?}");
+        assert!(forge.downloads().is_empty());
+
+        std::fs::write(
+            plugins_dir
+                .path()
+                .join("changed")
+                .join(PLUGIN_CONFIG_FILENAME),
+            manifest_json("changed", "1.0.0", ANOTHER_SERVER),
+        )?;
+        let report = update_plugins_in(plugins_dir.path(), UpdateSelection::All).await?;
+        let [held] = &report.held[..] else {
+            panic!("expected one held plugin: {report:?}");
+        };
+        assert!(
+            matches!(held.hold, Hold::AddsReach { .. }),
+            "{:?}",
+            held.hold
+        );
+        assert_eq!(held.release.commit, r2);
+        assert!(report.updated.is_empty() && forge.downloads().is_empty());
+
+        let approved = [approved("changed", "2", &scoped.to_string())];
+        let report = update_plugins_in(
+            plugins_dir.path(),
+            UpdateSelection::Approved(&approved, Risk::High),
+        )
+        .await?;
+        assert!(report.failed.is_empty(), "{report:?}");
+        let updated: Vec<_> = report.updated.iter().map(|u| u.version.as_str()).collect();
+        assert_eq!(updated, ["1.0.0"]);
+        let record = load_managed_record(plugins_dir.path(), "changed")?;
+        assert_eq!((record.version, record.commit), (Version::new(1, 0, 0), r2));
+        let report = update_plugins_in(plugins_dir.path(), UpdateSelection::All).await?;
+        assert_eq!(report.up_to_date, ["changed"], "{report:?}");
         Ok(())
     }
 
@@ -4638,8 +4723,9 @@ mod tests {
                 dependencies: Default::default(),
             })
         };
-        let status =
-            |id: &str, offered: Offered| catalog_status(&plugins_dir.path().join(id), &offered);
+        let status = |id: &str, offered: Offered| {
+            catalog_status(&plugins_dir.path().join(id), false, |_| true, &offered)
+        };
         assert_eq!(status("absent", version("1.0.0")), CatalogStatus::Available);
         assert_eq!(status("local", version("1.0.0")), CatalogStatus::Local);
         for (offered, expected) in [
@@ -4679,6 +4765,242 @@ mod tests {
             reason.starts_with("its source record cannot be read"),
             "{reason}"
         );
+        Ok(())
+    }
+
+    /// A server requirement no server meets.
+    pub(super) const ANOTHER_SERVER: &str = "=0.0.0";
+
+    /// The manifest of `id` at `version`, requiring `lyra`.
+    fn parsed_manifest(id: &str, version: &str, lyra: &str) -> anyhow::Result<PluginManifest> {
+        Ok(PluginManifest::from_json(
+            &manifest_json(id, version, lyra),
+            &crate::plugins::plugin_host(),
+        )?)
+    }
+
+    #[test]
+    fn installs_refused_for_their_server_requirement_take_another_release_of_their_version()
+    -> anyhow::Result<()> {
+        let installed = record("1.0.0");
+        let pinned = SourceRecord {
+            pinned: true,
+            ..record("1.0.0")
+        };
+        let refused = [parsed_manifest("plugin", "1.0.0", ANOTHER_SERVER)?];
+        let runs = [parsed_manifest("plugin", "1.0.0", HOST_REQUIREMENT)?];
+        let offered = |version: &str, commit: &str| -> Offered {
+            Ok(OfferedRelease {
+                version: Version::parse(version).expect("version"),
+                commit: commit.repeat(40),
+                manifest_digest: "d".repeat(64),
+                scopes: Vec::new(),
+                scope_reasons: BTreeMap::new(),
+                scope_grants: BTreeMap::new(),
+                dependencies: BTreeMap::new(),
+            })
+        };
+        let excluded = Err(Unoffered::Incompatible {
+            requires: ANOTHER_SERVER.into(),
+        });
+        for (case, record, manifests, offered, expected) in [
+            (
+                "refused, another release",
+                &installed,
+                &refused[..],
+                offered("1.0.0", "2"),
+                UpdateStatus::UpdateAvailable,
+            ),
+            (
+                "refused, its own release",
+                &installed,
+                &refused,
+                offered("1.0.0", "a"),
+                UpdateStatus::UpToDate,
+            ),
+            (
+                "refused, a lower version",
+                &installed,
+                &refused,
+                offered("0.9.0", "2"),
+                UpdateStatus::UpToDate,
+            ),
+            (
+                "refused, a higher version",
+                &installed,
+                &refused,
+                offered("1.0.1", "2"),
+                UpdateStatus::UpdateAvailable,
+            ),
+            (
+                "refused, no release runs here",
+                &installed,
+                &refused,
+                excluded,
+                UpdateStatus::Incompatible {
+                    requires: ANOTHER_SERVER.into(),
+                },
+            ),
+            (
+                "refused and pinned, another release",
+                &pinned,
+                &refused,
+                offered("1.0.0", "2"),
+                UpdateStatus::UpToDate,
+            ),
+            (
+                "runs, another release",
+                &installed,
+                &runs,
+                offered("1.0.0", "2"),
+                UpdateStatus::UpToDate,
+            ),
+            (
+                "unreadable, another release",
+                &installed,
+                &[],
+                offered("1.0.0", "2"),
+                UpdateStatus::UpToDate,
+            ),
+        ] {
+            let refused = refused_for_server(manifests, "plugin");
+            assert_eq!(
+                UpdateStatus::compare(record, refused, &offered),
+                expected,
+                "{case}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn catalogs_offer_a_refused_install_its_version_only_from_its_own_source() -> anyhow::Result<()>
+    {
+        let plugins_dir = tempfile::TempDir::new()?;
+        let installed_dir = plugins_dir.path().join("plugin");
+        let refused = manifest_json("plugin", "1.0.0", ANOTHER_SERVER);
+        let entry = repo_db::PluginRepositoryEntry {
+            db_id: None,
+            plugin_id: "plugin".into(),
+            subpath: None,
+            source_origin: None,
+            name: None,
+            description: None,
+            version: Some("1.0.0".into()),
+            commit: Some("2".repeat(40)),
+            manifest_digest: Some("d".repeat(64)),
+            scopes: Some(Vec::new()),
+            scope_reasons: None,
+            scope_grants: None,
+            dependencies: None,
+            position: None,
+            requires: None,
+            error: None,
+        };
+        let status = |entry: &repo_db::PluginRepositoryEntry, origin: &str| {
+            let plugins = catalog_plugins(
+                std::slice::from_ref(entry),
+                origin,
+                None,
+                plugins_dir.path(),
+                &installed_manifests(plugins_dir.path()),
+            );
+            plugins[0].status.clone()
+        };
+        let available = CatalogStatus::Installed(UpdateStatus::UpdateAvailable);
+        let up_to_date = CatalogStatus::Installed(UpdateStatus::UpToDate);
+        store_record(&installed_dir, "1.0.0")?;
+        std::fs::write(installed_dir.join(PLUGIN_CONFIG_FILENAME), &refused)?;
+
+        assert_eq!(status(&entry, "https://github.com/o/r"), available);
+        assert_eq!(status(&entry, "https://github.com/o/elsewhere"), up_to_date);
+        let referenced = repo_db::PluginRepositoryEntry {
+            source_origin: Some("https://github.com/o/r".into()),
+            ..entry.clone()
+        };
+        assert_eq!(status(&referenced, "https://github.com/o/r"), up_to_date);
+
+        let mut pinned = record("1.0.0");
+        pinned.pinned = true;
+        pinned.store(&installed_dir)?;
+        assert_eq!(status(&entry, "https://github.com/o/r"), up_to_date);
+
+        store_record(&installed_dir, "1.0.0")?;
+        std::fs::remove_file(installed_dir.join(PLUGIN_CONFIG_FILENAME))?;
+        std::fs::create_dir(plugins_dir.path().join("backup"))?;
+        std::fs::write(
+            plugins_dir
+                .path()
+                .join("backup")
+                .join(PLUGIN_CONFIG_FILENAME),
+            &refused,
+        )?;
+        assert_eq!(
+            status(&entry, "https://github.com/o/r"),
+            up_to_date,
+            "a manifest in another directory is not the installed one"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn same_version_releases_replacing_refused_installs_are_held_for_what_they_add()
+    -> anyhow::Result<()> {
+        let mut refused = parsed_manifest("plugin", "1.0.0", ANOTHER_SERVER)?;
+        let subscription = Subscription {
+            repository: repo_db::PluginRepository {
+                db_id: None,
+                id: "main".into(),
+                origin: "https://github.com/o/r".into(),
+                name: "Plugins".into(),
+                description: String::new(),
+                git_ref: None,
+                resolved_ref: None,
+                commit: Some("2".repeat(40)),
+                refreshed_at_ms: Some(1),
+            },
+            entries: vec![repo_db::PluginRepositoryEntry {
+                db_id: None,
+                plugin_id: "plugin".into(),
+                subpath: None,
+                source_origin: None,
+                name: None,
+                description: None,
+                version: Some("1.0.0".into()),
+                commit: Some("2".repeat(40)),
+                manifest_digest: Some("d".repeat(64)),
+                scopes: Some(vec!["lyra.metadata".into()]),
+                scope_reasons: None,
+                scope_grants: None,
+                dependencies: None,
+                position: None,
+                requires: None,
+                error: None,
+            }],
+        };
+        let status = |manifest: &PluginManifest| {
+            installed_status(
+                "plugin",
+                &record("1.0.0"),
+                std::slice::from_ref(&subscription),
+                std::slice::from_ref(manifest),
+            )
+        };
+
+        let held = status(&refused);
+        assert_eq!(held.status, UpdateStatus::UpdateAvailable);
+        let Some(Hold::AddsReach { gains }) = &held.hold else {
+            panic!("{held:?}");
+        };
+        assert_eq!(
+            gains["plugin"].growth.scopes,
+            BTreeSet::from(["lyra.metadata".to_string()])
+        );
+
+        refused.scopes = vec!["lyra.metadata".into()];
+        let plain = status(&refused);
+        assert_eq!(plain.status, UpdateStatus::UpdateAvailable);
+        assert_eq!(plain.hold, None);
         Ok(())
     }
 

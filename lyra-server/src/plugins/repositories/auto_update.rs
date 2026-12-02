@@ -321,7 +321,7 @@ impl EarlyChecks {
 pub(super) static RELOAD_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Lists one subscribed `repository`, stores what it offers on it, and
-/// judges the newer releases of its installed plugins. When `install` is
+/// judges the updates of its installed plugins. When `install` is
 /// set and the network cannot alter what the repository serves, those that
 /// need no approval are reinstalled, recorded as automatic; otherwise they
 /// are only reported as available. The runtime is not reloaded; that waits
@@ -357,7 +357,7 @@ pub(super) async fn check_subscription(
     })?;
     let group: Vec<_> = records.iter().collect();
     let client = http_client(&server_build())?;
-    let mut listed = list_update_source(&client, &spec, &group, UpdateSelection::All)
+    let mut listed = list_update_source(&client, &spec, &group, &manifests, UpdateSelection::All)
         .await
         .map_err(map_resolve_error)?;
     let [Subscription { repository, .. }] = subscribed;
@@ -374,7 +374,7 @@ pub(super) async fn check_subscription(
         .outcomes
         .iter()
         .filter_map(|(id, outcome)| match outcome {
-            UpdateOutcome::Newer { release, .. } => Some((id.clone(), release.clone())),
+            UpdateOutcome::Available { release, .. } => Some((id.clone(), release.clone())),
             _ => None,
         })
         .collect();
@@ -409,7 +409,7 @@ pub(super) async fn check_subscription(
 }
 
 /// What a check that installs nothing reports from its settled `outcomes`:
-/// the held releases, and the rest of the newer ones it was `offered` as
+/// the held releases, and the rest of the updates it was `offered` as
 /// available.
 fn available_updates(
     outcomes: HashMap<String, UpdateOutcome>,
@@ -565,6 +565,7 @@ mod tests {
             installations,
             list_subscriptions,
             tests::{
+                ANOTHER_SERVER,
                 catalog_forge,
                 changed_at,
                 install_records,
@@ -821,9 +822,6 @@ mod tests {
         Ok(())
     }
 
-    /// A server requirement no server meets.
-    const ANOTHER_SERVER: &str = "=0.0.0";
-
     /// Installs `changed` 1.0.0 from `origin` into `plugins_dir`, has `edit`
     /// change what was installed, and loads the plugins from there.
     async fn load_changed(
@@ -1019,6 +1017,47 @@ mod tests {
             )
             .await
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn plugins_refused_for_the_server_version_take_a_release_of_their_version_early()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::plugins::testing::init_default_test_state()?;
+        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        RELOAD_PENDING.store(false, Ordering::Release);
+        let forge = catalog_forge(
+            HOST_REQUIREMENT,
+            HOST_REQUIREMENT,
+            manifest_json("changed", "1.0.0", HOST_REQUIREMENT),
+        )
+        .await?;
+        let plugins_dir = tempfile::TempDir::new()?;
+        load_changed(plugins_dir.path(), &forge.origin, require_another_server).await?;
+        checked_just_now(&forge.origin).await?;
+        assert!(crate::plugins::STATE.manifests().is_empty());
+
+        let (mut retries, mut early) = (Retries::default(), EarlyChecks::default());
+        check_refused(plugins_dir.path(), &mut retries, &mut early).await;
+
+        let record = load_managed_record(plugins_dir.path(), "changed")?;
+        assert_eq!(
+            (record.version, record.commit),
+            (Version::new(1, 0, 0), "2".repeat(40))
+        );
+        assert!(record.installed_automatically);
+        assert_eq!(forge.downloads().len(), 1);
+
+        reload_when_idle(&mut None, now_ms()).await;
+
+        let loaded: Vec<_> = crate::plugins::STATE
+            .manifests()
+            .iter()
+            .map(|manifest| (manifest.id.clone(), manifest.version.to_string()))
+            .collect();
+        assert_eq!(loaded, [("changed".to_string(), "1.0.0".to_string())]);
+        assert!(crate::plugins::STATE.discovery_errors().is_empty());
         Ok(())
     }
 

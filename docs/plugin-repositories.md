@@ -282,13 +282,15 @@ the forge cannot classify a ref, it is treated as a tracking branch.
 
 An installed plugin has an update available when its subscribed
 repository, at its last refresh or update check, offered a higher version
-for the running server. It is incompatible when the repository offers no
-release of it that runs on the server: no `versions.json` entry accepts
-the server, or the plugin's `plugin.json` at the release does not; the
-status names the requirement that excludes the server, and updating the
-plugin reports the same without downloading anything. It is up to date
-when the offered release is not newer. Its status is unknown, and names
-the reason, when no subscription with the same origin and ref lists it, or
+for the running server, or, while the server refuses the installed plugin
+because its `lyra` excludes the server, the same version from another
+release. It is incompatible when the repository offers no release of it
+that runs on the server: no `versions.json` entry accepts the server, or
+the plugin's `plugin.json` at the release does not; the status names the
+requirement that excludes the server, and updating the plugin reports the
+same without downloading anything. It is up to date when the offered
+release runs on the server but is no update, such as a lower version. Its
+status is unknown, and names the reason, when no subscription with the same origin and ref lists it, or
 when the repository has no offer for it for another reason, such as a
 missing `versions.json`; updating it then fails with the reason. Pinned plugins are always up to
 date.
@@ -296,7 +298,7 @@ date.
 A plugin can use what its dependencies `require`, so it reaches its own
 scopes and those of every plugin it depends on, directly or not, optional
 dependencies included, and the HTTP hosts any of them lists. An update is
-held, and waits for an admin, when the newer release would let the updated
+held, and waits for an admin, when the release would let the updated
 plugin, or an installed plugin depending on it, reach a scope it could not
 before, a host that none it reached before covers, or a dependency whose
 scopes are unknown because it is not installed. `*.example.org` covers the
@@ -340,7 +342,7 @@ whoever asks for it, and plugins already installed are not judged again.
 The server checks each subscription about once a day, spread over a few
 hours and one at a time, and stores what it offers as a refresh would.
 With the `plugins.auto_update` setting on, the default, it then installs
-the newer releases that are not held; pinned, incompatible, and unknown
+the updates that are not held; pinned, incompatible, and unknown
 plugins are never updated. The runtime reloads to apply them once nothing
 is playing: no audio is being streamed, no HLS session is open, and no
 live playback session is playing or buffering. A playing session stays

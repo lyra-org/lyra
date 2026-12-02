@@ -169,7 +169,9 @@ enum PluginSourceResponse {
     /// Installed from a repository. `status` compares the installed version
     /// with the release the subscribed repository of the same origin and ref
     /// offered at its last refresh or update check: `up_to_date`, always for
-    /// pinned plugins; `update_available`; `incompatible`, with the
+    /// pinned plugins; `update_available`, for a newer version, or for the
+    /// same version at another release while this server refuses the
+    /// installed one for its `lyra`; `incompatible`, with the
     /// `requires` that excludes this server, when no release runs on it; or
     /// `unknown`, with the `reason`, when no such subscription lists the
     /// plugin, or its repository has no offer for it for another reason,
@@ -574,13 +576,13 @@ struct PluginPreviewSourceResponse {
 
 /// A plugin a repository offers, as an install would take it. `status`
 /// says where it stands against the plugins directory: `available`;
-/// `up_to_date` or `update_available`, comparing the installed version with
-/// the offered release's; `incompatible`, with the `requires` that excludes
-/// this server, when no release the repository offers runs on it; `unknown`,
-/// with the `reason`, when its source record cannot be read or the
-/// repository has no offer for it for another reason, which `error` then
-/// gives too; or `local` when it was installed without a source record and
-/// repository tooling leaves it alone.
+/// `up_to_date` or `update_available`, comparing the installed release with
+/// the offered one as installed plugins' statuses do; `incompatible`, with
+/// the `requires` that excludes this server, when no release the repository
+/// offers runs on it; `unknown`, with the `reason`, when its source record
+/// cannot be read or the repository has no offer for it for another reason,
+/// which `error` then gives too; or `local` when it was installed without a
+/// source record and repository tooling leaves it alone.
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Serialize)]
 struct PluginPreviewResponse {
@@ -954,7 +956,7 @@ struct UpdatePluginsResponse {
     /// Plugins no release of their repository runs on this server; nothing
     /// was downloaded for them.
     incompatible: Vec<IncompatiblePluginResponse>,
-    /// Plugins whose newer release waits for an admin; nothing was
+    /// Plugins whose update waits for an admin; nothing was
     /// downloaded for them.
     held: Vec<HeldPluginResponse>,
     failed: Vec<FailedInstallResponse>,
@@ -1872,7 +1874,7 @@ fn get_settings_docs(op: TransformOperation) -> TransformOperation {
 #[cfg(feature = "docgen")]
 fn list_plugins_docs(op: TransformOperation) -> TransformOperation {
     op.summary("List plugins").description(
-        "Returns every installed plugin, sorted by id: the plugins the runtime loaded, the plugin directories it left out when it last loaded them, and plugins added since. `load` tells them apart: a `state` of `loaded`, or `not_loaded` with the `reason`, such as a manifest that requires another server version. A plugin that did not load is described by its manifest on disk when that can be read, and by its id and installed release otherwise, and can still be updated or uninstalled. Each plugin carries where it was installed from: a `source` of kind `repository` (origin, ref, version, commit, pinned, official, status, offered, hold, installed_at, installed_automatically), `local`, or `invalid` (error) when the source record could not be read and the plugin should be uninstalled or reinstalled. `pinned` is true for tag and commit installs, which updates never move. `status` compares the installed version with the release that the subscribed repository of the same origin and ref last offered this server (`up_to_date`, `update_available`, `incompatible` with the `requires` that excludes this server, or `unknown` with the `reason` when it offered nothing for another reason, such as a missing `versions.json`, or no such subscription lists the plugin), without contacting the forge; refreshing the repository or updating plugins stores the offered releases. `offered` is the release on offer (version, commit, manifest_digest, scopes) and `hold` why an available update to it waits for an admin: `adds_reach` with the `gains` of each plugin it would let reach new scopes or HTTP hosts, through its own scopes or its dependencies', with what the scopes let it do and its risk before and after, `breaks_dependents` with each dependent's id and requirement, `unmet_dependencies` with each dependency the release requires that would be missing or at another version, or `dependency_cycle` with the `plugins` it would leave depending on each other in a cycle. Dependencies are judged as if every available update were installed together. `installed_automatically` is true when the daily update check, not a request, installed the release at `installed_at`.",
+        "Returns every installed plugin, sorted by id: the plugins the runtime loaded, the plugin directories it left out when it last loaded them, and plugins added since. `load` tells them apart: a `state` of `loaded`, or `not_loaded` with the `reason`, such as a manifest that requires another server version. A plugin that did not load is described by its manifest on disk when that can be read, and by its id and installed release otherwise, and can still be updated or uninstalled. Each plugin carries where it was installed from: a `source` of kind `repository` (origin, ref, version, commit, pinned, official, status, offered, hold, installed_at, installed_automatically), `local`, or `invalid` (error) when the source record could not be read and the plugin should be uninstalled or reinstalled. `pinned` is true for tag and commit installs, which updates never move. `status` compares the installed release with the one that the subscribed repository of the same origin and ref last offered this server (`up_to_date`, `update_available` for a newer version, or for the same version at another release while this server refuses the installed plugin for its `lyra`, `incompatible` with the `requires` that excludes this server, or `unknown` with the `reason` when it offered nothing for another reason, such as a missing `versions.json`, or no such subscription lists the plugin), without contacting the forge; refreshing the repository or updating plugins stores the offered releases. `offered` is the release on offer (version, commit, manifest_digest, scopes) and `hold` why an available update to it waits for an admin: `adds_reach` with the `gains` of each plugin it would let reach new scopes or HTTP hosts, through its own scopes or its dependencies', with what the scopes let it do and its risk before and after, `breaks_dependents` with each dependent's id and requirement, `unmet_dependencies` with each dependency the release requires that would be missing or at another version, or `dependency_cycle` with the `plugins` it would leave depending on each other in a cycle. Dependencies are judged as if every available update were installed together. `installed_automatically` is true when the daily update check, not a request, installed the release at `installed_at`.",
     )
 }
 
@@ -1914,7 +1916,7 @@ fn install_repository_plugins_docs(op: TransformOperation) -> TransformOperation
 #[cfg(feature = "docgen")]
 fn update_installed_plugins_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Update installed plugins").description(
-        "Re-lists the recorded origin and ref of the selected plugins (or every repository-managed plugin when `plugins` is omitted) and reinstalls those it offers a newer release of that runs on this server. Each selected plugin names the `commit` and `manifest_digest` of the release its status offered; one offered at another commit now, or with another `plugin.json` at the same commit, fails on its own. A downloaded release whose `plugin.json` differs from the offered one fails on its own. A newer release that would let the plugin, or an installed plugin depending on it, reach scopes, HTTP hosts or unknown dependencies it could not before is `held` (`adds_reach`, with those `gains`) unless the request names it, which grants them; one outside a dependent's requirement is always `held` (`breaks_dependents`), as is one requiring a plugin that would be missing or at another version (`unmet_dependencies`) or one that would leave plugins depending on each other in a cycle (`dependency_cycle`). Holds are judged against the plugins as they would be after the update, and again after downloading, against the releases that downloaded: one needing a release that failed is `held` then. The updates are written to disk together: when one cannot be, none is. Naming releases whose growth, judged together, leaves a plugin at `high` risk needs the `admin` permission from a signed-in session, not an API key; such a request is refused with 403 before anything is downloaded. The updates that download are judged again before they are written, and fail together when they go beyond the caller. Pinned plugins are reported `up_to_date` without a forge call. Plugins no release of their repository runs on this server are reported `incompatible`, with the `requires` that excludes it, and nothing is downloaded for them. Each origin is listed once, only newer releases are downloaded, and the plugin runtime reloads once. Returns per-plugin results.",
+        "Re-lists the recorded origin and ref of the selected plugins (or every repository-managed plugin when `plugins` is omitted) and reinstalls those it offers an update of: a newer version that runs on this server, or, for a plugin this server refuses for its `lyra`, another release of the same version that runs on it. Each selected plugin names the `commit` and `manifest_digest` of the release its status offered; one offered at another commit now, or with another `plugin.json` at the same commit, fails on its own. A downloaded release whose `plugin.json` differs from the offered one fails on its own. An update that would let the plugin, or an installed plugin depending on it, reach scopes, HTTP hosts or unknown dependencies it could not before is `held` (`adds_reach`, with those `gains`) unless the request names it, which grants them; one outside a dependent's requirement is always `held` (`breaks_dependents`), as is one requiring a plugin that would be missing or at another version (`unmet_dependencies`) or one that would leave plugins depending on each other in a cycle (`dependency_cycle`). Holds are judged against the plugins as they would be after the update, and again after downloading, against the releases that downloaded: one needing a release that failed is `held` then. The updates are written to disk together: when one cannot be, none is. Naming releases whose growth, judged together, leaves a plugin at `high` risk needs the `admin` permission from a signed-in session, not an API key; such a request is refused with 403 before anything is downloaded. The updates that download are judged again before they are written, and fail together when they go beyond the caller. Pinned plugins are reported `up_to_date` without a forge call. Plugins no release of their repository runs on this server are reported `incompatible`, with the `requires` that excludes it, and nothing is downloaded for them. Each origin is listed once, only updates are downloaded, and the plugin runtime reloads once. Returns per-plugin results.",
     )
 }
 
