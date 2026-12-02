@@ -690,6 +690,12 @@ function module.ensure_user_scope_matches_principal(requested_user_id: string?, 
 	return not item_ids.names_other_user(requested_user_id, principal.user_id)
 end
 
+-- The user id a request names where upstream reads it from the query first and the body second.
+function module.requested_user_id(ctx: ApiContext?, body_user_id: string?): string?
+	local query = if ctx and ctx.request then ctx.request.query else nil
+	return requests.parse_query_string(query, { "userId", "UserId", "userid" }, nil) or body_user_id
+end
+
 function module.resolve_playlist_for_route(ctx: ApiContext?): (Playlist?, ApiResponse?)
 	local params = if ctx then ctx.params else nil
 	local playlist_id = if params then params.playlistId else nil
@@ -759,7 +765,7 @@ function module.handle_create_playlist_route(ctx: ApiContext): ApiResponse
 	if not request_payload then
 		return parse_err or responses.bad_request("invalid playlist request body")
 	end
-	if not module.ensure_user_scope_matches_principal(request_payload.user_id, principal) then
+	if item_ids.names_other_user(module.requested_user_id(ctx, request_payload.user_id), principal.user_id) then
 		return module.unauthorized()
 	end
 

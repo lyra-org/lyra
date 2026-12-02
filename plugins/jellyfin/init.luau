@@ -1032,8 +1032,10 @@ api.post(P .. "/Items/{id}/PlaybackInfo", function(ctx: ApiContext)
 	end
 	local request_object = if type(request_json) == "table" then request_json :: JsonObject else nil
 
-	local requested_user_id = if request_object then request_object.UserId else nil
-	if type(requested_user_id) == "string" and item_ids.decode(requested_user_id) ~= principal.user_id then
+	local body_user_id = if request_object then request_object.UserId else nil
+	local requested_user_id =
+		session.requested_user_id(ctx, if type(body_user_id) == "string" then body_user_id else nil)
+	if item_ids.names_other_user(requested_user_id, principal.user_id) then
 		return session.unauthorized()
 	end
 

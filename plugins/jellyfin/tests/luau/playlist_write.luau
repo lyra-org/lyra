@@ -88,3 +88,16 @@ for _, requested in { album, h1, nothing } do
 	assert(replaced == 400 and message == "failed to update playlist", `not a visible track, got {replaced} {message}`)
 end
 assert(tracks_of(ids.mix) == "s2,s1,s1", "and the tracks are kept")
+
+-- As upstream, a create reads the query's user before the body's, and an all-zero user is the
+-- caller.
+local listener = hex(fixture.users.listener)
+local function create_for(query_user: string?, body_user: string?): number
+	local query = if query_user then { userId = { query_user } } else {}
+	return session.handle_create_playlist_route(context({}, query, { Name = "Owned", UserId = body_user })).status
+end
+assert(create_for(nil, item_ids.EMPTY_GUID) == 200, "an all-zero body user")
+assert(create_for(nil, nothing) == 401, "another body user")
+assert(create_for(item_ids.EMPTY_GUID, nothing) == 200, "an all-zero query user over another body user")
+assert(create_for(listener, nothing) == 200, "the caller in the query over another body user")
+assert(create_for(nothing, listener) == 401, "another query user over the caller in the body")

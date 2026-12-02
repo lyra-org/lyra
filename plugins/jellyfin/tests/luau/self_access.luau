@@ -60,6 +60,10 @@ assert(not session.require_matching_user_scope(context({ userId = { "not-a-jelly
 assert(playback.ensure_payload_user_matches({ principal = principal } :: any, { UserId = self_hex }))
 assert(not playback.ensure_payload_user_matches({ principal = principal } :: any, { UserId = other_hex }))
 
+-- Where a body may name a user too, the query's user id comes first.
+assert(session.requested_user_id(context({ userId = { self_hex } }, {}), other_hex) == self_hex)
+assert(session.requested_user_id(context({}, {}), other_hex) == other_hex)
+
 -- As upstream, an all-zero user id names the caller, in either GUID form.
 for _, empty in { item_ids.EMPTY_GUID, "00000000-0000-0000-0000-000000000000" } do
 	assert(session.require_matching_user_scope(context({}, { userId = empty }), principal), `path {empty}`)
