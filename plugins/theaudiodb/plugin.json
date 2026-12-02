@@ -2,8 +2,8 @@
   "schema_version": 1,
   "id": "theaudiodb",
   "name": "TheAudioDB Provider",
-  "version": "0.0.6",
-  "lyra": "0.0.3-dev.0",
+  "version": "0.0.7",
+  "lyra": "0.0.3-dev.1",
   "description": "Resolves artist and release artwork and metadata from TheAudioDB",
   "entrypoint": "init.luau",
   "scopes": [
