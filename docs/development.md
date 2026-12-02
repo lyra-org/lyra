@@ -74,8 +74,8 @@ change, publish a development version from `main`:
 
 1. Bump the development number, such as `0.0.2-dev.0` to `0.0.2-dev.1`, in the workspace and
    every in-repository `lyra`, bump `version` in each plugin whose files changed since the
-   previous `versions.json` entry's commit, and set `web.rev` to the lyra-web commit to ship,
-   usually its `main`.
+   previous `versions.json` entry's commit, not counting `lyra`, and set `web.rev` to the
+   lyra-web commit to ship, usually its `main`.
 2. Commit as `release: publish 0.0.2-dev.1`, and tag that commit `v0.0.2-dev.1`.
 3. If any plugin changed, add that commit to the top of `versions.json` as described in
    [plugin repositories](plugin-repositories.md#releases), and commit as
@@ -88,8 +88,8 @@ until then.
 To release a version:
 
 1. Set the workspace version and every in-repository `lyra` to it, bump `version` in each plugin
-   whose files changed since the previous release, and set `web.rev` to the lyra-web commit to
-   ship.
+   whose files changed since the previous release, not counting `lyra`, and set `web.rev` to the
+   lyra-web commit to ship.
 2. Commit as `release: publish 0.0.2`, and tag that commit `v0.0.2`.
 3. Add that commit to the top of `versions.json`, and commit as
    `plugins: release the official catalog as 0.0.2`.

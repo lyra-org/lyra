@@ -164,7 +164,9 @@ conversion, off `plugin.json`.
 To make a release:
 
 1. Bump `version`, and `lyra` when the supported servers change, in every
-   plugin whose files changed since the previous release.
+   plugin whose files changed since the previous release. A change to `lyra`
+   alone needs no bump: a server refusing an installed plugin for its
+   `lyra` replaces it with a release of the same version that runs on it.
 2. Commit.
 3. In a follow-up commit, add an entry with that commit's id at the top of
    `versions.json`.
