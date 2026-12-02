@@ -57,6 +57,49 @@ release_before() {
 	}'
 }
 
+# Whether semantic version $1 is greater than $2 by semver precedence, which ignores build
+# metadata. Exits 2 when either is not a semantic version.
+version_greater() {
+	VERSION_A=$1 VERSION_B=$2 LC_ALL=C awk '
+		function order(a, b) { return a "" < b "" ? -1 : a "" > b "" }
+		# Numbers without leading zeros, of any length.
+		function compare_numbers(a, b) {
+			if (length(a) != length(b)) return length(a) < length(b) ? -1 : 1
+			return order(a, b)
+		}
+		function numeric(id) { return id ~ /^[0-9]+$/ }
+		function compare_ids(a, b) {
+			if (numeric(a) && numeric(b)) return compare_numbers(a, b)
+			if (numeric(a) != numeric(b)) return numeric(a) ? -1 : 1
+			return order(a, b)
+		}
+		function compare(a, b,   dash_a, dash_b, x, y, count_a, count_b, i, c) {
+			sub(/\+.*/, "", a)
+			sub(/\+.*/, "", b)
+			dash_a = index(a, "-")
+			dash_b = index(b, "-")
+			split(dash_a ? substr(a, 1, dash_a - 1) : a, x, ".")
+			split(dash_b ? substr(b, 1, dash_b - 1) : b, y, ".")
+			for (i = 1; i <= 3; i++) if ((c = compare_numbers(x[i], y[i])) != 0) return c
+			if (!dash_a || !dash_b) return !dash_a - !dash_b
+			count_a = split(substr(a, dash_a + 1), x, ".")
+			count_b = split(substr(b, dash_b + 1), y, ".")
+			for (i = 1; i <= count_a && i <= count_b; i++)
+				if ((c = compare_ids(x[i], y[i])) != 0) return c
+			return count_a < count_b ? -1 : count_a > count_b
+		}
+		BEGIN {
+			number = "(0|[1-9][0-9]*)"
+			pre = "(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
+			build = "[0-9A-Za-z-]+"
+			semver = "^" number "\\." number "\\." number "(-" pre "(\\." pre ")*)?(\\+" build "(\\." build ")*)?$"
+			a = ENVIRON["VERSION_A"]
+			b = ENVIRON["VERSION_B"]
+			if (a !~ semver || b !~ semver) exit 2
+			exit !(compare(a, b) > 0)
+		}'
+}
+
 previous_release=""
 for tag in $(git tag -l 'v*' --sort=-v:refname); do
 	version=${tag#v}
@@ -104,8 +147,14 @@ printf '%s\n' "$entries" | {
 				plugin_changed "$commit" "$newer" "$plugin" || continue
 				before=$(git show "$commit:$manifest" | jq -r .version)
 				after=$(git show "$newer:$manifest" | jq -r .version)
-				[ "$before" != "$after" ] ||
-					fail "plugin $plugin changed between $commit and $newer but keeps version $after"
+				if version_greater "$after" "$before"; then
+					:
+				else
+					case $? in
+					1) fail "plugin $plugin changed between $commit and $newer but its version $after is not above $before" ;;
+					*) fail "plugin $plugin changed between $commit and $newer, and its versions $before and $after cannot be compared" ;;
+					esac
+				fi
 			done
 		fi
 		newer=$commit
