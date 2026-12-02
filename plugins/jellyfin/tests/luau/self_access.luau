@@ -1,6 +1,7 @@
 local playlists = require("@lyra/playlists")
 
 local item_ids = require("../../protocol/items/identifiers")
+local playback = require("../../protocol/items/playback")
 local playlist_access = require("../../protocol/playlist_access")
 local preferences = require("../../protocol/preferences")
 local session = require("../../protocol/session")
@@ -55,6 +56,18 @@ assert(session.require_matching_user_scope(context({ userId = { self_hex } }, {}
 assert(not session.require_matching_user_scope(context({ userId = { other_hex } }, {}), principal))
 assert(session.ensure_user_scope_matches_principal(self_hex, principal))
 assert(not session.ensure_user_scope_matches_principal(other_hex, principal))
+assert(not session.require_matching_user_scope(context({ userId = { "not-a-jellyfin-id" } }, {}), principal))
+assert(playback.ensure_payload_user_matches({ principal = principal } :: any, { UserId = self_hex }))
+assert(not playback.ensure_payload_user_matches({ principal = principal } :: any, { UserId = other_hex }))
+
+-- As upstream, an all-zero user id names the caller, in either GUID form.
+for _, empty in { item_ids.EMPTY_GUID, "00000000-0000-0000-0000-000000000000" } do
+	assert(session.require_matching_user_scope(context({}, { userId = empty }), principal), `path {empty}`)
+	assert(session.require_matching_user_scope(context({ userId = { empty } }, {}), principal), `query {empty}`)
+	assert(session.require_matching_user_scope_from_id_param(context({}, { id = empty }), principal), `id {empty}`)
+	assert(session.ensure_user_scope_matches_principal(empty, principal), `body {empty}`)
+	assert(playback.ensure_payload_user_matches({ principal = principal } :: any, { UserId = empty }), `report {empty}`)
+end
 
 -- Display preferences are keyed by the user's public id.
 local query = { client = { "web" } }

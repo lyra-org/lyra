@@ -159,3 +159,10 @@ assert(connect(garbled.Secret).body.Authenticated == false, "a garbled user auth
 -- A well-formed id of no account is the authentication failure upstream reports as disabled.
 local nobody = authorize("console", garbled.Code, "00000000000000000000000000000001")
 assert(nobody.status == 401 and nobody.body == "Quick connect is disabled", `no such user: {nobody.status}`)
+
+-- An all-zero user is the caller, as an absent one is.
+local by_empty = initiate()
+local empty = authorize("phone", by_empty.Code, "00000000-0000-0000-0000-000000000000")
+assert(empty.status == 200 and empty.body == true, `authorizing for the all-zero user: {empty.status}`)
+local signed_in = authenticate(by_empty.Secret).body.User.Id
+assert(signed_in == item_ids.encode(fixture.users.listener), "signed in as the caller")

@@ -123,6 +123,19 @@ function module.decode(value: string?): string?
 	return if guid then hex_to_nanoid(guid) else nil
 end
 
+function module.is_empty_guid(value: string?): boolean
+	return module.normalize_guid(value) == module.EMPTY_GUID
+end
+
+-- Whether a request's user id names someone other than `user_id`. Upstream reads an absent or
+-- all-zero user id as the caller.
+function module.names_other_user(value: string?, user_id: string): boolean
+	if requests.trim(value) == nil or module.is_empty_guid(value) then
+		return false
+	end
+	return module.decode(value) ~= user_id
+end
+
 -- The Lyra ids in a comma-separated or array list, each once, skipping what isn't one.
 function module.decode_list(raw: (string | { string })?): { string }
 	local values: { string }

@@ -928,7 +928,10 @@ api.get(P .. "/Sessions", function(ctx: ApiContext)
 	local request = if ctx then ctx.request else nil
 	local query = if request then request.query else nil
 	local controllable = requests.parse_query_string(query, { "controllableByUserId", "ControllableByUserId" }, nil)
-	local controllable_user_id = if controllable then item_ids.decode(controllable) else nil
+	local controllable_user_id = if item_ids.is_empty_guid(controllable)
+		then principal.user_id
+		elseif controllable then item_ids.decode(controllable)
+		else nil
 	if controllable and not controllable_user_id then
 		return api.response.json(200, {})
 	end

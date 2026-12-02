@@ -188,7 +188,10 @@ function module.handle_authorize(ctx: ApiContext): ApiResponse
 		return responses.bad_request("missing code")
 	end
 	local user_id = requests.parse_query_string(query, { "userId" }, nil)
-	if user_id and item_ids.decode(user_id) ~= principal.user_id and not session.is_admin(principal) then
+	if item_ids.is_empty_guid(user_id) then
+		user_id = nil
+	end
+	if item_ids.names_other_user(user_id, principal.user_id) and not session.is_admin(principal) then
 		return session.forbidden_user()
 	end
 	if not available() then

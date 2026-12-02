@@ -884,12 +884,8 @@ end
 
 function module.ensure_payload_user_matches(auth_context: AuthContext, payload: PlaybackPayload?): boolean
 	local raw_user_id = scalar_field(payload, "UserId")
-	local payload_user_id = if type(raw_user_id) == "string" then module.trim(raw_user_id) else nil
-	if payload_user_id and item_ids.decode(payload_user_id) ~= auth_context.principal.user_id then
-		return false
-	end
-
-	return true
+	local payload_user_id = if type(raw_user_id) == "string" then raw_user_id else nil
+	return not item_ids.names_other_user(payload_user_id, auth_context.principal.user_id)
 end
 
 -- Ends what the session's last start began, for a stop that can't name its item. The stop names

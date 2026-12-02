@@ -593,24 +593,18 @@ end
 
 function module.require_matching_user_scope(ctx: ApiContext?, principal: Principal): boolean
 	local params = if ctx then ctx.params else nil
-	local path_user_id = if params then requests.trim(params.userId) else nil
-	if path_user_id and item_ids.decode(path_user_id) ~= principal.user_id then
+	if item_ids.names_other_user(if params then params.userId else nil, principal.user_id) then
 		return false
 	end
 
 	local query = if ctx and ctx.request then ctx.request.query else nil
 	local query_user_id = requests.parse_query_string(query, { "userId", "UserId", "userid" }, nil)
-	if query_user_id and item_ids.decode(query_user_id) ~= principal.user_id then
-		return false
-	end
-
-	return true
+	return not item_ids.names_other_user(query_user_id, principal.user_id)
 end
 
 function module.require_matching_user_scope_from_id_param(ctx: ApiContext?, principal: Principal): boolean
 	local params = if ctx then ctx.params else nil
-	local path_user_id = if params then requests.trim(params.id) else nil
-	if path_user_id and item_ids.decode(path_user_id) ~= principal.user_id then
+	if item_ids.names_other_user(if params then params.id else nil, principal.user_id) then
 		return false
 	end
 
@@ -693,11 +687,7 @@ function module.parse_playlist_query_entry_ids(query: ApiQueryParams?, playlist:
 end
 
 function module.ensure_user_scope_matches_principal(requested_user_id: string?, principal: Principal): boolean
-	if requested_user_id and item_ids.decode(requested_user_id) ~= principal.user_id then
-		return false
-	end
-
-	return true
+	return not item_ids.names_other_user(requested_user_id, principal.user_id)
 end
 
 function module.resolve_playlist_for_route(ctx: ApiContext?): (Playlist?, ApiResponse?)
