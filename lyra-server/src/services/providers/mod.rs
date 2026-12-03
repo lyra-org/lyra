@@ -113,6 +113,7 @@ pub(crate) use links::{
     ID_LINK_BATCH_TIMEOUT,
     ID_LINK_CALL_BUDGET,
     IdLink,
+    IdLinkCache,
     IdLinkCall,
     IdLinkCallError,
     IdLinkCallResult,

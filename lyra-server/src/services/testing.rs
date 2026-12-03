@@ -175,6 +175,13 @@ impl PluginDispatch for IdleDispatch {
         Box::pin(async { Err(DispatchNotStarted.into()) })
     }
 
+    fn dispatch_id_links(
+        &self,
+        _request: crate::services::plugin_dispatch::IdLinksRequest,
+    ) -> BoxFuture<'_, anyhow::Result<Vec<crate::services::providers::IdLinkCallResult>>> {
+        Box::pin(async { Err(DispatchNotStarted.into()) })
+    }
+
     fn dispatch_playback_update(
         &self,
         _payload: crate::services::playback_sessions::PlaybackUpdatePayload,
@@ -282,6 +289,19 @@ where
         request: SimilarReleasesDispatchRequest,
     ) -> anyhow::Result<SimilarReleasesDispatchResult> {
         (self.0)(request).await
+    }
+
+    fn id_link_cache(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<crate::services::providers::IdLinkCache>> {
+        Default::default()
+    }
+
+    async fn id_links(
+        &self,
+        _request: crate::services::plugin_dispatch::IdLinksRequest,
+    ) -> anyhow::Result<Vec<crate::services::providers::IdLinkCallResult>> {
+        anyhow::bail!("the closure calls only answer similar releases")
     }
 }
 
@@ -526,6 +546,16 @@ mod test_state {
             Box::pin(async { anyhow::bail!("the recording dispatch runs no plugins") })
         }
 
+        fn dispatch_id_links(
+            &self,
+            _request: crate::services::plugin_dispatch::IdLinksRequest,
+        ) -> futures::future::BoxFuture<
+            '_,
+            anyhow::Result<Vec<crate::services::providers::IdLinkCallResult>>,
+        > {
+            Box::pin(async { anyhow::bail!("the recording dispatch runs no plugins") })
+        }
+
         fn dispatch_playback_update(
             &self,
             _payload: crate::services::playback_sessions::PlaybackUpdatePayload,
@@ -729,6 +759,7 @@ mod fake_dispatch {
         listens::ListenUpdatePayload,
         playback_sessions::PlaybackUpdatePayload,
         plugin_dispatch::{
+            IdLinksRequest,
             MetadataRefreshRequest,
             MetadataRefreshResult,
             MixHandlerRequest,
@@ -739,6 +770,10 @@ mod fake_dispatch {
             RefreshTargetGone,
             SimilarReleasesDispatchRequest,
             SimilarReleasesDispatchResult,
+        },
+        providers::{
+            IdLinkCallError,
+            IdLinkCallResult,
         },
     };
 
@@ -950,6 +985,43 @@ mod fake_dispatch {
             _request: SimilarReleasesDispatchRequest,
         ) -> BoxFuture<'_, Result<SimilarReleasesDispatchResult>> {
             Box::pin(async { bail!("the fake plugin dispatch has no similar releases handlers") })
+        }
+
+        /// Each call made before the request's deadline records its id and library language,
+        /// and answers with its handler's response: a string is the URL, any other value no
+        /// link, and an error a failed call. Calls left at the deadline are not run.
+        fn dispatch_id_links(
+            &self,
+            request: IdLinksRequest,
+        ) -> BoxFuture<'_, Result<Vec<IdLinkCallResult>>> {
+            Box::pin(async move {
+                let mut results = Vec::with_capacity(request.calls.len());
+                for call in request.calls {
+                    if tokio::time::Instant::now() >= request.deadline {
+                        results.push(Err(IdLinkCallError::NotRun));
+                        continue;
+                    }
+                    let handler_id = call.handler.handler_id_in(self.vm_id)?;
+                    let response = self
+                        .response(handler_id)
+                        .ok_or_else(|| anyhow!("id link generator {handler_id} not found"))?;
+                    self.record(
+                        handler_id,
+                        serde_json::json!({ "id": call.id, "language": call.library.language }),
+                    );
+                    if let FakeResponse::UntilDeadline = response {
+                        tokio::time::sleep_until(request.deadline).await;
+                        results.push(Err(IdLinkCallError::TimedOut));
+                        continue;
+                    }
+                    results.push(match answer(response).await {
+                        Ok(serde_json::Value::String(url)) => Ok(Some(url)),
+                        Ok(_) => Ok(None),
+                        Err(error) => Err(IdLinkCallError::Failed(error.to_string())),
+                    });
+                }
+                Ok(results)
+            })
         }
 
         fn dispatch_playback_update(&self, _payload: PlaybackUpdatePayload) -> Result<()> {

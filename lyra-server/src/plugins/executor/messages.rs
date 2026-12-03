@@ -124,6 +124,11 @@ pub(super) enum PluginExecutorCommand {
         request: SimilarReleasesDispatchRequest,
         reply: tokio::sync::oneshot::Sender<Result<SimilarReleasesDispatchResult>>,
     },
+    IdLinks {
+        request: crate::services::plugin_dispatch::IdLinksRequest,
+        reply:
+            tokio::sync::oneshot::Sender<Result<Vec<crate::services::providers::IdLinkCallResult>>>,
+    },
     ApiHandler {
         request: ApiHandlerRequest,
         reply: tokio::sync::oneshot::Sender<Result<ApiHandlerResponse>>,

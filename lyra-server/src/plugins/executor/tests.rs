@@ -1623,11 +1623,14 @@ fn plugin_executor_rejects_handles_from_another_runtime() -> Result<()> {
     let tokio_runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let results = tokio_runtime.block_on(super::dispatch_id_links_in_vm(
+    let results = tokio_runtime.block_on(super::metadata::dispatch_id_links_in_vm(
         runtime.vm.clone(),
         super::CallChain::root(std::time::Instant::now() + Duration::from_secs(5), None),
-        "stale-b".to_string(),
-        vec![id_link_call(stale.id_link)],
+        crate::services::plugin_dispatch::IdLinksRequest {
+            provider_id: "stale-b".to_string(),
+            calls: vec![id_link_call(stale.id_link)],
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        },
     ))?;
     assert_eq!(
         results[0],

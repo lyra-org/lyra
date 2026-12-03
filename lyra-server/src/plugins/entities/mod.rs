@@ -29,16 +29,13 @@ use crate::plugins::{
 };
 use crate::{
     plugins::db::ViewerDb,
-    services::{
-        entities::{
-            EntityInclude,
-            EntityProjectionInfo,
-            IdIncludes,
-            apply_id_links,
-            id_link_targets,
-            project_visible_entities,
-        },
-        providers::resolve_id_links,
+    services::entities::{
+        EntityInclude,
+        EntityProjectionInfo,
+        IdIncludes,
+        IdLinkResolver,
+        apply_id_links,
+        project_visible_entities,
     },
 };
 use agdb::QueryId;
@@ -68,37 +65,23 @@ impl LuauTypeInfo for GetOptions {
     }
 }
 
-/// The plugin whose VM is projecting: what it sees of the providers, and whose calls it makes.
-fn link_caller(
-    context: &luau::CallContext,
-) -> luau::runtime::Result<Option<crate::services::plugin_scope::PluginId>> {
-    Ok(context
-        .origin
-        .plugin
-        .clone()
-        .map(crate::services::plugin_scope::PluginId::new)
-        .transpose()?)
-}
-
-/// Whether the projection runs link generators: only for the `links` include. Generators can't
-/// request links themselves, even from tasks they spawn, since those inherit the caller context.
-fn runs_link_generators(
+/// Generators can't request links themselves, even from tasks they spawn, since those inherit the
+/// caller context.
+fn refuse_links_in_generators(
     context: &luau::CallContext,
     includes: &[EntityInclude],
-) -> luau::runtime::Result<bool> {
-    if !includes.contains(&EntityInclude::Links) {
-        return Ok(false);
-    }
-    if context
-        .caller
-        .get::<crate::plugins::executor::IdLinkDispatchContext>()
-        .is_ok()
+) -> luau::runtime::Result<()> {
+    if includes.contains(&EntityInclude::Links)
+        && context
+            .caller
+            .get::<crate::plugins::executor::IdLinkDispatchContext>()
+            .is_ok()
     {
         return Err(crate::plugins::runtime_error(
             "the links include cannot be requested from an id link generator",
         ));
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(feature = "docgen")]
@@ -143,14 +126,13 @@ impl EntitiesModule {
             includes,
             library_id,
         } = options.unwrap_or_default();
-        let run_generators = runs_link_generators(&context, &includes)?;
+        refuse_links_in_generators(&context, &includes)?;
         let scoped = ViewerDb::from_call_frame(&vm, &context)?;
         let mut keys = Vec::new();
         let projections = project_with_links(
             &scoped,
             &vm,
             &context,
-            run_generators,
             &includes,
             library_id,
             |db, viewer, library_id, id_includes| {
@@ -213,13 +195,13 @@ fn visible_library(
     }
 }
 
-/// Projects under one DB read, then resolves the `links` include after the
-/// lock is released, since generator functions may use the database.
+/// Projects under one DB read, then resolves the `links` include after the lock is released.
+/// Generators run on the calling VM, as its plugin sees the providers: during a reload the
+/// published runtime is another VM's.
 async fn project_with_links(
     scoped: &ViewerDb,
     vm: &luau::Vm,
     context: &luau::CallContext,
-    run_generators: bool,
     includes: &[EntityInclude],
     library_id: Option<String>,
     project: impl FnOnce(
@@ -229,49 +211,24 @@ async fn project_with_links(
         &mut IdIncludes<'_>,
     ) -> luau::runtime::Result<Vec<EntityProjectionInfo>>,
 ) -> luau::runtime::Result<Vec<EntityProjectionInfo>> {
-    // The calling VM's scope, not the published one: during a reload that's another VM's, and
-    // generators can only run on this one.
-    let vm_scope = crate::plugins::state::VmScope::of(vm)?;
-    let caller = link_caller(context)?;
-    let chain =
-        crate::plugins::executor::CallChain::of(context, crate::plugins::executor::now(vm)?);
-    let (schemes, generators) = {
-        let registry = vm_scope.provider_view(caller.as_ref()).await;
-        let registry = registry.read().await;
-        (
-            registry.id_schemes(),
-            run_generators.then(|| registry.id_link_generators()),
-        )
-    };
-    let (mut projections, links) = {
+    let calls = crate::plugins::executor::VmCalls::of(vm, context)?;
+    let links = IdLinkResolver::new(&calls).await;
+    let (mut projections, targets) = {
         let (db, viewer) = scoped.read().await?;
         let library_id = match library_id {
             Some(library_id) => visible_library(&db, &viewer, &library_id)?,
             None => None,
         };
-        let mut id_includes = IdIncludes::new(&schemes, includes);
+        let mut id_includes = IdIncludes::new(links.schemes(), includes);
         let projections = project(&db, &viewer, library_id, &mut id_includes)?;
-        let links = match (generators, id_includes.into_link_rows()) {
-            (Some(generators), Some(rows)) => {
-                let targets = id_link_targets(&db, &viewer, rows, library_id, &generators)?;
-                Some((generators, targets))
-            }
-            _ => None,
-        };
-        (projections, links)
+        let targets = id_includes
+            .into_link_rows()
+            .map(|rows| links.targets(&db, &viewer, rows, library_id))
+            .transpose()?;
+        (projections, targets)
     };
-    if let Some((generators, targets)) = links {
-        let cache = vm_scope.services.providers.id_link_cache();
-        let links = resolve_id_links(&cache, targets, &generators, |provider_id, calls| {
-            crate::plugins::executor::dispatch_id_links_in_vm(
-                vm.clone(),
-                chain.clone(),
-                provider_id,
-                calls,
-            )
-        })
-        .await;
-        apply_id_links(&mut projections, &links);
+    if let Some(targets) = targets {
+        apply_id_links(&mut projections, &links.resolve(targets).await);
     }
     Ok(projections)
 }

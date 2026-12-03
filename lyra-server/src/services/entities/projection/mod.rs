@@ -328,12 +328,14 @@ pub(super) fn project_release(
     };
     let mut release_lookup_hints = LookupHints::default();
     let id_rows = included_external_id_rows(db, release_id, includes, prefetched)?;
+    if includes.contains(&EntityInclude::ExternalIds) {
+        projection.includes.external_ids = Some(ids.schemes.resolve(&id_rows));
+    }
+    // Before its tracks', so a release's own links are the last a deadline leaves out.
+    ids.record_link_rows(release_id, EntityType::Release, id_rows);
     for include in includes {
         match include {
-            EntityInclude::ExternalIds => {
-                projection.includes.external_ids = Some(ids.schemes.resolve(&id_rows));
-            }
-            EntityInclude::Links => {}
+            EntityInclude::ExternalIds | EntityInclude::Links => {}
             EntityInclude::Artists => {
                 projection.includes.artists = Some(lookup_or_fetch(
                     prefetched.artists_by_owner.as_ref(),
@@ -363,7 +365,6 @@ pub(super) fn project_release(
         }
     }
 
-    ids.record_link_rows(release_id, EntityType::Release, id_rows);
     projection.lookup_hints = release_lookup_hints.into();
     Ok(projection)
 }

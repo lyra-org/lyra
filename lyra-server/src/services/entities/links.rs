@@ -3,7 +3,14 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use std::collections::HashMap;
+use std::{
+    collections::{
+        HashMap,
+        HashSet,
+    },
+    sync::Arc,
+    time::Duration,
+};
 
 use agdb::{
     DbAny,
@@ -11,35 +18,146 @@ use agdb::{
 };
 
 use super::EntityProjectionInfo;
-use crate::services::EntityType;
-use crate::services::auth::access;
-use crate::services::catalog::Viewer;
-use crate::services::providers::{
-    IdLink,
-    IdLinkGenerators,
-    IdLinkLocale,
-    IdLinkTarget,
+use crate::services::{
+    EntityType,
+    auth::access,
+    catalog::Viewer,
+    plugin_dispatch::{
+        CallSource,
+        DispatchNotStarted,
+        IdLinksRequest,
+        RuntimeCalls,
+    },
+    providers::{
+        ID_LINK_BATCH_TIMEOUT,
+        IdLink,
+        IdLinkCallError,
+        IdLinkCallResult,
+        IdLinkGenerators,
+        IdLinkLocale,
+        IdLinkTarget,
+        IdSchemes,
+        resolve_id_links,
+    },
 };
 use lyra_db::{
     NodeId,
     external_ids::ExternalId,
 };
 
+/// How long past the batch deadline a resolution still waits for a runtime's answer, which
+/// follows the stopping of the generators the deadline cut off.
+const ID_LINK_ANSWER_GRACE: Duration = Duration::from_millis(250);
+
 /// ID rows of each projected entity whose `links` include was requested,
-/// gathered while projecting so they are loaded once.
+/// gathered while projecting so they are loaded once. Entities keep the order they were first
+/// inserted in, which their generator calls follow, so a batch that runs out of time leaves out
+/// the latest.
 #[derive(Debug, Default)]
-pub(crate) struct IdLinkRows(HashMap<DbId, (EntityType, Vec<ExternalId>)>);
+pub(crate) struct IdLinkRows {
+    inserted: HashSet<DbId>,
+    rows: Vec<(DbId, EntityType, Vec<ExternalId>)>,
+}
 
 impl IdLinkRows {
     pub(super) fn insert(&mut self, db_id: DbId, entity: EntityType, rows: Vec<ExternalId>) {
-        self.0.insert(db_id, (entity, rows));
+        if self.inserted.insert(db_id) {
+            self.rows.push((db_id, entity, rows));
+        }
+    }
+}
+
+/// The link generators of the runtime a [`CallSource`] reaches as it stands, which resolve the
+/// links of entities read under one DB read once that read is released, since generators may
+/// read the database. Template links need no runtime call; a generator function's call is left
+/// out when its provider is in a transition or its batch doesn't answer within the batch budget,
+/// and only answered calls are cached. A cached result needs no call, so a transition doesn't
+/// hide it.
+pub(crate) struct IdLinkResolver<'a, S: CallSource> {
+    source: &'a S,
+    calls: Option<S::Calls>,
+    schemes: Arc<IdSchemes>,
+    generators: Arc<IdLinkGenerators>,
+}
+
+impl<'a, S: CallSource> IdLinkResolver<'a, S> {
+    pub(crate) async fn new(source: &'a S) -> Self {
+        let calls = source.current();
+        let (schemes, generators) = match &calls {
+            Some(calls) => {
+                let registry = calls.providers().await;
+                let registry = registry.read().await;
+                (registry.id_schemes(), registry.id_link_generators())
+            }
+            None => Default::default(),
+        };
+        Self {
+            source,
+            calls,
+            schemes,
+            generators,
+        }
+    }
+
+    /// The schemes registered beside the generators.
+    pub(crate) fn schemes(&self) -> &IdSchemes {
+        &self.schemes
+    }
+
+    /// [`id_link_targets`] for these generators.
+    pub(crate) fn targets(
+        &self,
+        db: &DbAny,
+        viewer: &Viewer,
+        rows: IdLinkRows,
+        library_id: Option<DbId>,
+    ) -> anyhow::Result<Vec<IdLinkTarget>> {
+        id_link_targets(db, viewer, rows, library_id, &self.generators)
+    }
+
+    /// The links of every target, by entity, each entity's sorted by provider, then id type.
+    pub(crate) async fn resolve(&self, targets: Vec<IdLinkTarget>) -> HashMap<DbId, Vec<IdLink>> {
+        let Some(calls) = &self.calls else {
+            return HashMap::new();
+        };
+        let deadline = tokio::time::Instant::now() + ID_LINK_BATCH_TIMEOUT;
+        let not_run = |count| -> anyhow::Result<Vec<IdLinkCallResult>> {
+            Ok(vec![Err(IdLinkCallError::NotRun); count])
+        };
+        resolve_id_links(
+            &calls.id_link_cache(),
+            targets,
+            &self.generators,
+            |provider_id, batch| async move {
+                let count = batch.len();
+                if self.source.in_transition(&provider_id) {
+                    return not_run(count);
+                }
+                let request = IdLinksRequest {
+                    provider_id,
+                    calls: batch,
+                    deadline,
+                };
+                match tokio::time::timeout_at(
+                    deadline + ID_LINK_ANSWER_GRACE,
+                    calls.id_links(request),
+                )
+                .await
+                {
+                    Ok(Err(error)) if DispatchNotStarted::caused(&error) => not_run(count),
+                    Ok(results) => results,
+                    Err(_) => not_run(count),
+                }
+            },
+        )
+        .await
     }
 }
 
 /// Link targets with their library locale: the `library_id` library when
 /// given, otherwise the entity's library with the lowest db id that `viewer`
 /// sees, as provider refresh picks among all of them.
-pub(crate) fn id_link_targets(
+fn id_link_targets(
     db: &DbAny,
     viewer: &Viewer,
     rows: IdLinkRows,
@@ -52,8 +170,8 @@ pub(crate) fn id_link_targets(
                 .map(|library| library.as_ref().map(IdLinkLocale::from).unwrap_or_default())
         })
         .transpose()?;
-    let mut targets = Vec::with_capacity(rows.0.len());
-    for (entity_db_id, (entity, rows)) in rows.0 {
+    let mut targets = Vec::with_capacity(rows.rows.len());
+    for (entity_db_id, entity, rows) in rows.rows {
         let library = if !generators.needs_context(entity, &rows) {
             IdLinkLocale::default()
         } else if let Some(locale) = &request_locale {
@@ -185,6 +303,152 @@ mod tests {
             Some("eng")
         );
         assert_eq!(language(&Viewer::System)?.as_deref(), Some("jpn"));
+        Ok(())
+    }
+
+    #[test]
+    fn targets_keep_the_order_entities_were_first_inserted_in() -> anyhow::Result<()> {
+        let db = lyra_db::test_db::new_test_db()?;
+        let mut rows = IdLinkRows::default();
+        for id in [3, 1, 2, 1] {
+            rows.insert(DbId(id), EntityType::Release, Vec::new());
+        }
+        let targets = id_link_targets(
+            &db,
+            &Viewer::System,
+            rows,
+            None,
+            &IdLinkGenerators::default(),
+        )?;
+        assert_eq!(
+            targets
+                .iter()
+                .map(|target| target.entity_db_id)
+                .collect::<Vec<_>>(),
+            [DbId(3), DbId(1), DbId(2)]
+        );
+        Ok(())
+    }
+
+    /// Registers the `demo` provider with a release template for `template_id` and `function`
+    /// for `function_id`, returning a release target holding one id of each.
+    async fn demo_provider(function: PluginCallbackHandle) -> anyhow::Result<IdLinkTarget> {
+        use crate::services::plugin_scope::PluginId;
+        use crate::services::providers::{
+            IdLinkTemplate,
+            ProviderIdSpec,
+        };
+
+        let registry = crate::services::providers::provider_registry();
+        let mut registry = registry.write().await;
+        registry.register(PluginId::new("demo_plugin")?, "demo".to_string(), None)?;
+        let spec = |id_type: &str| ProviderIdSpec {
+            id_type: id_type.to_string(),
+            entity: EntityType::Release,
+            unique: false,
+            scheme: format!("test:{id_type}"),
+            label: None,
+        };
+        let template =
+            IdLinkTemplate::parse("https://example.test/t/{id}").map_err(anyhow::Error::msg)?;
+        registry
+            .set_id_registration("demo", spec("template_id"), || {
+                Some(ProviderIdUrlGenerator::Template(template))
+            })
+            .map_err(anyhow::Error::msg)?;
+        registry
+            .set_id_registration("demo", spec("function_id"), || {
+                Some(ProviderIdUrlGenerator::Function(function))
+            })
+            .map_err(anyhow::Error::msg)?;
+        let row = |id_type: &str, id_value: &str| ExternalId {
+            db_id: None,
+            provider_id: "demo".to_string(),
+            id_type: id_type.to_string(),
+            id_value: id_value.to_string(),
+            source: IdSource::Resolved,
+            resolved_value: None,
+        };
+        Ok(IdLinkTarget {
+            entity_db_id: DbId(1),
+            entity: EntityType::Release,
+            library: IdLinkLocale::default(),
+            rows: vec![row("function_id", "b"), row("template_id", "a")],
+        })
+    }
+
+    fn urls(links: &HashMap<DbId, Vec<IdLink>>) -> Vec<&str> {
+        links[&DbId(1)]
+            .iter()
+            .map(|link| link.url.as_str())
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_that_never_answers_is_left_out_at_its_deadline_and_not_cached()
+    -> anyhow::Result<()> {
+        use crate::services::testing::{
+            FakePluginDispatch,
+            FakeResponse,
+        };
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let dispatch = FakePluginDispatch::install();
+        let stalled = dispatch.add(FakeResponse::Stall);
+        let target = demo_provider(stalled).await?;
+        let source = crate::services::plugin_dispatch::Published::interactive();
+        let resolver = IdLinkResolver::new(&source).await;
+
+        for calls in 1..=2 {
+            let started = tokio::time::Instant::now();
+            let links = resolver.resolve(vec![target.clone()]).await;
+            assert_eq!(
+                started.elapsed(),
+                ID_LINK_BATCH_TIMEOUT + ID_LINK_ANSWER_GRACE
+            );
+            assert_eq!(urls(&links), vec!["https://example.test/t/a"]);
+            assert_eq!(dispatch.calls(stalled).len(), calls);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_provider_in_a_transition_gets_no_call_and_nothing_is_cached() -> anyhow::Result<()> {
+        use crate::services::plugin_scope::PluginId;
+        use crate::services::state::Transition;
+        use crate::services::testing::{
+            FakePluginDispatch,
+            FakeResponse,
+        };
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let dispatch = FakePluginDispatch::install();
+        let function = dispatch.add(FakeResponse::Value(serde_json::json!(
+            "https://example.test/f/b"
+        )));
+        let target = demo_provider(function).await?;
+        let source = crate::services::plugin_dispatch::Published::interactive();
+        let resolver = IdLinkResolver::new(&source).await;
+
+        let transition = crate::services::STATE
+            .generation()
+            .begin_transition(Transition::Plugin {
+                plugin: PluginId::new("demo_plugin")?,
+                targets: Arc::new(std::collections::HashSet::from(["demo".to_string()])),
+            });
+        let links = resolver.resolve(vec![target.clone()]).await;
+        assert_eq!(urls(&links), vec!["https://example.test/t/a"]);
+        assert!(dispatch.calls(function).is_empty());
+
+        drop(transition);
+        let links = resolver.resolve(vec![target]).await;
+        assert_eq!(
+            urls(&links),
+            vec!["https://example.test/f/b", "https://example.test/t/a"]
+        );
+        assert_eq!(dispatch.calls(function).len(), 1);
         Ok(())
     }
 }

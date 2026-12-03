@@ -37,10 +37,7 @@ pub(crate) use self::messages::{
     WebSocketStartRequest,
     WebSocketState,
 };
-pub(crate) use self::metadata::{
-    VmCalls,
-    dispatch_id_links_in_vm,
-};
+pub(crate) use self::metadata::VmCalls;
 pub(crate) use self::stream::{
     ApiResponseStream,
     ApiStreamWriter,

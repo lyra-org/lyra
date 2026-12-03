@@ -2124,6 +2124,90 @@ fn entities_links_skip_generators_registered_on_another_vm() -> Result<()> {
 }
 
 #[test]
+fn published_id_link_batches_end_at_their_callers_deadline() -> Result<()> {
+    use crate::services::providers::{
+        IdLinkCall,
+        IdLinkCallError,
+        IdLinkLocale,
+        ProviderIdUrlGenerator,
+    };
+
+    let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
+    crate::plugins::testing::init_default_test_state()?;
+    let runtime = link_runtime()?;
+    runtime.run_plugin_source(
+        "demo",
+        "init.luau",
+        &br#"
+            local task = require("@harmony/task")
+            local metadata = require("@lyra/metadata")
+            local provider = metadata.Provider.new("published-links")
+            provider:id({ id_type = "ok_id", entity = "release", scheme = "test:ok-id" }, function(id, ctx)
+                return `https://example.test/{ctx.library.language}/{id}`
+            end)
+            provider:id({ id_type = "slow_id", entity = "release", scheme = "test:slow-id" }, function()
+                task.wait(60)
+                return "https://example.test/slow"
+            end)
+        "#[..],
+    )?;
+    let generators = futures::executor::block_on(async {
+        crate::services::providers::provider_registry()
+            .read()
+            .await
+            .id_link_generators()
+    });
+    let call = |id_type: &str| -> Result<IdLinkCall> {
+        let generator = generators
+            .get(
+                "published-links",
+                crate::services::EntityType::Release,
+                id_type,
+            )
+            .context("registered generator")?;
+        let ProviderIdUrlGenerator::Function(handler) = generator.generator else {
+            anyhow::bail!("{id_type} is a function generator");
+        };
+        Ok(IdLinkCall {
+            handler,
+            entity: crate::services::EntityType::Release,
+            id_type: id_type.to_string(),
+            id: "1".to_string(),
+            library: IdLinkLocale {
+                language: Some("eng".to_string()),
+                country: None,
+            },
+            external_ids: Default::default(),
+        })
+    };
+
+    let request = crate::services::plugin_dispatch::IdLinksRequest {
+        provider_id: "published-links".to_string(),
+        calls: vec![call("ok_id")?, call("slow_id")?],
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_millis(600),
+    };
+    // The time a busy executor keeps the batch queued counts against its deadline.
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let taken_up = std::time::Instant::now();
+    let results = runtime.dispatch_id_links(request)?;
+
+    assert!(
+        taken_up.elapsed() < std::time::Duration::from_millis(400),
+        "took {:?}",
+        taken_up.elapsed()
+    );
+
+    assert_eq!(
+        results,
+        vec![
+            Ok(Some("https://example.test/eng/1".to_string())),
+            Err(IdLinkCallError::NotRun),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn entities_links_time_out_and_suspend_a_busy_generator_within_the_batch_deadline() -> Result<()> {
     let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
     crate::plugins::testing::init_default_test_state()?;

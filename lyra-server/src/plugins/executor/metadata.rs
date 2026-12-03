@@ -39,6 +39,7 @@ use crate::plugins::state::VmScope;
 use crate::services::plugin_dispatch::{
     CallSource,
     DispatchNotStarted,
+    IdLinksRequest,
     MetadataRefreshRequest,
     MetadataRefreshResult,
     MixHandlerRequest,
@@ -54,8 +55,8 @@ use crate::services::plugin_dispatch::{
 use crate::services::plugin_scope::PluginId;
 
 use crate::services::providers::{
-    ID_LINK_BATCH_TIMEOUT,
     ID_LINK_CALL_BUDGET,
+    IdLinkCache,
     IdLinkCall,
     IdLinkCallError,
     IdLinkCallResult,
@@ -124,12 +125,50 @@ impl PluginExecutor {
         });
     }
 
+    /// Runs the batch as a task of its own, which ends early once its caller stops waiting.
+    pub(super) fn start_id_links(
+        &self,
+        request: IdLinksRequest,
+        mut reply: tokio::sync::oneshot::Sender<Result<Vec<IdLinkCallResult>>>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let scheduler = match self.vm.data().get::<Scheduler>() {
+            Ok(scheduler) => scheduler,
+            Err(error) => {
+                let _ = reply.send(Err(error.into()));
+                return;
+            }
+        };
+        let chain = CallChain::root(self.now() + left_until(request.deadline), None);
+        let vm = self.vm.clone();
+        scheduler.spawn_watcher(super::watcher_context(None), async move {
+            let results = tokio::select! {
+                biased;
+                () = reply.closed() => None,
+                results = dispatch_id_links_in_vm(vm, chain, request) => Some(results),
+            };
+            if let Some(results) = results {
+                let _ = reply.send(results);
+            }
+            drop(permit);
+            Ok(())
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn dispatch_metadata_refresh(
         &self,
         request: MetadataRefreshRequest,
     ) -> Result<MetadataRefreshResult> {
         self.drive_callback(|reply, permit| self.start_metadata_refresh(request, reply, permit))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispatch_id_links(
+        &self,
+        request: IdLinksRequest,
+    ) -> Result<Vec<IdLinkCallResult>> {
+        self.drive_callback(|reply, permit| self.start_id_links(request, reply, permit))
     }
 
     #[cfg(test)]
@@ -371,6 +410,14 @@ impl RuntimeCalls for VmCalls {
     ) -> Result<SimilarReleasesDispatchResult> {
         dispatch_similar_releases_in_vm(self.vm.clone(), &self.chain, request).await
     }
+
+    fn id_link_cache(&self) -> Arc<std::sync::Mutex<IdLinkCache>> {
+        self.scope.services.providers.id_link_cache()
+    }
+
+    async fn id_links(&self, request: IdLinksRequest) -> Result<Vec<IdLinkCallResult>> {
+        dispatch_id_links_in_vm(self.vm.clone(), self.chain.clone(), request).await
+    }
 }
 
 async fn dispatch_similar_releases_in_vm(
@@ -405,25 +452,21 @@ async fn dispatch_similar_releases_in_vm(
 /// Runs the calls one at a time, each resume capped by the call budget and by the batch deadline,
 /// so CPU-bound generators can't stall the VM past it. Once a generator times out, its remaining
 /// calls are skipped.
-pub(crate) async fn dispatch_id_links_in_vm(
+pub(super) async fn dispatch_id_links_in_vm(
     vm: harmony_luau::Vm,
     chain: CallChain,
-    provider_id: String,
-    calls: Vec<IdLinkCall>,
+    request: IdLinksRequest,
 ) -> Result<Vec<IdLinkCallResult>> {
-    // A listing doesn't wait on a plugin being replaced: its links are left out of this one, and
-    // not remembered.
-    if crate::services::STATE
-        .generation()
-        .nested_in_transition(chain.admitted(), &provider_id)
-    {
-        return Ok(vec![Err(IdLinkCallError::NotRun); calls.len()]);
-    }
+    let IdLinksRequest {
+        provider_id,
+        calls,
+        deadline,
+    } = request;
     let handlers = vm
         .data()
         .get::<crate::plugins::metadata::MetadataCallbackRegistry>()?;
     // The batch ends with the handler that asked for it, if that is sooner.
-    let batch_deadline = super::now(&vm)? + ID_LINK_BATCH_TIMEOUT;
+    let batch_deadline = super::now(&vm)? + left_until(deadline);
     let deadline = chain
         .deadline()
         .map_or(batch_deadline, |deadline| deadline.min(batch_deadline));
@@ -442,6 +485,11 @@ pub(crate) async fn dispatch_id_links_in_vm(
         results.push(result);
     }
     Ok(results)
+}
+
+/// What is left until the caller's `deadline`, which becomes a deadline by the executor's clock.
+fn left_until(deadline: tokio::time::Instant) -> Duration {
+    deadline.saturating_duration_since(tokio::time::Instant::now())
 }
 
 async fn run_id_link(

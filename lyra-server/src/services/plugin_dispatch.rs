@@ -32,7 +32,12 @@ use crate::services::{
     },
     playback_sessions::PlaybackUpdatePayload,
     plugin_scope::RuntimeScope,
-    providers::ProviderRegistry,
+    providers::{
+        IdLinkCache,
+        IdLinkCall,
+        IdLinkCallResult,
+        ProviderRegistry,
+    },
     ratings::RatingUpdatePayload,
 };
 
@@ -89,6 +94,11 @@ pub(crate) trait PluginDispatch: Send + Sync {
         &self,
         request: SimilarReleasesDispatchRequest,
     ) -> BoxFuture<'_, Result<SimilarReleasesDispatchResult>>;
+
+    fn dispatch_id_links(
+        &self,
+        request: IdLinksRequest,
+    ) -> BoxFuture<'_, Result<Vec<IdLinkCallResult>>>;
 
     /// Lossy: fails instead of waiting when the runtime is saturated.
     fn dispatch_playback_update(&self, payload: PlaybackUpdatePayload) -> Result<()>;
@@ -170,6 +180,15 @@ pub(crate) trait RuntimeCalls {
         &self,
         request: SimilarReleasesDispatchRequest,
     ) -> impl Future<Output = Result<SimilarReleasesDispatchResult>>;
+
+    /// The results of the generator functions the providers registry holds, kept beside it.
+    fn id_link_cache(&self) -> Arc<std::sync::Mutex<IdLinkCache>>;
+
+    /// One result per call, in order.
+    fn id_links(
+        &self,
+        request: IdLinksRequest,
+    ) -> impl Future<Output = Result<Vec<IdLinkCallResult>>>;
 }
 
 /// Where a service gets its [`RuntimeCalls`]: the published runtime, queued, or the VM making the
@@ -262,6 +281,24 @@ impl RuntimeCalls for PublishedCalls {
             .dispatch_similar_releases(request)
             .await
     }
+
+    fn id_link_cache(&self) -> Arc<std::sync::Mutex<IdLinkCache>> {
+        self.scope.providers().id_link_cache()
+    }
+
+    async fn id_links(&self, request: IdLinksRequest) -> Result<Vec<IdLinkCallResult>> {
+        self.scope.dispatch().dispatch_id_links(request).await
+    }
+}
+
+/// One provider's batch of link generator calls.
+#[derive(Clone, Debug)]
+pub(crate) struct IdLinksRequest {
+    pub(crate) provider_id: String,
+    pub(crate) calls: Vec<IdLinkCall>,
+    /// When the caller stops waiting, which counts the batch's wait for the runtime: calls that
+    /// don't end by then answer [`crate::services::providers::IdLinkCallError::NotRun`].
+    pub(crate) deadline: tokio::time::Instant,
 }
 
 #[derive(Clone, Debug)]

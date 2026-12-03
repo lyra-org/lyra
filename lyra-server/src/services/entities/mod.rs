@@ -40,9 +40,9 @@ pub(crate) use context::{
     build_release_context,
 };
 pub(crate) use links::{
+    IdLinkResolver,
     IdLinkRows,
     apply_id_links,
-    id_link_targets,
 };
 pub(crate) use projection::{
     IdIncludes,

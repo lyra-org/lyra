@@ -545,6 +545,13 @@ impl PluginDispatch for PluginExecutorHandle {
         )
     }
 
+    fn dispatch_id_links(
+        &self,
+        request: crate::services::plugin_dispatch::IdLinksRequest,
+    ) -> BoxFuture<'_, Result<Vec<crate::services::providers::IdLinkCallResult>>> {
+        Box::pin(self.request_async(|reply| PluginExecutorCommand::IdLinks { request, reply }))
+    }
+
     fn dispatch_playback_update(&self, payload: PlaybackUpdatePayload) -> Result<()> {
         self.tx
             .try_send(PluginExecutorCommand::PlaybackUpdate(payload))
@@ -729,6 +736,9 @@ fn handle_plugin_executor_command(
                 return;
             }
             runtime.start_similar_releases(request, reply, permit);
+        }
+        PluginExecutorCommand::IdLinks { request, reply } => {
+            runtime.start_id_links(request, reply, permit);
         }
         PluginExecutorCommand::ApiHandler { request, reply } => {
             runtime.start_api_handler(request, reply, permit);
