@@ -46,7 +46,7 @@ pub(crate) enum TrackAccess {
         holder: CredentialHolder,
         purpose: TrackPurpose,
     },
-    MediaToken(MediaTokenAccess),
+    MediaToken(Box<MediaTokenAccess>),
     PublicPluginRoute(Caller),
 }
 

@@ -98,7 +98,7 @@ pub(crate) async fn require_track_access(
     track_id: &str,
 ) -> Result<TrackAccess, AppError> {
     let token_error = match validate_track_media_token(media_token, purpose, track_id) {
-        Ok(access) => return Ok(TrackAccess::MediaToken(access)),
+        Ok(access) => return Ok(TrackAccess::MediaToken(Box::new(access))),
         Err(error) => error,
     };
     let auth =

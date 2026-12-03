@@ -214,12 +214,26 @@ pub(crate) fn first_allowed(
 }
 
 /// The exact file content a playback source resolved to. Anything derived from a source, such as
-/// a media token or a cached transcode, compares it to tell when the file was replaced.
+/// a media token, a cached transcode or an ETag, compares it to tell when the file was replaced or
+/// rewritten.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SourceVersion {
     pub(crate) source_public_id: String,
     pub(crate) size: u64,
     pub(crate) modified_ns: u128,
+    /// What tells the file apart from another put in its place, or from itself rewritten keeping
+    /// its size and modification time, as far as the platform tells; `None` where it tells
+    /// nothing, and the file's bytes can't be named.
+    pub(crate) identity: Option<FileIdentity>,
+}
+
+/// On Unix, a file's inode and when the inode last changed, which any write sets, as does a change
+/// of owner or permissions. Elsewhere, its creation time as `changed_ns` and no inode, which tells
+/// a replacement apart but not a rewrite in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FileIdentity {
+    pub(crate) inode: u64,
+    pub(crate) changed_ns: i128,
 }
 
 impl SourceVersion {
@@ -247,6 +261,7 @@ impl SourceVersion {
             source_public_id,
             size: metadata.len(),
             modified_ns,
+            identity: identity(metadata),
         })
     }
 
@@ -256,8 +271,32 @@ impl SourceVersion {
             source_public_id: source_public_id.to_string(),
             size: 1,
             modified_ns: 1,
+            identity: Some(FileIdentity {
+                inode: 1,
+                changed_ns: 1,
+            }),
         }
     }
+}
+
+#[cfg(unix)]
+fn identity(metadata: &std::fs::Metadata) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+
+    Some(FileIdentity {
+        inode: metadata.ino(),
+        changed_ns: i128::from(metadata.ctime()) * 1_000_000_000
+            + i128::from(metadata.ctime_nsec()),
+    })
+}
+
+#[cfg(not(unix))]
+fn identity(metadata: &std::fs::Metadata) -> Option<FileIdentity> {
+    let created = metadata.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(FileIdentity {
+        inode: 0,
+        changed_ns: i128::try_from(created.as_nanos()).ok()?,
+    })
 }
 
 /// The transcoder's format for a source's container, when it can copy from it.
@@ -293,7 +332,7 @@ pub(crate) fn transcoder_codec(codec: SourceCodec) -> Option<AudioCodec> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -308,5 +347,81 @@ mod tests {
             serde_json::to_value(description).expect("serializes"),
             serde_json::json!({ "container": "mp3", "codec": "mp3", "bitrate_bps": 320_000 })
         );
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn changed_ns(version: &SourceVersion) -> i128 {
+        version
+            .identity
+            .expect("Unix tells a file's identity")
+            .changed_ns
+    }
+
+    /// Waits until the filesystem holding `dir` stamps a new file with a later change time than
+    /// `after`, so a write from here on can't share its change time.
+    #[cfg(unix)]
+    pub(crate) fn past_change_time(dir: &Path, after: i128) -> anyhow::Result<()> {
+        let probe = dir.join("probe");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            std::fs::write(&probe, b"")?;
+            if changed_ns(&SourceVersion::read(String::new(), &probe)?) > after {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "the change time never advanced"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_version_changes_with_any_rewrite_of_the_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("song.flac");
+        std::fs::write(&path, b"first")?;
+        let first = SourceVersion::read("source".to_string(), &path)?;
+        assert_eq!(
+            SourceVersion::read("source".to_string(), &path)?,
+            first,
+            "an untouched file keeps its version"
+        );
+        let modified = std::fs::metadata(&path)?.modified()?;
+
+        past_change_time(dir.path(), changed_ns(&first))?;
+        std::fs::write(&path, b"other")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(modified)?;
+        let rewritten = SourceVersion::read("source".to_string(), &path)?;
+        let inode = |version: &SourceVersion| version.identity.map(|identity| identity.inode);
+        assert_eq!(
+            (rewritten.size, rewritten.modified_ns, inode(&rewritten)),
+            (first.size, first.modified_ns, inode(&first)),
+            "the rewrite keeps the size and modification time"
+        );
+        assert_ne!(rewritten, first, "the change time tells the rewrite apart");
+
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"third")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)?
+            .set_modified(modified)?;
+        std::fs::rename(&replacement, &path)?;
+        let replaced = SourceVersion::read("source".to_string(), &path)?;
+        assert_eq!(
+            (replaced.size, replaced.modified_ns),
+            (first.size, first.modified_ns)
+        );
+        assert_ne!(
+            inode(&replaced),
+            inode(&rewritten),
+            "another file took its place"
+        );
+        Ok(())
     }
 }
