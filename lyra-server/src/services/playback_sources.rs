@@ -160,6 +160,9 @@ pub(crate) struct SourceDescription {
     /// The audio's bits per sample; absent for lossy codecs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) bit_depth: Option<u32>,
+    /// The length of the whole file, however much of it the source plays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) file_duration_ms: Option<u64>,
 }
 
 impl From<&SourceFormat> for SourceDescription {
@@ -171,6 +174,7 @@ impl From<&SourceFormat> for SourceDescription {
             sample_rate_hz: format.sample_rate_hz,
             channels: format.channel_count,
             bit_depth: format.bit_depth,
+            file_duration_ms: format.file_duration_ms,
         }
     }
 }

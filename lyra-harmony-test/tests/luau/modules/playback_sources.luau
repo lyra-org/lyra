@@ -15,6 +15,7 @@ assert(source.channels == 1, `channels {source.channels}`)
 assert(source.bit_depth == nil, `a lossy codec has no bit depth, got {source.bit_depth}`)
 assert(source.bitrate_bps ~= nil and source.bitrate_bps > 0, `bitrate {source.bitrate_bps}`)
 assert(source.start_ms == nil and source.end_ms == nil, "a whole file has no span")
+assert(source.file_duration_ms ~= nil and source.file_duration_ms > 0, `file length {source.file_duration_ms}`)
 
 -- The entry comes with `include_entry`, without its full path for a caller who can't manage
 -- libraries.
@@ -25,6 +26,7 @@ assert(playback_sources.get({ ids.song })[ids.song].entry == nil, "no entry unas
 -- A track cut from a longer file plays a span of it.
 local part = sources[ids.part]
 assert(part.start_ms == 1000 and part.end_ms == 2000, `span {part.start_ms}-{part.end_ms}`)
+assert(part.file_duration_ms == source.file_duration_ms, "a span keeps its whole file's length")
 
 -- A track whose file a sync no longer found has no source, nor has an unknown id.
 assert(sources[ids.gone] == nil, "a missing file's track has no source")

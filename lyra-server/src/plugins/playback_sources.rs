@@ -291,9 +291,10 @@ fn source_to_table(
         sample_rate_hz,
         channels,
         bit_depth,
+        file_duration_ms,
     } = SourceDescription::from(&source.format);
 
-    let mut table = luau::OwnedTable::with_capacity(0, 9);
+    let mut table = luau::OwnedTable::with_capacity(0, 10);
     table.set_field("container", container.map(SourceContainer::as_str));
     table.set_field("codec", codec.map(SourceCodec::as_str));
     for (name, value) in [
@@ -304,6 +305,7 @@ fn source_to_table(
     ] {
         table.set_field(name, optional_u64(value.map(u64::from)));
     }
+    table.set_field("file_duration_ms", optional_u64(file_duration_ms));
     table.set_field("start_ms", optional_u64(source.start_ms));
     table.set_field("end_ms", optional_u64(source.end_ms));
     if include_entry {
@@ -456,6 +458,11 @@ impl DescribeInterface for SourceDescription {
                 "bit_depth",
                 Option::<u32>::luau_type(),
                 Some("The audio's bits per sample; absent for lossy codecs."),
+            ),
+            field(
+                "file_duration_ms",
+                Option::<u64>::luau_type(),
+                Some("The length of the whole file, however much of it the source plays."),
             ),
         ]);
         descriptor
