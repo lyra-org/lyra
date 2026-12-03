@@ -87,6 +87,13 @@ fn parse_copy_profiles(
         .map(Some)
 }
 
+/// The formats `format` names, in [`lyra_ffmpeg::SUPPORTED_FORMATS`] order.
+pub(crate) fn supported_formats() -> impl Iterator<Item = AudioFormat> {
+    lyra_ffmpeg::SUPPORTED_FORMATS
+        .iter()
+        .filter_map(|name| AudioFormat::parse(name))
+}
+
 fn parse_preferred_codecs(codec: Option<String>) -> Result<Vec<AudioCodec>, DeliveryError> {
     let Some(codec) = codec else {
         return Ok(Vec::new());
@@ -1131,9 +1138,14 @@ pub(crate) fn resolve_delivery(
         reasons,
     };
     if target.is_streaming() && !decision.is_streamable() {
+        let streamable = supported_formats()
+            .filter(AudioFormat::supports_streaming)
+            .map(|format| format.as_str())
+            .collect::<Vec<_>>();
         return Err(DeliveryError::bad_request(format!(
-            "Format '{}' does not support streaming. Use /api/download or choose a streamable format (mp3, flac, wav, ogg, webm, aac, m4a, opus, aiff).",
-            output_format.extension()
+            "Format '{}' does not support streaming. Use /api/download or choose a streamable format ({}).",
+            output_format.extension(),
+            streamable.join(", ")
         )));
     }
 
@@ -1986,7 +1998,7 @@ mod tests {
             bad_request_message(err),
             "Format 'caf' does not support streaming. \
              Use /api/download or choose a streamable format \
-             (mp3, flac, wav, ogg, webm, aac, m4a, opus, aiff)."
+             (mp3, flac, wav, ogg, webm, aac, m4a, opus, aiff, alac, wma)."
         );
 
         resolve_delivery(
