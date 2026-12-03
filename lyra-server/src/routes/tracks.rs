@@ -36,6 +36,7 @@ use crate::routes::request::bearer_credential;
 use crate::services::delivery::{
     self,
     DeliveryDescription,
+    HlsDeliveryDescription,
 };
 
 use crate::{
@@ -586,16 +587,15 @@ fn validate_playback_url_query(query: &PlaybackUrlQuery) -> Result<(), AppError>
     Ok(())
 }
 
-/// What the stream and download transports would deliver for this request.
-///
-/// HLS is not represented because it always survives: the playlist handler
-/// transcodes whatever the source is, and a codec it cannot honor is rejected
-/// here as a request error rather than as an absent transport.
+/// What each transport would deliver for this request.
 #[derive(Debug)]
 struct PlaybackTransports {
     /// Absent when the resolved container cannot be streamed.
     stream: Option<DeliveryDescription>,
     download: DeliveryDescription,
+    /// Always there: the playlist handler segments whatever the source is, and a codec it cannot
+    /// honor is rejected here as a request error rather than as an absent transport.
+    hls: HlsDeliveryDescription,
 }
 
 /// Resolves the request once against `source`, with its start offset applied and
@@ -639,14 +639,15 @@ fn resolve_playback_transports(
         .transpose()?;
 
     // Parsed last so an unusable hls_codec never outranks a stream-request error, then
-    // checked against the real profile so an hls_url is only minted when the playlist
-    // handler would answer the same way.
+    // resolved as the playlist handler resolves it, so an hls_url is only minted when that
+    // handler would answer the same way, and is described by the output it would segment.
     let hls_request = delivery::validate_request(None, query.hls_codec.clone(), None)?;
-    delivery::resolve_hls_output(&source, &hls_request, knobs)?;
+    let hls = delivery::resolve_hls_output(&source, &hls_request, knobs)?;
 
     Ok(PlaybackTransports {
         stream: stream.map(|decision| decision.describe(&source)),
         download: download.describe(&source),
+        hls: delivery::describe_hls_output(&hls, &source)?,
     })
 }
 
@@ -708,6 +709,7 @@ async fn create_track_playback_url(
         stream_url,
         stream_delivery,
         hls_url,
+        hls_delivery: transports.hls,
         download_url,
         download_delivery,
         expires_at: crate::services::timestamps::unix_secs_to_rfc3339_i64(expires_at),
@@ -889,6 +891,13 @@ struct PlaybackUrlResponse {
     )]
     stream_delivery: Option<DeliveryDescription>,
     hls_url: String,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "What `hls_url` delivers as minted, resolved as its playlist resolves it: the segments' container and audio, and whether the source's audio is segmented as it is. A `start_offset_ms` added per request can still turn segmenting the source as it is into an encode."
+        )
+    )]
+    hls_delivery: HlsDeliveryDescription,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(
         feature = "docgen",
@@ -930,7 +939,10 @@ fn create_track_playback_url_docs(op: TransformOperation) -> TransformOperation 
          `wait_for_transcode` may change per request.\n\n\
          `stream_delivery` and `download_delivery` describe what their URLs deliver without starting \
          anything: whether the source file is served as it is or transcoded and why, and the \
-         delivered container, codec, content type, bitrate, sample rate, channels and bit depth. They describe \
+         delivered container, codec, content type, bitrate, sample rate, channels and bit depth. \
+         `hls_delivery` describes the segments `hls_url` delivers likewise: whether the source's audio \
+         is segmented as it is, the segment container, and the codec, bitrate, sample rate, channels \
+         and bit depth of their audio. They describe \
          the URLs as minted: the start offset stays free per request for seeking, and an offset \
          turns a source served as it is into a transcode of the rest of it, in the source's own \
          format and codec where they can be encoded, and a lossy one at the source's bitrate.\n\n\
@@ -938,9 +950,10 @@ fn create_track_playback_url_docs(op: TransformOperation) -> TransformOperation 
          it cannot carry the result. `stream_url` is omitted when the request encodes into a container \
          that does not support streaming ({}); use `hls_url` or `download_url` instead. \
          `download_url` is omitted when the caller lacks download permission. `hls_url` is always \
-         present: HLS transcodes any source, and a track whose duration is not yet known returns a \
-         retryable 503 from the playlist endpoint rather than being omitted here. A token is minted \
-         only for a transport that is present, and `expires_at` is the earliest expiry among them.\n\n\
+         present: HLS delivers any source, segmenting its audio as it is or encoding it, and a \
+         track whose duration is not yet known returns a retryable 503 from the playlist endpoint \
+         rather than being omitted here. A token is minted only for a transport that is present, \
+         and `expires_at` is the earliest expiry among them.\n\n\
          Problems with the request itself are still errors rather than omissions: an unsupported or \
          unparseable `format`, `codec`, or `hls_codec`, a zero-valued knob, a `start_offset_ms` past \
          the end of the source, and a `codec` that cannot produce the requested `format` all return \

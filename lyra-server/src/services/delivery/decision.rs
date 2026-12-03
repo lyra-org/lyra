@@ -558,6 +558,24 @@ fn encoded_sample_rate(
         .map_err(|error| DeliveryError::Internal(error.into()))
 }
 
+/// The sample rate an encode with `codec` delivers, under a cap of `cap_hz`, of a source at
+/// `source_hz`, when known.
+pub(crate) fn delivered_sample_rate(
+    codec: AudioCodec,
+    cap_hz: Option<u32>,
+    source_hz: Option<u32>,
+) -> Result<Option<u32>, DeliveryError> {
+    Ok(match (cap_hz, source_hz) {
+        (Some(cap), source_hz) => Some(encoded_sample_rate(
+            codec,
+            source_hz.unwrap_or(cap),
+            Some(cap),
+        )?),
+        (None, Some(source_hz)) => Some(encoded_sample_rate(codec, source_hz, None)?),
+        (None, None) => codec.native_sample_rate_hz(),
+    })
+}
+
 /// Which endpoint a decision is being resolved for. Decides both whether the
 /// output container has to be streamable and which content type is delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -590,6 +608,17 @@ pub(crate) enum RateControl {
 }
 
 impl RateControl {
+    /// The target bitrate and VBR quality a description reports for `rate_control`.
+    pub(crate) fn described(rate_control: Option<Self>) -> (Option<u32>, Option<i32>) {
+        match rate_control {
+            Some(Self::TargetBitrate { bitrate_kbps } | Self::Abr { bitrate_kbps }) => {
+                (Some(bitrate_kbps.saturating_mul(1000)), None)
+            }
+            Some(Self::Quality(quality)) => (None, Some(quality)),
+            None => (None, None),
+        }
+    }
+
     /// The rate control of a lossy `codec` encode targeting `bitrate_kbps` of audio with
     /// `channels` channels: the codec's VBR mode for that bitrate when VBR is preferred and the
     /// codec has one, else the bitrate as a target. File deliveries and HLS both resolve it here,
@@ -752,7 +781,8 @@ pub(crate) struct DeliveryDescription {
     /// is, and absent when that is unknown.
     pub(crate) codec: Option<&'static str>,
     pub(crate) content_type: &'static str,
-    /// The target bitrate. Absent for lossless audio and for quality-based VBR.
+    /// A lossy encode's target bitrate, or the source's bitrate when it is served as it is; absent
+    /// for a lossless encode and for quality-based VBR.
     pub(crate) bitrate_bps: Option<u32>,
     /// The encoder's VBR quality, when it encodes by quality rather than bitrate.
     pub(crate) vbr_quality: Option<i32>,
@@ -782,13 +812,7 @@ impl DeliveryDecision {
                 source: source_description,
             };
         }
-        let (bitrate_bps, vbr_quality) = match self.encoder.rate_control {
-            Some(
-                RateControl::TargetBitrate { bitrate_kbps } | RateControl::Abr { bitrate_kbps },
-            ) => (Some(bitrate_kbps.saturating_mul(1000)), None),
-            Some(RateControl::Quality(quality)) => (None, Some(quality)),
-            None => (None, None),
-        };
+        let (bitrate_bps, vbr_quality) = RateControl::described(self.encoder.rate_control);
         DeliveryDescription {
             transcode: true,
             reasons: self.reasons.names(),
@@ -1112,15 +1136,7 @@ pub(crate) fn resolve_delivery(
     let sample_rate_hz = if direct_passthrough {
         source.format.sample_rate_hz
     } else {
-        match (encoder.sample_rate_hz, source.format.sample_rate_hz) {
-            (Some(cap), source_hz) => Some(encoded_sample_rate(
-                codec,
-                source_hz.unwrap_or(cap),
-                Some(cap),
-            )?),
-            (None, Some(source_hz)) => Some(encoded_sample_rate(codec, source_hz, None)?),
-            (None, None) => codec.native_sample_rate_hz(),
-        }
+        delivered_sample_rate(codec, encoder.sample_rate_hz, source.format.sample_rate_hz)?
     };
     let decision = DeliveryDecision {
         output_format,

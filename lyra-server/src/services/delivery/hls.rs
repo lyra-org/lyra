@@ -3,7 +3,10 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use lyra_ffmpeg::AudioCodec;
+use lyra_ffmpeg::{
+    AudioCodec,
+    HlsSegmentType,
+};
 
 use super::{
     DeliveryError,
@@ -17,6 +20,7 @@ use super::{
         SourceAudioChoice,
         TranscodePolicy,
         choose_source_audio,
+        delivered_sample_rate,
     },
     deliverable_source,
     reject_unbound_options,
@@ -32,6 +36,7 @@ use crate::services::{
         HlsCodecProfile,
         HlsOutputConfig,
     },
+    playback_sources::SourceDescription,
 };
 
 const HLS_DURATION_MISMATCH_WARN_THRESHOLD_MS: u64 = 10;
@@ -245,6 +250,72 @@ pub(crate) fn resolve_hls_output(
             converted(fallback.ok_or_else(|| bad_request(HlsError::UnsupportedCodec))?)
         }
     }
+}
+
+/// What an HLS playlist's segments deliver, in the shape the API reports it.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct HlsDeliveryDescription {
+    /// `false` when the source's audio is segmented as it is.
+    pub(crate) transcode: bool,
+    /// The segments' container: `mpegts` (MPEG-TS) or `fmp4` (fragmented MP4).
+    pub(crate) segment_container: &'static str,
+    /// The segments' audio codec, as FFmpeg names it.
+    pub(crate) codec: &'static str,
+    /// A lossy encode's target bitrate, or the source's bitrate when its audio is segmented as it
+    /// is; absent for a lossless encode and for quality-based VBR.
+    pub(crate) bitrate_bps: Option<u32>,
+    /// The encoder's VBR quality, when it encodes by quality rather than bitrate.
+    pub(crate) vbr_quality: Option<i32>,
+    pub(crate) sample_rate_hz: Option<u32>,
+    pub(crate) channels: Option<u32>,
+    /// The bits per sample of lossless audio segmented as it is; absent otherwise.
+    pub(crate) bit_depth: Option<u32>,
+    pub(crate) source: SourceDescription,
+}
+
+/// What `output`, an HLS output [`resolve_hls_output`] picked for `source`, delivers.
+pub(crate) fn describe_hls_output(
+    output: &HlsOutputConfig,
+    source: &ValidatedTrackSource,
+) -> Result<HlsDeliveryDescription, DeliveryError> {
+    let format = &source.format;
+    let profile = output.profile;
+    let segment_container = match profile.segment_type {
+        HlsSegmentType::MpegTs => "mpegts",
+        HlsSegmentType::FragmentedMp4 => "fmp4",
+    };
+    let description = if profile.is_copy {
+        HlsDeliveryDescription {
+            transcode: false,
+            segment_container,
+            codec: profile.codec.as_str(),
+            bitrate_bps: format.bitrate_bps,
+            vbr_quality: None,
+            sample_rate_hz: format.sample_rate_hz,
+            channels: format.channel_count,
+            bit_depth: format.bit_depth,
+            source: SourceDescription::from(format),
+        }
+    } else {
+        let (bitrate_bps, vbr_quality) = RateControl::described(output.rate_control);
+        HlsDeliveryDescription {
+            transcode: true,
+            segment_container,
+            codec: profile.codec.as_str(),
+            bitrate_bps,
+            vbr_quality,
+            sample_rate_hz: delivered_sample_rate(
+                profile.codec,
+                output.sample_rate_hz,
+                format.sample_rate_hz,
+            )?,
+            channels: output.channels.or(format.channel_count),
+            bit_depth: None,
+            source: SourceDescription::from(format),
+        }
+    };
+    Ok(description)
 }
 
 /// The output encoding with `profile` under `policy`.

@@ -32,8 +32,10 @@ pub(crate) use decision::{
     validate_request,
 };
 pub(crate) use hls::{
+    HlsDeliveryDescription,
     HlsPlaylistOptions,
     HlsRendition,
+    describe_hls_output,
     resolve_hls,
     resolve_hls_output,
 };

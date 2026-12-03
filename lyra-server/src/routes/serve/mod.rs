@@ -2292,6 +2292,103 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn playback_url_describes_what_its_hls_url_delivers() -> anyhow::Result<()> {
+        use crate::services::{
+            auth::media_tokens::validate_media_token,
+            delivery::{
+                HlsPlaylistOptions,
+                TrackAccess,
+                describe_hls_output,
+                resolve_hls,
+            },
+        };
+
+        let _guard = runtime_test_lock().await;
+        let test_dir = initialize_test_runtime().await?;
+        let track_id = prepare_streamable_track(&test_dir).await?;
+        let headers = create_user_with_permissions("hls-describing-listener", vec![]).await?;
+
+        for (options, expected) in [
+            (
+                "",
+                serde_json::json!({
+                    "transcode": true, "segment_container": "mpegts", "codec": "aac",
+                    "bitrate_bps": 192_000, "sample_rate_hz": 44_100, "channels": 1,
+                    "bit_depth": null,
+                }),
+            ),
+            (
+                "hls_codec=copy",
+                serde_json::json!({
+                    "transcode": false, "segment_container": "fmp4", "codec": "flac",
+                    "sample_rate_hz": 44_100, "channels": 1,
+                    "bit_depth": 16,
+                }),
+            ),
+            (
+                "hls_codec=opus&bitrate_bps=64000",
+                serde_json::json!({
+                    "transcode": true, "segment_container": "fmp4", "codec": "opus",
+                    "bitrate_bps": 64_000, "sample_rate_hz": 48_000, "channels": 1,
+                    "bit_depth": null,
+                }),
+            ),
+        ] {
+            let urls = playback_urls(&track_id, &headers, options).await?;
+            let described = &urls["hls_delivery"];
+            for (field, value) in expected.as_object().expect("an object") {
+                assert_eq!(&described[field], value, "{options}: {field}");
+            }
+            assert_eq!(described["source"]["codec"], "flac", "{options}");
+            if described["transcode"] == false {
+                assert_eq!(
+                    described["bitrate_bps"], described["source"]["bitrate_bps"],
+                    "{options}: the source's audio keeps its bitrate"
+                );
+            }
+
+            let query = urls["hls_url"]
+                .as_str()
+                .and_then(|url| url.split_once('?'))
+                .map(|(_, query)| query.to_string())
+                .ok_or_else(|| anyhow::anyhow!("hls_url has no query"))?;
+            let token = query
+                .strip_prefix("media_token=")
+                .ok_or_else(|| anyhow::anyhow!("hls_url has no token"))?;
+            let access = TrackAccess::MediaToken(Box::new(validate_media_token(
+                token,
+                TrackPurpose::HlsPlaylist,
+                &track_id,
+            )?));
+            let rendition = resolve_hls(
+                &track_id,
+                &access,
+                HlsPlaylistOptions::default().bound_to(&access)?,
+            )
+            .await?;
+            assert_eq!(
+                described,
+                &serde_json::to_value(describe_hls_output(&rendition.output, &rendition.source)?)?,
+                "{options}: the playlist resolves what was described"
+            );
+
+            let (status, _, playlist) =
+                send(Method::GET, format!("/{track_id}/hls.m3u8?{query}")).await?;
+            assert_eq!(status, StatusCode::OK, "{options}");
+            let segment = first_hls_segment(&playlist)?;
+            let extension = if expected["segment_container"] == "mpegts" {
+                ".ts"
+            } else {
+                ".m4s"
+            };
+            assert!(segment.ends_with(extension), "{options}: {segment}");
+        }
+
+        let _ = std::fs::remove_dir_all(test_dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_media_token_serves_only_the_delivery_it_was_issued_for() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         let test_dir = initialize_test_runtime().await?;
