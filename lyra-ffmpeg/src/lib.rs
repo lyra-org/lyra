@@ -18,6 +18,7 @@ pub use audio::{
     AudioVbrMode,
     SUPPORTED_CODECS,
     SUPPORTED_FORMATS,
+    missing_encoders,
 };
 pub use context::{
     EncoderProbe,

@@ -1982,6 +1982,12 @@ pub(crate) fn encoder_sample_rate(
     select_encoder_sample_rate(encoder, input_rate, cap)
 }
 
+/// Whether FFmpeg has an encoder registered under `encoder_name`.
+pub(crate) fn has_encoder(encoder_name: &str) -> bool {
+    ensure_ffmpeg_initialized();
+    to_cstring(encoder_name, "codec name").is_ok_and(|name| Codec::find_encoder(&name).is_some())
+}
+
 pub(crate) fn is_supported_sample_rate(rate: i32) -> bool {
     u32::try_from(rate).is_ok_and(|rate| SUPPORTED_SAMPLE_RATES_HZ.contains(&rate))
 }

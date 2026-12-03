@@ -418,6 +418,15 @@ pub const SUPPORTED_CODECS: &[&str] = &[
     "wma",
 ];
 
+/// The encoders of [`SUPPORTED_CODECS`] that the FFmpeg this process links lacks.
+pub fn missing_encoders() -> Vec<&'static str> {
+    SUPPORTED_CODECS
+        .iter()
+        .filter_map(|name| AudioCodec::parse(name)?.ffmpeg_encoder())
+        .filter(|encoder| !crate::context::has_encoder(encoder))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -446,6 +455,23 @@ mod tests {
             let format = AudioFormat::parse(name).expect("supported formats parse");
             assert_eq!(format.as_str(), *name);
         }
+    }
+
+    #[test]
+    fn codec_names_parse_back() {
+        for name in super::SUPPORTED_CODECS {
+            let codec = AudioCodec::parse(name).expect("supported codecs parse");
+            assert_eq!(codec.as_str(), *name);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "requires FFmpeg C APIs")]
+    fn missing_encoders_names_only_absent_encoders() {
+        assert!(super::missing_encoders().is_empty());
+        assert!(crate::context::has_encoder("aac"));
+        assert!(!crate::context::has_encoder("lyra-no-such-encoder"));
+        assert!(!crate::context::has_encoder("aac\0"));
     }
 
     #[test]
