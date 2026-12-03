@@ -144,6 +144,7 @@ fn build_info() -> BuildInfo {
 
 async fn run_server(build: BuildInfo, capture: Option<CaptureArgs>) -> Result<()> {
     let _tracing_guard = init_tracing();
+    services::transcoding::check_encoders()?;
     let loaded = config::load()?;
     // Validate the file before touching the port, directories, or database.
     let library = configured_library(&loaded.file)?;

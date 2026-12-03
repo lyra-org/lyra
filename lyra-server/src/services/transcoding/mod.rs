@@ -11,6 +11,17 @@ pub(crate) mod capacity;
 #[cfg(test)]
 pub(crate) mod testing;
 
+/// Fails when the FFmpeg this process links lacks an encoder a delivery can ask for.
+pub(crate) fn check_encoders() -> anyhow::Result<()> {
+    let missing = lyra_ffmpeg::missing_encoders();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "FFmpeg lacks audio encoders Lyra encodes with: {}",
+        missing.join(", ")
+    );
+    Ok(())
+}
+
 /// Empties the transcode cache directory left by a previous run and starts the sweeper for the
 /// current generation's cache.
 pub(crate) async fn initialize() {
