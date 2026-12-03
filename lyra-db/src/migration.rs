@@ -34,6 +34,7 @@ use super::bootstrap::{
 };
 
 mod cue_segment_cuts;
+mod source_file_lengths;
 
 /// The release before this version; its databases run every step in `STEPS`.
 pub(crate) const PREVIOUS_RELEASE: Option<&str> = Some("0.0.2");
@@ -42,7 +43,7 @@ pub(crate) type Step = fn(&mut DbAnyTransactionMut<'_>) -> anyhow::Result<()>;
 
 /// Rewrites stored data from the shape `PREVIOUS_RELEASE` left it in, one
 /// change at a time. Append only: databases record how many steps they ran.
-pub(crate) const STEPS: &[Step] = &[cue_segment_cuts::run];
+pub(crate) const STEPS: &[Step] = &[cue_segment_cuts::run, source_file_lengths::run];
 
 const STAMP_ALIAS: &str = "server";
 const VERSION_KEY: &str = "lyra_version";
