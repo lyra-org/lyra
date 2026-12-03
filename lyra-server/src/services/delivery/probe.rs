@@ -180,13 +180,13 @@ mod tests {
             entry_format: Some(lyra_ffmpeg::AudioFormat::Mp3),
             source_codec: Some(AudioCodec::Mp3),
             full_path: std::path::PathBuf::from("track.mp3"),
-            duration_ms: Some(20_000),
             start_ms: Some(1_000),
             end_ms: Some(5_000),
             format: lyra_db::track_sources::SourceFormat {
                 sample_rate_hz: Some(44_100),
                 channel_count: Some(2),
                 bitrate_bps: Some(257_000),
+                file_duration_ms: Some(20_000),
                 ..Default::default()
             },
             own_encodes: OwnEncodeProbes::default(),

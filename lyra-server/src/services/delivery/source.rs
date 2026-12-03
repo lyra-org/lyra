@@ -40,10 +40,9 @@ pub(crate) struct ValidatedTrackSource {
     pub(crate) entry_format: Option<AudioFormat>,
     pub(crate) source_codec: Option<AudioCodec>,
     pub(crate) full_path: PathBuf,
-    pub(crate) duration_ms: Option<u64>,
     pub(crate) start_ms: Option<u64>,
     pub(crate) end_ms: Option<u64>,
-    /// The source file's format and audio properties, as scanned.
+    /// The source file's format, audio properties and length, as scanned.
     pub(crate) format: lyra_db::track_sources::SourceFormat,
     /// What the encoder takes of the source's own-codec encodes, once [`deliverable_source`]
     /// probed them; until then, none, and a delivery doesn't re-encode the source in its own lossy
@@ -58,6 +57,24 @@ impl ValidatedTrackSource {
     pub(crate) fn is_trimmed(&self) -> bool {
         self.start_ms.is_some() || self.end_ms.is_some()
     }
+
+    /// Where in its file the source stops: its end, or the end of its file if that comes first,
+    /// as for a cue sheet's track whose next one starts past the end of the file.
+    fn stop_ms(&self) -> Option<u64> {
+        match (self.end_ms, self.format.file_duration_ms) {
+            (Some(end_ms), Some(file_ms)) => Some(end_ms.min(file_ms)),
+            (end_ms, file_ms) => end_ms.or(file_ms),
+        }
+    }
+
+    /// How long the source plays, from its start, or its file's, to where it stops; `None` when
+    /// that is unknown or the source plays nothing.
+    pub(crate) fn duration_ms(&self) -> Option<u64> {
+        let start_ms = self.start_ms.unwrap_or(0);
+        self.stop_ms()
+            .filter(|stop_ms| *stop_ms > start_ms)
+            .map(|stop_ms| stop_ms - start_ms)
+    }
 }
 
 /// `source` as a delivery reads it: with the request's start offset applied, and its own-codec
@@ -67,14 +84,6 @@ pub(crate) async fn deliverable_source(
     start_offset_ms: Option<u64>,
 ) -> Result<ValidatedTrackSource, DeliveryError> {
     probe_own_encodes(apply_request_start_offset(source, start_offset_ms)?).await
-}
-
-/// The length of a source that ends before its file does; one without a start starts with it.
-pub(crate) fn source_range_duration_ms(start_ms: Option<u64>, end_ms: Option<u64>) -> Option<u64> {
-    let start_ms = start_ms.unwrap_or(0);
-    end_ms
-        .filter(|end_ms| *end_ms > start_ms)
-        .map(|end_ms| end_ms - start_ms)
 }
 
 pub(crate) fn apply_request_start_offset(
@@ -89,25 +98,18 @@ pub(crate) fn apply_request_start_offset(
         return Ok(source);
     }
 
-    let current_start_ms = source.start_ms.unwrap_or(0);
-    let next_start_ms = current_start_ms
+    let next_start_ms = source
+        .start_ms
+        .unwrap_or(0)
         .checked_add(start_offset_ms)
         .ok_or_else(|| DeliveryError::bad_request("start_offset_ms is too large"))?;
-
-    if let Some(end_ms) = source.end_ms {
-        if next_start_ms >= end_ms {
-            return Err(DeliveryError::bad_request(
-                "start_offset_ms exceeds the available source duration",
-            ));
-        }
-    } else if let Some(duration_ms) = source.duration_ms.filter(|duration_ms| *duration_ms > 0) {
-        if start_offset_ms >= duration_ms {
-            return Err(DeliveryError::bad_request(
-                "start_offset_ms exceeds the available source duration",
-            ));
-        }
-
-        source.duration_ms = Some(duration_ms - start_offset_ms);
+    if source
+        .stop_ms()
+        .is_some_and(|stop_ms| next_start_ms >= stop_ms)
+    {
+        return Err(DeliveryError::bad_request(
+            "start_offset_ms exceeds the available source duration",
+        ));
     }
 
     source.start_ms = Some(next_start_ms);
@@ -230,7 +232,6 @@ pub(crate) async fn validate_and_get_track_source(
             .codec
             .and_then(playback_source_service::transcoder_codec),
         full_path: source.full_path,
-        duration_ms: track.duration_ms,
         start_ms: source.start_ms,
         end_ms: source.end_ms,
         format: source.format,
@@ -242,8 +243,12 @@ pub(crate) async fn validate_and_get_track_source(
 mod tests {
     use super::*;
 
-    /// A 20 s track's source playing `start_ms..end_ms` of its file.
-    fn source(start_ms: Option<u64>, end_ms: Option<u64>) -> ValidatedTrackSource {
+    /// A source playing `start_ms..end_ms` of a file `file_duration_ms` long.
+    fn source(
+        start_ms: Option<u64>,
+        end_ms: Option<u64>,
+        file_duration_ms: Option<u64>,
+    ) -> ValidatedTrackSource {
         ValidatedTrackSource {
             source_id: DbId(2),
             source_public_id: "source".to_string(),
@@ -253,39 +258,83 @@ mod tests {
             entry_format: Some(AudioFormat::Flac),
             source_codec: Some(AudioCodec::Flac),
             full_path: PathBuf::from("track.flac"),
-            duration_ms: Some(20_000),
             start_ms,
             end_ms,
-            format: Default::default(),
+            format: lyra_db::track_sources::SourceFormat {
+                file_duration_ms,
+                ..Default::default()
+            },
             own_encodes: Default::default(),
         }
     }
 
     #[test]
     fn a_source_ending_before_its_file_without_a_start_runs_from_its_start() {
-        assert_eq!(source_range_duration_ms(None, Some(20_000)), Some(20_000));
+        let cut = source(None, Some(20_000), Some(60_000));
+        assert_eq!(cut.duration_ms(), Some(20_000));
 
-        let offset = apply_request_start_offset(source(None, Some(20_000)), Some(5_000))
+        let offset = apply_request_start_offset(cut.clone(), Some(5_000))
             .expect("the offset is within the source");
         assert_eq!(
             (offset.start_ms, offset.end_ms),
             (Some(5_000), Some(20_000))
         );
-        assert_eq!(
-            source_range_duration_ms(offset.start_ms, offset.end_ms),
-            Some(15_000)
-        );
-        assert!(apply_request_start_offset(source(None, Some(20_000)), Some(20_000)).is_err());
+        assert_eq!(offset.duration_ms(), Some(15_000));
+        assert!(apply_request_start_offset(cut, Some(20_000)).is_err());
     }
 
     #[test]
-    fn a_source_starting_into_its_file_without_an_end_runs_for_its_track() {
-        assert_eq!(source_range_duration_ms(Some(40_000), None), None);
+    fn a_source_starting_into_its_file_without_an_end_runs_to_the_end_of_its_file() {
+        let last = source(Some(40_000), None, Some(60_000));
+        assert_eq!(last.duration_ms(), Some(20_000));
 
-        let offset = apply_request_start_offset(source(Some(40_000), None), Some(5_000))
-            .expect("the offset is within the track");
+        let offset = apply_request_start_offset(last.clone(), Some(5_000))
+            .expect("the offset is within the file");
         assert_eq!((offset.start_ms, offset.end_ms), (Some(45_000), None));
-        assert_eq!(offset.duration_ms, Some(15_000));
-        assert!(apply_request_start_offset(source(Some(40_000), None), Some(20_000)).is_err());
+        assert_eq!(offset.duration_ms(), Some(15_000));
+        assert!(apply_request_start_offset(last, Some(20_000)).is_err());
+    }
+
+    #[test]
+    fn a_whole_file_runs_for_the_file() {
+        let whole = source(None, None, Some(60_000));
+        assert_eq!(whole.duration_ms(), Some(60_000));
+
+        let offset = apply_request_start_offset(whole.clone(), Some(59_000))
+            .expect("the offset is within the file");
+        assert_eq!(offset.duration_ms(), Some(1_000));
+        assert!(apply_request_start_offset(whole, Some(60_000)).is_err());
+    }
+
+    #[test]
+    fn a_source_ending_past_its_file_stops_with_the_file() {
+        let overlong = source(Some(1_000), Some(30_000), Some(12_000));
+        assert_eq!(overlong.duration_ms(), Some(11_000));
+
+        let offset = apply_request_start_offset(overlong.clone(), Some(10_000))
+            .expect("the offset is within the file");
+        assert_eq!(offset.duration_ms(), Some(1_000));
+        assert!(apply_request_start_offset(overlong, Some(17_000)).is_err());
+
+        let unprobed = source(Some(1_000), Some(30_000), None);
+        assert_eq!(unprobed.duration_ms(), Some(29_000));
+    }
+
+    #[test]
+    fn a_source_of_a_file_of_unknown_length_has_no_length_and_no_bound() {
+        assert_eq!(source(None, None, None).duration_ms(), None);
+        assert_eq!(source(Some(40_000), None, None).duration_ms(), None);
+
+        let offset = apply_request_start_offset(source(Some(40_000), None, None), Some(5_000))
+            .expect("nothing bounds the offset");
+        assert_eq!(offset.start_ms, Some(45_000));
+        assert_eq!(offset.duration_ms(), None);
+    }
+
+    #[test]
+    fn an_end_bounds_a_source_before_its_file_length_does() {
+        let cut = source(Some(1_000), Some(5_000), Some(60_000));
+        assert_eq!(cut.duration_ms(), Some(4_000));
+        assert!(apply_request_start_offset(cut, Some(4_000)).is_err());
     }
 }

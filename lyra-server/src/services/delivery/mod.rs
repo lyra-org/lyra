@@ -48,7 +48,6 @@ pub(crate) use source::apply_request_start_offset;
 pub(crate) use source::{
     ValidatedTrackSource,
     deliverable_source,
-    source_range_duration_ms,
     validate_and_get_track_source,
 };
 

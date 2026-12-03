@@ -951,7 +951,7 @@ fn create_track_playback_url_docs(op: TransformOperation) -> TransformOperation 
          that does not support streaming ({}); use `hls_url` or `download_url` instead. \
          `download_url` is omitted when the caller lacks download permission. `hls_url` is always \
          present: HLS delivers any source, segmenting its audio as it is or encoding it, and a \
-         track whose duration is not yet known returns a retryable 503 from the playlist endpoint \
+         source whose duration is not yet known returns a retryable 503 from the playlist endpoint \
          rather than being omitted here. A token is minted only for a transport that is present, \
          and `expires_at` is the earliest expiry among them.\n\n\
          Problems with the request itself are still errors rather than omissions: an unsupported or \
@@ -3760,13 +3760,13 @@ mod tests {
             entry_format: Some(lyra_ffmpeg::AudioFormat::Flac),
             source_codec: Some(lyra_ffmpeg::AudioCodec::Flac),
             full_path: std::path::PathBuf::from("track.flac"),
-            duration_ms: Some(20_000),
             start_ms: None,
             end_ms: None,
             format: lyra_db::track_sources::SourceFormat {
                 sample_rate_hz: Some(96_000),
                 channel_count: Some(2),
                 bitrate_bps: Some(900_000),
+                file_duration_ms: Some(20_000),
                 ..Default::default()
             },
             own_encodes: Default::default(),

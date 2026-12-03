@@ -733,62 +733,104 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn apply_request_start_offset_reduces_duration_for_full_track_sources() {
-        let source = ValidatedTrackSource {
-            source_id: agdb::DbId(2),
-            source_public_id: "source-pub-2".to_string(),
-            version: crate::services::playback_sources::SourceVersion::fixed("source-pub-2"),
-            track_public_id: "track-pub-test".to_string(),
-            input_path: "track.flac".to_string(),
-            entry_format: Some(AudioFormat::Flac),
-            source_codec: Some(AudioCodec::Flac),
-            full_path: PathBuf::from("track.flac"),
-            duration_ms: Some(20_000),
-            start_ms: None,
-            end_ms: None,
-            format: lyra_db::track_sources::SourceFormat {
-                sample_rate_hz: Some(96_000),
-                channel_count: Some(2),
-                bitrate_bps: Some(900_000),
-                ..Default::default()
-            },
-            own_encodes: Default::default(),
+    /// The track's primary file is gone, so it plays from its other source, whose file is a minute
+    /// shorter than the track's stored length.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fallback_source_is_timed_by_its_own_file() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        let test_dir = initialize_test_runtime().await?;
+        let track_id = prepare_streamable_track(&test_dir).await?;
+        let headers = create_user_with_permissions("fallback-listener", vec![]).await?;
+        let auth = crate::services::auth::require_auth(bearer_credential(&headers)).await?;
+        let (fallback, file_ms) = {
+            let mut db = STATE.db.write().await;
+            let track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &track_id)?.expect("track");
+            let [fallback]: [lyra_db::TrackSource; 1] =
+                lyra_db::track_sources::get_by_track(&db, track_db_id)?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("the fixture has one source"))?;
+            let file_ms = fallback
+                .file_duration_ms
+                .expect("the scan read the file's length");
+            let mut track = lyra_db::tracks::get_by_id(&*db, track_db_id)?.expect("track");
+            track.set_duration_ms(file_ms + 60_000);
+            lyra_db::tracks::update(&mut db, &track)?;
+
+            let gone = lyra_db::Entry {
+                db_id: None,
+                id: nanoid(),
+                full_path: test_dir.join("gone.flac"),
+                kind: lyra_db::entries::EntryKind::File,
+                file_kind: Some("audio".to_string()),
+                name: "gone.flac".to_string(),
+                hash: None,
+                size: 1,
+                file_modified_at_ms: 1,
+                file_created_at_ms: 1,
+                synced_at_ms: None,
+                missing_at_ms: None,
+                rejected_at_ms: None,
+                lrc_size: None,
+                lrc_modified_at_ms: None,
+            };
+            let gone = db
+                .exec_mut(agdb::QueryBuilder::insert().element(&gone).query())?
+                .ids()[0];
+            lyra_db::entries::set_missing(&mut *db, &[gone], 1)?;
+            db.transaction_mut(|t| {
+                lyra_db::track_sources::upsert(
+                    t,
+                    track_db_id,
+                    gone,
+                    lyra_db::track_sources::TrackSourceUpsert {
+                        source_kind: "embedded_tags".to_string(),
+                        source_key: "gone-primary".to_string(),
+                        is_primary: true,
+                        start_ms: None,
+                        end_ms: None,
+                        format: Default::default(),
+                    },
+                    None,
+                )
+            })?;
+            (fallback.id, file_ms)
         };
-
-        let offset_source =
-            apply_request_start_offset(source, Some(5_000)).expect("offset should be applied");
-        assert_eq!(offset_source.start_ms, Some(5_000));
-        assert_eq!(offset_source.duration_ms, Some(15_000));
-    }
-
-    #[test]
-    fn apply_request_start_offset_stacks_on_existing_source_range() {
-        let source = ValidatedTrackSource {
-            source_id: agdb::DbId(2),
-            source_public_id: "source-pub-2".to_string(),
-            version: crate::services::playback_sources::SourceVersion::fixed("source-pub-2"),
-            track_public_id: "track-pub-test".to_string(),
-            input_path: "track.flac".to_string(),
-            entry_format: Some(AudioFormat::Flac),
-            source_codec: Some(AudioCodec::Flac),
-            full_path: PathBuf::from("track.flac"),
-            duration_ms: Some(20_000),
-            start_ms: Some(10_000),
-            end_ms: Some(30_000),
-            format: lyra_db::track_sources::SourceFormat {
-                sample_rate_hz: Some(96_000),
-                channel_count: Some(2),
-                bitrate_bps: Some(900_000),
-                ..Default::default()
-            },
-            own_encodes: Default::default(),
+        let access = |purpose| crate::services::delivery::TrackAccess::Credential {
+            holder: auth.holder(),
+            purpose,
         };
+        let delivery_error = |error| anyhow::anyhow!("{error:?}");
 
-        let offset_source =
-            apply_request_start_offset(source, Some(5_000)).expect("offset should stack");
-        assert_eq!(offset_source.start_ms, Some(15_000));
-        assert_eq!(offset_source.end_ms, Some(30_000));
+        let rendition = crate::services::delivery::resolve_hls(
+            &track_id,
+            &access(TrackPurpose::HlsPlaylist),
+            Default::default(),
+        )
+        .await
+        .map_err(delivery_error)?;
+        assert_eq!(rendition.source.source_public_id, fallback);
+        assert_eq!(rendition.duration_ms, file_ms);
+
+        let source = crate::services::delivery::validate_and_get_track_source(
+            &track_id,
+            &access(TrackPurpose::Stream),
+        )
+        .await
+        .map_err(delivery_error)?;
+        let past_the_file = AppError::from(
+            apply_request_start_offset(source.clone(), Some(file_ms + 1_000))
+                .expect_err("the offset is past the file, though within the track"),
+        );
+        assert_eq!(
+            past_the_file.into_response().status(),
+            StatusCode::BAD_REQUEST
+        );
+        let near_the_end =
+            apply_request_start_offset(source, Some(file_ms - 1_000)).map_err(delivery_error)?;
+        assert_eq!(near_the_end.duration_ms(), Some(1_000));
+
+        let _ = std::fs::remove_dir_all(test_dir);
+        Ok(())
     }
 
     #[test]
@@ -802,13 +844,13 @@ pub(crate) mod tests {
             entry_format: Some(AudioFormat::Flac),
             source_codec: Some(AudioCodec::Flac),
             full_path: PathBuf::from("track.flac"),
-            duration_ms: Some(20_000),
             start_ms: Some(10_000),
             end_ms: Some(30_000),
             format: lyra_db::track_sources::SourceFormat {
                 sample_rate_hz: Some(96_000),
                 channel_count: Some(2),
                 bitrate_bps: Some(900_000),
+                file_duration_ms: Some(60_000),
                 ..Default::default()
             },
             own_encodes: Default::default(),

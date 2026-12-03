@@ -24,7 +24,6 @@ use super::{
     },
     deliverable_source,
     reject_unbound_options,
-    source_range_duration_ms,
     validate_and_get_track_source,
     validate_request,
 };
@@ -38,8 +37,6 @@ use crate::services::{
     },
     playback_sources::SourceDescription,
 };
-
-const HLS_DURATION_MISMATCH_WARN_THRESHOLD_MS: u64 = 10;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HlsPlaylistOptions {
@@ -107,24 +104,9 @@ pub(crate) async fn resolve_hls(
         start_offset_ms,
     )
     .await?;
-    if let (Some(track_duration_ms), Some(range_duration_ms)) = (
-        source.duration_ms.filter(|duration_ms| *duration_ms > 0),
-        source_range_duration_ms(source.start_ms, source.end_ms),
-    ) && track_duration_ms.abs_diff(range_duration_ms) >= HLS_DURATION_MISMATCH_WARN_THRESHOLD_MS
-    {
-        tracing::warn!(
-            track_id,
-            source_db_id = source.source_id.0,
-            track_duration_ms,
-            range_duration_ms,
-            "HLS playlist duration differs from source range; using source range duration"
-        );
-    }
-    let duration_ms =
-        resolve_hls_playlist_duration_ms(source.duration_ms, source.start_ms, source.end_ms)
-            .ok_or_else(|| {
-                DeliveryError::service_unavailable("HLS requires a known positive track duration")
-            })?;
+    let duration_ms = source.duration_ms().ok_or_else(|| {
+        DeliveryError::service_unavailable("HLS requires a known positive source duration")
+    })?;
     let validated = validate_request(None, codec, None)?;
     let knobs = TranscodeKnobs {
         bitrate_bps,
@@ -139,18 +121,6 @@ pub(crate) async fn resolve_hls(
         duration_ms,
         output,
     })
-}
-
-fn resolve_hls_playlist_duration_ms(
-    track_duration_ms: Option<u64>,
-    start_ms: Option<u64>,
-    end_ms: Option<u64>,
-) -> Option<u64> {
-    if let Some(duration_ms) = source_range_duration_ms(start_ms, end_ms) {
-        return Some(duration_ms);
-    }
-
-    track_duration_ms.filter(|duration_ms| *duration_ms > 0)
 }
 
 fn bitrate_kbps_from_bps(bitrate_bps: u32) -> u32 {
@@ -403,13 +373,13 @@ mod tests {
             entry_format: format,
             source_codec: Some(codec),
             full_path: std::path::PathBuf::from("track"),
-            duration_ms: Some(20_000),
             start_ms,
             end_ms: start_ms.map(|start_ms| start_ms + 10_000),
             format: lyra_db::track_sources::SourceFormat {
                 sample_rate_hz: Some(44_100),
                 channel_count: Some(2),
                 bitrate_bps: Some(320_000),
+                file_duration_ms: Some(20_000),
                 ..Default::default()
             },
             own_encodes: Default::default(),
@@ -645,25 +615,5 @@ mod tests {
                 "{bitrate_bps}"
             );
         }
-    }
-
-    #[test]
-    fn resolve_hls_playlist_duration_prefers_source_range_over_track_duration() {
-        assert_eq!(
-            resolve_hls_playlist_duration_ms(Some(21_452), Some(1_000), Some(99_000)),
-            Some(98_000)
-        );
-    }
-
-    #[test]
-    fn resolve_hls_playlist_duration_falls_back_to_source_range() {
-        assert_eq!(
-            resolve_hls_playlist_duration_ms(None, Some(12_000), Some(18_250)),
-            Some(6_250)
-        );
-        assert_eq!(
-            resolve_hls_playlist_duration_ms(None, Some(12_000), None),
-            None
-        );
     }
 }

@@ -1253,13 +1253,13 @@ mod tests {
             entry_format: Some(AudioFormat::Flac),
             source_codec: Some(AudioCodec::Flac),
             full_path: PathBuf::from("track.flac"),
-            duration_ms: Some(20_000),
             start_ms,
             end_ms,
             format: lyra_db::track_sources::SourceFormat {
                 sample_rate_hz: Some(96_000),
                 channel_count: Some(2),
                 bitrate_bps: Some(900_000),
+                file_duration_ms: Some(20_000),
                 ..Default::default()
             },
             own_encodes: Default::default(),
