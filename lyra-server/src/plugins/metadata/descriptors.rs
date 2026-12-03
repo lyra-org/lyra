@@ -338,7 +338,7 @@ fn metadata_interfaces() -> Vec<InterfaceDescriptor> {
                 described_field(
                     "library",
                     ty("IdLinkLocale"),
-                    "Locale of the request's library, else the entity's library with the lowest db id.",
+                    "Locale of the request's library, else that of the entity's library with the lowest db id that the caller sees.",
                 ),
                 described_field(
                     "external_ids",

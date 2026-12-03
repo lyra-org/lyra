@@ -1912,6 +1912,95 @@ fn release_link_urls(runtime: &PluginExecutor, release: &str) -> Result<String> 
 }
 
 #[test]
+fn entities_links_take_their_locale_only_from_libraries_the_caller_sees() -> Result<()> {
+    let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
+    crate::plugins::testing::init_default_test_state()?;
+    let (release, hidden, shown, principal) = futures::executor::block_on(async {
+        let mut db = crate::services::STATE.db.write().await;
+        let library = |db: &mut agdb::DbAny, name: &str, language: &str| -> Result<agdb::DbId> {
+            let library = lyra_db::test_db::insert_library(db, name, &format!("/{name}"))?;
+            db.exec_mut(
+                agdb::QueryBuilder::insert()
+                    .values_uniform([("language", language).into()])
+                    .ids(library)
+                    .query(),
+            )?;
+            Ok(library)
+        };
+        let hidden = library(&mut db, "hidden", "jpn")?;
+        let shown = library(&mut db, "shown", "eng")?;
+        let release = lyra_db::fixtures::insert_release(&mut db, "Locale Release")?;
+        for library in [hidden, shown] {
+            lyra_db::fixtures::connect(&mut db, library, release)?;
+        }
+        lyra_db::external_ids::upsert(
+            &mut db,
+            release,
+            "locale-links",
+            "localized_id",
+            "x",
+            lyra_db::IdSource::Resolved,
+        )?;
+        let user = lyra_db::test_db::insert_user(&mut db, "locale-viewer")?;
+        lyra_db::libraries::grant_access(
+            &mut db,
+            user,
+            shown,
+            lyra_db::libraries::AccessKind::ReadWrite,
+        )?;
+        let (hidden, shown) = (public_id(&*db, hidden)?, public_id(&*db, shown)?);
+        let principal = crate::services::auth::Principal::for_user(
+            &db,
+            user,
+            Vec::new(),
+            std::collections::HashSet::from([shown.clone()]),
+        );
+        anyhow::Ok((public_id(&*db, release)?, hidden, shown, principal))
+    })?;
+    let runtime = link_runtime()?;
+    runtime.run_plugin_source(
+        "demo",
+        "init.luau",
+        &br#"
+            local metadata = require("@lyra/metadata")
+            local provider = metadata.Provider.new("locale-links")
+            provider:id({ id_type = "localized_id", entity = "release", scheme = "test:localized-id" }, function(id, ctx)
+                return `https://example.test/{ctx.library.language or "none"}/{id}`
+            end)
+        "#[..],
+    )?;
+    let url = |library: Option<&str>| -> Result<Vec<luau::Value>> {
+        let library = library.map_or_else(|| "nil".to_string(), |id| format!(r#""{id}""#));
+        let mut context = CallContext {
+            origin: plugin_origin("demo", "links.luau"),
+            ..CallContext::default()
+        };
+        seed_caller_principal(&mut context, principal.clone());
+        runtime.eval_plugin_source_with_call_context(
+            format!(
+                r#"
+                    local entities = require("@lyra/entities")
+                    local options = {{ include = "links", library_id = {library} }}
+                    return entities.get({{ "{release}" }}, options)["{release}"].includes.links[1].url
+                "#
+            )
+            .into_bytes(),
+            context,
+        )
+    };
+    let text = |value: &str| vec![luau::Value::String(value.as_bytes().to_vec())];
+
+    assert_eq!(url(None)?, text("https://example.test/eng/x"));
+    assert_eq!(url(Some(&shown))?, text("https://example.test/eng/x"));
+    assert_eq!(
+        url(Some(&hidden))?,
+        text("https://example.test/eng/x"),
+        "a library the caller can't see counts as none"
+    );
+    Ok(())
+}
+
+#[test]
 fn entities_links_isolate_failing_slow_and_unsafe_generators() -> Result<()> {
     let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
     crate::plugins::testing::init_default_test_state()?;

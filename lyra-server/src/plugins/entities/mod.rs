@@ -42,7 +42,6 @@ use crate::{
     },
 };
 use agdb::QueryId;
-use lyra_db::DbAsync;
 
 /// The `options` argument of `get`.
 #[derive(Default)]
@@ -148,13 +147,13 @@ impl EntitiesModule {
         let scoped = ViewerDb::from_call_frame(&vm, &context)?;
         let mut keys = Vec::new();
         let projections = project_with_links(
-            scoped.handle(),
+            &scoped,
             &vm,
             &context,
             run_generators,
             &includes,
             library_id,
-            |db, library_id, id_includes| {
+            |db, viewer, library_id, id_includes| {
                 let mut resolved_keys = Vec::new();
                 let mut query_ids = Vec::new();
                 for key in ids.0 {
@@ -164,10 +163,9 @@ impl EntitiesModule {
                     resolved_keys.push(key);
                     query_ids.push(QueryId::Id(db_id));
                 }
-                let viewer = scoped.viewer(db)?;
                 let projections = project_visible_entities(
                     db,
-                    &viewer,
+                    viewer,
                     query_ids,
                     &includes,
                     library_id,
@@ -193,10 +191,32 @@ impl EntitiesModule {
     }
 }
 
+/// The node `library_id` names, which must be a library a restricted viewer sees; one it doesn't
+/// counts as none.
+fn visible_library(
+    db: &agdb::DbAny,
+    viewer: &crate::services::catalog::Viewer,
+    library_id: &str,
+) -> luau::runtime::Result<Option<agdb::DbId>> {
+    use crate::services::auth::access::{
+        self,
+        AccessError,
+    };
+
+    let Some(principal) = viewer.restricted() else {
+        return ids::db_id(db, library_id);
+    };
+    match access::resolve_library_db_id(db, principal, library_id) {
+        Ok(library) => Ok(Some(library)),
+        Err(AccessError::LibraryNotFound(_)) => Ok(None),
+        Err(error) => Err(crate::plugins::runtime_error(error)),
+    }
+}
+
 /// Projects under one DB read, then resolves the `links` include after the
 /// lock is released, since generator functions may use the database.
 async fn project_with_links(
-    db: DbAsync,
+    scoped: &ViewerDb,
     vm: &luau::Vm,
     context: &luau::CallContext,
     run_generators: bool,
@@ -204,6 +224,7 @@ async fn project_with_links(
     library_id: Option<String>,
     project: impl FnOnce(
         &agdb::DbAny,
+        &crate::services::catalog::Viewer,
         Option<agdb::DbId>,
         &mut IdIncludes<'_>,
     ) -> luau::runtime::Result<Vec<EntityProjectionInfo>>,
@@ -223,16 +244,16 @@ async fn project_with_links(
         )
     };
     let (mut projections, links) = {
-        let db = db.read().await;
+        let (db, viewer) = scoped.read().await?;
         let library_id = match library_id {
-            Some(library_id) => ids::db_id(&*db, &library_id)?,
+            Some(library_id) => visible_library(&db, &viewer, &library_id)?,
             None => None,
         };
         let mut id_includes = IdIncludes::new(&schemes, includes);
-        let projections = project(&db, library_id, &mut id_includes)?;
+        let projections = project(&db, &viewer, library_id, &mut id_includes)?;
         let links = match (generators, id_includes.into_link_rows()) {
             (Some(generators), Some(rows)) => {
-                let targets = id_link_targets(&db, rows, library_id, &generators)?;
+                let targets = id_link_targets(&db, &viewer, rows, library_id, &generators)?;
                 Some((generators, targets))
             }
             _ => None,
@@ -443,7 +464,7 @@ fn entity_interfaces() -> Vec<harmony_luau::InterfaceDescriptor> {
         name: "library_id",
         ty: Option::<String>::luau_type(),
         description: Some(
-            "The library whose locale `links` follow, and under whose root `tracks` read lookup hints from paths. Defaults to none.",
+            "The library whose locale `links` follow, and under whose root `tracks` read lookup hints from paths. Defaults to none, as does a library the caller can't see.",
         ),
     });
     vec![

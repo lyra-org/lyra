@@ -107,6 +107,8 @@ pub(crate) use dedup::{
     merge_release_into_inside_tx,
     release_library_ids,
 };
+#[cfg(test)]
+pub(crate) use links::IdLinkGenerator;
 pub(crate) use links::{
     ID_LINK_BATCH_TIMEOUT,
     ID_LINK_CALL_BUDGET,
