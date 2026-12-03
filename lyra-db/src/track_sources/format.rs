@@ -114,8 +114,8 @@ source_format_enum! {
     }
 }
 
-/// A track source's container, codec and audio properties, each absent when the scan couldn't
-/// tell. A CUE segment shares its file's.
+/// A track source's container, codec, audio properties and length, each absent when the scan
+/// couldn't tell. A CUE segment shares its file's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SourceFormat {
     pub container: Option<SourceContainer>,
@@ -124,4 +124,6 @@ pub struct SourceFormat {
     pub channel_count: Option<u32>,
     pub bit_depth: Option<u32>,
     pub bitrate_bps: Option<u32>,
+    /// The length of the whole file, wherever the source starts or ends in it.
+    pub file_duration_ms: Option<u64>,
 }

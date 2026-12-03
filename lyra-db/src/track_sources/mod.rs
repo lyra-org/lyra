@@ -39,6 +39,7 @@ pub struct TrackSource {
     pub channel_count: Option<u32>,
     pub bit_depth: Option<u32>,
     pub bitrate_bps: Option<u32>,
+    pub file_duration_ms: Option<u64>,
 }
 
 impl TrackSource {
@@ -50,6 +51,7 @@ impl TrackSource {
             channel_count: self.channel_count,
             bit_depth: self.bit_depth,
             bitrate_bps: self.bitrate_bps,
+            file_duration_ms: self.file_duration_ms,
         }
     }
 }
@@ -265,6 +267,7 @@ pub fn upsert(
         channel_count: source.format.channel_count,
         bit_depth: source.format.bit_depth,
         bitrate_bps: source.format.bitrate_bps,
+        file_duration_ms: source.format.file_duration_ms,
     };
 
     let source_id = match existing_id {
@@ -281,6 +284,7 @@ pub fn upsert(
                     ("channel_count", source_node.channel_count.is_none()),
                     ("bit_depth", source_node.bit_depth.is_none()),
                     ("bitrate_bps", source_node.bitrate_bps.is_none()),
+                    ("file_duration_ms", source_node.file_duration_ms.is_none()),
                 ],
                 &source_node,
             )?;

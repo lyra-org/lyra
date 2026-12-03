@@ -1808,6 +1808,7 @@ mod tests {
             channel_count: None,
             bit_depth: None,
             bitrate_bps: None,
+            file_duration_ms: None,
         };
         let source_id = db
             .exec_mut(QueryBuilder::insert().element(&source).query())?

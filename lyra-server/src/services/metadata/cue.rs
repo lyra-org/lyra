@@ -20,7 +20,6 @@ use anyhow::{
     Context,
     anyhow,
 };
-use lofty::file::AudioFile;
 use lyra_metadata::{
     extract_year,
     extract_year_from_file_path_for_canonical,
@@ -595,9 +594,8 @@ pub(super) async fn parse_cue_metadata_for_entry(
     let mut claimed_audio_entries = HashSet::new();
     let mut metadata = Vec::with_capacity(resolved_tracks.len());
 
-    // Read from each audio file itself, so segments keep their duration and format even when the
+    // Read from each audio file itself, so segments keep their format and length even when the
     // file's embedded tags are missing or rejected.
-    let mut audio_duration_ms: HashMap<DbId, u64> = HashMap::new();
     let mut audio_format: HashMap<DbId, SourceFormat> = HashMap::new();
     {
         let mut probed = HashSet::new();
@@ -606,11 +604,10 @@ pub(super) async fn parse_cue_metadata_for_entry(
                 continue;
             }
             let (path, roots) = (track.audio_entry.file_path.clone(), Arc::clone(roots));
-            if let Ok(Some((duration, format))) =
+            if let Ok(Some(format)) =
                 tokio::task::spawn_blocking(move || probe_audio_file(&roots.admits_file(&path)?))
                     .await
             {
-                audio_duration_ms.insert(track.audio_entry.entry_id, duration);
                 audio_format.insert(track.audio_entry.entry_id, format);
             }
         }
@@ -627,8 +624,12 @@ pub(super) async fn parse_cue_metadata_for_entry(
             .skip(index + 1)
             .find(|candidate| candidate.audio_entry.entry_id == track.audio_entry.entry_id)
             .map(|candidate| frames_to_ms(candidate.index01_frames));
+        let format = audio_format
+            .get(&track.audio_entry.entry_id)
+            .copied()
+            .unwrap_or_default();
         let duration_ms = end_ms
-            .or_else(|| audio_duration_ms.get(&track.audio_entry.entry_id).copied())
+            .or(format.file_duration_ms)
             .map(|end| end.saturating_sub(start_ms));
 
         let track_title = track
@@ -651,10 +652,7 @@ pub(super) async fn parse_cue_metadata_for_entry(
 
         metadata.push(TrackMetadata {
             entry_db_id: track.audio_entry.entry_id,
-            format: audio_format
-                .get(&track.audio_entry.entry_id)
-                .copied()
-                .unwrap_or_default(),
+            format,
             album: album_title.clone(),
             album_artists: (!album_credits.artists.is_empty())
                 .then(|| album_credits.artists.clone()),
@@ -702,12 +700,8 @@ pub(super) async fn parse_cue_metadata_for_entry(
     })
 }
 
-fn probe_audio_file(path: &Path) -> Option<(u64, SourceFormat)> {
-    let read = super::read_tagged_file(path, false).ok()?;
-    Some((
-        read.file.properties().duration().as_millis() as u64,
-        read.format,
-    ))
+fn probe_audio_file(path: &Path) -> Option<SourceFormat> {
+    Some(super::read_tagged_file(path, false).ok()?.format)
 }
 
 /// The path a cue sheet's file reference names, relative to the sheet, with `..` resolved.
@@ -1019,6 +1013,17 @@ pub(super) fn merge_embedded_into_cue_metadata(
         }
     }
 
+    // The sheet's probe of the audio failed, as it can for now, while this read of it didn't.
+    if cue.format == SourceFormat::default() {
+        cue.format = embedded.format;
+        if cue.duration_ms.is_none() {
+            cue.duration_ms = cue
+                .format
+                .file_duration_ms
+                .map(|file_ms| file_ms.saturating_sub(cue.segment_start_ms.unwrap_or(0)));
+        }
+    }
+
     merge_opt(&mut cue.album, &embedded.album);
     merge_opt_vec(&mut cue.album_artists, &embedded.album_artists);
     // Each sort value applies only to a name equal to the one it sorts.
@@ -1164,6 +1169,45 @@ mod tests {
             &by_stem,
         );
         assert_eq!(named.map(|audio| audio.entry_id), Some(DbId(2)));
+    }
+
+    #[test]
+    fn merge_embedded_into_cue_takes_the_format_its_probe_missed() {
+        let file = SourceFormat {
+            container: Some(lyra_db::track_sources::SourceContainer::Flac),
+            file_duration_ms: Some(12_000),
+            ..SourceFormat::default()
+        };
+        let mut embedded = test_track(1);
+        embedded.format = file;
+
+        let mut tail = test_track(1);
+        tail.segment_start_ms = Some(4_000);
+        merge_embedded_into_cue_metadata(&mut tail, &embedded, true);
+        assert_eq!(tail.format, file);
+        assert_eq!(tail.duration_ms, Some(8_000));
+
+        let mut cut = test_track(1);
+        cut.segment_end_ms = Some(4_000);
+        cut.duration_ms = Some(4_000);
+        merge_embedded_into_cue_metadata(&mut cut, &embedded, true);
+        assert_eq!(
+            cut.duration_ms,
+            Some(4_000),
+            "an end still bounds the segment"
+        );
+
+        let mut probed = test_track(1);
+        probed.format = SourceFormat {
+            bitrate_bps: Some(900_000),
+            ..file
+        };
+        merge_embedded_into_cue_metadata(&mut probed, &embedded, true);
+        assert_eq!(
+            probed.format.bitrate_bps,
+            Some(900_000),
+            "a probed format stays"
+        );
     }
 
     #[test]
@@ -1546,6 +1590,7 @@ FILE "02 second.wav" WAVE
             channel_count: Some(2),
             bit_depth: Some(16),
             bitrate_bps: Some(1_411_000),
+            file_duration_ms: Some(2_000),
         };
         assert_eq!(metadata.len(), 2);
         assert!(metadata.iter().all(|track| track.format == wav));

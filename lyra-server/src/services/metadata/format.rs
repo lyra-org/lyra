@@ -43,11 +43,14 @@ fn format(container: SourceContainer, codec: Option<SourceCodec>) -> SourceForma
     }
 }
 
-/// Adds the audio properties every file type reports to a format read from its type. The bitrate
-/// is the audio stream's, or the whole file's when the type leaves the stream's unknown, as an Ogg
-/// Vorbis header without a nominal bitrate does.
+/// Adds the audio properties and length every file type reports to a format read from its type.
+/// The bitrate is the audio stream's, or the whole file's when the type leaves the stream's
+/// unknown, as an Ogg Vorbis header without a nominal bitrate does.
 pub(super) fn with_properties(format: SourceFormat, properties: &FileProperties) -> SourceFormat {
     SourceFormat {
+        file_duration_ms: u64::try_from(properties.duration().as_millis())
+            .ok()
+            .filter(|&ms| ms > 0),
         sample_rate_hz: properties.sample_rate().filter(|&v| v > 0),
         channel_count: properties.channels().filter(|&v| v > 0).map(u32::from),
         bit_depth: properties.bit_depth().filter(|&v| v > 0).map(u32::from),
@@ -162,10 +165,14 @@ mod tests {
     }
 
     fn wav(format_tag: u16, bits: u16) -> Vec<u8> {
+        wav_of_frames(format_tag, bits, 64)
+    }
+
+    fn wav_of_frames(format_tag: u16, bits: u16, frames: usize) -> Vec<u8> {
         let channels = 2u16;
         let rate = 44_100u32;
         let block_align = channels * bits / 8;
-        let data = vec![0u8; block_align as usize * 64];
+        let data = vec![0u8; block_align as usize * frames];
         let mut fmt = Vec::new();
         fmt.extend(format_tag.to_le_bytes());
         fmt.extend(channels.to_le_bytes());
@@ -264,6 +271,23 @@ mod tests {
         assert_eq!(wav.channel_count, Some(2));
         assert_eq!(wav.bit_depth, Some(24));
         assert!(wav.bitrate_bps.is_some_and(|bps| bps > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn reads_the_file_length() -> anyhow::Result<()> {
+        use lofty::prelude::*;
+
+        let flac = asset("integration_track.flac");
+        let length = lofty::read_from_path(&flac)?.properties().duration();
+        assert!(length.as_millis() > 0);
+        assert_eq!(
+            read_source_format(&flac)?.file_duration_ms,
+            Some(length.as_millis() as u64)
+        );
+
+        let two_seconds = read_written("a.wav", &wav_of_frames(1, 16, 88_200))?;
+        assert_eq!(two_seconds.file_duration_ms, Some(2_000));
         Ok(())
     }
 

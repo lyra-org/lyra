@@ -5919,6 +5919,83 @@ FILE "a.flac" WAVE
         Ok(())
     }
 
+    /// The file length stored on each source playing `audio`, by the source's public id.
+    async fn file_lengths(
+        library: &Library,
+        audio: &Path,
+    ) -> anyhow::Result<BTreeMap<String, Option<u64>>> {
+        let entry = entry_for(library, audio).await?.db_id.expect("entry");
+        let db = STATE.db.read().await;
+        lyra_db::graph::inbound_neighbor_ids(&*db, entry, "TrackSource")?
+            .into_iter()
+            .map(|source| {
+                let source = lyra_db::track_sources::get_by_id(&*db, source)?.expect("source");
+                Ok((source.id, source.file_duration_ms))
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_source_stores_its_file_length_again_when_its_file_is_reread()
+    -> anyhow::Result<()> {
+        use lofty::prelude::*;
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("source-file-length").await?;
+        let plain = album_track(&root.join("Plain"), "Plain")?;
+        let album = root.join("Album");
+        let image = album.join("album.flac");
+        std::fs::rename(album_track(&album, "Album")?, &image)?;
+        std::fs::write(album.join("album.cue"), CUE_SHEET)?;
+        sync(&library).await?;
+        let length = lofty::read_from_path(fixture_flac())?
+            .properties()
+            .duration()
+            .as_millis() as u64;
+        let stored = || async {
+            let mut lengths = file_lengths(&library, &plain).await?;
+            lengths.extend(file_lengths(&library, &image).await?);
+            Ok::<_, anyhow::Error>(lengths)
+        };
+        let first = stored().await?;
+        assert_eq!(first.len(), 3, "one plain source and two cue segments");
+        assert!(first.values().all(|stored| *stored == Some(length)));
+
+        let files = [
+            entry_for(&library, &plain).await?.db_id.expect("entry"),
+            entry_for(&library, &image).await?.db_id.expect("entry"),
+        ];
+        {
+            let mut db = STATE.db.write().await;
+            let mut sources = Vec::new();
+            for file in files {
+                sources.extend(lyra_db::graph::inbound_neighbor_ids(
+                    &*db,
+                    file,
+                    "TrackSource",
+                )?);
+            }
+            db.exec_mut(
+                agdb::QueryBuilder::remove()
+                    .values(["file_duration_ms"])
+                    .ids(sources)
+                    .query(),
+            )?;
+            lyra_db::entries::mark_unsynced(&mut *db, &files)?;
+        }
+        assert!(stored().await?.values().all(Option::is_none));
+
+        sync(&library).await?;
+        assert_eq!(
+            stored().await?,
+            first,
+            "the next sync reads an unstamped file again, keeping its sources' ids"
+        );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_loser_settles_with_the_takeover_when_the_last_write_fails() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;

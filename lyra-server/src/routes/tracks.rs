@@ -1358,6 +1358,7 @@ mod tests {
             channel_count: Some(2),
             bit_depth: Some(24),
             bitrate_bps: None,
+            file_duration_ms: Some(240_000),
         };
         let mp3 = SourceFormat {
             container: Some(SourceContainer::Mp3),
@@ -1366,6 +1367,7 @@ mod tests {
             channel_count: Some(2),
             bit_depth: None,
             bitrate_bps: Some(320_000),
+            file_duration_ms: None,
         };
         let sources = [
             (
