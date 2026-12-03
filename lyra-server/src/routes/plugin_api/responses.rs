@@ -3,12 +3,19 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use std::borrow::Cow;
+
 use axum::body::Bytes;
 use axum::http::header::{
     AUTHORIZATION,
     CACHE_CONTROL,
+    ETAG,
     EXPIRES,
+    IF_NONE_MATCH,
+    IF_RANGE,
+    LAST_MODIFIED,
     PRAGMA,
+    RANGE,
     RETRY_AFTER,
     TRANSFER_ENCODING,
 };
@@ -70,15 +77,15 @@ pub(super) async fn plugin_api_response_to_axum(
     let headers = framed_headers(response.kind, &response.headers)?;
     let status = StatusCode::from_u16(response.status).context("invalid response status code")?;
     let fallback = response.fallback.take().map(Fallback::of).transpose()?;
-    // Lyra's own bodies carry no validators, so an If-Range can only match the plugin's.
-    let request_headers = &*settle_if_range(request_headers, &headers);
     let served = match response.kind {
         ApiResponseKind::StreamTrack
         | ApiResponseKind::DownloadTrack
         | ApiResponseKind::HlsPlaylist => {
             let status = served_status(response.kind, status)?;
             let track = served_track(&response)?;
-            serve_track(&response, track, request_method, request_headers)
+            let request_headers =
+                conditions_for_lyra(request_method, request_headers, status, &headers);
+            serve_track(&response, track, request_method, &request_headers)
                 .await
                 .map(|served| with_plugin_status_and_headers(served, status, headers))
         }
@@ -86,7 +93,9 @@ pub(super) async fn plugin_api_response_to_axum(
             let status = served_status(response.kind, status)?;
             let CoverRequest { cover_id, options } =
                 response.cover.context("cover response requires cover_id")?;
-            serve_cover(&cover_id, options, request_headers)
+            let request_headers =
+                conditions_for_lyra(request_method, request_headers, status, &headers);
+            serve_cover(&cover_id, options, &request_headers)
                 .await
                 .map(|served| with_plugin_status_and_headers(served, status, headers))
         }
@@ -105,6 +114,39 @@ pub(super) async fn plugin_api_response_to_axum(
         (Err(error), None) => Ok(error.into_response()),
         (Err(error), Some(fallback)) => fallback.answer(error),
     }
+}
+
+/// Whether a response's `headers` set validators of their own, which replace Lyra's.
+fn sets_validators(headers: &HeaderMap) -> bool {
+    headers.contains_key(ETAG) || headers.contains_key(LAST_MODIFIED)
+}
+
+/// The request's headers as Lyra serves the body of a response of `status` with `headers`. Lyra
+/// answers its conditions against its own validators, unless the response sets validators of its
+/// own: an `If-Range` is then settled against those, and an `If-None-Match` is the plugin's to
+/// answer. A range applies only to a `GET` whose response would otherwise be a 200, so a request
+/// of another method, or a response replacing the 200, is served no range.
+fn conditions_for_lyra<'a>(
+    method: &Method,
+    request: &'a HeaderMap,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Cow<'a, HeaderMap> {
+    let mut conditions = if sets_validators(headers) {
+        let mut settled = settle_if_range(request, headers);
+        if settled.contains_key(IF_NONE_MATCH) {
+            settled.to_mut().remove(IF_NONE_MATCH);
+        }
+        settled
+    } else {
+        Cow::Borrowed(request)
+    };
+    if (method != Method::GET || status != StatusCode::OK) && conditions.contains_key(RANGE) {
+        let unranged = conditions.to_mut();
+        unranged.remove(RANGE);
+        unranged.remove(IF_RANGE);
+    }
+    conditions
 }
 
 /// A response's fallback, checked before Lyra serves the response.
@@ -242,14 +284,14 @@ fn served_status(kind: ApiResponseKind, status: StatusCode) -> Result<StatusCode
     Ok(status)
 }
 
-/// `served` with the plugin's status in place of a 200 and its headers over Lyra's. A 416 is
-/// left as Lyra answers it.
+/// `served` with the plugin's status in place of a 200 and its headers over Lyra's. A 206 and a
+/// 304 keep their status, and a 416 is left as Lyra answers it.
 fn with_plugin_status_and_headers(
     mut served: Response,
     status: StatusCode,
     headers: HeaderMap,
 ) -> Response {
-    if !served.status().is_success() {
+    if !served.status().is_success() && served.status() != StatusCode::NOT_MODIFIED {
         return served;
     }
     if served.status() == StatusCode::OK {
@@ -259,6 +301,9 @@ fn with_plugin_status_and_headers(
         // The plugin's caching replaces Lyra's, including the HTTP/1.0 headers that say no-store.
         served.headers_mut().remove(PRAGMA);
         served.headers_mut().remove(EXPIRES);
+    }
+    if sets_validators(&headers) {
+        served.headers_mut().remove(ETAG);
     }
     for (name, value) in &headers {
         served.headers_mut().insert(name, value.clone());
@@ -331,7 +376,11 @@ async fn serve_track(
 
 #[cfg(test)]
 mod tests {
-    use axum::http::HeaderMap;
+    use axum::http::{
+        HeaderMap,
+        HeaderName,
+        HeaderValue,
+    };
 
     use crate::plugins::api::options::{
         CoverRequest,
@@ -714,8 +763,21 @@ mod tests {
             axum::http::header::RANGE,
             axum::http::HeaderValue::from_static("bytes=0-3"),
         );
-        let ranged = plugin_api_response_to_axum(
+        let unranged = plugin_api_response_to_axum(
             cover_response(&cover_id, bounded(100), 203, &plugin_headers),
+            &Method::GET,
+            &range,
+        )
+        .await?;
+        assert_eq!(
+            unranged.status(),
+            StatusCode::NON_AUTHORITATIVE_INFORMATION,
+            "a status replacing the 200 is served no range"
+        );
+        let unranged = axum::body::to_bytes(unranged.into_body(), usize::MAX).await?;
+        assert_eq!(unranged, body);
+        let ranged = plugin_api_response_to_axum(
+            cover_response(&cover_id, bounded(100), 200, &plugin_headers),
             &Method::GET,
             &range,
         )
@@ -940,18 +1002,31 @@ mod tests {
             axum::http::header::RANGE,
             axum::http::HeaderValue::from_static("bytes=0-9"),
         );
-        let ranged = plugin_api_response_to_axum(
-            track_kind_response(
+        let requested = &range;
+        let ranged_with = |status: u16, method: Method| {
+            let response = track_kind_response(
                 ApiResponseKind::StreamTrack,
                 &track_id,
-                203,
+                status,
                 &plugin_headers,
                 stream_options(true),
-            ),
-            &Method::GET,
-            &range,
-        )
-        .await?;
+            );
+            async move { plugin_api_response_to_axum(response, &method, requested).await }
+        };
+        let unranged = ranged_with(203, Method::GET).await?;
+        assert_eq!(
+            unranged.status(),
+            StatusCode::NON_AUTHORITATIVE_INFORMATION,
+            "a status replacing the 200 is served no range"
+        );
+        assert!(header(&unranged, "content-range").is_none());
+        let unranged = ranged_with(200, Method::HEAD).await?;
+        assert_eq!(
+            unranged.status(),
+            StatusCode::OK,
+            "a HEAD is served no range"
+        );
+        let ranged = ranged_with(200, Method::GET).await?;
         assert_eq!(
             ranged.status(),
             StatusCode::PARTIAL_CONTENT,
@@ -971,7 +1046,7 @@ mod tests {
             track_kind_response(
                 ApiResponseKind::StreamTrack,
                 &track_id,
-                203,
+                200,
                 &plugin_headers,
                 stream_options(true),
             ),
@@ -1046,6 +1121,119 @@ mod tests {
                 "status {status}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(test_dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn track_responses_answer_conditions_against_lyras_etag_unless_the_plugin_sets_validators()
+    -> anyhow::Result<()> {
+        use axum::http::header::{
+            ETAG,
+            IF_NONE_MATCH,
+            IF_RANGE,
+            RANGE,
+        };
+
+        use crate::routes::serve::tests::{
+            initialize_test_runtime,
+            prepare_streamable_track,
+        };
+
+        let _guard = runtime_test_lock().await;
+        let test_dir = initialize_test_runtime().await?;
+        let track_id = prepare_streamable_track(&test_dir).await?;
+        let serve = |status: u16,
+                     plugin_headers: &[(&str, &str)],
+                     request: &[(HeaderName, &str)]| {
+            let response = track_kind_response(
+                ApiResponseKind::StreamTrack,
+                &track_id,
+                status,
+                plugin_headers,
+                stream_options(true),
+            );
+            let request = request
+                .iter()
+                .map(|(name, value)| Ok((name.clone(), HeaderValue::from_str(value)?)))
+                .collect::<anyhow::Result<HeaderMap>>();
+            async move {
+                let served = plugin_api_response_to_axum(response, &Method::GET, &request?).await?;
+                let (parts, body) = served.into_parts();
+                let body = axum::body::to_bytes(body, usize::MAX).await?;
+                anyhow::Ok((parts.status, parts.headers, body))
+            }
+        };
+        let passed = [("x-plugin", "kept"), ("cache-control", "max-age=60")];
+
+        let (status, served, whole) = serve(203, &passed, &[]).await?;
+        assert_eq!(status, StatusCode::NON_AUTHORITATIVE_INFORMATION);
+        let etag = served[ETAG].to_str()?.to_string();
+        let (status, unchanged, empty) = serve(203, &passed, &[(IF_NONE_MATCH, &etag)]).await?;
+        assert_eq!(
+            status,
+            StatusCode::NOT_MODIFIED,
+            "the plugin's 203 keeps no 304 from Lyra"
+        );
+        assert_eq!(unchanged[ETAG], etag);
+        assert_eq!(unchanged["x-plugin"], "kept");
+        assert_eq!(unchanged["cache-control"], "max-age=60");
+        assert!(empty.is_empty());
+        let (status, _, partial) =
+            serve(200, &passed, &[(RANGE, "bytes=0-9"), (IF_RANGE, &etag)]).await?;
+        assert_eq!(
+            status,
+            StatusCode::PARTIAL_CONTENT,
+            "a resume against Lyra's ETag"
+        );
+        assert_eq!(&partial[..], &whole[..10]);
+        let (status, _, body) = serve(
+            200,
+            &passed,
+            &[(RANGE, "bytes=0-9"), (IF_RANGE, "\"stale\"")],
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, whole);
+
+        let tagged = [("etag", "\"plugin\"")];
+        let (status, served, _) = serve(203, &tagged, &[(IF_NONE_MATCH, &etag)]).await?;
+        assert_eq!(
+            status,
+            StatusCode::NON_AUTHORITATIVE_INFORMATION,
+            "Lyra answers no condition for a plugin with validators"
+        );
+        assert_eq!(served[ETAG], "\"plugin\"");
+        let (status, _, _) = serve(203, &tagged, &[(IF_NONE_MATCH, "\"plugin\"")]).await?;
+        assert_eq!(status, StatusCode::NON_AUTHORITATIVE_INFORMATION);
+        let (status, _, _) = serve(
+            200,
+            &tagged,
+            &[(RANGE, "bytes=0-9"), (IF_RANGE, "\"plugin\"")],
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::PARTIAL_CONTENT,
+            "a resume against the plugin's ETag"
+        );
+        let (status, _, body) =
+            serve(200, &tagged, &[(RANGE, "bytes=0-9"), (IF_RANGE, &etag)]).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, whole);
+
+        const DATE: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+        let dated = [("last-modified", DATE)];
+        let (status, served, _) =
+            serve(200, &dated, &[(RANGE, "bytes=0-9"), (IF_RANGE, &etag)]).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            served.get(ETAG).is_none(),
+            "the plugin's validators replace Lyra's"
+        );
+        let (status, _, _) = serve(200, &dated, &[(RANGE, "bytes=0-9"), (IF_RANGE, DATE)]).await?;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
 
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())
