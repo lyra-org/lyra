@@ -69,11 +69,12 @@ pub(crate) async fn deliverable_source(
     probe_own_encodes(apply_request_start_offset(source, start_offset_ms)?).await
 }
 
+/// The length of a source that ends before its file does; one without a start starts with it.
 pub(crate) fn source_range_duration_ms(start_ms: Option<u64>, end_ms: Option<u64>) -> Option<u64> {
-    match (start_ms, end_ms) {
-        (Some(start_ms), Some(end_ms)) if end_ms > start_ms => Some(end_ms - start_ms),
-        _ => None,
-    }
+    let start_ms = start_ms.unwrap_or(0);
+    end_ms
+        .filter(|end_ms| *end_ms > start_ms)
+        .map(|end_ms| end_ms - start_ms)
 }
 
 pub(crate) fn apply_request_start_offset(
@@ -235,4 +236,56 @@ pub(crate) async fn validate_and_get_track_source(
         format: source.format,
         own_encodes: OwnEncodeProbes::default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 20 s track's source playing `start_ms..end_ms` of its file.
+    fn source(start_ms: Option<u64>, end_ms: Option<u64>) -> ValidatedTrackSource {
+        ValidatedTrackSource {
+            source_id: DbId(2),
+            source_public_id: "source".to_string(),
+            version: SourceVersion::fixed("source"),
+            track_public_id: "track".to_string(),
+            input_path: "track.flac".to_string(),
+            entry_format: Some(AudioFormat::Flac),
+            source_codec: Some(AudioCodec::Flac),
+            full_path: PathBuf::from("track.flac"),
+            duration_ms: Some(20_000),
+            start_ms,
+            end_ms,
+            format: Default::default(),
+            own_encodes: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_source_ending_before_its_file_without_a_start_runs_from_its_start() {
+        assert_eq!(source_range_duration_ms(None, Some(20_000)), Some(20_000));
+
+        let offset = apply_request_start_offset(source(None, Some(20_000)), Some(5_000))
+            .expect("the offset is within the source");
+        assert_eq!(
+            (offset.start_ms, offset.end_ms),
+            (Some(5_000), Some(20_000))
+        );
+        assert_eq!(
+            source_range_duration_ms(offset.start_ms, offset.end_ms),
+            Some(15_000)
+        );
+        assert!(apply_request_start_offset(source(None, Some(20_000)), Some(20_000)).is_err());
+    }
+
+    #[test]
+    fn a_source_starting_into_its_file_without_an_end_runs_for_its_track() {
+        assert_eq!(source_range_duration_ms(Some(40_000), None), None);
+
+        let offset = apply_request_start_offset(source(Some(40_000), None), Some(5_000))
+            .expect("the offset is within the track");
+        assert_eq!((offset.start_ms, offset.end_ms), (Some(45_000), None));
+        assert_eq!(offset.duration_ms, Some(15_000));
+        assert!(apply_request_start_offset(source(Some(40_000), None), Some(20_000)).is_err());
+    }
 }

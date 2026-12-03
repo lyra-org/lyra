@@ -728,9 +728,6 @@ pub(crate) fn persist_release(
         let source_kind = source_kind.unwrap_or_else(|| "embedded_tags".to_string());
 
         let cue_track_id = if source_kind == "cue" {
-            let cue_index01_frames = cue_index01_frames.or_else(|| {
-                segment_start_ms.map(|start_ms| ((start_ms.saturating_mul(75)) / 1000) as u32)
-            });
             let cue_audio_entry_id = cue_audio_entry_id.unwrap_or(entry_db_id);
 
             match (

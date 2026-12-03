@@ -619,16 +619,17 @@ pub(super) async fn parse_cue_metadata_for_entry(
     for (index, track) in resolved_tracks.iter().enumerate() {
         claimed_audio_entries.insert(track.audio_entry.entry_id);
 
+        // A bound is stored only where it cuts the file: a track starting with its file has no
+        // start, and the last on its file no end.
         let start_ms = frames_to_ms(track.index01_frames);
-        let next_start_frames = resolved_tracks
+        let end_ms = resolved_tracks
             .iter()
             .skip(index + 1)
             .find(|candidate| candidate.audio_entry.entry_id == track.audio_entry.entry_id)
-            .map(|candidate| candidate.index01_frames);
-        let end_ms = next_start_frames
-            .map(frames_to_ms)
-            .or_else(|| audio_duration_ms.get(&track.audio_entry.entry_id).copied());
-        let duration_ms = end_ms.map(|end| end.saturating_sub(start_ms));
+            .map(|candidate| frames_to_ms(candidate.index01_frames));
+        let duration_ms = end_ms
+            .or_else(|| audio_duration_ms.get(&track.audio_entry.entry_id).copied())
+            .map(|end| end.saturating_sub(start_ms));
 
         let track_title = track
             .title
@@ -680,7 +681,7 @@ pub(super) async fn parse_cue_metadata_for_entry(
             release_types: Default::default(),
             source_kind: Some(SOURCE_KIND_CUE.to_string()),
             source_key: build_cue_source_key(&cue_entry.id, track.track_no),
-            segment_start_ms: Some(start_ms),
+            segment_start_ms: (start_ms > 0).then_some(start_ms),
             segment_end_ms: end_ms,
             cue_sheet_entry_id: Some(cue_entry_id),
             cue_sheet_hash: Some(source_hash.clone()),
@@ -1570,6 +1571,66 @@ FILE "02 second.wav" WAVE
         Ok(metadata)
     }
 
+    fn segments(metadata: &[super::TrackMetadata]) -> Vec<(Option<u64>, Option<u64>, Option<u64>)> {
+        metadata
+            .iter()
+            .map(|track| {
+                (
+                    track.segment_start_ms,
+                    track.segment_end_ms,
+                    track.duration_ms,
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_disc_image_is_cut_only_between_its_tracks() -> anyhow::Result<()> {
+        let metadata = cue_tracks_from(
+            "FILE \"album.wav\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 01 00:00:30\n  TRACK 03 AUDIO\n    INDEX 01 00:01:00\n",
+        )
+        .await?;
+
+        assert_eq!(
+            segments(&metadata),
+            vec![
+                (None, Some(400), Some(400)),
+                (Some(400), Some(1_000), Some(600)),
+                (Some(1_000), None, Some(1_000)),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tracks_of_their_own_files_are_not_cut() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (one, two) = (dir.path().join("one.wav"), dir.path().join("two.wav"));
+        std::fs::write(&one, untagged_wav(2))?;
+        std::fs::write(&two, untagged_wav(1))?;
+        let cue_path = dir.path().join("album.cue");
+        std::fs::write(
+            &cue_path,
+            "FILE \"one.wav\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\nFILE \"two.wav\" WAVE\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n",
+        )?;
+
+        let lookup = build_audio_lookup(&[file_entry(1, &one), file_entry(3, &two)]);
+        let metadata = parse_cue_metadata_for_entry(
+            &file_entry(2, &cue_path),
+            &lookup,
+            None,
+            &around(dir.path()),
+        )
+        .await?
+        .tracks;
+
+        assert_eq!(
+            segments(&metadata),
+            vec![(None, None, Some(2_000)), (None, None, Some(1_000))]
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn cue_tracks_take_dates_and_genres_from_comments() -> anyhow::Result<()> {
         let metadata = cue_tracks_from(
@@ -1741,7 +1802,6 @@ FILE "02 second.wav" WAVE
         .tracks;
 
         assert_eq!(metadata.len(), 2);
-        assert_eq!(metadata[1].segment_end_ms, Some(2_000));
         assert_eq!(metadata[1].duration_ms, Some(1_000));
         assert_eq!(metadata[1].format.sample_rate_hz, Some(44_100));
         Ok(())

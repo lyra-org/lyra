@@ -2558,7 +2558,7 @@ FILE "album.flac" WAVE
         let track_one_sources = lyra_db::track_sources::get_by_track(&db, track_one_id)?;
         assert_eq!(track_one_sources.len(), 1);
         assert_eq!(track_one_sources[0].source_kind, "cue");
-        assert_eq!(track_one_sources[0].start_ms, Some(0));
+        assert_eq!(track_one_sources[0].start_ms, None);
         assert_eq!(track_one_sources[0].end_ms, Some(120_000));
 
         let track_two_id: DbId = tracks[1].db_id.clone().unwrap().into();
@@ -2566,8 +2566,7 @@ FILE "album.flac" WAVE
         assert_eq!(track_two_sources.len(), 1);
         assert_eq!(track_two_sources[0].source_kind, "cue");
         assert_eq!(track_two_sources[0].start_ms, Some(120_000));
-        // The last segment ends where the audio does.
-        assert_eq!(track_two_sources[0].end_ms, Some(1_000));
+        assert_eq!(track_two_sources[0].end_ms, None);
 
         let cue_sheets: Vec<lyra_db::CueSheet> =
             roots::members::<lyra_db::CueSheet>(&db, Root::CueSheets)?;

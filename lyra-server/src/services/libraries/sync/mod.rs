@@ -4453,6 +4453,36 @@ FILE "album.flac" WAVE
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_cue_track_spanning_its_file_streams_the_file_as_it_is() -> anyhow::Result<()> {
+        use crate::services::{
+            auth::caller::Caller,
+            delivery::{
+                DeliveryTarget,
+                ServeTrackOptions,
+                TrackAccess,
+                resolve_track_delivery,
+            },
+        };
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let split = SplitSheet::new("cue-whole-file", |_| Ok(())).await?;
+
+        let (source, delivery) = resolve_track_delivery(
+            &split.kept_segment,
+            &TrackAccess::PublicPluginRoute(Caller::User("listener".to_string())),
+            ServeTrackOptions::default(),
+            DeliveryTarget::Stream,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!((source.start_ms, source.end_ms), (None, None));
+        assert!(delivery.direct_passthrough);
+        let _ = std::fs::remove_dir_all(&split.root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_cue_sheet_that_drops_an_audio_file_drops_its_segments() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
@@ -4566,7 +4596,7 @@ FILE "album.flac" WAVE
             )
         };
         // The sheet waits for a full read of its files.
-        assert_eq!(kept_starts().await?, vec![Some(0)]);
+        assert_eq!(kept_starts().await?, vec![None]);
         assert!(!synced(&split.library, &split.cue).await?);
 
         sync(&split.library).await?;
@@ -5843,7 +5873,8 @@ FILE "a.flac" WAVE
         std::fs::write(&cue, CUE_SHEET)?;
         sync(&library).await?;
         let probed = sources_of(&library, &audio).await?;
-        assert!(probed.iter().all(|(_, end, _)| end.is_some()));
+        let unprobed = format!("{:?}", lyra_db::track_sources::SourceFormat::default());
+        assert!(probed.iter().all(|(.., format)| *format != unprobed));
 
         std::fs::write(&cue, CUE_SHEET.replace("Cue Track 2", "Cue Track Two"))?;
         shift_mtime(&cue, 5)?;
