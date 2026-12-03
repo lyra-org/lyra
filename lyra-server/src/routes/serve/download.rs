@@ -146,8 +146,9 @@ async fn get_download(
 fn download_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Download audio")
         .description(&format!(
-            "Downloads audio for the track ID, including cue-derived virtual segments, optionally transcoded to the requested format or codec. A CUE segment or a `start_offset_ms` is never cut from the file as it is, which wouldn't be sample-accurate: a source that would otherwise be sent as it is is re-encoded in its own format and codec, a lossy one at the source's bitrate, unless they can't be encoded, that encode would change the audio further, or its encoder can't take the source's audio at that bitrate; the request's next codec preference then applies, and `copy` alone fails with 400. Requires bearer authentication with download permission or a scoped download `media_token` from `POST /api/tracks/{{track_id}}/playback-url`. Supports every format, including {}, which can't be streamed. Returns a complete file with byte-range support.",
-            super::query_docs::unstreamable_formats()
+            "Downloads audio for the track ID, including cue-derived virtual segments, optionally transcoded to the requested format or codec. A CUE segment or a `start_offset_ms` is never cut from the file as it is, which wouldn't be sample-accurate: a source that would otherwise be sent as it is is re-encoded in its own format and codec, a lossy one at the source's bitrate, unless they can't be encoded, that encode would change the audio further, or its encoder can't take the source's audio at that bitrate; the request's next codec preference then applies, and `copy` alone fails with 400. Requires bearer authentication with download permission or a scoped download `media_token` from `POST /api/tracks/{{track_id}}/playback-url`. Supports every format, including {}, which can't be streamed. Returns a complete file with byte-range support. A transcode is sent once its encode is complete. {}",
+            super::query_docs::unstreamable_formats(),
+            super::VALIDATION_DOCS
         ))
 }
 

@@ -16,8 +16,10 @@ mod transcoded;
 pub use download::download_routes;
 pub(crate) use hls::serve_hls_playlist_for_track;
 use ranged_file::{
+    FinalCheck,
     RangedFileBody,
     build_ranged_body,
+    none_match_fails,
     requested_range,
 };
 pub(crate) use ranged_file::{
@@ -128,7 +130,7 @@ pub(crate) async fn track_response(
 ) -> Result<Response<Body>, AppError> {
     let (source, delivery) = resolve_track_delivery(track_id, access, options, target).await?;
     let response = if delivery.direct_passthrough {
-        source_file_response(&source, delivery.content_type, headers).await?
+        source_file_response(method, &source, delivery.content_type, headers).await?
     } else {
         transcoded::transcoded_response(
             method,
@@ -164,6 +166,13 @@ fn head_body() -> Body {
 }
 
 pub(super) const NO_STORE: &str = "no-cache, no-store, must-revalidate";
+/// The caching of a whole track body named by its ETag: kept by the client alone, and revalidated
+/// before each use, so a revoked credential or media token still stops it.
+const REVALIDATE: &str = "private, no-cache";
+
+/// How a whole track body is validated and cached, as the stream and download routes describe it.
+#[cfg(feature = "docgen")]
+const VALIDATION_DOCS: &str = "A source sent as it is and a finished transcode carry a strong `ETag` naming their exact bytes, with `Cache-Control: private, no-cache`, so a client may keep them but revalidates before each use. A `GET` or `HEAD` whose `If-None-Match` names the ETag, or is `*` alone, is answered 304 with the ETag, no body and no length once the request is authorized, before any `Range`; an `If-None-Match` that doesn't parse is ignored. Only a `GET` is served a `Range`, and under an `If-Range` only when it names the current ETag; the whole body is sent otherwise. A source keeps its ETag until its file changes, including a change of its owner or permissions, and one that changes while it is sent is cut short of its length; a finished transcode's ETag names the encode that wrote it, so the same transcode encoded again, as after the cache drops it, has another. A transcode still being encoded, and a source on a platform that can't tell one file from another put in its place, carry no ETag and must not be stored.";
 
 /// A response carrying `ranged`, the body of a file served with byte ranges.
 fn ranged_response(
@@ -172,7 +181,9 @@ fn ranged_response(
     cache_control: &str,
 ) -> Result<Response<Body>, AppError> {
     if ranged.status == StatusCode::RANGE_NOT_SATISFIABLE {
-        let mut response = Response::builder().status(ranged.status);
+        let mut response = Response::builder()
+            .status(ranged.status)
+            .header(header::CACHE_CONTROL, "no-store");
         if let Some(content_range) = ranged.content_range {
             response = response.header(header::CONTENT_RANGE, content_range);
         }
@@ -207,10 +218,10 @@ pub async fn file_response(
     file_response_with_cache_control(path, content_type, headers, NO_STORE).await
 }
 
-/// The range `headers` ask for of a body Lyra serves. Lyra sets no validators, so a range under
-/// an `If-Range` is never served.
+/// The range `headers` ask for of a body Lyra serves without validators, so a range under an
+/// `If-Range` is never served.
 fn own_range(headers: &HeaderMap) -> Option<&HeaderValue> {
-    requested_range(headers, &HeaderMap::new())
+    requested_range(headers, None, None)
 }
 
 pub(crate) async fn file_response_with_cache_control(
@@ -225,8 +236,10 @@ pub(crate) async fn file_response_with_cache_control(
 }
 
 /// Serves the source file itself. It is served from the handle its version is read from, so what
-/// is sent is the file the request was authorized for, never one that replaced it since.
+/// is sent is the file the request was authorized for, never one that replaced it since, and the
+/// body is cut short if that file is written to before its last bytes are sent.
 async fn source_file_response(
+    method: &Method,
     source: &ValidatedTrackSource,
     content_type: &str,
     headers: &HeaderMap,
@@ -239,17 +252,72 @@ async fn source_file_response(
             "the track's source changed while it was being served; retry",
         ));
     }
-    open_file_response(file, metadata.len(), content_type, headers).await
+    let watched = file.try_clone().await?;
+    let unchanged: FinalCheck = Box::new(move || {
+        Box::pin(async move {
+            let metadata = watched.metadata().await?;
+            if SourceVersion::of(version.source_public_id.clone(), &metadata)? == version {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    "the track's source changed while it was being sent",
+                ))
+            }
+        })
+    });
+    let etag = etag::source(&source.version);
+    track_file_response(
+        method,
+        file,
+        metadata.len(),
+        content_type,
+        headers,
+        etag,
+        Some(unchanged),
+    )
+    .await
 }
 
-/// Serves an already open file of `size` bytes, as [`file_response`] serves a path.
-async fn open_file_response(
+/// Serves a whole track body, an open `file` of `size` bytes whose strong ETag is `etag`, with
+/// `final_check` run before its last bytes are sent. A `GET` or `HEAD` whose `If-None-Match`
+/// names the ETag is answered with 304. Only a `GET` is served a range, and under an `If-Range`
+/// only when it names the ETag. A body without an ETag is answered unconditionally and must not
+/// be stored.
+async fn track_file_response(
+    method: &Method,
     file: tokio::fs::File,
     size: u64,
     content_type: &str,
     headers: &HeaderMap,
+    etag: Option<HeaderValue>,
+    final_check: Option<FinalCheck>,
 ) -> Result<Response<Body>, AppError> {
-    open_file_response_with_cache_control(file, size, content_type, headers, NO_STORE).await
+    if let Some(etag) = &etag
+        && (method == Method::GET || method == Method::HEAD)
+        && none_match_fails(headers, etag)
+    {
+        // A body of unknown size, so no length is derived for a 304, whose length would be the
+        // 200's.
+        return Ok(Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, REVALIDATE)
+            .body(head_body())?);
+    }
+    let range = if method == Method::GET {
+        requested_range(headers, etag.as_ref(), None)
+    } else {
+        None
+    };
+    let ranged = build_ranged_body(file, size, range, StatusCode::OK, final_check).await?;
+    let cache_control = if etag.is_some() { REVALIDATE } else { NO_STORE };
+    let mut response = ranged_response(ranged, content_type, cache_control)?;
+    if let Some(etag) = etag
+        && response.status() != StatusCode::RANGE_NOT_SATISFIABLE
+    {
+        response.headers_mut().insert(header::ETAG, etag);
+    }
+    Ok(response)
 }
 
 pub(crate) async fn open_file_response_with_cache_control(
@@ -260,8 +328,66 @@ pub(crate) async fn open_file_response_with_cache_control(
     cache_control: &str,
 ) -> Result<Response<Body>, AppError> {
     let range = own_range(headers);
-    let ranged = build_ranged_body(file, size, range, StatusCode::OK).await?;
+    let ranged = build_ranged_body(file, size, range, StatusCode::OK, None).await?;
     ranged_response(ranged, content_type, cache_control)
+}
+
+/// The strong ETags of whole track bodies: digests that name the bytes, revealing nothing of the
+/// source file or the encode, each kind derived under its own context.
+mod etag {
+    use axum::http::HeaderValue;
+
+    use crate::services::{
+        playback_sources::{
+            FileIdentity,
+            SourceVersion,
+        },
+        transcoding::cache::{
+            CacheKey,
+            EncodeId,
+        },
+    };
+
+    fn of(context: &str, parts: &[&[u8]]) -> HeaderValue {
+        let mut hasher = blake3::Hasher::new_derive_key(context);
+        for part in parts {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+        let digest = hasher.finalize().to_hex();
+        HeaderValue::from_str(&format!("\"{}\"", &digest[..32]))
+            .expect("a quoted hex digest is a header value")
+    }
+
+    /// The source file `version` names, served as it is, when the platform tells the file apart
+    /// from another put in its place.
+    pub(super) fn source(version: &SourceVersion) -> Option<HeaderValue> {
+        let SourceVersion {
+            source_public_id,
+            size,
+            modified_ns,
+            identity,
+        } = version;
+        let FileIdentity { inode, changed_ns } = (*identity)?;
+        Some(of(
+            "lyra 2026-12-03 track source ETag",
+            &[
+                source_public_id.as_bytes(),
+                &size.to_le_bytes(),
+                &modified_ns.to_le_bytes(),
+                &inode.to_le_bytes(),
+                &changed_ns.to_le_bytes(),
+            ],
+        ))
+    }
+
+    /// The transcode of `key` that `encode` wrote.
+    pub(super) fn transcode(key: &CacheKey, encode: EncodeId) -> HeaderValue {
+        of(
+            "lyra 2026-12-03 track transcode ETag",
+            &[key.as_str().as_bytes(), &encode.0],
+        )
+    }
 }
 
 pub fn stream_routes() -> Router {
@@ -282,6 +408,7 @@ pub(crate) fn download_openapi_routes() -> aide::axum::ApiRouter {
 pub(crate) mod tests {
     use super::{
         AppError,
+        NO_STORE as NO_STORE_VALUE,
         require_track_access,
     };
     use crate::routes::request::bearer_credential;
@@ -986,11 +1113,20 @@ pub(crate) mod tests {
         uri: String,
         range: Option<&str>,
     ) -> anyhow::Result<(StatusCode, HeaderMap, axum::body::Bytes)> {
+        let range = range.map(|range| (axum::http::header::RANGE, range));
+        send_with_headers(method, uri, range.as_slice()).await
+    }
+
+    async fn send_with_headers(
+        method: Method,
+        uri: String,
+        headers: &[(axum::http::HeaderName, &str)],
+    ) -> anyhow::Result<(StatusCode, HeaderMap, axum::body::Bytes)> {
         use tower::ServiceExt;
 
         let mut request = axum::http::Request::builder().method(method).uri(uri);
-        if let Some(range) = range {
-            request = request.header(axum::http::header::RANGE, range);
+        for (name, value) in headers {
+            request = request.header(name, *value);
         }
         let response = super::stream_routes()
             .oneshot(request.body(axum::body::Body::empty())?)
@@ -1827,6 +1963,286 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_served_as_it_is_is_validated_by_its_etag() -> anyhow::Result<()> {
+        use axum::http::header::{
+            CACHE_CONTROL,
+            CONTENT_LENGTH,
+            CONTENT_RANGE,
+            ETAG,
+            EXPIRES,
+            IF_NONE_MATCH,
+            IF_RANGE,
+            PRAGMA,
+            RANGE,
+        };
+
+        let _guard = runtime_test_lock().await;
+        let test_dir = initialize_test_runtime().await?;
+        let track_id = prepare_streamable_track(&test_dir).await?;
+        let headers = create_user_with_permissions("etag-listener", vec![]).await?;
+        let token_query = playback_url_query(&track_id, &headers, "stream_url", "").await?;
+        let uri = format!("/{track_id}?{token_query}");
+
+        let (status, served, body) = send(Method::GET, uri.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        let etag = served[ETAG].to_str()?.to_string();
+        assert!(
+            etag.len() == 34 && etag.starts_with('"') && etag.ends_with('"'),
+            "a strong, opaque tag: {etag}"
+        );
+        assert_eq!(served[CACHE_CONTROL], "private, no-cache");
+        assert!(served.get(PRAGMA).is_none() && served.get(EXPIRES).is_none());
+        let (_, again, _) = send(Method::GET, uri.clone()).await?;
+        assert_eq!(again[ETAG], etag, "an unchanged source keeps its ETag");
+        let (_, head, _) = send(Method::HEAD, uri.clone()).await?;
+        assert_eq!(head[ETAG], etag);
+
+        for method in [Method::GET, Method::HEAD] {
+            let (status, unchanged, empty) =
+                send_with_headers(method.clone(), uri.clone(), &[(IF_NONE_MATCH, &etag)]).await?;
+            assert_eq!(status, StatusCode::NOT_MODIFIED, "{method}");
+            assert_eq!(unchanged[ETAG], etag, "{method}");
+            assert_eq!(unchanged[CACHE_CONTROL], "private, no-cache", "{method}");
+            assert!(unchanged.get(CONTENT_LENGTH).is_none(), "{method}");
+            assert!(empty.is_empty(), "{method}");
+        }
+        let (status, _, _) = send_with_headers(
+            Method::GET,
+            uri.clone(),
+            &[(IF_NONE_MATCH, &format!("{etag}junk"))],
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "an If-None-Match that doesn't parse"
+        );
+        let (status, whole_head, _) =
+            send_with_headers(Method::HEAD, uri.clone(), &[(RANGE, "bytes=10-19")]).await?;
+        assert_eq!(status, StatusCode::OK, "a HEAD is served no range");
+        assert_eq!(whole_head[CONTENT_LENGTH], body.len().to_string());
+        let beyond = format!("bytes={}-", body.len() + 10);
+        let (status, unsatisfiable, _) =
+            send_with_headers(Method::GET, uri.clone(), &[(RANGE, &beyond)]).await?;
+        assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(unsatisfiable[CACHE_CONTROL], "no-store");
+        assert_eq!(
+            unsatisfiable[CONTENT_RANGE],
+            format!("bytes */{}", body.len())
+        );
+        let (status, _, _) = send_with_headers(
+            Method::GET,
+            uri.clone(),
+            &[(IF_NONE_MATCH, &etag), (RANGE, "bytes=10-19")],
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::NOT_MODIFIED,
+            "If-None-Match is evaluated before the range"
+        );
+        let (status, _, partial) = send_with_headers(
+            Method::GET,
+            uri.clone(),
+            &[(IF_NONE_MATCH, "\"other\""), (RANGE, "bytes=10-19")],
+        )
+        .await?;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&partial[..], &body[10..20]);
+
+        let (status, resumed, partial) = send_with_headers(
+            Method::GET,
+            uri.clone(),
+            &[(RANGE, "bytes=10-19"), (IF_RANGE, &etag)],
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::PARTIAL_CONTENT,
+            "the same version resumes"
+        );
+        assert_eq!(
+            resumed[CONTENT_RANGE],
+            format!("bytes 10-19/{}", body.len())
+        );
+        assert_eq!(resumed[ETAG], etag);
+        assert_eq!(&partial[..], &body[10..20]);
+        let (status, _, whole) = send_with_headers(
+            Method::GET,
+            uri.clone(),
+            &[(RANGE, "bytes=10-19"), (IF_RANGE, "\"stale\"")],
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "another version sends the whole body"
+        );
+        assert_eq!(whole, body);
+
+        let (status, _, _) = send_with_headers(
+            Method::GET,
+            format!("/{track_id}"),
+            &[(IF_NONE_MATCH, &etag)],
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "no 304 without authorization"
+        );
+
+        append_to_source(&test_dir)?;
+        let token_query = playback_url_query(&track_id, &headers, "stream_url", "").await?;
+        let (status, changed, _) = send_with_headers(
+            Method::GET,
+            format!("/{track_id}?{token_query}"),
+            &[(IF_NONE_MATCH, &etag)],
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "a changed source is sent again");
+        assert_ne!(changed[ETAG], etag);
+
+        let _ = std::fs::remove_dir_all(test_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_written_to_while_it_is_sent_is_cut_short() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        let test_dir = initialize_test_runtime().await?;
+        let track_id = prepare_streamable_track(&test_dir).await?;
+        let path = test_dir.join("integration_track.flac");
+        let no_headers = HeaderMap::new();
+        let access = crate::services::delivery::TrackAccess::PublicPluginRoute(Caller::Client(
+            ClientAddress::default(),
+        ));
+        let serve = || {
+            super::track_response(
+                &Method::GET,
+                &no_headers,
+                &track_id,
+                &access,
+                ServeTrackOptions::default(),
+                crate::services::delivery::DeliveryTarget::Download,
+                false,
+            )
+        };
+
+        let response = serve()
+            .await
+            .map_err(|err| anyhow::anyhow!("download failed: {err:?}"))?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let modified = std::fs::metadata(&path)?.modified()?;
+        let served = crate::services::playback_sources::SourceVersion::read(String::new(), &path)?;
+        crate::services::playback_sources::tests::past_change_time(
+            &test_dir,
+            crate::services::playback_sources::tests::changed_ns(&served),
+        )?;
+        let mut rewritten = std::fs::read(&path)?;
+        let last = rewritten.len() - 1;
+        rewritten[last] ^= 0xff;
+        std::fs::write(&path, &rewritten)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(modified)?;
+        assert!(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .is_err(),
+            "the body ends in an error rather than whole"
+        );
+
+        let response = serve()
+            .await
+            .map_err(|err| anyhow::anyhow!("download failed: {err:?}"))?;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        assert_eq!(
+            &body[..],
+            &rewritten[..],
+            "the file as it now is is sent whole"
+        );
+
+        let _ = std::fs::remove_dir_all(test_dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_finished_transcode_is_validated_by_the_etag_of_its_encode() -> anyhow::Result<()> {
+        use axum::http::header::{
+            CACHE_CONTROL,
+            ETAG,
+            IF_NONE_MATCH,
+            IF_RANGE,
+            PRAGMA,
+            RANGE,
+            TRANSFER_ENCODING,
+        };
+
+        let _guard = runtime_test_lock().await;
+        let test_dir = initialize_test_runtime().await?;
+        let track_id = prepare_streamable_track(&test_dir).await?;
+        let headers = create_user_with_permissions("encode-etag-listener", vec![]).await?;
+        let token_query = playback_url_query(
+            &track_id,
+            &headers,
+            "stream_url",
+            "format=mp3&bitrate_bps=96000",
+        )
+        .await?;
+        let uri = format!("/{track_id}?{token_query}");
+        let unfinished = |served: &HeaderMap| {
+            assert!(served.get(ETAG).is_none(), "no ETag while encoding");
+            assert_eq!(served[CACHE_CONTROL], NO_STORE_VALUE);
+            assert_eq!(served[PRAGMA], "no-cache");
+        };
+
+        let (status, head, _) = send(Method::HEAD, uri.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        unfinished(&head);
+        let (status, streamed, _) = send(Method::GET, uri.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(streamed[TRANSFER_ENCODING], "chunked");
+        unfinished(&streamed);
+
+        let (status, cached, first) = send(Method::GET, uri.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        let etag = cached[ETAG].to_str()?.to_string();
+        assert_eq!(cached[CACHE_CONTROL], "private, no-cache");
+        let (_, head, _) = send(Method::HEAD, uri.clone()).await?;
+        assert_eq!(head[ETAG], etag);
+        let (status, _, _) =
+            send_with_headers(Method::GET, uri.clone(), &[(IF_NONE_MATCH, &etag)]).await?;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+
+        for entry in std::fs::read_dir(&STATE.boot.get().transcode_cache_dir)? {
+            std::fs::remove_file(entry?.path())?;
+        }
+        let (_, streamed, _) = send(Method::GET, uri.clone()).await?;
+        unfinished(&streamed);
+        let (status, re_encoded, second) = send_with_headers(
+            Method::GET,
+            uri.clone(),
+            &[(RANGE, "bytes=10-19"), (IF_RANGE, &etag)],
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a resume of the evicted encode gets the whole re-encode"
+        );
+        assert_ne!(re_encoded[ETAG], etag, "a re-encode is another version");
+        assert_eq!(second.len(), first.len());
+        let (status, _, _) = send_with_headers(Method::GET, uri, &[(IF_NONE_MATCH, &etag)]).await?;
+        assert_eq!(status, StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(test_dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn playback_url_describes_what_each_url_delivers() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         let test_dir = initialize_test_runtime().await?;
@@ -1955,6 +2371,20 @@ pub(crate) mod tests {
         assert_eq!(length(&ranged), Some("10".to_string()));
         let head = client.head(&direct).send().await?;
         assert_eq!(length(&head), Some(file.len().to_string()));
+        let etag = head.headers()[axum::http::header::ETAG].clone();
+        for unchanged in [
+            client
+                .get(&direct)
+                .header(axum::http::header::IF_NONE_MATCH, &etag),
+            client
+                .head(&direct)
+                .header(axum::http::header::IF_NONE_MATCH, &etag),
+        ] {
+            let unchanged = unchanged.send().await?;
+            assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(length(&unchanged), None, "a 304 states no length");
+            assert!(unchanged.headers().get(TRANSFER_ENCODING).is_none());
+        }
         let beyond = format!("bytes={}-", file.len() + 10);
         let unsatisfiable = client.get(&direct).header(RANGE, beyond).send().await?;
         assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);

@@ -106,6 +106,22 @@ impl CacheKey {
                 .to_string(),
         )
     }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One encode's random identity. Re-encodes of a key aren't guaranteed to write the same bytes,
+/// so a finished transcode is named by its key and the encode that wrote it, never by its key
+/// alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EncodeId(pub(crate) [u8; 16]);
+
+impl EncodeId {
+    fn random() -> Self {
+        Self(rand::random())
+    }
 }
 
 /// The encode to run when a key has no cached or running transcode.
@@ -178,6 +194,7 @@ enum Entry {
 struct ReadyEntry {
     path: PathBuf,
     size: u64,
+    encode: EncodeId,
     last_access: Instant,
 }
 
@@ -185,10 +202,11 @@ struct ReadyEntry {
 enum Progress {
     Encoding { written: u64 },
     Ready { size: u64 },
-    Failed(Arc<str>),
+    Failed(TranscodeFailed),
 }
 
 struct Job {
+    encode: EncodeId,
     part_path: PathBuf,
     progress: watch::Sender<Progress>,
     readers: Mutex<Readers>,
@@ -241,6 +259,8 @@ pub(crate) enum Lookup {
 pub(crate) struct ReadyTranscode {
     pub(crate) file: tokio::fs::File,
     pub(crate) size: u64,
+    /// The encode that wrote it.
+    pub(crate) encode: EncodeId,
 }
 
 /// A running encode, opened for one request. Reading follows the encode as it writes, and the
@@ -251,9 +271,21 @@ pub(crate) struct EncodingTranscode {
     reader: ReaderGuard,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("transcode failed: {0}")]
-pub(crate) struct TranscodeFailed(Arc<str>);
+#[derive(Clone, Debug, thiserror::Error)]
+pub(crate) enum TranscodeFailed {
+    #[error("transcode failed: {0}")]
+    Encode(Arc<str>),
+    /// The source was no longer the file the transcode's key was made for once it was encoded,
+    /// so its output is nobody's.
+    #[error("the track's source changed while it was being transcoded; retry")]
+    SourceChanged,
+}
+
+impl TranscodeFailed {
+    fn encode(message: impl Into<Arc<str>>) -> Self {
+        Self::Encode(message.into())
+    }
+}
 
 /// A new encode cannot start for now; retry after [`UNAVAILABLE_RETRY_AFTER`].
 #[derive(Debug, thiserror::Error)]
@@ -360,6 +392,7 @@ impl TranscodeCache {
                 .create_new(true)
                 .open(&part_path)?;
             let job = Arc::new(Job {
+                encode: EncodeId::random(),
                 part_path,
                 progress: watch::Sender::new(Progress::Encoding { written: 0 }),
                 readers: Mutex::default(),
@@ -389,7 +422,7 @@ impl TranscodeCache {
         ) {
             Ok(context) => context,
             Err(err) => {
-                self.fail(&key, &job, err.to_string());
+                self.fail(&key, &job, TranscodeFailed::encode(err.to_string()));
                 return Err(err);
             }
         };
@@ -461,6 +494,7 @@ impl TranscodeCache {
                     Ok(Some(Lookup::Ready(ReadyTranscode {
                         file: file.into(),
                         size: ready.size,
+                        encode: ready.encode,
                     })))
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -490,14 +524,13 @@ impl TranscodeCache {
         self.encoding_bytes.fetch_sub(accounted, Ordering::AcqRel);
     }
 
-    /// Hands the finished file to `job`'s readers, and keeps it when `keep` holds and it fits the
-    /// cache.
-    fn finish(&self, key: &CacheKey, job: &Arc<Job>, final_path: PathBuf, keep: bool) {
+    /// Hands the finished file to `job`'s readers, and keeps it when it fits the cache.
+    fn finish(&self, key: &CacheKey, job: &Arc<Job>, final_path: PathBuf) {
         let size = match std::fs::metadata(&job.part_path) {
             Ok(metadata) => metadata.len(),
-            Err(err) => return self.fail(key, job, err.to_string()),
+            Err(err) => return self.fail(key, job, TranscodeFailed::encode(err.to_string())),
         };
-        let keep = keep && size <= self.budget().max_bytes;
+        let keep = size <= self.budget().max_bytes;
         {
             let mut entries = self.entries();
             self.release(job);
@@ -515,6 +548,7 @@ impl TranscodeCache {
                             Entry::Ready(ReadyEntry {
                                 path: final_path,
                                 size,
+                                encode: job.encode,
                                 last_access: Instant::now(),
                             }),
                         );
@@ -538,7 +572,7 @@ impl TranscodeCache {
         self.sweep();
     }
 
-    fn fail(&self, key: &CacheKey, job: &Arc<Job>, message: String) {
+    fn fail(&self, key: &CacheKey, job: &Arc<Job>, failure: TranscodeFailed) {
         {
             let mut entries = self.entries();
             self.release(job);
@@ -547,8 +581,7 @@ impl TranscodeCache {
             }
         }
         remove_file(&job.part_path);
-        job.progress
-            .send_replace(Progress::Failed(Arc::from(message)));
+        job.progress.send_replace(Progress::Failed(failure));
     }
 
     /// Counts `grown` more bytes written by `job`, evicting finished transcodes to make room.
@@ -814,18 +847,18 @@ struct EncodeOutcome {
 }
 
 impl EncodeOutcome {
-    fn finish(mut self, final_path: PathBuf, keep: bool) {
+    fn finish(mut self, final_path: PathBuf) {
         self.settled = true;
         match self.cache.upgrade() {
-            Some(cache) => cache.finish(&self.key, &self.job, final_path, keep),
+            Some(cache) => cache.finish(&self.key, &self.job, final_path),
             None => self.orphan(),
         }
     }
 
-    fn fail(mut self, message: String) {
+    fn fail(mut self, failure: TranscodeFailed) {
         self.settled = true;
         match self.cache.upgrade() {
-            Some(cache) => cache.fail(&self.key, &self.job, message),
+            Some(cache) => cache.fail(&self.key, &self.job, failure),
             None => self.orphan(),
         }
     }
@@ -836,7 +869,9 @@ impl EncodeOutcome {
         remove_file(&self.job.part_path);
         self.job
             .progress
-            .send_replace(Progress::Failed(Arc::from("transcode cache was replaced")));
+            .send_replace(Progress::Failed(TranscodeFailed::encode(
+                "transcode cache was replaced",
+            )));
     }
 }
 
@@ -846,7 +881,11 @@ impl Drop for EncodeOutcome {
             return;
         }
         match self.cache.upgrade() {
-            Some(cache) => cache.fail(&self.key, &self.job, "transcode crashed".to_string()),
+            Some(cache) => cache.fail(
+                &self.key,
+                &self.job,
+                TranscodeFailed::encode("transcode crashed"),
+            ),
             None => self.orphan(),
         }
     }
@@ -900,14 +939,14 @@ fn run_encode(
         Err(err) => Err(err.to_string()),
     };
     match result {
-        // Output of a source replaced meanwhile still reaches the readers that asked for it, but
-        // is never kept under the old source's key.
-        Ok(()) => outcome.finish(final_path, input_unchanged()),
+        Ok(()) if input_unchanged() => outcome.finish(final_path),
+        // The output may be of the file that replaced the source, which the key doesn't name.
+        Ok(()) => outcome.fail(TranscodeFailed::SourceChanged),
         Err(message) => {
             if !job.abort.load(Ordering::Acquire) && !shutdown.is_cancelled() {
                 tracing::warn!(error = %message, "transcode failed");
             }
-            outcome.fail(message);
+            outcome.fail(TranscodeFailed::encode(message));
         }
     }
 }
@@ -992,10 +1031,10 @@ impl EncodingTranscode {
             match &*self.progress.borrow_and_update() {
                 Progress::Encoding { written: 0 } => {}
                 Progress::Encoding { .. } | Progress::Ready { .. } => return Ok(()),
-                Progress::Failed(message) => return Err(TranscodeFailed(Arc::clone(message))),
+                Progress::Failed(failure) => return Err(failure.clone()),
             }
             if self.progress.changed().await.is_err() {
-                return Err(TranscodeFailed(Arc::from("transcode ended unexpectedly")));
+                return Err(TranscodeFailed::encode("transcode ended unexpectedly"));
             }
         }
     }
@@ -1009,12 +1048,13 @@ impl EncodingTranscode {
                     return Ok(ReadyTranscode {
                         file: self.file,
                         size: *size,
+                        encode: self.reader.job.encode,
                     });
                 }
-                Progress::Failed(message) => return Err(TranscodeFailed(Arc::clone(message))),
+                Progress::Failed(failure) => return Err(failure.clone()),
             }
             if self.progress.changed().await.is_err() {
-                return Err(TranscodeFailed(Arc::from("transcode ended unexpectedly")));
+                return Err(TranscodeFailed::encode("transcode ended unexpectedly"));
             }
         }
     }
@@ -1028,8 +1068,8 @@ impl EncodingTranscode {
                 let available = match &progress {
                     Progress::Encoding { written } => *written,
                     Progress::Ready { size } => *size,
-                    Progress::Failed(message) => {
-                        return Some((Err(io::Error::other(message.to_string())), None));
+                    Progress::Failed(failure) => {
+                        return Some((Err(io::Error::other(failure.to_string())), None));
                     }
                 };
                 if position < available {
@@ -1209,6 +1249,7 @@ mod tests {
         let part_path = dir.join(name);
         std::fs::write(&part_path, b"")?;
         Ok(Arc::new(Job {
+            encode: EncodeId::random(),
             part_path,
             progress: watch::Sender::new(Progress::Encoding { written: 0 }),
             readers: Mutex::default(),
@@ -1308,6 +1349,31 @@ mod tests {
         assert_eq!(ready.size, first.len() as u64);
         let entries = dir_entries(dir.path());
         assert_eq!(entries.len(), 1, "no part files left: {entries:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_transcode_keeps_the_encode_that_wrote_it_and_a_re_encode_is_another()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Arc::new(TranscodeCache::with_budget(LARGE, ABANDONED_ENCODE_GRACE));
+        let key = CacheKey::of(&"named");
+
+        let finished = encode(&cache, dir.path(), "named", mp3_spec(fixture(), 128)).await?;
+        let Some(found) = cache.find_ready(&key)? else {
+            panic!("the finished encode is cached");
+        };
+        assert_eq!(found.encode, finished.encode);
+
+        cache.sweep_with(Budget {
+            ttl: Duration::ZERO,
+            max_bytes: u64::MAX,
+        });
+        let again = encode(&cache, dir.path(), "named", mp3_spec(fixture(), 128)).await?;
+        assert_ne!(
+            again.encode, finished.encode,
+            "a re-encode is another encode"
+        );
         Ok(())
     }
 
@@ -1611,24 +1677,29 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn output_of_a_changed_input_is_served_but_not_cached() -> anyhow::Result<()> {
+    async fn an_encode_of_a_changed_input_fails_its_readers() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let cache = Arc::new(TranscodeCache::with_budget(LARGE, ABANDONED_ENCODE_GRACE));
+        let changed = || EncodeSpec {
+            input_unchanged: Box::new(|| false),
+            ..mp3_spec(fixture(), 128)
+        };
 
-        let bytes = read_all(Lookup::Encoding(start(
+        let waited = encode(&cache, dir.path(), "changed", changed()).await;
+        assert!(
+            matches!(waited, Err(TranscodeFailed::SourceChanged)),
+            "a reader waiting for the file gets no transcode"
+        );
+        let followed = read_all(Lookup::Encoding(start(
             &cache,
             dir.path(),
             "changed",
-            EncodeSpec {
-                input_unchanged: Box::new(|| false),
-                ..mp3_spec(fixture(), 128)
-            },
+            changed(),
         )))
-        .await?;
-
+        .await;
         assert!(
-            !bytes.is_empty(),
-            "its readers still get the whole transcode"
+            followed.is_err(),
+            "a reader following the encode sees it fail"
         );
         assert!(cache.entries().is_empty());
         assert_eq!(dir_entries(dir.path()), Vec::<PathBuf>::new());

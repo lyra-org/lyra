@@ -30,6 +30,7 @@ use crate::{
                 CacheKey,
                 EncodeSpec,
                 Lookup,
+                ReadyTranscode,
                 TranscodeFailed,
                 TranscodeUnavailable,
                 UNAVAILABLE_RETRY_AFTER,
@@ -45,13 +46,17 @@ use crate::{
 
 use super::{
     NO_STORE,
+    etag,
     head_body,
-    open_file_response,
+    track_file_response,
 };
 
 impl From<TranscodeFailed> for AppError {
     fn from(err: TranscodeFailed) -> Self {
-        anyhow::Error::from(err).into()
+        match err {
+            TranscodeFailed::SourceChanged => AppError::conflict(err.to_string()),
+            TranscodeFailed::Encode(_) => anyhow::Error::from(err).into(),
+        }
     }
 }
 
@@ -94,10 +99,13 @@ pub(super) async fn transcoded_response(
     let cache = STATE.generation().transcode_cache.clone();
 
     if method == Method::HEAD {
-        let found = tokio::task::spawn_blocking(move || cache.find_ready(&key)).await??;
+        let found = {
+            let key = key.clone();
+            tokio::task::spawn_blocking(move || cache.find_ready(&key)).await??
+        };
         return match found {
             Some(ready) => {
-                open_file_response(ready.file, ready.size, delivery.content_type, headers).await
+                ready_response(method, &key, ready, delivery.content_type, headers).await
             }
             None => unfinished_head_response(delivery.content_type, follow_encode),
         };
@@ -124,14 +132,15 @@ pub(super) async fn transcoded_response(
         }),
     };
     let dir = STATE.boot.get().transcode_cache_dir.clone();
+    let started_key = key.clone();
     let lookup = tokio::task::spawn_blocking(move || {
-        cache.get_or_start(key, &dir, spec, || try_acquire_for(&caller))
+        cache.get_or_start(started_key, &dir, spec, || try_acquire_for(&caller))
     })
     .await?
     .map_err(refusal_to_app_error)?;
     match lookup {
         Lookup::Ready(ready) => {
-            open_file_response(ready.file, ready.size, delivery.content_type, headers).await
+            ready_response(method, &key, ready, delivery.content_type, headers).await
         }
         Lookup::Encoding(encoding) if follow_encode => {
             let mut encoding = encoding;
@@ -143,9 +152,30 @@ pub(super) async fn transcoded_response(
             // client still waiting: a retry then finds it finished or further along.
             encoding.keep_running();
             let ready = encoding.finished().await?;
-            open_file_response(ready.file, ready.size, delivery.content_type, headers).await
+            ready_response(method, &key, ready, delivery.content_type, headers).await
         }
     }
+}
+
+/// Serves `ready`, the finished transcode of `key`, with the ETag of the encode that wrote it.
+async fn ready_response(
+    method: &Method,
+    key: &CacheKey,
+    ready: ReadyTranscode,
+    content_type: &str,
+    headers: &HeaderMap,
+) -> Result<Response<Body>, AppError> {
+    let etag = etag::transcode(key, ready.encode);
+    track_file_response(
+        method,
+        ready.file,
+        ready.size,
+        content_type,
+        headers,
+        Some(etag),
+        None,
+    )
+    .await
 }
 
 fn refusal_to_app_error(err: anyhow::Error) -> AppError {

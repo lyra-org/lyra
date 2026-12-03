@@ -21,6 +21,7 @@ use axum::http::{
     StatusCode,
     header::{
         ETAG,
+        IF_NONE_MATCH,
         IF_RANGE,
         LAST_MODIFIED,
         RANGE,
@@ -30,6 +31,7 @@ use bytes::Bytes;
 use futures::{
     Stream,
     StreamExt,
+    future::BoxFuture,
 };
 use tokio::io::{
     AsyncReadExt,
@@ -46,6 +48,10 @@ enum RangeParse {
     Valid { start: u64, end: u64 },
     Invalid,
 }
+
+/// Checked once a body's last bytes are read and before they are sent. A failure ends the body
+/// with an error in their place, so the client sees it cut short of its length.
+pub(crate) type FinalCheck = Box<dyn FnOnce() -> BoxFuture<'static, io::Result<()>> + Send>;
 
 pub(crate) struct RangedFileBody {
     pub(crate) body: Body,
@@ -99,25 +105,78 @@ fn parse_range_header(value: &HeaderValue, size: u64) -> RangeParse {
     RangeParse::Valid { start, end }
 }
 
-/// The range `request` asks for of a body whose ETag and Last-Modified are in `validators`. Under
+/// The range `request` asks for of a body whose validators are `etag` and `last_modified`. Under
 /// an `If-Range` the range stands only when its entity tag strongly matches the ETag, or its date
 /// is exactly the Last-Modified; otherwise it names another version, and the whole body is sent.
 pub(crate) fn requested_range<'a>(
     request: &'a HeaderMap,
-    validators: &HeaderMap,
+    etag: Option<&HeaderValue>,
+    last_modified: Option<&HeaderValue>,
 ) -> Option<&'a HeaderValue> {
     let range = request.get(RANGE)?;
     let Some(if_range) = request.get(IF_RANGE) else {
         return Some(range);
     };
     let validator = if if_range.as_bytes().starts_with(b"\"") {
-        validators.get(ETAG)
+        etag
     } else if if_range.as_bytes().starts_with(b"W/") {
         None
     } else {
-        validators.get(LAST_MODIFIED)
+        last_modified
     };
     (validator == Some(if_range)).then_some(range)
+}
+
+/// Whether `request`'s `If-None-Match` names the body whose strong ETag is `etag`, so a `GET` or
+/// `HEAD` is answered with 304: it is `*` alone, or lists the same entity tag, weak or not. Its
+/// field lines are one list, and a list that doesn't parse is ignored, as if it were absent.
+pub(crate) fn none_match_fails(request: &HeaderMap, etag: &HeaderValue) -> bool {
+    let mut lines = request.get_all(IF_NONE_MATCH).iter().peekable();
+    if lines.peek().is_none() {
+        return false;
+    }
+    let list = lines
+        .map(HeaderValue::as_bytes)
+        .collect::<Vec<_>>()
+        .join(&b","[..]);
+    if list.trim_ascii() == b"*" {
+        return true;
+    }
+    entity_tags(&list).is_some_and(|tags| tags.contains(&etag.as_bytes()))
+}
+
+/// The entity tags of an `If-None-Match` list, each quoted and without any `W/`, or `None` when
+/// the list doesn't parse: tags separated by commas, with optional whitespace and empty elements.
+fn entity_tags(mut list: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut tags = Vec::new();
+    loop {
+        list = list.trim_ascii_start();
+        match list.split_first() {
+            None => return Some(tags),
+            Some((b',', rest)) => {
+                list = rest;
+                continue;
+            }
+            Some(_) => {}
+        }
+        let tag = list.strip_prefix(b"W/").unwrap_or(list);
+        let closing = tag
+            .strip_prefix(b"\"")?
+            .iter()
+            .position(|&byte| byte == b'"')?;
+        let (tag, rest) = tag.split_at(closing + 2);
+        let opaque = &tag[1..tag.len() - 1];
+        if !opaque.iter().all(|&byte| byte == 0x21 || byte >= 0x23) || opaque.contains(&0x7f) {
+            return None;
+        }
+        tags.push(tag);
+        list = rest.trim_ascii_start();
+        match list.split_first() {
+            None => return Some(tags),
+            Some((b',', rest)) => list = rest,
+            Some(_) => return None,
+        }
+    }
 }
 
 /// `request` with its `If-Range` settled against `validators`, for a body whose validators are
@@ -131,7 +190,7 @@ pub(crate) fn settle_if_range<'a>(
     }
     let mut settled = request.clone();
     settled.remove(IF_RANGE);
-    if requested_range(request, validators).is_none() {
+    if requested_range(request, validators.get(ETAG), validators.get(LAST_MODIFIED)).is_none() {
         settled.remove(RANGE);
     }
     Cow::Owned(settled)
@@ -152,15 +211,17 @@ pub(crate) async fn build_ranged_file_body(
     if !metadata.is_file() {
         bail!("path '{}' is not a file", path.display());
     }
-    build_ranged_body(file, metadata.len(), range_header, base_status).await
+    build_ranged_body(file, metadata.len(), range_header, base_status, None).await
 }
 
-/// Serves `size` bytes of an already open `file`, honoring a single byte range.
+/// Serves `size` bytes of an already open `file`, honoring a single byte range, with
+/// `final_check` run before its last bytes are sent.
 pub(crate) async fn build_ranged_body(
     mut file: tokio::fs::File,
     size: u64,
     range_header: Option<&HeaderValue>,
     base_status: StatusCode,
+    final_check: Option<FinalCheck>,
 ) -> Result<RangedFileBody> {
     let mut start = 0_u64;
     let mut end = size.saturating_sub(1);
@@ -203,22 +264,34 @@ pub(crate) async fn build_ranged_body(
     }
 
     Ok(RangedFileBody {
-        body: streamed_body(exactly(file, content_length_u64)),
+        body: streamed_body(exactly(file, content_length_u64, final_check)),
         content_length,
         status,
         content_range,
     })
 }
 
-/// The next `len` bytes of `file`, failing if it ends before them.
-fn exactly(file: tokio::fs::File, len: u64) -> impl Stream<Item = io::Result<Bytes>> {
+/// The next `len` bytes of `file`, failing if it ends before them or `final_check` fails.
+fn exactly(
+    file: tokio::fs::File,
+    len: u64,
+    final_check: Option<FinalCheck>,
+) -> impl Stream<Item = io::Result<Bytes>> {
     let chunks = ReaderStream::with_capacity(file.take(len), FILE_STREAM_CHUNK_SIZE);
-    futures::stream::unfold(Some((chunks, len)), |state| async move {
-        let (mut chunks, remaining) = state?;
+    futures::stream::unfold(Some((chunks, len, final_check)), |state| async move {
+        let (mut chunks, remaining, final_check) = state?;
         match chunks.next().await {
             Some(Ok(chunk)) => {
                 let remaining = remaining - chunk.len() as u64;
-                Some((Ok(chunk), Some((chunks, remaining))))
+                if remaining == 0
+                    && let Some(check) = final_check
+                {
+                    return match check().await {
+                        Ok(()) => Some((Ok(chunk), Some((chunks, remaining, None)))),
+                        Err(err) => Some((Err(err), None)),
+                    };
+                }
+                Some((Ok(chunk), Some((chunks, remaining, final_check))))
             }
             Some(Err(err)) => Some((Err(err), None)),
             None if remaining > 0 => Some((
@@ -297,7 +370,8 @@ mod tests {
         let ranged = |if_range: &'static str, validators: &HeaderMap| {
             requested_range(
                 &request(&[(RANGE, "bytes=100-"), (IF_RANGE, if_range)]),
-                validators,
+                validators.get(ETAG),
+                validators.get(LAST_MODIFIED),
             )
             .is_some()
         };
@@ -313,7 +387,7 @@ mod tests {
         assert!(!ranged("\"v2\"", &weak), "a weak ETag never matches");
         assert!(!ranged("\"v2\"", &HeaderMap::new()), "no validators");
         assert!(
-            requested_range(&request(&[(RANGE, "bytes=100-")]), &HeaderMap::new()).is_some(),
+            requested_range(&request(&[(RANGE, "bytes=100-")]), None, None).is_some(),
             "a range without If-Range stands"
         );
 
@@ -323,6 +397,42 @@ mod tests {
         let asked = request(&[(RANGE, "bytes=100-"), (IF_RANGE, "\"v2\"")]);
         let settled = settle_if_range(&asked, &validators);
         assert!(settled.contains_key(RANGE) && !settled.contains_key(IF_RANGE));
+    }
+
+    #[test]
+    fn if_none_match_names_the_body_by_any_tag_in_its_list() {
+        let etag = HeaderValue::from_static("\"v2\"");
+        let fails = |values: &[&'static str]| {
+            let mut request = HeaderMap::new();
+            for value in values {
+                request.append(IF_NONE_MATCH, HeaderValue::from_static(value));
+            }
+            none_match_fails(&request, &etag)
+        };
+        assert!(fails(&["\"v2\""]));
+        assert!(fails(&["W/\"v2\""]), "compared weakly");
+        assert!(fails(&["*"]));
+        assert!(fails(&[" \"v1\" , W/\"v2\""]), "anywhere in a list");
+        assert!(fails(&["\"v1\"", "\"v2\""]), "in any of the headers");
+        assert!(fails(&[",\"v1\",, \"v2\","]), "among empty elements");
+        assert!(fails(&["\"a,b\", \"v2\""]), "after a tag holding a comma");
+        assert!(!fails(&[]));
+        assert!(!fails(&["\"v1\""]));
+        assert!(!fails(&["\"v2"]), "an unclosed tag");
+        assert!(!fails(&["v2"]), "an unquoted tag");
+        assert!(!fails(&["\"v1\" W/\"v2\""]), "tags without a comma");
+        assert!(!fails(&["\"v2\"junk"]), "a tag followed by more");
+        assert!(!fails(&["\"v1\"\"v2\""]), "tags run together");
+        assert!(
+            !fails(&["\"v 2\", \"v2\""]),
+            "a tag holding a space spoils the list"
+        );
+        assert!(!fails(&["\"v1\", *"]), "a star in a list is no star");
+        assert!(
+            !fails(&["*", "\"v1\""]),
+            "nor a star beside a tag on another line"
+        );
+        assert!(!fails(&["\"v1\"", "*"]));
     }
 
     #[test]
@@ -390,12 +500,43 @@ mod tests {
         let kept = FILE_STREAM_CHUNK_SIZE + 7;
         file.as_file().set_len(kept as u64)?;
 
-        let ranged = build_ranged_body(opened, size, None, StatusCode::OK).await?;
+        let ranged = build_ranged_body(opened, size, None, StatusCode::OK, None).await?;
         assert_eq!(ranged.content_length, size.to_string());
         let (received, failure) = drain(ranged.body).await;
 
         assert!(received == content[..kept]);
         assert_eq!(failure, Some(io::ErrorKind::UnexpectedEof));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_final_check_cuts_the_body_short_of_its_last_bytes() -> anyhow::Result<()> {
+        let (file, content) = patterned_file(FILE_STREAM_CHUNK_SIZE * 2 + 7)?;
+        let size = content.len() as u64;
+        for passes in [true, false] {
+            let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = std::sync::Arc::clone(&checks);
+            let check: FinalCheck = Box::new(move || {
+                Box::pin(async move {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if passes {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("changed"))
+                    }
+                })
+            });
+            let opened = tokio::fs::File::open(file.path()).await?;
+            let ranged = build_ranged_body(opened, size, None, StatusCode::OK, Some(check)).await?;
+            let (received, failure) = drain(ranged.body).await;
+            assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 1);
+            if passes {
+                assert!(failure.is_none() && received == content);
+            } else {
+                assert_eq!(failure, Some(io::ErrorKind::Other));
+                assert!(received == content[..FILE_STREAM_CHUNK_SIZE * 2]);
+            }
+        }
         Ok(())
     }
 
@@ -464,7 +605,7 @@ mod tests {
                 let fifo = fifo.clone();
                 async move {
                     let file = tokio::fs::File::open(&fifo).await.unwrap();
-                    let ranged = build_ranged_body(file, size, None, StatusCode::OK)
+                    let ranged = build_ranged_body(file, size, None, StatusCode::OK, None)
                         .await
                         .unwrap();
                     axum::response::Response::builder()
