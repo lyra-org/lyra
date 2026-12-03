@@ -87,9 +87,10 @@ struct HlsQuery {
     media_token: Option<String>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Optional ordered HLS audio codec preferences (for example: copy,aac or aac,flac)."
-        )
+        schemars(description = format!(
+            "Optional ordered HLS audio codec preferences, comma-separated (for example: copy,aac or aac,flac), from: {}. Other codec names `/api/stream/{{track_id}}` takes are skipped; an unrecognised name fails with 400, as does a list naming no codec HLS can use for the source.",
+            super::query_docs::hls_codec_names()
+        ))
     )]
     codec: Option<String>,
     #[cfg_attr(
@@ -491,9 +492,10 @@ async fn get_hls_segment(
 #[cfg(feature = "docgen")]
 fn hls_playlist_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Create HLS playlist")
-        .description(
-            "Generates an HLS VOD media playlist for a finite track and returns M3U8 with segment URLs under `/api/stream/hls/{session_id}/...`. Requires either bearer authentication with access to the track or a scoped `media_token` from `POST /api/tracks/{track_id}/playback-url`. The optional `codec` query parameter takes ordered preferences among `aac` (default), `alac`, `flac`, `mp3`, `opus`, and `copy`. `copy`, or the source's own codec, takes the source's audio when the source is in one of those codecs and it comes before any other of them. The source is segmented as it is only when the request names no other of those codecs and requires no audio changes; otherwise the other codec named encodes it. A CUE segment or a `start_offset_ms` is never copied, which wouldn't be sample-accurate: it is re-encoded in the source's own codec, a lossy one at the source's bitrate, unless that encode would change the audio further or the encoder can't take the source's audio; the next codec named after the one taking it then encodes it, and `copy` alone fails with 400.",
-        )
+        .description(&format!(
+            "Generates an HLS VOD media playlist for a finite track and returns M3U8 with segment URLs under `/api/stream/hls/{{session_id}}/...`. Requires either bearer authentication with access to the track or a scoped `media_token` from `POST /api/tracks/{{track_id}}/playback-url`. The optional `codec` query parameter takes ordered preferences among {}, defaulting to `aac`. `copy`, or the source's own codec, takes the source's audio when the source is in one of those codecs and it comes before any other of them. The source is segmented as it is only when the request names no other of those codecs and requires no audio changes; otherwise the other codec named encodes it. A CUE segment or a `start_offset_ms` is never copied, which wouldn't be sample-accurate: it is re-encoded in the source's own codec, a lossy one at the source's bitrate, unless that encode would change the audio further or the encoder can't take the source's audio; the next codec named after the one taking it then encodes it, and `copy` alone fails with 400.",
+            super::query_docs::hls_codec_names()
+        ))
 }
 
 #[cfg(feature = "docgen")]

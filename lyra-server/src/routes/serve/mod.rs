@@ -5,6 +5,8 @@
 
 mod download;
 mod hls;
+#[cfg(feature = "docgen")]
+pub(crate) mod query_docs;
 mod ranged_file;
 mod stream;
 #[cfg(test)]

@@ -45,15 +45,20 @@ struct DownloadQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Optional output format (e.g. mp3, flac, wav, ogg, webm, m4a, alac)."
+            extend("enum" = lyra_ffmpeg::SUPPORTED_FORMATS),
+            description = format!(
+                "Optional output format, each taking the codecs listed with it: {}. An unrecognised name fails with 400.",
+                super::query_docs::format_codecs()
+            )
         )
     )]
     format: Option<String>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Optional ordered audio codec preferences (e.g. opus,aac or pcm_s24be,pcm_s16be)."
-        )
+        schemars(description = format!(
+            "Optional ordered audio codec preferences, comma-separated (e.g. opus,aac or pcm_s24be,pcm_s16be), from: {}. An unrecognised name fails with 400, as does a list naming no codec the output format takes.",
+            super::query_docs::codec_names()
+        ))
     )]
     codec: Option<String>,
     #[cfg_attr(

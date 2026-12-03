@@ -790,15 +790,21 @@ struct PlaybackUrlQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Optional stream output format (e.g. mp3, flac, wav, ogg, webm, aac, opus)."
+            extend("enum" = lyra_ffmpeg::SUPPORTED_FORMATS),
+            description = format!(
+                "Optional output format of `stream_url` and `download_url`, each taking the codecs listed with it: {}. An unrecognised name fails with 400. `stream_url` is omitted when the output is in {} and isn't the source sent as it is.",
+                super::serve::query_docs::format_codecs(),
+                super::serve::query_docs::unstreamable_formats()
+            )
         )
     )]
     format: Option<String>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Optional ordered stream codec preferences (e.g. opus,aac or pcm_s24le,pcm_s16le)."
-        )
+        schemars(description = format!(
+            "Optional ordered audio codec preferences of `stream_url` and `download_url`, comma-separated (e.g. opus,aac or pcm_s24le,pcm_s16le), from: {}. An unrecognised name fails with 400, as does a list naming no codec the output format takes.",
+            super::serve::query_docs::codec_names()
+        ))
     )]
     codec: Option<String>,
     #[cfg_attr(
@@ -810,9 +816,10 @@ struct PlaybackUrlQuery {
     copy_profiles: Option<String>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Optional ordered HLS codec preferences for `hls_url` (for example: copy,aac or aac,flac)."
-        )
+        schemars(description = format!(
+            "Optional ordered HLS codec preferences for `hls_url`, comma-separated (for example: copy,aac or aac,flac), from: {}. Other names `codec` takes are skipped; an unrecognised name fails with 400, as does a list naming no codec HLS can use for the source.",
+            super::serve::query_docs::hls_codec_names()
+        ))
     )]
     hls_codec: Option<String>,
     #[cfg_attr(
