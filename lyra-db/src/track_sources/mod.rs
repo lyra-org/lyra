@@ -221,6 +221,24 @@ pub fn get_track_id_by_source_key(
     Ok(tracks.into_iter().find_map(|t| t.db_id.map(DbId::from)))
 }
 
+/// The public id of the stored source `existing_id`, while `source` plays the same part of the
+/// same file. Media tokens and encodes are bound to the id, so a source that plays other audio
+/// takes a new one.
+fn plays_the_same(
+    db: &DbAnyTransactionMut<'_>,
+    existing_id: DbId,
+    entry_db_id: DbId,
+    source: &TrackSourceUpsert,
+) -> anyhow::Result<Option<String>> {
+    let Some(existing) = get_by_id(db, existing_id)? else {
+        return Ok(None);
+    };
+    let same = existing.start_ms == source.start_ms
+        && existing.end_ms == source.end_ms
+        && super::graph::neighbor_ids(db, existing_id, "Entry")? == [entry_db_id];
+    Ok(same.then_some(existing.id))
+}
+
 pub fn upsert(
     db: &mut DbAnyTransactionMut<'_>,
     track_db_id: DbId,
@@ -229,9 +247,13 @@ pub fn upsert(
     cue_track_id: Option<DbId>,
 ) -> anyhow::Result<DbId> {
     let existing_id = find_source_id_by_identity(db, &source.source_key)?;
+    let kept_id = match existing_id {
+        Some(existing_id) => plays_the_same(db, existing_id, entry_db_id, &source)?,
+        None => None,
+    };
     let source_node = TrackSource {
         db_id: existing_id,
-        id: nanoid(),
+        id: kept_id.unwrap_or_else(nanoid),
         source_kind: source.source_kind,
         identity: source.source_key,
         is_primary: source.is_primary,
@@ -653,6 +675,66 @@ mod tests {
         let source = get_by_id(&db, source_id)?.expect("source should exist");
         assert_eq!(source.start_ms, None);
         assert_eq!(source.end_ms, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_source_written_again_keeps_its_public_id() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let track_db_id = insert_track(&mut db, "Track 1")?;
+        let entry_db_id = insert_entry(&mut db)?;
+        let first = embedded_source(&mut db, track_db_id, entry_db_id)?;
+        let public_id = get_by_id(&db, first)?.expect("source").id;
+
+        let again = embedded_source(&mut db, track_db_id, entry_db_id)?;
+
+        assert_eq!(again, first);
+        assert_eq!(get_by_id(&db, again)?.expect("source").id, public_id);
+        assert_eq!(
+            crate::lookup::find_node_id_by_id(&db, &public_id)?,
+            Some(first)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_source_written_to_play_other_audio_takes_a_new_public_id() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let track_db_id = insert_track(&mut db, "Track 1")?;
+        let (image, other) = (insert_entry(&mut db)?, insert_entry(&mut db)?);
+        let mut write = |entry, start_ms, end_ms| -> anyhow::Result<String> {
+            let source = db.transaction_mut(|t| {
+                upsert(
+                    t,
+                    track_db_id,
+                    entry,
+                    TrackSourceUpsert {
+                        source_kind: "cue".to_string(),
+                        source_key: "cue:1".to_string(),
+                        is_primary: true,
+                        start_ms,
+                        end_ms,
+                        format: Default::default(),
+                    },
+                    None,
+                )
+            })?;
+            Ok(get_by_id(&db, source)?.expect("source").id)
+        };
+
+        let first = write(image, Some(1_000), Some(5_000))?;
+        assert_eq!(write(image, Some(1_000), Some(5_000))?, first);
+        let mut seen = std::collections::HashSet::from([first]);
+        for (entry, start_ms, end_ms, change) in [
+            (image, Some(2_000), Some(5_000), "a moved start"),
+            (image, Some(2_000), None, "a dropped end"),
+            (other, Some(2_000), None, "another file"),
+        ] {
+            assert!(
+                seen.insert(write(entry, start_ms, end_ms)?),
+                "{change} plays other audio"
+            );
+        }
         Ok(())
     }
 
