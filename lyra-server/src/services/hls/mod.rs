@@ -10,7 +10,10 @@ pub(crate) mod state;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum HlsError {
-    #[error("Unsupported HLS codec. Supported values: copy, aac, alac, flac, opus, mp3.")]
+    #[error(
+        "Unsupported HLS codec. Supported values: copy, {}.",
+        codec::hls_codec_names()
+    )]
     UnsupportedCodec,
     #[error("HLS transcode job not found")]
     JobNotFound,

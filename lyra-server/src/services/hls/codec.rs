@@ -16,6 +16,23 @@ use crate::services::delivery::decision::RateControl;
 pub(crate) const HLS_SEGMENT_TIME_SECONDS: u32 = 6;
 pub(crate) const HLS_AUDIO_BITRATE_KBPS: u32 = 192;
 pub(crate) const HLS_START_NUMBER: u32 = 0;
+/// The codecs HLS encodes, which [`HlsCodecProfile::from_requested`] takes.
+pub(crate) const HLS_CODECS: &[AudioCodec] = &[
+    AudioCodec::Aac,
+    AudioCodec::Alac,
+    AudioCodec::Flac,
+    AudioCodec::Mp3,
+    AudioCodec::Opus,
+];
+
+/// [`HLS_CODECS`] by name, comma-separated.
+pub(crate) fn hls_codec_names() -> String {
+    HLS_CODECS
+        .iter()
+        .map(AudioCodec::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct HlsCodecProfile {
@@ -208,6 +225,18 @@ mod tests {
     }
 
     #[test]
+    fn hls_codecs_are_the_codecs_hls_takes() {
+        for name in lyra_ffmpeg::SUPPORTED_CODECS {
+            let codec = AudioCodec::parse(name).expect("supported codecs parse");
+            assert_eq!(
+                HlsCodecProfile::from_requested(Some(codec)).is_ok(),
+                HLS_CODECS.contains(&codec),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn codec_profile_segments_mp3_as_mpeg_ts() {
         let mp3 = HlsCodecProfile::from_requested_codecs(&[AudioCodec::Mp3]).expect("mp3 profile");
         assert_eq!(mp3.segment_type, HlsSegmentType::MpegTs);
@@ -222,13 +251,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/assets/metadata/integration_track.flac"
         );
-        for codec in [
-            AudioCodec::Aac,
-            AudioCodec::Alac,
-            AudioCodec::Flac,
-            AudioCodec::Opus,
-            AudioCodec::Mp3,
-        ] {
+        for &codec in HLS_CODECS {
             let dir = tempfile::tempdir().expect("tempdir");
             let profile = HlsCodecProfile::from_requested(Some(codec)).expect("hls profile");
             let playlist = dir.path().join("index.m3u8");

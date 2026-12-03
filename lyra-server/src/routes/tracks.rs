@@ -3849,7 +3849,7 @@ mod tests {
         .expect_err("vorbis is not an HLS codec");
         assert_eq!(
             format!("{err:?}"),
-            "AppError(400 Bad Request: Unsupported HLS codec. Supported values: copy, aac, alac, flac, opus, mp3.)"
+            "AppError(400 Bad Request: Unsupported HLS codec. Supported values: copy, aac, alac, flac, mp3, opus.)"
         );
     }
 
