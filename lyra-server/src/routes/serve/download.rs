@@ -77,14 +77,12 @@ struct DownloadQuery {
     bitrate_bps: Option<u32>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Target sample rate in Hz, from 1000 to 768000. Triggers transcoding when supplied."
-        )
+        schemars(description = super::query_docs::sample_rate_hz())
     )]
     sample_rate_hz: Option<u32>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Target channel count. Triggers transcoding when supplied.")
+        schemars(description = "Channel count cap; ignored when the source has no more channels.")
     )]
     channels: Option<u32>,
     #[cfg_attr(
@@ -147,9 +145,10 @@ async fn get_download(
 #[cfg(feature = "docgen")]
 fn download_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Download audio")
-        .description(
-            "Downloads audio for the track ID, including cue-derived virtual segments, optionally transcoded to the requested format or codec. A CUE segment or a `start_offset_ms` is never cut from the file as it is, which wouldn't be sample-accurate: a source that would otherwise be sent as it is is re-encoded in its own format and codec, a lossy one at the source's bitrate, unless they can't be encoded, that encode would change the audio further, or its encoder can't take the source's audio at that bitrate; the request's next codec preference then applies, and `copy` alone fails with 400. Requires bearer authentication with download permission or a scoped download `media_token` from `POST /api/tracks/{track_id}/playback-url`. Supports all formats including m4a, alac, and caf. Returns a complete file with byte-range support.",
-        )
+        .description(&format!(
+            "Downloads audio for the track ID, including cue-derived virtual segments, optionally transcoded to the requested format or codec. A CUE segment or a `start_offset_ms` is never cut from the file as it is, which wouldn't be sample-accurate: a source that would otherwise be sent as it is is re-encoded in its own format and codec, a lossy one at the source's bitrate, unless they can't be encoded, that encode would change the audio further, or its encoder can't take the source's audio at that bitrate; the request's next codec preference then applies, and `copy` alone fails with 400. Requires bearer authentication with download permission or a scoped download `media_token` from `POST /api/tracks/{{track_id}}/playback-url`. Supports every format, including {}, which can't be streamed. Returns a complete file with byte-range support.",
+            super::query_docs::unstreamable_formats()
+        ))
 }
 
 pub fn download_routes() -> Router {

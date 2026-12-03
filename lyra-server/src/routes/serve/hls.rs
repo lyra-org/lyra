@@ -102,14 +102,12 @@ struct HlsQuery {
     bitrate_bps: Option<u32>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Target sample rate in Hz, from 1000 to 768000. Triggers transcoding when supplied."
-        )
+        schemars(description = super::query_docs::sample_rate_hz())
     )]
     sample_rate_hz: Option<u32>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Target channel count. Triggers transcoding when supplied.")
+        schemars(description = "Channel count cap; ignored when the source has no more channels.")
     )]
     channels: Option<u32>,
     #[cfg_attr(

@@ -831,10 +831,13 @@ struct PlaybackUrlQuery {
     bitrate_bps: Option<u32>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Target sample rate in Hz, from 1000 to 768000.")
+        schemars(description = super::serve::query_docs::sample_rate_hz())
     )]
     sample_rate_hz: Option<u32>,
-    #[cfg_attr(feature = "docgen", schemars(description = "Target channel count."))]
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(description = "Channel count cap; ignored when the source has no more channels.")
+    )]
     channels: Option<u32>,
     #[cfg_attr(
         feature = "docgen",
@@ -871,9 +874,10 @@ struct PlaybackUrlResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Absent when the resolved container cannot be streamed (m4a, alac, caf)."
-        )
+        schemars(description = format!(
+            "Absent when the output is in a container that can't be streamed ({}) and isn't the source sent as it is.",
+            super::serve::query_docs::unstreamable_formats()
+        ))
     )]
     stream_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -913,7 +917,7 @@ struct PlaybackUrlResponse {
 
 #[cfg(feature = "docgen")]
 fn create_track_playback_url_docs(op: TransformOperation) -> TransformOperation {
-    op.summary("Create playable track URLs").description(
+    op.summary("Create playable track URLs").description(&format!(
         "Returns browser-friendly stream and HLS URLs containing scoped media tokens for the track. \
          The caller must authenticate with a bearer session token or API key and have access to the \
          track. Returned media tokens are limited to this track and endpoint purpose, expire after \
@@ -932,7 +936,7 @@ fn create_track_playback_url_docs(op: TransformOperation) -> TransformOperation 
          format and codec where they can be encoded, and a lossy one at the source's bitrate.\n\n\
          The request is resolved once against the track's source, and a transport is omitted when \
          it cannot carry the result. `stream_url` is omitted when the request encodes into a container \
-         that does not support streaming (caf); use `hls_url` or `download_url` instead. \
+         that does not support streaming ({}); use `hls_url` or `download_url` instead. \
          `download_url` is omitted when the caller lacks download permission. `hls_url` is always \
          present: HLS transcodes any source, and a track whose duration is not yet known returns a \
          retryable 503 from the playlist endpoint rather than being omitted here. A token is minted \
@@ -941,7 +945,8 @@ fn create_track_playback_url_docs(op: TransformOperation) -> TransformOperation 
          unparseable `format`, `codec`, or `hls_codec`, a zero-valued knob, a `start_offset_ms` past \
          the end of the source, and a `codec` that cannot produce the requested `format` all return \
          400.",
-    )
+        super::serve::query_docs::unstreamable_formats()
+    ))
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]

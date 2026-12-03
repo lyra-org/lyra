@@ -53,3 +53,12 @@ pub(crate) fn hls_codec_names() -> String {
             .chain([AudioCodec::Copy.as_str()]),
     )
 }
+
+pub(crate) fn sample_rate_hz() -> String {
+    let rates = lyra_ffmpeg::SUPPORTED_SAMPLE_RATES_HZ;
+    format!(
+        "Sample rate cap in Hz, from {} to {}; ignored when the source's sample rate is no higher.",
+        rates.start(),
+        rates.end()
+    )
+}

@@ -78,14 +78,12 @@ struct StreamQuery {
     bitrate_bps: Option<u32>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Target sample rate in Hz, from 1000 to 768000. Triggers transcoding when supplied."
-        )
+        schemars(description = super::query_docs::sample_rate_hz())
     )]
     sample_rate_hz: Option<u32>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = "Target channel count. Triggers transcoding when supplied.")
+        schemars(description = "Channel count cap; ignored when the source has no more channels.")
     )]
     channels: Option<u32>,
     #[cfg_attr(
@@ -156,9 +154,10 @@ async fn get_stream(
 #[cfg(feature = "docgen")]
 fn stream_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Stream audio")
-        .description(
-            "Streams audio data for the track ID, including cue-derived virtual segments, optionally transcoded to the requested format or codec. A CUE segment or a `start_offset_ms` is never cut from the file as it is, which wouldn't be sample-accurate: a source that would otherwise be sent as it is is re-encoded in its own format and codec, a lossy one at the source's bitrate, unless they can't be encoded, that encode would change the audio further, or its encoder can't take the source's audio at that bitrate; the request's next codec preference then applies, and `copy` alone fails with 400. Requires either bearer authentication with access to the track or a scoped `media_token` from `POST /api/tracks/{track_id}/playback-url`. The original file streams in any container; transcoded output can be mp3, flac, wav, ogg, webm, aac, m4a, opus, or aiff. Direct-copy stream responses and finished transcodes support byte ranges and report their length; a transcode still being encoded streams chunked, without ranges, as it is written, unless `wait_for_transcode` is set. Transcodes are cached briefly, so repeat and ranged requests for the same output are served from the finished file. HLS playback is available via `/api/stream/{track_id}/hls.m3u8`.",
-        )
+        .description(&format!(
+            "Streams audio data for the track ID, including cue-derived virtual segments, optionally transcoded to the requested format or codec. A CUE segment or a `start_offset_ms` is never cut from the file as it is, which wouldn't be sample-accurate: a source that would otherwise be sent as it is is re-encoded in its own format and codec, a lossy one at the source's bitrate, unless they can't be encoded, that encode would change the audio further, or its encoder can't take the source's audio at that bitrate; the request's next codec preference then applies, and `copy` alone fails with 400. Requires either bearer authentication with access to the track or a scoped `media_token` from `POST /api/tracks/{{track_id}}/playback-url`. The original file streams in any container; transcoded output can be in any format but {}. Direct-copy stream responses and finished transcodes support byte ranges and report their length; a transcode still being encoded streams chunked, without ranges, as it is written, unless `wait_for_transcode` is set. Transcodes are cached briefly, so repeat and ranged requests for the same output are served from the finished file. HLS playback is available via `/api/stream/{{track_id}}/hls.m3u8`.",
+            super::query_docs::unstreamable_formats()
+        ))
 }
 
 pub fn stream_routes() -> Router {
