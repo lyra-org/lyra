@@ -3,7 +3,7 @@
   "id": "opensubsonic",
   "name": "OpenSubsonic Compatibility",
   "version": "0.0.9",
-  "lyra": "0.0.3-dev.1",
+  "lyra": "0.0.3-dev.2",
   "description": "Plugin for creating OpenSubsonic-compatible routes",
   "entrypoint": "init.luau",
   "scopes": [

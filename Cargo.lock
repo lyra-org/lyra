@@ -1522,7 +1522,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lyra-chromaprint"
-version = "0.0.3-dev.1"
+version = "0.0.3-dev.2"
 dependencies = [
  "base64 0.22.1",
  "lyra-ffmpeg",
@@ -1533,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-db"
-version = "0.0.3-dev.1"
+version = "0.0.3-dev.2"
 dependencies = [
  "agdb",
  "anyhow",
@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-docgen"
-version = "0.0.3-dev.1"
+version = "0.0.3-dev.2"
 dependencies = [
  "anyhow",
  "harmony-core",
@@ -1573,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-ffmpeg"
-version = "0.0.3-dev.1"
+version = "0.0.3-dev.2"
 dependencies = [
  "ffmpeg-sys-next",
  "thiserror",
@@ -1581,7 +1581,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-harmony-test"
-version = "0.0.3-dev.1"
+version = "0.0.3-dev.2"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1603,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-metadata"
-version = "0.0.3-dev.1"
+version = "0.0.3-dev.2"
 dependencies = [
  "celes",
  "isolang",
@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-server"
-version = "0.0.3-dev.1"
+version = "0.0.3-dev.2"
 dependencies = [
  "agdb",
  "aide",
