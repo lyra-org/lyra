@@ -40,8 +40,8 @@ local TO_MP3 = { container = "mp3", audioCodec = "mp3", protocol = "http" }
 local TO_FLAC = { container = "flac", audioCodec = "flac", protocol = "http" }
 
 -- The fields `transcodeParams` hold for Hires's source and Lossy's.
-local HIRES = "flac.flac.1613000.96000.2.24"
-local LOSSY = "mp3.mp3.127000.44100.2."
+local HIRES = "flac.flac.950000.96000.2.24"
+local LOSSY = "mp3.mp3.128000.44100.2."
 
 local function codec_profile(codec: string, limitations: { any }): { any }
 	return { { type = "AudioCodec", name = codec, limitations = limitations } }
@@ -72,7 +72,7 @@ assert(direct.transcodeParams == `d.{HIRES}`, direct.transcodeParams)
 local source = direct.sourceStream
 assert(source.protocol == "http" and source.container == "flac" and source.codec == "flac", "source format")
 assert(source.audioSamplerate == 96000 and source.audioBitdepth == 24 and source.audioChannels == 2, "source audio")
-assert(source.audioBitrate == 1613000, `source bitrate {source.audioBitrate}`)
+assert(source.audioBitrate == 950000, `source bitrate {source.audioBitrate}`)
 
 -- A cue sheet's span of a file plays directly in the file's format, as Lyra cuts it.
 local span = decide(ids.span, { maxAudioBitrate = 2000000, directPlayProfiles = { FLAC } })
@@ -167,8 +167,8 @@ local capped = decide(ids.hires, { maxAudioBitrate = 128000, transcodingProfiles
 assert(capped.transcodeStream.audioBitrate == 128000, "maxAudioBitrate caps a transcode")
 local own =
 	decide(ids.lossy, { transcodingProfiles = { { container = "ogg", audioCodec = "opus", protocol = "http" } } })
-assert(own.transcodeStream.audioBitrate == 127000 and own.transcodeStream.audioSamplerate == 48000, "lossy")
-assert(own.transcodeParams == `t.{LOSSY}.ogg.opus.127000...`, own.transcodeParams)
+assert(own.transcodeStream.audioBitrate == 128000 and own.transcodeStream.audioSamplerate == 48000, "lossy")
+assert(own.transcodeParams == `t.{LOSSY}.ogg.opus.128000...`, own.transcodeParams)
 
 -- A required bitrate is chosen against the source, not Lyra's default encode.
 local exact = decide(ids.hires, {
@@ -404,7 +404,7 @@ assert(options.bitrate_bps == nil and options.start_offset_ms == nil, "no bitrat
 local mp3 = stream({ mediaId = ids.hires, transcodeParams = transcoded.transcodeParams }).options
 assert(mp3.format == "mp3" and mp3.bitrate_bps == 256000 and mp3.sample_rate_hz == nil, "mp3 options")
 local lossy = stream({ mediaId = ids.lossy, transcodeParams = own.transcodeParams }).options
-assert(lossy.format == "ogg" and lossy.bitrate_bps == 127000, "the lossy source's bitrate")
+assert(lossy.format == "ogg" and lossy.bitrate_bps == 128000, "the lossy source's bitrate")
 
 -- Errors are bare HTTP statuses with a message.
 local function stream_error(params: { [string]: string }): number
@@ -431,8 +431,8 @@ assert(stream_error({ apiKey = "not-a-key", mediaId = ids.hires, transcodeParams
 for _, params in
 	{
 		`d.{LOSSY}`,
-		"d.flac.flac.1613000.48000.2.24",
-		"d.flac.flac.1613000.96000.2.16",
+		"d.flac.flac.950000.48000.2.24",
+		"d.flac.flac.950000.96000.2.16",
 		"d.flac.flac",
 		`x.{HIRES}`,
 		`d.{HIRES}.extra`,
