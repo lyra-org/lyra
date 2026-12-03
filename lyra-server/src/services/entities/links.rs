@@ -7,6 +7,7 @@ use std::{
     collections::{
         HashMap,
         HashSet,
+        hash_map::Entry,
     },
     sync::Arc,
     time::Duration,
@@ -20,7 +21,15 @@ use agdb::{
 use super::EntityProjectionInfo;
 use crate::services::{
     EntityType,
-    auth::access,
+    STATE,
+    auth::{
+        AuthError,
+        Principal,
+        access::{
+            self,
+            AccessError,
+        },
+    },
     catalog::Viewer,
     plugin_dispatch::{
         CallSource,
@@ -152,6 +161,93 @@ impl<'a, S: CallSource> IdLinkResolver<'a, S> {
         )
         .await
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum EntityLinksError {
+    #[error(transparent)]
+    Access(#[from] AccessError),
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+/// The links of each of `entity_ids`, by id: those of a release, track or artist `principal`
+/// sees as the database has it now, and none for anything else. They are in the locale of the
+/// `library_id` library, which `principal` must see too. Generator calls follow the order of
+/// `entity_ids`.
+pub(crate) async fn entities_links<S: CallSource>(
+    source: &S,
+    principal: &Principal,
+    entity_ids: &[String],
+    library_id: Option<&str>,
+) -> Result<HashMap<String, Vec<IdLink>>, EntityLinksError> {
+    let mut submitted = HashSet::with_capacity(entity_ids.len());
+    let entity_ids: Vec<&str> = entity_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|entity_id| submitted.insert(*entity_id))
+        .collect();
+    let resolver = IdLinkResolver::new(source).await;
+    let (entities, targets) = {
+        let db = STATE.db.read().await;
+        let principal = principal.current(&db)?;
+        let library_id = access::resolve_optional_library_filter(&*db, &principal, library_id)?;
+        let viewer = Viewer::user(&*db, principal)?;
+        let mut entities = HashMap::with_capacity(entity_ids.len());
+        let mut seen = HashMap::new();
+        let mut rows = IdLinkRows::default();
+        for &entity_id in &entity_ids {
+            let Some(entity_db_id) = lyra_db::lookup::find_node_id_by_id(&*db, entity_id)? else {
+                continue;
+            };
+            let visible = match seen.entry(entity_db_id) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let visible = match linked_kind(&db, entity_db_id)? {
+                        Some(entity) if viewer.sees(&db, entity_db_id)? => {
+                            rows.insert(
+                                entity_db_id,
+                                entity,
+                                lyra_db::external_ids::get_for_entity(&db, entity_db_id)?,
+                            );
+                            true
+                        }
+                        _ => false,
+                    };
+                    *entry.insert(visible)
+                }
+            };
+            if visible {
+                entities.insert(entity_id, entity_db_id);
+            }
+        }
+        let targets = resolver.targets(&db, &viewer, rows, library_id)?;
+        (entities, targets)
+    };
+    let links = resolver.resolve(targets).await;
+    Ok(entity_ids
+        .into_iter()
+        .map(|entity_id| {
+            let links = entities
+                .get(entity_id)
+                .and_then(|entity_db_id| links.get(entity_db_id))
+                .cloned()
+                .unwrap_or_default();
+            (entity_id.to_string(), links)
+        })
+        .collect())
+}
+
+/// The kind of a node that has links: a release, track or artist.
+fn linked_kind(db: &DbAny, db_id: DbId) -> anyhow::Result<Option<EntityType>> {
+    Ok(match lyra_db::graph::element_kind(db, db_id)?.as_deref() {
+        Some("Release") => Some(EntityType::Release),
+        Some("Track") => Some(EntityType::Track),
+        Some("Artist") => Some(EntityType::Artist),
+        _ => None,
+    })
 }
 
 /// Link targets with their library locale: the `library_id` library when

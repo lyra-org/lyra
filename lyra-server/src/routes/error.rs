@@ -45,6 +45,7 @@ use crate::services::{
     },
     covers::selection::CoverSelectionError,
     delivery::DeliveryError,
+    entities::EntityLinksError,
     entries::EntryServiceError,
     hls::HlsError,
     libraries::control::LibraryControlError,
@@ -436,6 +437,16 @@ impl From<EntryServiceError> for AppError {
         match err {
             EntryServiceError::NotFound(message) => Self::not_found(message),
             EntryServiceError::Internal(err) => err.into(),
+        }
+    }
+}
+
+impl From<EntityLinksError> for AppError {
+    fn from(err: EntityLinksError) -> Self {
+        match err {
+            EntityLinksError::Access(err) => err.into(),
+            EntityLinksError::Auth(err) => err.into(),
+            EntityLinksError::Internal(err) => err.into(),
         }
     }
 }

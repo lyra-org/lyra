@@ -23,6 +23,7 @@ use serde::{
 use serde_json::Value;
 
 use crate::routes::request::bearer_credential;
+use crate::routes::targets::CHECK_TARGET_CAP;
 use crate::{
     routes::AppError,
     services::STATE,
@@ -43,6 +44,7 @@ use crate::{
             require_manage_providers,
             require_sync_metadata,
         },
+        entities::entities_links,
         options::{
             OptionDeclaration,
             OptionType,
@@ -50,6 +52,7 @@ use crate::{
         providers::provider_registry,
         providers::{
             EntityExternalIdRecord,
+            IdLink,
             ProviderUpdate,
             list_entity_external_ids as list_entity_external_ids_service,
             list_provider_configs,
@@ -581,6 +584,92 @@ async fn get_entity_external_ids(
     Ok(Json(response))
 }
 
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Deserialize)]
+pub struct EntityLinksRequest {
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Release, artist and track IDs whose links to return. At most 500 submitted entries, counted before duplicate IDs are collapsed."
+        )
+    )]
+    pub entity_ids: Vec<String>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "The library whose language and country link functions get. Defaults to the first of each entity's libraries the caller sees."
+        )
+    )]
+    #[serde(default)]
+    pub library_id: Option<String>,
+}
+
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+pub struct EntityLinksResponse {
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Dense `{ [submitted_id]: links }` map. Duplicate IDs collapse to one key."
+        )
+    )]
+    pub links: HashMap<String, Vec<EntityLinkResponse>>,
+}
+
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+#[non_exhaustive]
+pub struct EntityLinkResponse {
+    pub provider_id: String,
+    /// Display name of the link.
+    pub label: String,
+    /// The scheme of the ID type, when its provider declared one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    pub id_type: String,
+    pub id: String,
+    pub url: String,
+}
+
+impl From<IdLink> for EntityLinkResponse {
+    fn from(link: IdLink) -> Self {
+        Self {
+            provider_id: link.provider_id,
+            label: link.label,
+            scheme: link.scheme,
+            id_type: link.id_type,
+            id: link.id,
+            url: link.url,
+        }
+    }
+}
+
+async fn entity_links(
+    headers: HeaderMap,
+    Json(request): Json<EntityLinksRequest>,
+) -> Result<Json<EntityLinksResponse>, AppError> {
+    let principal = require_authenticated(bearer_credential(&headers)).await?;
+    if request.entity_ids.len() > CHECK_TARGET_CAP {
+        return Err(AppError::bad_request(format!(
+            "entity link cap exceeded: {} > {CHECK_TARGET_CAP}",
+            request.entity_ids.len(),
+        )));
+    }
+    let links = entities_links(
+        &crate::services::plugin_dispatch::Published::interactive(),
+        &principal,
+        &request.entity_ids,
+        request.library_id.as_deref(),
+    )
+    .await?;
+    Ok(Json(EntityLinksResponse {
+        links: links
+            .into_iter()
+            .map(|(entity_id, links)| (entity_id, links.into_iter().map(Into::into).collect()))
+            .collect(),
+    }))
+}
+
 async fn lock_entity(
     headers: HeaderMap,
     Path(entity_id): Path<String>,
@@ -695,6 +784,15 @@ fn get_external_ids_docs(op: TransformOperation) -> TransformOperation {
 }
 
 #[cfg(feature = "docgen")]
+fn entity_links_docs(op: TransformOperation) -> TransformOperation {
+    op.summary("Get entity links").description(
+        "Returns web links for the external IDs of up to 500 submitted entity IDs, counted before duplicate IDs are collapsed, as a dense `{ links: { [submitted_id]: link[] } }` map. Mixed release, artist and track IDs are supported. The providers that registered the ID types build the links: from a URL template, or with a plugin function that gets the entity's IDs and its library's language and country. A release's links leave out its tracks'. Missing, malformed, unsupported and non-visible IDs, and entities without links, map to `[]`; an empty input returns an empty map.\n\n\
+        Each entity's links come in order of provider ID, then ID type. A template's link is always included. A function's is left out when the function fails, returns no link or runs out of time, or when its plugin is being reloaded or too busy to answer within a few seconds and no earlier request has already resolved it. The function calls a request needs share one short time budget per provider and run in submitted order, so when it runs out, the links of later IDs are the ones left out.\n\n\
+        `library_id` picks the library whose language and country functions get; without it, each entity uses the first of its libraries the caller sees. Malformed JSON, more than 500 submitted IDs and a blank `library_id` return 400; a `library_id` that is missing or that the caller can't see returns 404, even with no IDs. Requires authentication.",
+    )
+}
+
+#[cfg(feature = "docgen")]
 fn lock_entity_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Lock entity")
         .description("Locks an entity so scans and providers no longer change its editable metadata; manual edits still apply. Responds 404 when the caller reaches the entity through no library. Requires ManageMetadata permission.")
@@ -793,6 +891,7 @@ pub fn entity_routes() -> Router {
     };
 
     Router::new()
+        .route("/links", post(entity_links))
         .route("/{id}/external-ids", get(get_entity_external_ids))
         .route("/{id}/lock", put(lock_entity))
         .route("/{id}/lock", delete(unlock_entity))
@@ -809,6 +908,7 @@ pub(crate) fn entity_openapi_routes() -> aide::axum::ApiRouter {
     };
 
     aide::axum::ApiRouter::new()
+        .api_route("/links", post_with(entity_links, entity_links_docs))
         .api_route(
             "/{id}/external-ids",
             get_with(get_entity_external_ids, get_external_ids_docs),
@@ -1550,6 +1650,440 @@ mod tests {
         assert_eq!(
             status(token(listener).await?, shown).await,
             StatusCode::FORBIDDEN
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_without_a_scheme_leaves_it_out() -> anyhow::Result<()> {
+        let link = EntityLinkResponse::from(IdLink {
+            provider_id: "demo".to_string(),
+            label: "Demo".to_string(),
+            scheme: None,
+            id_type: "thing_id".to_string(),
+            id: "1".to_string(),
+            url: "https://example.test/1".to_string(),
+        });
+        assert_eq!(
+            serde_json::to_value(link)?,
+            serde_json::json!({
+                "provider_id": "demo",
+                "label": "Demo",
+                "id_type": "thing_id",
+                "id": "1",
+                "url": "https://example.test/1",
+            })
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn entity_links_follow_what_the_caller_sees() -> anyhow::Result<()> {
+        use axum::body::{
+            Body,
+            to_bytes,
+        };
+        use axum::http::{
+            Request,
+            header::{
+                AUTHORIZATION,
+                CONTENT_TYPE,
+            },
+        };
+        use lyra_db::external_ids::{
+            self,
+            IdSource,
+        };
+        use tower::ServiceExt;
+
+        use crate::services::plugin_scope::PluginId;
+        use crate::services::providers::{
+            ID_LINK_BATCH_TIMEOUT,
+            IdLinkTemplate,
+            ProviderIdSpec,
+            ProviderIdUrlGenerator,
+        };
+        use crate::services::testing::{
+            FakePluginDispatch,
+            FakeResponse,
+        };
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let dispatch = FakePluginDispatch::install();
+        let localized = dispatch.add(FakeResponse::Value(serde_json::json!(
+            "https://example.test/localized"
+        )));
+        let stalled = dispatch.add(FakeResponse::UntilDeadline);
+        {
+            let registry = provider_registry();
+            let mut registry = registry.write().await;
+            registry.register(
+                PluginId::new("demo_plugin")?,
+                "demo".to_string(),
+                Some("Demo Site".to_string()),
+            )?;
+            let template = |url: &str| -> anyhow::Result<ProviderIdUrlGenerator> {
+                Ok(ProviderIdUrlGenerator::Template(
+                    IdLinkTemplate::parse(url).map_err(anyhow::Error::msg)?,
+                ))
+            };
+            for (entity, id_type, generator) in [
+                (
+                    EntityType::Release,
+                    "thing_id",
+                    template("https://example.test/release/{id}")?,
+                ),
+                (
+                    EntityType::Track,
+                    "thing_id",
+                    template("https://example.test/track/{id}")?,
+                ),
+                (
+                    EntityType::Artist,
+                    "thing_id",
+                    template("https://example.test/artist/{id}")?,
+                ),
+                (
+                    EntityType::Release,
+                    "localized_id",
+                    ProviderIdUrlGenerator::Function(localized),
+                ),
+                (
+                    EntityType::Release,
+                    "stalled_id",
+                    ProviderIdUrlGenerator::Function(stalled),
+                ),
+            ] {
+                let spec = ProviderIdSpec {
+                    id_type: id_type.to_string(),
+                    entity,
+                    unique: false,
+                    scheme: format!("test:{id_type}"),
+                    label: None,
+                };
+                registry
+                    .set_id_registration("demo", spec, || Some(generator))
+                    .map_err(anyhow::Error::msg)?;
+            }
+        }
+        let (listener, ids) = {
+            let mut db = STATE.db.write().await;
+            let library = |db: &mut DbAny, name: &str, language: &str| -> anyhow::Result<DbId> {
+                let library = lyra_db::test_db::insert_library(db, name, &format!("/{name}"))?;
+                db.exec_mut(
+                    QueryBuilder::insert()
+                        .values_uniform([("language", language).into()])
+                        .ids(library)
+                        .query(),
+                )?;
+                Ok(library)
+            };
+            let hidden_library = library(&mut db, "hidden", "jpn")?;
+            let shown_library = library(&mut db, "shown", "eng")?;
+            let other_library = library(&mut db, "other", "fra")?;
+            let listener =
+                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("listener")?)?;
+            for library in [shown_library, other_library] {
+                lyra_db::libraries::grant_access(
+                    &mut db,
+                    listener,
+                    library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+            }
+            let shared = insert_release(&mut db, "Shared")?;
+            let first = insert_release(&mut db, "First")?;
+            let slow = insert_release(&mut db, "Slow")?;
+            let last = insert_release(&mut db, "Last")?;
+            let hidden = insert_release(&mut db, "Hidden")?;
+            let bare = insert_release(&mut db, "Bare")?;
+            let track = lyra_db::fixtures::insert_track(&mut db, "Track")?;
+            let artist = insert_artist(&mut db, "Artist")?;
+            connect(&mut db, hidden_library, shared)?;
+            for release in [shared, first, slow, last, bare] {
+                connect(&mut db, shown_library, release)?;
+            }
+            connect(&mut db, hidden_library, hidden)?;
+            lyra_db::fixtures::link_track(&mut db, shared, track)?;
+            lyra_db::fixtures::connect_credit(
+                &mut db,
+                shared,
+                artist,
+                lyra_db::CreditType::Artist,
+                None,
+                0,
+            )?;
+            for (node, id_type, value) in [
+                (shared, "thing_id", "r1"),
+                (shared, "localized_id", "l1"),
+                (first, "thing_id", "f1"),
+                (first, "localized_id", "f2"),
+                (slow, "thing_id", "s1"),
+                (slow, "stalled_id", "s2"),
+                (last, "thing_id", "z1"),
+                (last, "localized_id", "z2"),
+                (hidden, "thing_id", "h1"),
+                (track, "thing_id", "t1"),
+                (artist, "thing_id", "a1"),
+            ] {
+                external_ids::upsert(&mut db, node, "demo", id_type, value, IdSource::Resolved)?;
+            }
+            let mut ids = HashMap::new();
+            for (key, node) in [
+                ("shared", shared),
+                ("first", first),
+                ("slow", slow),
+                ("last", last),
+                ("hidden", hidden),
+                ("bare", bare),
+                ("track", track),
+                ("artist", artist),
+                ("shown_library", shown_library),
+                ("hidden_library", hidden_library),
+                ("other_library", other_library),
+            ] {
+                let id = lyra_db::lookup::find_id_by_db_id(&*db, node)?.expect("public id");
+                ids.insert(key.to_string(), id);
+            }
+            (listener, ids)
+        };
+        let session =
+            crate::services::testing::create_session(listener, Default::default()).await?;
+        let authorization = format!("Bearer {}", session.token);
+        let routes = entity_routes();
+        let post = async |authorized: bool, body: String| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/links")
+                .header(CONTENT_TYPE, "application/json");
+            if authorized {
+                request = request.header(AUTHORIZATION, &authorization);
+            }
+            let response = routes
+                .clone()
+                .oneshot(request.body(Body::from(body))?)
+                .await?;
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await?;
+            anyhow::Ok((
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default(),
+            ))
+        };
+        let public = |name: &str| ids.get(name).cloned().unwrap_or_else(|| name.to_string());
+        let name = |id: &str| {
+            ids.iter()
+                .find(|(_, public)| *public == id)
+                .map_or_else(|| id.to_string(), |(name, _)| name.clone())
+        };
+        let body = |entities: &[&str], library: Option<&str>| {
+            let mut body = serde_json::json!({
+                "entity_ids": entities.iter().map(|entity| public(entity)).collect::<Vec<_>>(),
+            });
+            if let Some(library) = library {
+                body["library_id"] = public(library).into();
+            }
+            body.to_string()
+        };
+        // Each submitted entity's link URLs, by test name, or the status of a failed request.
+        let links = async |entities: &[&str], library: Option<&str>| {
+            let (status, body) = post(true, body(entities, library)).await?;
+            if status != StatusCode::OK {
+                return anyhow::Ok(Err(status));
+            }
+            let links = body["links"]
+                .as_object()
+                .expect("links")
+                .iter()
+                .map(|(id, links)| {
+                    let urls = links
+                        .as_array()
+                        .expect("links of an entity")
+                        .iter()
+                        .map(|link| link["url"].as_str().expect("url").to_string())
+                        .collect::<Vec<_>>();
+                    (name(id), urls)
+                })
+                .collect::<HashMap<_, _>>();
+            anyhow::Ok(Ok(links))
+        };
+        let urls = |urls: &[&str]| urls.iter().map(|url| url.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            post(false, body(&["shared"], None)).await?.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(true, "{".to_string()).await?.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post(true, r#"{"entity_ids":5}"#.to_string()).await?.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let (status, track) = post(true, body(&["track"], None)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            track,
+            serde_json::json!({
+                "links": {
+                    ids["track"].clone(): [{
+                        "provider_id": "demo",
+                        "label": "Demo Site",
+                        "scheme": "test:thing_id",
+                        "id_type": "thing_id",
+                        "id": "t1",
+                        "url": "https://example.test/track/t1",
+                    }],
+                },
+            })
+        );
+        let missing = "V1StGXR8_Z5jdHi6B-myT";
+        let malformed = "not/an id";
+        assert_eq!(
+            links(
+                &[
+                    "shared",
+                    "track",
+                    "artist",
+                    "bare",
+                    "hidden",
+                    "shown_library",
+                    missing,
+                    malformed,
+                    "shared",
+                ],
+                None,
+            )
+            .await?,
+            Ok(HashMap::from([
+                (
+                    "shared".to_string(),
+                    urls(&[
+                        "https://example.test/localized",
+                        "https://example.test/release/r1",
+                    ])
+                ),
+                (
+                    "track".to_string(),
+                    urls(&["https://example.test/track/t1"])
+                ),
+                (
+                    "artist".to_string(),
+                    urls(&["https://example.test/artist/a1"])
+                ),
+                ("bare".to_string(), Vec::new()),
+                ("hidden".to_string(), Vec::new()),
+                ("shown_library".to_string(), Vec::new()),
+                (missing.to_string(), Vec::new()),
+                (malformed.to_string(), Vec::new()),
+            ])),
+            "a request without `library_id`"
+        );
+        assert_eq!(
+            dispatch.calls(localized),
+            vec![serde_json::json!({ "id": "l1", "language": "eng" })],
+            "the locale falls back to the first library the caller sees"
+        );
+        assert_eq!(
+            links(&["shared"], Some("other_library"))
+                .await?
+                .map(|links| links["shared"].len()),
+            Ok(2)
+        );
+        assert_eq!(
+            dispatch.calls(localized)[1],
+            serde_json::json!({ "id": "l1", "language": "fra" }),
+            "`library_id` gives the locale"
+        );
+        for library in ["hidden_library", missing] {
+            for entities in [&["shared"][..], &[]] {
+                assert_eq!(
+                    links(entities, Some(library)).await?,
+                    Err(StatusCode::NOT_FOUND),
+                    "{library} {entities:?}"
+                );
+            }
+        }
+        assert_eq!(
+            links(&["shared"], Some(" ")).await?,
+            Err(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(links(&[], None).await?, Ok(HashMap::new()));
+        assert_eq!(
+            links(&vec!["track"; CHECK_TARGET_CAP], None)
+                .await?
+                .map(|links| links.len()),
+            Ok(1)
+        );
+        assert_eq!(
+            links(&vec!["track"; CHECK_TARGET_CAP + 1], None).await?,
+            Err(StatusCode::BAD_REQUEST)
+        );
+
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            links(&["first", "slow", "last"], None).await?,
+            Ok(HashMap::from([
+                (
+                    "first".to_string(),
+                    urls(&[
+                        "https://example.test/localized",
+                        "https://example.test/release/f1",
+                    ])
+                ),
+                (
+                    "slow".to_string(),
+                    urls(&["https://example.test/release/s1"])
+                ),
+                (
+                    "last".to_string(),
+                    urls(&["https://example.test/release/z1"])
+                ),
+            ])),
+            "the calls after the one that runs out of time are left out"
+        );
+        assert!(started.elapsed() >= ID_LINK_BATCH_TIMEOUT);
+        assert!(started.elapsed() < ID_LINK_BATCH_TIMEOUT * 2);
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            links(&["last", "slow", "first"], None)
+                .await?
+                .map(|links| ["last", "slow", "first"].map(|name| links[name].len())),
+            Ok([2, 1, 2]),
+            "the earlier id is called first, the answer to the first request is cached and the \
+             generator that timed out is suspended"
+        );
+        assert!(started.elapsed() < ID_LINK_BATCH_TIMEOUT);
+        let called = |handler| {
+            dispatch
+                .calls(handler)
+                .into_iter()
+                .map(|call| call["id"].as_str().expect("id").to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(called(localized), ["l1", "l1", "f2", "z2"]);
+        assert_eq!(called(stalled), ["s2"]);
+
+        let authenticated = crate::services::testing::user_principal(listener).await?;
+        {
+            let mut db = STATE.db.write().await;
+            let shown_library =
+                lyra_db::lookup::find_node_id_by_id(&*db, &ids["shown_library"])?.expect("library");
+            lyra_db::libraries::revoke_access(&mut db, listener, shown_library)?;
+        }
+        let revoked = entities_links(
+            &crate::services::plugin_dispatch::Published::interactive(),
+            &authenticated,
+            std::slice::from_ref(&ids["shared"]),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            revoked[&ids["shared"]],
+            Vec::new(),
+            "a grant revoked since the caller authenticated hides the entity"
         );
         Ok(())
     }
