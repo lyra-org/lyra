@@ -1,0 +1,17 @@
+[[users]]
+key = "owner"
+admin = true
+
+[[api_keys]]
+key = "desk"
+user = "owner"
+
+[[releases]]
+key = "album"
+title = "Album"
+
+[[tracks]]
+key = "song"
+title = "Song"
+release = "album"
+file = "song.opus"

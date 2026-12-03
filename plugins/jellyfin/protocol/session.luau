@@ -1560,7 +1560,9 @@ function module.handle_item_file_stream_request(ctx: ApiContext?): ApiResponse
 	if not track_id then
 		return err or responses.not_found("item not found")
 	end
-	return api.response.stream_track(track_id)
+	-- Upstream serves the file itself here, so a source that must be encoded is sent once whole,
+	-- with its length and byte ranges, as the file would be.
+	return api.response.stream_track(track_id, { wait_for_transcode = true })
 end
 
 function module.handle_item_download_request(ctx: ApiContext?): ApiResponse
