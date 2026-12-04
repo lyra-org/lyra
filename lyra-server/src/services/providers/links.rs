@@ -265,7 +265,7 @@ pub(crate) type IdLinkCallResult = Result<Option<String>, IdLinkCallError>;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct IdLink {
     pub(crate) provider_id: String,
-    /// Name of the site the link points to.
+    /// Display name of the link.
     pub(crate) label: String,
     pub(crate) scheme: Option<String>,
     pub(crate) id_type: String,

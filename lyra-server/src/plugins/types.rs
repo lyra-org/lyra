@@ -584,7 +584,7 @@ impl DescribeInterface for LuauIdLink {
                     "label",
                     String::luau_type(),
                     Some(
-                        "Name of the site the link points to: the registration's `label`, else the provider's display name.",
+                        "Display name of the link: the registration's `label`, else the provider's display name.",
                     ),
                 ),
                 field("scheme", Option::<String>::luau_type(), None),

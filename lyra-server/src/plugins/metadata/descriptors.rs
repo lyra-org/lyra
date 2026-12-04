@@ -316,7 +316,7 @@ fn metadata_interfaces() -> Vec<InterfaceDescriptor> {
                 described_field(
                     "label",
                     opt(string()),
-                    "Name of the site this id's links point to, when it isn't the provider itself. Defaults to the provider's display name.",
+                    "Standalone display name of this id's links, shown without the provider beside it. Defaults to the provider's display name; set it when the links point to another site or must be told apart from the provider's other links on the same entity.",
                 ),
             ],
         ),
