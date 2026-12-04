@@ -45,7 +45,40 @@ local beyond = options({ fillWidth = "99999999999", width = "0", MaxHeight = "1e
 assert(beyond.max_width == 99999999999, "the host caps a size past its own bound")
 assert(beyond.max_height == nil, "a size that isn't a number bounds nothing")
 
-assert(primary_image({ format = "gif" }).status == 400, "an unknown format is refused")
+-- The format binds as upstream's does: a name in any case or a number, else as if none were given.
+-- Formats Lyra doesn't encode, and numbers naming none, are JPEG; SVG is the stored image's own.
+local NO_FORMAT = "none"
+local FORMATS: { [string]: string } = {
+	jpg = "jpg",
+	JPG = "jpg",
+	jpeg = NO_FORMAT,
+	JPEG = NO_FORMAT,
+	png = "png",
+	[" png "] = "png",
+	webp = "webp",
+	bmp = "jpg",
+	gif = "jpg",
+	svg = NO_FORMAT,
+	["0"] = "jpg",
+	["1"] = "jpg",
+	["2"] = "jpg",
+	["3"] = "png",
+	["4"] = "webp",
+	["5"] = NO_FORMAT,
+	["99"] = "jpg",
+	["-1"] = "jpg",
+	bogus = NO_FORMAT,
+	[""] = NO_FORMAT,
+	["  "] = NO_FORMAT,
+	["jpg,png"] = NO_FORMAT,
+	["2147483648"] = NO_FORMAT,
+}
+for raw, expected in FORMATS do
+	local format = options({ format = raw }).format or NO_FORMAT
+	assert(format == expected, `format "{raw}" gave {format}, not {expected}`)
+end
+local svg = options({ format = "svg", MaxWidth = "100", fillHeight = "80", quality = "50" })
+assert(svg.max_width == nil and svg.max_height == nil and svg.quality == nil, "SVG serves the stored image untouched")
 
 -- A tagged request is cached for good and validated by its tag.
 local tagged = primary_image({ tag = cover.hash })

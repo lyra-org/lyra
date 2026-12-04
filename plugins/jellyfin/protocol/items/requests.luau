@@ -228,18 +228,65 @@ function module.parse_query_int(
 	return integer
 end
 
-function module.normalize_image_format(raw_format: string?): CoverFormat?
-	local text = module.trim(raw_format)
-	if not text then
+-- An upstream `int` as its binding reads one: an optionally signed whole number, with surrounding
+-- whitespace, in range.
+function module.parse_int32(raw: string?): number?
+	local text = module.trim(raw)
+	local sign, digits = string.match(text or "", "^([+-]?)(%d+)$")
+	if not digits then
 		return nil
 	end
+	local magnitude = tonumber(digits) :: number
+	local value = if sign == "-" then -magnitude else magnitude
+	if value < -2147483648 or value > 2147483647 then
+		return nil
+	end
+	return value
+end
 
-	local normalized = string.lower(text)
-	if normalized == "jpg" or normalized == "png" or normalized == "webp" then
-		return normalized
+-- An upstream enum value as its model binding reads one: a member's name in any case, or an `int`,
+-- either with surrounding whitespace. `members` are the names in declared order, numbered from 0.
+-- Returns the member, nil for a number naming none, and whether the value parsed at all.
+function module.parse_enum(raw: string?, members: { string }): (string?, boolean)
+	local text = module.trim(raw)
+	if not text then
+		return nil, false
 	end
 
-	return nil
+	local number = module.parse_int32(text)
+	if number then
+		return members[number + 1], true
+	end
+
+	local lower = string.lower(text)
+	for _, member in members do
+		if string.lower(member) == lower then
+			return member, true
+		end
+	end
+	return nil, false
+end
+
+-- Upstream's `ImageFormat`, in declared order.
+local IMAGE_FORMATS = { "Bmp", "Gif", "Jpg", "Png", "Webp", "Svg" }
+
+local COVER_FORMATS: { [string]: CoverFormat } = { Jpg = "jpg", Png = "png", Webp = "webp" }
+
+-- What an image request's `format` asks for: a cover format, or the stored image as it is.
+export type RequestedImageFormat = CoverFormat | "original"
+
+-- The image an image request's `format` names, nil for a value that doesn't parse. Upstream encodes
+-- any format it can't produce as JPEG, and serves the stored image untouched when asked for SVG,
+-- which it can't encode from one. A `strict` binding, the path's, refuses a number naming no format
+-- where the query's encodes it as JPEG.
+function module.image_format(raw: string?, strict: boolean?): RequestedImageFormat?
+	local member, parsed = module.parse_enum(raw, IMAGE_FORMATS)
+	if not parsed or (strict and member == nil) then
+		return nil
+	elseif member == "Svg" then
+		return "original"
+	end
+	return if member then COVER_FORMATS[member] or "jpg" else "jpg"
 end
 
 return module

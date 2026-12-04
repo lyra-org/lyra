@@ -959,7 +959,7 @@ end
 
 -- What the long form of the primary image route carries in its path, in place of the query.
 type ImageRouteValues = {
-	format: string,
+	format: requests.RequestedImageFormat,
 	tag: string,
 	max_width: number?,
 	max_height: number?,
@@ -971,31 +971,30 @@ local function respond_with_primary_image(
 	route_values: ImageRouteValues?
 ): ApiResponse
 	local query = if ctx and ctx.request then ctx.request.query else nil
-	local format_query = if route_values
+	-- Upstream reads a query format it can't parse as none.
+	local requested_format = if route_values
 		then route_values.format
-		else requests.parse_query_string(query, { "format" }, nil)
-	local requested_format = requests.normalize_image_format(format_query)
-	if format_query ~= nil and requested_format == nil then
-		return responses.bad_request("invalid image format")
-	end
+		else requests.image_format(requests.parse_query_string(query, { "format" }, nil))
 	-- The long form's maximums come from its path alone, as upstream binds them.
 	local function query_max(key: string): number?
 		return requests.parse_query_int(query, { key }, nil, 1, nil)
 	end
-	local options: CoverServeOptions = {
-		format = requested_format,
-		quality = requests.parse_query_int(query, { "quality" }, nil, 0, 100),
-		max_width = image_bound(
-			if route_values then route_values.max_width else query_max("MaxWidth"),
-			query,
-			{ "fillWidth", "width" }
-		),
-		max_height = image_bound(
-			if route_values then route_values.max_height else query_max("MaxHeight"),
-			query,
-			{ "fillHeight", "height" }
-		),
-	}
+	local options: CoverServeOptions = if requested_format == "original"
+		then {}
+		else {
+			format = requested_format,
+			quality = requests.parse_query_int(query, { "quality" }, nil, 0, 100),
+			max_width = image_bound(
+				if route_values then route_values.max_width else query_max("MaxWidth"),
+				query,
+				{ "fillWidth", "width" }
+			),
+			max_height = image_bound(
+				if route_values then route_values.max_height else query_max("MaxHeight"),
+				query,
+				{ "fillHeight", "height" }
+			),
+		}
 
 	-- Upstream's caching: a request naming the image `tag` gets an immutable response validated by
 	-- that tag, and `Cache-Control: no-cache` turns caching off.
@@ -1024,10 +1023,6 @@ local function respond_with_primary_image(
 	return response
 end
 
--- The range of an upstream route's `int`.
-local MIN_ROUTE_INT = -2147483648
-local MAX_ROUTE_INT = 2147483647
-
 -- What answers a request for an image other than the first: the route's index, else the query's,
 -- as an optionally signed whole number, as upstream's binding reads it. Lyra keeps one image of a
 -- kind, so any other index is not found; nil means the first image.
@@ -1041,10 +1036,8 @@ local function refused_image_index(ctx: ApiContext?): ApiResponse?
 	if raw == nil then
 		return nil
 	end
-	local sign, digits = string.match(raw, "^([+-]?)(%d+)$")
-	local magnitude = if digits then tonumber(digits) else nil
-	local index = if magnitude and sign == "-" then -magnitude else magnitude
-	if index == nil or index < MIN_ROUTE_INT or index > MAX_ROUTE_INT then
+	local index = requests.parse_int32(raw)
+	if index == nil then
 		return responses.bad_request("invalid image index")
 	end
 	return if index ~= 0 then responses.not_found("image not found") else nil
@@ -1093,9 +1086,14 @@ end
 function module.handle_primary_image_path_request(ctx: ApiContext): ApiResponse
 	local params = ctx.params
 	local tag = params.tag
-	local format = params.format
-	if not tag or not format then
+	local raw_format = params.format
+	if not tag or not raw_format then
 		return responses.bad_request("missing image route values")
+	end
+	-- Upstream binds the path's format strictly, refusing a value that names no format.
+	local format = requests.image_format(raw_format, true)
+	if not format then
+		return responses.bad_request("invalid image format")
 	end
 	local max_width = route_bound(params.maxWidth)
 	local max_height = route_bound(params.maxHeight)

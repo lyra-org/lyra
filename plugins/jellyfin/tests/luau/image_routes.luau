@@ -83,10 +83,46 @@ assert(sized.max_width == 300, "the path's maximum wins over the query's sizes")
 assert(sized.max_height == 80, "a zero maximum leaves the query's sizes, never its maximum")
 assert(served.headers.etag == '"abc"' and served.headers["cache-control"] == "public, max-age=31536000, immutable")
 assert(path_request({ imageIndex = "1" }).status == 404)
-assert(path_request({ format = "gif" }).status == 400, "an unknown format")
+-- The path's format binds strictly: a name or a number naming a format, else a 400.
+local NO_FORMAT = "none"
+local PATH_FORMATS: { [string]: string | number } = {
+	jpg = "jpg",
+	JPG = "jpg",
+	jpeg = 400,
+	JPEG = 400,
+	png = "png",
+	[" png "] = "png",
+	webp = "webp",
+	bmp = "jpg",
+	gif = "jpg",
+	svg = NO_FORMAT,
+	["0"] = "jpg",
+	["1"] = "jpg",
+	["2"] = "jpg",
+	["3"] = "png",
+	["4"] = "webp",
+	["5"] = NO_FORMAT,
+	["99"] = 400,
+	["-1"] = 400,
+	bogus = 400,
+	[""] = 400,
+	["  "] = 400,
+	["jpg,png"] = 400,
+	["2147483648"] = 400,
+}
+for raw, expected in PATH_FORMATS do
+	local response = path_request({ format = raw })
+	local result = if response.kind == "cover" then response.options.format or NO_FORMAT else response.status
+	assert(result == expected, `path format "{raw}" gave {result}, not {expected}`)
+end
+assert(path_request({ format = "5" }).options.max_width == nil, "SVG serves the stored image untouched")
 assert(path_request({ maxWidth = "wide" }).status == 400, "a bound that isn't a number")
 assert(path_request({ percentPlayed = "nope" }).status == 400, "an overlay that isn't a number")
 assert(path_request({ imageId = item_ids.encode(fixture.ids.plain) :: string }).status == 404, "no cover")
+assert(
+	path_request({ imageId = item_ids.encode(fixture.ids.plain) :: string, format = "bogus" }).status == 400,
+	"the format is refused before the image is looked up"
+)
 
 -- A user image is never there, once the request can be read.
 local function user_image(query: { [string]: string }?, headers: { [string]: string }?): any
