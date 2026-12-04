@@ -55,9 +55,9 @@ type CoverCacheEntry = {
 
 type ProviderIdSpec = {
 	id_type: string,
-	field: string?,
 	entity: metadata.EntityType,
 	unique: boolean?,
+	label: string?,
 }
 
 type SearchResultItem = { [string]: JsonValue }
@@ -301,20 +301,20 @@ end
 
 local id_specs: { ProviderIdSpec } = {
 	{ id_type = "release", entity = "release", unique = true },
-	{ id_type = "release-group", entity = "release" },
+	{ id_type = "release-group", entity = "release", label = "MusicBrainz release group" },
 	{ id_type = "artist", entity = "artist", unique = true },
 	{ id_type = "recording", entity = "track", unique = true },
-	{ id_type = "track", field = "release_track_id", entity = "track", unique = true },
-	{ id_type = "work", entity = "track" },
+	{ id_type = "work", entity = "track", label = "MusicBrainz work" },
 }
 
 for _, id_spec in id_specs do
-	local field_name = id_spec.field or string.gsub(id_spec.id_type, "-", "_") .. "_id"
+	local field_name = string.gsub(id_spec.id_type, "-", "_") .. "_id"
 	provider:id({
 		id_type = field_name,
 		entity = id_spec.entity,
 		unique = id_spec.unique,
 		scheme = "musicbrainz:" .. id_spec.id_type,
+		label = id_spec.label,
 	}, BASE_URL .. "/" .. id_spec.id_type .. "/{id}")
 end
 
@@ -464,6 +464,14 @@ provider:search("track", function(query: string): { SearchResultItem }
 	end
 	return results
 end)
+
+-- Without links: a release track's page only redirects to its release's.
+provider:id({
+	id_type = "release_track_id",
+	entity = "track",
+	unique = true,
+	scheme = "musicbrainz:track",
+})
 
 provider:id({
 	id_type = "acoustid_track_id",
