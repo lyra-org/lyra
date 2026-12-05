@@ -2,10 +2,10 @@
 
 Install [rustup](https://rustup.rs/) before working from a checkout. Cargo uses
 [`rust-toolchain.toml`](../rust-toolchain.toml) to select and install the pinned Rust release and Clippy.
-Local builds also require FFmpeg 8 development libraries, Clang, pkg-config, and
-C/C++ build tools; the [Dockerfile](../Dockerfile) records the Linux build dependencies. The
-server's tests also need FFmpeg's `ffmpeg` and `ffprobe` programs on `PATH`, which read transcoded
-audio back, and fail without them.
+Local builds also require C/C++ build tools; the [Dockerfile](../Dockerfile) records the Linux
+build dependencies. The server's tests also need FFmpeg's `ffmpeg` and `ffprobe` programs on
+`PATH`, which read transcoded audio back, and fail without them. `lyra-ffmpeg`, which no runtime
+code uses, needs FFmpeg 8 development libraries, Clang and pkg-config, so CI leaves it out.
 
 Plugin test traces are stored with [Git LFS](https://git-lfs.com/). Run `git lfs install` once
 before cloning, or `git lfs pull` in a checkout made without it; otherwise the traces are pointer
@@ -14,7 +14,7 @@ files and the plugin scenarios fail.
 Before submitting changes, run the lint checks used by CI and the server tests:
 
 ```bash
-cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --exclude lyra-ffmpeg --all-targets -- -D warnings
 cargo clippy --locked -p lyra-server -- -D warnings
 cargo test --locked -p lyra-server
 cargo test --locked -p lyra-server --features docgen
