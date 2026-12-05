@@ -1068,16 +1068,19 @@ mod tests {
         let thread = vm.create_thread(&root)?;
         scheduler.spawn_luau_thread(harmony_core::CallContext::default(), thread, vec![]);
 
-        for _ in 0..20 {
+        // The sockets wait in Tokio, which gets to drive them whenever the test yields.
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
             scheduler.poll_ready();
             if vm.eval(
                 std::sync::Arc::<[u8]>::from(&b"return udp_data"[..]),
                 harmony_luau::ChunkOrigin::default(),
             )? == vec![harmony_luau::Value::String(b"ping".to_vec())]
+                || std::time::Instant::now() >= give_up
             {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
         }
 
         let values = vm.eval(
@@ -1134,16 +1137,19 @@ mod tests {
         let thread = vm.create_thread(&root)?;
         scheduler.spawn_luau_thread(harmony_core::CallContext::default(), thread, vec![]);
 
-        for _ in 0..40 {
+        // The sockets wait in Tokio, which gets to drive them whenever the test yields.
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
             scheduler.poll_ready();
             if vm.eval(
                 std::sync::Arc::<[u8]>::from(&b"return tcp_data"[..]),
                 harmony_luau::ChunkOrigin::default(),
             )? == vec![harmony_luau::Value::String(b"hello".to_vec())]
+                || std::time::Instant::now() >= give_up
             {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
         }
 
         let values = vm.eval(
