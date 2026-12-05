@@ -28,7 +28,7 @@ type TranscodingProfile = client_info.TranscodingProfile
 local module = {}
 
 -- Delivery formats for container names `api.delivery_format` doesn't know.
-local FORMATS: { [string]: string } = { mpeg = "mp3", adts = "aac", aif = "aiff", asf = "wma", wave = "wav" }
+local FORMATS: { [string]: string } = { mpeg = "mp3", adts = "aac", aif = "aiff", wave = "wav" }
 
 local DELIVERY_CODECS: { [string]: boolean } = {
 	mp3 = true,
@@ -37,7 +37,6 @@ local DELIVERY_CODECS: { [string]: boolean } = {
 	flac = true,
 	opus = true,
 	vorbis = true,
-	wma = true,
 	pcm_s16le = true,
 	pcm_s16be = true,
 	pcm_s24le = true,
