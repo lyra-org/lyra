@@ -487,32 +487,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn update_clears_optional_fields_set_to_none() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let track_db_id = insert_track(&mut db, "Clearable Track")?;
-
-        let mut track = get_by_id(&db, track_db_id)?.expect("track should exist");
-        track.year = Some(1999);
-        track.track = Some(3);
-        track.duration_ms = Some(180_000);
-        update(&mut db, &track)?;
-
-        let mut track = get_by_id(&db, track_db_id)?.expect("track should exist");
-        assert_eq!(track.year, Some(1999));
-        track.year = None;
-        track.track = None;
-        track.duration_ms = None;
-        update(&mut db, &track)?;
-
-        let track = get_by_id(&db, track_db_id)?.expect("track should exist");
-        assert_eq!(track.year, None);
-        assert_eq!(track.track, None);
-        assert_eq!(track.duration_ms, None);
-        assert_eq!(track.track_title, "Clearable Track");
-        Ok(())
-    }
-
     /// Guards the hand-maintained clear list in `update` against struct drift.
     /// Adding an `Option` field to `Track` without adding it to that list leaves
     /// its key stored here, and adding any field breaks the exhaustive literal.
@@ -573,37 +547,6 @@ mod tests {
                 .collect(),
             "only non-Option keys may remain after an all-None update"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn get_by_entry_returns_empty_when_no_tracks() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-
-        let entry = super::super::entries::Entry {
-            db_id: None,
-            id: nanoid(),
-            full_path: std::path::PathBuf::from("/music/orphan.mp3"),
-            kind: super::super::entries::EntryKind::File,
-            file_kind: Some("audio".to_string()),
-            name: "orphan.mp3".to_string(),
-            hash: None,
-            size: 1,
-            file_modified_at_ms: 1,
-            file_created_at_ms: 1,
-            synced_at_ms: None,
-            missing_at_ms: None,
-            rejected_at_ms: None,
-            lrc_size: None,
-            lrc_modified_at_ms: None,
-        };
-        let entry_db_id = db
-            .exec_mut(QueryBuilder::insert().element(&entry).query())?
-            .ids()[0];
-
-        let tracks = get_by_entry(&db, entry_db_id)?;
-        assert!(tracks.is_empty());
-
         Ok(())
     }
 

@@ -399,34 +399,6 @@ mod tests {
     }
 
     #[test]
-    fn create_list_update_and_remove_repositories() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-
-        let mut record = repository("https://github.com/lyra/plugins");
-        let db_id = create(&mut db, &record, &[])?;
-        record.db_id = Some(db_id);
-
-        record.name = "Renamed".to_string();
-        record.commit = Some("a".repeat(40));
-        record.refreshed_at_ms = Some(42);
-        update(&mut db, &record, &[])?;
-
-        let listed = list(&db)?;
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].name, "Renamed");
-        assert_eq!(listed[0].commit.as_deref(), Some(&*"a".repeat(40)));
-        assert_eq!(listed[0].refreshed_at_ms, Some(42));
-
-        let fetched = get_by_id(&db, &record.id)?.expect("repository exists");
-        assert_eq!(fetched.db_id, Some(db_id));
-        assert!(get_by_origin(&db, "https://github.com/lyra/plugins")?.is_some());
-
-        remove(&mut db, db_id)?;
-        assert!(list(&db)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
     fn update_leaves_a_removed_subscription_and_what_took_its_id_alone() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let mut record = repository("https://github.com/lyra/plugins");

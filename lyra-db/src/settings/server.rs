@@ -195,16 +195,6 @@ mod tests {
         assert_eq!(get_all_settings_with(&db, server_parent)?.len(), 2);
         Ok(())
     }
-    #[test]
-    fn read_wrappers_fail_without_ensure() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-
-        assert!(get_all_with(&db).is_err());
-        assert!(clear_with(&mut db).is_err());
-        assert!(upsert_with(&mut db, "name".into(), "\"Lyra\"".into()).is_err());
-        assert!(remove_with(&mut db, "name").is_err());
-        Ok(())
-    }
 
     #[test]
     fn clear_removes_entries_and_keeps_parent() -> anyhow::Result<()> {

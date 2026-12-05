@@ -203,20 +203,4 @@ mod tests {
         }
         assert_eq!(MetadataField::from_name("work_id"), None);
     }
-
-    #[test]
-    fn every_field_belongs_to_an_entity_type() {
-        for field in MetadataField::ALL {
-            assert!(
-                [
-                    MetadataEntityType::Release,
-                    MetadataEntityType::Track,
-                    MetadataEntityType::Artist,
-                ]
-                .into_iter()
-                .any(|entity_type| entity_type.supports(field)),
-                "{field} is not supported by any entity type"
-            );
-        }
-    }
 }

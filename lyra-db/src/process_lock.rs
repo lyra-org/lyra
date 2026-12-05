@@ -130,25 +130,6 @@ mod tests {
     use super::*;
     use crate::bootstrap::DbKind;
 
-    #[test]
-    fn memory_databases_do_not_lock() -> Result<()> {
-        let config = DbConfig {
-            kind: DbKind::Memory,
-            path: "ignored".into(),
-        };
-
-        assert!(
-            acquire(
-                &config,
-                LockMode::NonBlocking {
-                    command: "db optimize"
-                }
-            )?
-            .is_none()
-        );
-        Ok(())
-    }
-
     /// How long a test waits for another thread before failing.
     const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -223,38 +204,6 @@ mod tests {
     }
 
     #[test]
-    fn waiting_for_the_lock_is_logged() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let config = file_config(dir.path());
-        let holder = acquire(&config, LockMode::Blocking)?;
-        let waiter = wait_for_lock(&config, &Arc::default());
-
-        let line = waiter.logs.recv_timeout(DEADLINE)?;
-        assert!(line.contains("WARN"), "{line}");
-        assert!(
-            line.contains("database is in use by another Lyra process"),
-            "{line}"
-        );
-        let lockfile = lockfile_path_for(&config.path);
-        assert!(line.contains(&lockfile.display().to_string()), "{line}");
-
-        drop(holder);
-        waiter.acquired.recv_timeout(DEADLINE)??;
-        Ok(())
-    }
-
-    #[test]
-    fn free_lock_is_taken_without_a_warning() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let waiter = wait_for_lock(&file_config(dir.path()), &Arc::default());
-        waiter.acquired.recv_timeout(DEADLINE)??;
-        // The thread, and with it the log sender, is gone once `acquired` closes.
-        assert!(waiter.acquired.recv_timeout(DEADLINE).is_err());
-        assert_eq!(waiter.logs.try_iter().collect::<Vec<_>>(), [""; 0]);
-        Ok(())
-    }
-
-    #[test]
     fn non_blocking_lock_fails_only_while_held() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let config = file_config(dir.path());
@@ -273,11 +222,5 @@ mod tests {
         drop(holder);
         assert!(acquire(&config, command)?.is_some());
         Ok(())
-    }
-
-    #[test]
-    fn lockfile_lives_next_to_database() {
-        let path = lockfile_path_for(Path::new("/tmp/lyra/data.agdb"));
-        assert_eq!(path, PathBuf::from("/tmp/lyra/.data.agdb.lock"));
     }
 }

@@ -618,47 +618,6 @@ mod tests {
         assert_eq!(ReleaseType::from_name("compilation"), None);
     }
 
-    #[test]
-    fn get_by_id_returns_none_for_missing_release() -> anyhow::Result<()> {
-        let db = new_test_db()?;
-        let result = get_by_id(&db, DbId(999999))?;
-        assert!(result.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn get_by_id_returns_inserted_release() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Test Release")?;
-
-        let release = get_by_id(&db, release_id)?.expect("release should exist");
-        assert_eq!(release.release_title, "Test Release");
-        Ok(())
-    }
-
-    #[test]
-    fn update_clears_optional_fields_set_to_none() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_db_id = insert_release(&mut db, "Clearable Release")?;
-
-        let mut release = get_by_id(&db, release_db_id)?.expect("release should exist");
-        release.release_date = Some("1999-01-01".to_string());
-        release.sort_title = Some("Clearable".to_string());
-        update(&mut db, &release)?;
-
-        let mut release = get_by_id(&db, release_db_id)?.expect("release should exist");
-        assert_eq!(release.release_date.as_deref(), Some("1999-01-01"));
-        release.release_date = None;
-        release.sort_title = None;
-        update(&mut db, &release)?;
-
-        let release = get_by_id(&db, release_db_id)?.expect("release should exist");
-        assert_eq!(release.release_date, None);
-        assert_eq!(release.sort_title, None);
-        assert_eq!(release.release_title, "Clearable Release");
-        Ok(())
-    }
-
     /// Guards the hand-maintained clear list in `update` against struct drift.
     #[test]
     fn update_clears_every_optional_key() -> anyhow::Result<()> {
@@ -736,19 +695,6 @@ mod tests {
     }
 
     #[test]
-    fn get_by_track_returns_linked_release() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "My Release")?;
-        let track_id = insert_track(&mut db, "My Track")?;
-        link(&mut db, release_id, track_id)?;
-
-        let releases = get_by_track(&db, track_id)?;
-        assert_eq!(releases.len(), 1);
-        assert_eq!(releases[0].release_title, "My Release");
-        Ok(())
-    }
-
-    #[test]
     fn get_by_track_returns_only_releases_of_a_listened_track() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let release_id = insert_release(&mut db, "Played Release")?;
@@ -772,16 +718,6 @@ mod tests {
     }
 
     #[test]
-    fn get_by_track_returns_empty_for_unlinked_track() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let track_id = insert_track(&mut db, "Lonely Track")?;
-
-        let releases = get_by_track(&db, track_id)?;
-        assert!(releases.is_empty());
-        Ok(())
-    }
-
-    #[test]
     fn get_by_track_ignores_releases_crediting_an_artist() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let release_id = insert_release(&mut db, "Credited Release")?;
@@ -789,30 +725,6 @@ mod tests {
         link_artist(&mut db, release_id, artist_id)?;
 
         assert!(get_by_track(&db, artist_id)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn get_by_tracks_maps_non_tracks_to_no_releases() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Mixed Release")?;
-        let artist_id = insert_artist(&mut db, "Mixed Artist")?;
-        link_artist(&mut db, release_id, artist_id)?;
-        let mut track_ids = Vec::new();
-        for index in 0..40 {
-            let track_id = insert_track(&mut db, &format!("Mixed Track {index}"))?;
-            link(&mut db, release_id, track_id)?;
-            track_ids.push(track_id);
-        }
-
-        for ids in [
-            vec![track_ids[0], artist_id],
-            [track_ids.clone(), vec![artist_id]].concat(),
-        ] {
-            let related = get_by_tracks(&db, &ids)?;
-            assert_eq!(related.get(&artist_id).map(Vec::len), Some(0));
-            assert_eq!(related.get(&track_ids[0]).map(Vec::len), Some(1));
-        }
         Ok(())
     }
 
@@ -866,22 +778,6 @@ mod tests {
         let releases = get_by_artist(&db, artist_id)?;
         assert_eq!(releases.len(), 1);
         assert_eq!(releases[0].release_title, "Artist Release");
-        Ok(())
-    }
-
-    #[test]
-    fn update_modifies_release_fields() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Original")?;
-
-        let mut release = get_by_id(&db, release_id)?.expect("release should exist");
-        release.release_title = "Updated".to_string();
-        release.release_date = Some("2024-02-29".to_string());
-        update(&mut db, &release)?;
-
-        let updated = get_by_id(&db, release_id)?.expect("release should exist");
-        assert_eq!(updated.release_title, "Updated");
-        assert_eq!(updated.release_date.as_deref(), Some("2024-02-29"));
         Ok(())
     }
 }

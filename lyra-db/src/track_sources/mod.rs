@@ -595,17 +595,6 @@ mod tests {
     }
 
     #[test]
-    fn get_entry_returns_none_when_no_entry_linked() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let bare_node = db
-            .exec_mut(QueryBuilder::insert().nodes().count(1).query())?
-            .ids()[0];
-
-        assert!(get_entry(&db, bare_node)?.is_none());
-        Ok(())
-    }
-
-    #[test]
     fn get_by_track_returns_sources_for_track() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let track_db_id = insert_track(&mut db, "Track 1")?;

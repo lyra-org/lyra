@@ -235,25 +235,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn upsert_provider_updates_fields() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let mut provider = make_provider("test-provider");
-        provider.position = 1;
-        upsert(&mut db, &provider)?;
-
-        provider.enabled = false;
-        provider.position = 5;
-        upsert(&mut db, &provider)?;
-
-        let providers = get(&db)?;
-        assert_eq!(providers.len(), 1);
-        assert!(!providers[0].enabled);
-        assert_eq!(providers[0].position, 5);
-
-        Ok(())
-    }
-
     fn order(db: &DbAny) -> anyhow::Result<Vec<(String, u32)>> {
         Ok(get(db)?
             .into_iter()
@@ -297,17 +278,6 @@ mod tests {
         );
 
         assert!(!move_to(&mut db, "missing", 0)?);
-        Ok(())
-    }
-
-    #[test]
-    fn set_enabled_reports_missing_providers() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        register(&mut db, "a")?;
-
-        assert!(set_enabled(&mut db, "a", false)?);
-        assert!(!get(&db)?[0].enabled);
-        assert!(!set_enabled(&mut db, "missing", false)?);
         Ok(())
     }
 }

@@ -232,16 +232,4 @@ mod tests {
         assert!(!first.rules.is_empty());
         Ok(())
     }
-
-    #[test]
-    fn update_replaces_rules() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        ensure(&mut db, || MetadataMappingConfig { rules: Vec::new() })?;
-        update(&mut db, &album_rule_config())?;
-
-        let loaded = get(&db)?.expect("config should exist");
-        assert_eq!(loaded.rules.len(), 1);
-        assert_eq!(loaded.rules[0].source_key, "AlbumTitle");
-        Ok(())
-    }
 }

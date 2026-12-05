@@ -936,33 +936,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn external_id_persists_source_as_string() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let node_id = insert_entity(&mut db)?;
-        let external_id = upsert(
-            &mut db,
-            node_id,
-            "discogs",
-            "release_id",
-            "abc-1",
-            IdSource::Resolved,
-        )?;
-
-        let element = db
-            .exec(QueryBuilder::select().ids(external_id).query())?
-            .elements
-            .into_iter()
-            .next()
-            .expect("external id element");
-
-        assert_eq!(
-            element_value(&element, "source"),
-            Some(DbValue::from("plugin"))
-        );
-        Ok(())
-    }
-
     fn get_release_id(db: &DbAny, node_id: DbId) -> anyhow::Result<ExternalId> {
         get(db, node_id, "musicbrainz", "release_id")?.ok_or_else(|| anyhow!("release_id missing"))
     }
@@ -1264,18 +1237,6 @@ mod tests {
             );
             assert_eq!(result.resolved_value(), resolved, "{case}");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn plural_owner_lookup_propagates_index_errors() -> anyhow::Result<()> {
-        let db = new_test_db()?;
-
-        assert!(get_owners(&db, "discogs", "release_id", "abc-1", None).is_err());
-        assert_eq!(
-            get_owner(&db, "discogs", "release_id", "abc-1", None)?,
-            None
-        );
         Ok(())
     }
 

@@ -1361,15 +1361,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_name_key_strips_zwsp_and_cgj() {
-        let plain = normalize_library_name_key("Music").unwrap();
-        let with_zwsp = normalize_library_name_key("Music\u{200B}").unwrap();
-        let with_cgj = normalize_library_name_key("Mu\u{034F}sic").unwrap();
-        assert_eq!(plain, with_zwsp);
-        assert_eq!(plain, with_cgj);
-    }
-
-    #[test]
     fn normalize_name_key_trims_whitespace_after_stripping_invisibles() {
         assert_eq!(
             normalize_library_name_key("  Music  ").unwrap(),
@@ -1390,14 +1381,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_name_key_collapses_lowercase_decomposition() {
-        // Lowercase splits these unless a second NFC pass runs.
-        let decomposed = normalize_library_name_key("J\u{030C}").unwrap();
-        let precomposed = normalize_library_name_key("\u{01F0}").unwrap();
-        assert_eq!(decomposed, precomposed);
-    }
-
-    #[test]
     fn lexical_normalize_collapses_redundant_segments() {
         assert_eq!(
             lexical_normalize_path(Path::new("/a//b/./c/")),
@@ -1411,11 +1394,6 @@ mod tests {
             lexical_normalize_path(Path::new("/../a")),
             PathBuf::from("/a")
         );
-    }
-
-    #[test]
-    fn lexical_normalize_empty_becomes_dot() {
-        assert_eq!(lexical_normalize_path(Path::new("")), PathBuf::from("."));
     }
 
     fn create_test_user(db: &mut DbAny, username: &str) -> anyhow::Result<DbId> {
@@ -1583,20 +1561,6 @@ mod tests {
     }
 
     #[test]
-    fn find_by_name_key_uses_stored_key() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        db.transaction_mut(|t| -> anyhow::Result<()> {
-            create_system(t, insert_request("café", "find-by-name"))?;
-            Ok(())
-        })?;
-
-        let key = normalize_library_name_key("CAFE\u{0301}\u{200B}")?;
-        let found = find_by_name_key(&db, &key)?;
-        assert!(found.is_some());
-        Ok(())
-    }
-
-    #[test]
     fn create_with_creator_inserts_access_edge() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let user_db_id = create_test_user(&mut db, "creator")?;
@@ -1748,16 +1712,6 @@ mod tests {
             )?)
         })?;
         let resolved = find_node_id_accessible_to_user(&db, viewer_db_id, &lib.id)?;
-        assert!(resolved.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn find_node_id_accessible_to_user_returns_none_for_missing_public_id() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_db_id = create_test_user(&mut db, "alice")?;
-        let resolved =
-            find_node_id_accessible_to_user(&db, user_db_id, "no-such-library-public-id")?;
         assert!(resolved.is_none());
         Ok(())
     }

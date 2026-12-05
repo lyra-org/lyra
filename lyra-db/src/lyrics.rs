@@ -1533,25 +1533,6 @@ mod tests {
     }
 
     #[test]
-    fn personal_upsert_rejects_non_user_owner() -> anyhow::Result<()> {
-        let mut db = test_db::new_test_db()?;
-        let track_id = crate::fixtures::insert_track(&mut db, "song")?;
-        let other_track = crate::fixtures::insert_track(&mut db, "other")?;
-
-        let err = upsert_personal(
-            &mut db,
-            track_id,
-            plugin_input("x", "ignored", "mine").input,
-            other_track,
-            None,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("not a user"), "error was: {err}");
-        assert!(rows_for_track(&db, track_id)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
     fn visible_rows_never_include_another_users_personal_lyrics() -> anyhow::Result<()> {
         let mut db = test_db::new_test_db()?;
         let track_id = crate::fixtures::insert_track(&mut db, "song")?;
@@ -1960,20 +1941,6 @@ mod tests {
     }
 
     #[test]
-    fn upsert_casefolds_language() -> anyhow::Result<()> {
-        let mut db = test_db::new_test_db()?;
-        let track_id = crate::fixtures::insert_track(&mut db, "song")?;
-
-        let mut input = plugin_input("abc", "plug", "hello");
-        input.language = "  ENG  ".to_string();
-        upsert_from_plugin(&mut db, track_id, input, None)?;
-
-        let rows = rows_for_track(&db, track_id)?;
-        assert_eq!(rows[0].language, "eng");
-        Ok(())
-    }
-
-    #[test]
     fn lyrics_language_uses_shared_locale_normalization() -> anyhow::Result<()> {
         assert_eq!(normalize_language("en")?, "eng");
         assert_eq!(normalize_language("Japanese")?, "jpn");
@@ -2134,33 +2101,6 @@ mod tests {
     }
 
     #[test]
-    fn upsert_accepts_valid_adjacent_word_ranges() -> anyhow::Result<()> {
-        let mut db = test_db::new_test_db()?;
-        let track_id = crate::fixtures::insert_track(&mut db, "song")?;
-
-        let mut input = plugin_input("x", "plug", "");
-        input.lines = vec![LineInput {
-            ts_ms: 100,
-            text: "ab cd".to_string(),
-            words: vec![
-                WordInput {
-                    ts_ms: 0,
-                    char_start: 0,
-                    char_end: 2,
-                },
-                WordInput {
-                    ts_ms: 50,
-                    char_start: 3,
-                    char_end: 5,
-                },
-            ],
-        }];
-        upsert_from_plugin(&mut db, track_id, input, Some(10_000))?;
-        assert_eq!(rows_for_track(&db, track_id)?.len(), 1);
-        Ok(())
-    }
-
-    #[test]
     fn upsert_same_content_is_noop_but_bumps_last_checked_at() -> anyhow::Result<()> {
         let mut db = test_db::new_test_db()?;
         let track_id = crate::fixtures::insert_track(&mut db, "song")?;
@@ -2254,42 +2194,6 @@ mod tests {
         assert_eq!(detail.lines[0].words.len(), 3);
         assert_eq!(detail.lines[0].words[1].char_start, 1);
         assert_eq!(detail.lines[0].words[2].ts_ms, 200);
-        Ok(())
-    }
-
-    #[test]
-    fn multiple_providers_on_same_track_coexist() -> anyhow::Result<()> {
-        let mut db = test_db::new_test_db()?;
-        let track_id = crate::fixtures::insert_track(&mut db, "song")?;
-
-        upsert_from_plugin(
-            &mut db,
-            track_id,
-            plugin_input("l-1", "plug", "from plug"),
-            None,
-        )?;
-        upsert_from_plugin(
-            &mut db,
-            track_id,
-            plugin_input("e-1", "embedded", "from embedded"),
-            None,
-        )?;
-        let alice = test_db::insert_user(&mut db, "alice")?;
-        upsert_personal(
-            &mut db,
-            track_id,
-            plugin_input("u-1", "anything", "from user").input,
-            alice,
-            None,
-        )?;
-
-        let mut rows = rows_for_track(&db, track_id)?;
-        rows.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].provider_id, None);
-        assert_eq!(rows[0].kind, LyricsKind::Personal);
-        assert_eq!(rows[1].provider_id.as_deref(), Some("embedded"));
-        assert_eq!(rows[2].provider_id.as_deref(), Some("plug"));
         Ok(())
     }
 

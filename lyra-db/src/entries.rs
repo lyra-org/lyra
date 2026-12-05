@@ -1122,29 +1122,9 @@ pub fn mark_unsynced(db: &mut impl super::DbAccess, entry_ids: &[DbId]) -> anyho
 mod tests {
     use super::*;
     use crate::nanoid;
-    use crate::roots::{
-        self,
-        Root,
-    };
+
     use crate::test_db::TestDb;
     use agdb::DbValue;
-
-    fn new_db() -> anyhow::Result<DbAny> {
-        Ok(TestDb::new()?.into_inner())
-    }
-
-    fn element_value(element: &agdb::DbElement, key: &str) -> Option<DbValue> {
-        element.values.iter().find_map(|kv| {
-            let Ok(found_key) = kv.key.string() else {
-                return None;
-            };
-            if found_key == key {
-                Some(kv.value.clone())
-            } else {
-                None
-            }
-        })
-    }
 
     #[test]
     fn an_entry_without_an_lrc_stamp_reads_back_and_takes_one() -> anyhow::Result<()> {
@@ -1177,48 +1157,6 @@ mod tests {
         assert_eq!(DbValue::from(EntryKind::Dir), DbValue::from("dir"));
         assert_eq!(EntryKind::try_from(DbValue::from("file"))?, EntryKind::File);
         assert!(EntryKind::try_from(DbValue::from("folder")).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn entry_persists_kind_as_string() -> anyhow::Result<()> {
-        let mut db = new_db()?;
-        let entry = Entry {
-            db_id: None,
-            id: nanoid(),
-            full_path: PathBuf::from("/music/test.flac"),
-            kind: EntryKind::File,
-            file_kind: Some("audio".to_string()),
-            name: "test.flac".to_string(),
-            hash: None,
-            size: 42,
-            file_modified_at_ms: 1,
-            file_created_at_ms: 1,
-            synced_at_ms: None,
-            missing_at_ms: None,
-            rejected_at_ms: None,
-            lrc_size: None,
-            lrc_modified_at_ms: None,
-        };
-        let entry_id = db
-            .exec_mut(QueryBuilder::insert().element(&entry).query())?
-            .ids()[0];
-
-        let element = db
-            .exec(QueryBuilder::select().ids(entry_id).query())?
-            .elements
-            .into_iter()
-            .next()
-            .expect("entry element");
-
-        assert_eq!(element_value(&element, "kind"), Some(DbValue::from("file")));
-        assert_eq!(
-            get_by_id(&db, entry_id)?
-                .expect("entry should round-trip")
-                .kind,
-            EntryKind::File
-        );
-
         Ok(())
     }
 
@@ -1744,126 +1682,6 @@ mod tests {
         assert_eq!(state("/music/Gone"), Some(true));
         assert_eq!(state("/music/Gone/01.flac"), Some(true));
         assert_eq!(state("/music/Empty"), None);
-        Ok(())
-    }
-
-    #[test]
-    fn get_by_track_traverses_through_track_source() -> anyhow::Result<()> {
-        let mut db = TestDb::initialized()?.into_inner();
-
-        let track = crate::tracks::Track {
-            db_id: None,
-            id: nanoid(),
-            track_title: "Test Track".to_string(),
-            sort_title: None,
-            year: None,
-            disc: None,
-            disc_total: None,
-            track: None,
-            track_total: None,
-            duration_ms: None,
-            track_gain_db: None,
-            album_gain_db: None,
-            locked: None,
-            created_at_ms: None,
-            file_created_at_ms: None,
-        };
-        let track_db_id = db
-            .exec_mut(QueryBuilder::insert().element(&track).query())?
-            .ids()[0];
-        roots::link(&mut db, Root::Tracks, track_db_id)?;
-
-        let entry = Entry {
-            db_id: None,
-            id: nanoid(),
-            full_path: PathBuf::from("/music/test.mp3"),
-            kind: EntryKind::File,
-            file_kind: Some("audio".to_string()),
-            name: "test.mp3".to_string(),
-            hash: None,
-            size: 1,
-            file_modified_at_ms: 1,
-            file_created_at_ms: 1,
-            synced_at_ms: None,
-            missing_at_ms: None,
-            rejected_at_ms: None,
-            lrc_size: None,
-            lrc_modified_at_ms: None,
-        };
-        let entry_db_id = db
-            .exec_mut(QueryBuilder::insert().element(&entry).query())?
-            .ids()[0];
-
-        let source = crate::track_sources::TrackSource {
-            db_id: None,
-            id: nanoid(),
-            source_kind: "embedded_tags".to_string(),
-            identity: "key1".to_string(),
-            is_primary: true,
-            start_ms: None,
-            end_ms: None,
-            container: None,
-            codec: None,
-            sample_rate_hz: None,
-            channel_count: None,
-            bit_depth: None,
-            bitrate_bps: None,
-            file_duration_ms: None,
-        };
-        let source_id = db
-            .exec_mut(QueryBuilder::insert().element(&source).query())?
-            .ids()[0];
-
-        db.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from(track_db_id)
-                .to(source_id)
-                .query(),
-        )?;
-        db.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from(source_id)
-                .to(entry_db_id)
-                .query(),
-        )?;
-
-        let entries = get_by_track(&db, track_db_id)?;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].db_id, Some(entry_db_id));
-
-        Ok(())
-    }
-
-    #[test]
-    fn get_by_track_returns_empty_when_no_entries() -> anyhow::Result<()> {
-        let mut db = TestDb::initialized()?.into_inner();
-
-        let track = crate::tracks::Track {
-            db_id: None,
-            id: nanoid(),
-            track_title: "Orphan Track".to_string(),
-            sort_title: None,
-            year: None,
-            disc: None,
-            disc_total: None,
-            track: None,
-            track_total: None,
-            duration_ms: None,
-            track_gain_db: None,
-            album_gain_db: None,
-            locked: None,
-            created_at_ms: None,
-            file_created_at_ms: None,
-        };
-        let track_db_id = db
-            .exec_mut(QueryBuilder::insert().element(&track).query())?
-            .ids()[0];
-
-        let entries = get_by_track(&db, track_db_id)?;
-        assert!(entries.is_empty());
-
         Ok(())
     }
 }

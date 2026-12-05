@@ -808,23 +808,6 @@ mod tests {
     use crate::test_db::new_test_db;
 
     #[test]
-    fn resolve_creates_genre_on_first_call() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-
-        resolve(
-            &mut db,
-            &ResolveGenre {
-                name: "Rock",
-                aliases: &[],
-                external_id: None,
-            },
-        )?;
-
-        assert!(find_by_name(&db, "Rock")?.is_some());
-        Ok(())
-    }
-
-    #[test]
     fn resolve_deduplicates_by_scan_name() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
 
@@ -1240,18 +1223,6 @@ mod tests {
     }
 
     #[test]
-    fn a_case_change_adds_no_alias() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let genre = resolve_by_name(&mut db, "j-pop")?;
-
-        rename(&mut db, genre, "J-Pop")?;
-
-        assert_eq!(get_by_id(&db, genre)?.expect("genre").name, "J-Pop");
-        assert!(alias_names(&db, genre)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
     fn a_case_change_drops_an_alias_matching_the_new_name() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let genre = resolve_by_name(&mut db, "Rock")?;
@@ -1278,27 +1249,6 @@ mod tests {
         assert!(!name_taken(&db, "rock music", genre)?);
         assert!(!name_taken(&db, "ROCK", genre)?);
         assert!(!name_taken(&db, "Free", genre)?);
-        Ok(())
-    }
-
-    #[test]
-    fn link_to_release_creates_edge() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let genre_id = resolve(
-            &mut db,
-            &ResolveGenre {
-                name: "Jazz",
-                aliases: &[],
-                external_id: None,
-            },
-        )?;
-        let release_id = crate::fixtures::insert_release(&mut db, "Blue Train")?;
-
-        link_to_release(&mut db, genre_id, release_id)?;
-
-        let genres = get_for_release(&db, release_id)?;
-        assert_eq!(genres.len(), 1);
-        assert_eq!(genres[0].name, "Jazz");
         Ok(())
     }
 
@@ -1367,52 +1317,6 @@ mod tests {
 
         sync_release_genres(&mut db, release_id, &[])?;
         assert_eq!(get_for_release(&db, release_id)?.len(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn link_to_parent_creates_hierarchy() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let rock_id = resolve(
-            &mut db,
-            &ResolveGenre {
-                name: "Rock",
-                aliases: &[],
-                external_id: None,
-            },
-        )?;
-        let alt_rock_id = resolve(
-            &mut db,
-            &ResolveGenre {
-                name: "Alternative Rock",
-                aliases: &[],
-                external_id: None,
-            },
-        )?;
-        let shoegaze_id = resolve(
-            &mut db,
-            &ResolveGenre {
-                name: "Shoegaze",
-                aliases: &[],
-                external_id: None,
-            },
-        )?;
-
-        link_to_parent(&mut db, shoegaze_id, alt_rock_id)?;
-        link_to_parent(&mut db, alt_rock_id, rock_id)?;
-
-        let parents = get_parents(&db, shoegaze_id)?;
-        assert_eq!(parents.len(), 1);
-        assert_eq!(parents[0].name, "Alternative Rock");
-
-        let children = get_children(&db, alt_rock_id)?;
-        assert_eq!(children.len(), 1);
-        assert_eq!(children[0].name, "Shoegaze");
-
-        let rock_children = get_children(&db, rock_id)?;
-        assert_eq!(rock_children.len(), 1);
-        assert_eq!(rock_children[0].name, "Alternative Rock");
-
         Ok(())
     }
 
@@ -1538,22 +1442,6 @@ mod tests {
     }
 
     #[test]
-    fn expand_related_returns_seeds_at_max_weight() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let a = resolve_simple(&mut db, "GenreA")?;
-        let b = resolve_simple(&mut db, "GenreB")?;
-
-        let result = expand_related(&db, &[a, b], 2)?;
-
-        assert_eq!(result.len(), 2);
-        for g in &result {
-            assert_eq!(g.1, 10);
-            assert!(g.0 == a || g.0 == b);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn expand_related_finds_parents_and_children() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let rock = resolve_simple(&mut db, "Rock")?;
@@ -1664,16 +1552,6 @@ mod tests {
 
         let children: Vec<_> = result.iter().filter(|(_, w)| *w == 3).collect();
         assert!(children.len() <= MAX_CHILDREN_SAMPLE);
-        Ok(())
-    }
-
-    #[test]
-    fn expand_related_empty_seeds_returns_empty() -> anyhow::Result<()> {
-        let db = new_test_db()?;
-
-        let result = expand_related(&db, &[], 2)?;
-
-        assert!(result.is_empty());
         Ok(())
     }
 

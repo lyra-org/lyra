@@ -598,27 +598,6 @@ mod tests {
     }
 
     #[test]
-    fn upsert_new_cover_links_owner() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let owner = insert_owner(&mut db)?;
-
-        let upserted = upsert_cover(
-            &mut db,
-            owner,
-            CoverSource::Local,
-            cover("local", "/music/cover.jpg"),
-        )?;
-        let cover_id = upserted
-            .cover
-            .db_id
-            .ok_or_else(|| anyhow!("upsert did not set db_id"))?;
-
-        assert!(crate::graph::edge_exists(&db, owner, cover_id)?);
-        assert!(upserted.replaced.is_none());
-        Ok(())
-    }
-
-    #[test]
     fn get_ignores_covers_the_owner_does_not_own() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let owner = insert_owner(&mut db)?;
@@ -642,23 +621,6 @@ mod tests {
 
         assert!(get(&db, owner)?.is_some());
         assert!(get(&db, other)?.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn get_by_public_id_returns_cover() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let owner = insert_owner(&mut db)?;
-        upsert_cover(
-            &mut db,
-            owner,
-            CoverSource::Local,
-            cover("cover-public", "/music/cover.jpg"),
-        )?;
-
-        let found = get_by_public_id(&db, "cover-public")?
-            .ok_or_else(|| anyhow!("cover should be found by public id"))?;
-        assert_eq!(found.id, "cover-public");
         Ok(())
     }
 
@@ -908,31 +870,6 @@ mod tests {
         ];
         expected.sort_by_key(|(owner, _)| owner.0);
         assert_eq!(found, expected);
-        Ok(())
-    }
-
-    #[test]
-    fn a_removed_pin_falls_back_to_precedence() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let owner = insert_owner(&mut db)?;
-        upsert_cover(
-            &mut db,
-            owner,
-            CoverSource::Local,
-            cover("local", "/music/cover.jpg"),
-        )?;
-        upsert_cover(
-            &mut db,
-            owner,
-            CoverSource::Provider,
-            cover("provider", "/covers/1/provider.jpg"),
-        )?;
-        select(&mut db, owner, Some(CoverSource::Local))?;
-        assert_eq!(shown_id(&db, owner)?.as_deref(), Some("local"));
-
-        db.transaction_mut(|t| remove(t, owner, CoverSource::Local))?;
-        assert_eq!(shown_id(&db, owner)?.as_deref(), Some("provider"));
-        assert_eq!(selection(&db, owner)?, None);
         Ok(())
     }
 

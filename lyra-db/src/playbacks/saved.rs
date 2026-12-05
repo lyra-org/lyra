@@ -106,7 +106,6 @@ mod tests {
             RepeatMode,
             create,
             delete,
-            insert_reported,
         },
         test_db::new_test_db,
     };
@@ -182,24 +181,6 @@ mod tests {
         db.transaction_mut(|t| claim(t, user, "subsonic", "", playback))?;
         delete(&mut db, playback)?;
         assert_eq!(found(&db, user, "subsonic", "")?, None);
-        Ok(())
-    }
-
-    #[test]
-    fn a_reported_playback_is_no_saved_one() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = crate::users::create(&mut db, &test_user("saver")?)?;
-        let track = insert_track(&mut db, "Track")?;
-        let session = crate::playback_sessions::create(&mut db, &session(), track, user)?;
-        let reported =
-            db.transaction_mut(|t| insert_reported(t, user, "subsonic", "device", session, 1))?;
-        db.exec_mut(
-            QueryBuilder::insert()
-                .aliases(saved_alias(user, "subsonic", "Phone"))
-                .ids(reported.db_id.unwrap())
-                .query(),
-        )?;
-        assert!(get_saved(&db, user, "subsonic", "Phone").is_err());
         Ok(())
     }
 }

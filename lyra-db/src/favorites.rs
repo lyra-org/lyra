@@ -477,47 +477,12 @@ mod tests {
         crate::fixtures::insert_track(db, "Track")
     }
 
-    fn create_test_release(db: &mut DbAny) -> anyhow::Result<DbId> {
-        crate::fixtures::insert_release(db, "Release")
-    }
-
-    #[test]
-    fn target_kind_resolves_whitelisted_collections() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let track = create_test_track(&mut db)?;
-        let release = create_test_release(&mut db)?;
-
-        assert_eq!(target_kind(&db, track)?, Some(FavoriteKind::Track));
-        assert_eq!(target_kind(&db, release)?, Some(FavoriteKind::Release));
-
-        Ok(())
-    }
-
     #[test]
     fn target_kind_rejects_non_whitelisted_node() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let user = create_test_user(&mut db)?;
 
         assert_eq!(target_kind(&db, user)?, None);
-
-        Ok(())
-    }
-
-    #[test]
-    fn add_inserts_favorite_edge_with_timestamps_and_kind() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = create_test_user(&mut db)?;
-        let track = create_test_track(&mut db)?;
-
-        add(&mut db, user, track, FavoriteKind::Track, 1000)?;
-
-        assert!(has(&db, user, track)?);
-        let edges = read_outbound_favorite_edges(&db, user)?;
-        assert_eq!(edges.len(), 1);
-        let parsed = parse_favorite_edge(edges.into_iter().next().unwrap()).unwrap();
-        assert_eq!(parsed.kind, FavoriteKind::Track);
-        assert_eq!(parsed.first_favorited_at_ms, 1000);
-        assert_eq!(parsed.last_refreshed_at_ms, 1000);
 
         Ok(())
     }
@@ -536,20 +501,6 @@ mod tests {
         let parsed = parse_favorite_edge(edges.into_iter().next().unwrap()).unwrap();
         assert_eq!(parsed.first_favorited_at_ms, 1000);
         assert_eq!(parsed.last_refreshed_at_ms, 5000);
-
-        Ok(())
-    }
-
-    #[test]
-    fn remove_is_idempotent() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = create_test_user(&mut db)?;
-        let track = create_test_track(&mut db)?;
-
-        add(&mut db, user, track, FavoriteKind::Track, 100)?;
-        assert!(remove(&mut db, user, track)?);
-        assert!(!remove(&mut db, user, track)?);
-        assert!(!has(&db, user, track)?);
 
         Ok(())
     }

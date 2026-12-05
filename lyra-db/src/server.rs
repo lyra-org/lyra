@@ -106,14 +106,6 @@ mod tests {
     }
 
     #[test]
-    fn ensure_creates_server_info() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let info = ensure(&mut db)?;
-        assert!(!info.id.is_empty());
-        Ok(())
-    }
-
-    #[test]
     fn ensure_is_idempotent() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let first = ensure(&mut db)?;

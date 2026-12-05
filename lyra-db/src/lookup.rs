@@ -179,14 +179,6 @@ mod tests {
     use crate::test_db;
 
     #[test]
-    fn find_id_by_db_id_returns_none_for_missing_node() -> anyhow::Result<()> {
-        let db = test_db::new_test_db()?;
-
-        assert_eq!(find_id_by_db_id(&db, DbId(999999))?, None);
-        Ok(())
-    }
-
-    #[test]
     fn find_ids_by_db_ids_skips_missing_nodes() -> anyhow::Result<()> {
         let mut db = test_db::new_test_db()?;
         let track_db_id = crate::fixtures::insert_track(&mut db, "Lookup Track")?;

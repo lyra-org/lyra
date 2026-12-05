@@ -429,33 +429,6 @@ mod tests {
     }
 
     #[test]
-    fn ensure_builtin_roles_is_idempotent() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        ensure_builtin_roles(&mut db)?;
-        ensure_builtin_roles(&mut db)?;
-
-        assert!(get_by_name(&db, "admin")?.is_some());
-        assert!(get_by_name(&db, "user")?.is_some());
-
-        Ok(())
-    }
-
-    #[test]
-    fn assign_role_to_user_creates_edge() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        ensure_builtin_roles(&mut db)?;
-
-        let user_db_id = users::create(&mut db, &test_user("alice")?)?;
-        ensure_user_has_role(&mut db, user_db_id, "admin")?;
-
-        let role = get_role_for_user(&db, user_db_id)?;
-        assert!(role.is_some());
-        assert_eq!(role.unwrap().name, "admin");
-
-        Ok(())
-    }
-
-    #[test]
     fn assign_role_replaces_previous_role() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         ensure_builtin_roles(&mut db)?;

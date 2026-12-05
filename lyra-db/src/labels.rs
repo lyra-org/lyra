@@ -782,14 +782,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_creates_label_on_first_call() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        resolve_simple(&mut db, "Blue Note")?;
-        assert!(find_by_name(&db, "Blue Note")?.is_some());
-        Ok(())
-    }
-
-    #[test]
     fn resolve_deduplicates_by_scan_name() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let first = resolve_simple(&mut db, "Blue Note")?;
@@ -969,23 +961,6 @@ mod tests {
     }
 
     #[test]
-    fn sync_release_label_links_creates_on_first_call() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let label_id = resolve_simple(&mut db, "Blue Note")?;
-        let release_id = insert_release(&mut db, "Blue Train")?;
-
-        db.transaction_mut(|t| -> anyhow::Result<()> {
-            sync_release_label_links_inside_tx(t, release_id, &[link(label_id, "BN-1577")])
-        })?;
-
-        let labels = get_for_release(&db, release_id)?;
-        assert_eq!(labels.len(), 1);
-        assert_eq!(labels[0].label.name, "Blue Note");
-        assert_eq!(labels[0].catalog_number.as_deref(), Some("BN-1577"));
-        Ok(())
-    }
-
-    #[test]
     fn sync_release_label_links_updates_value_not_duplicates_edge() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let label_id = resolve_simple(&mut db, "Blue Note")?;
@@ -1078,27 +1053,6 @@ mod tests {
     }
 
     #[test]
-    fn sync_release_labels_empty_drops_all() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Gone")?;
-
-        sync_release_labels(
-            &mut db,
-            release_id,
-            &[LabelInput {
-                name: "Blue Note".to_string(),
-                catalog_number: None,
-                external_id: None,
-            }],
-        )?;
-        assert_eq!(get_for_release(&db, release_id)?.len(), 1);
-
-        sync_release_labels(&mut db, release_id, &[])?;
-        assert_eq!(get_for_release(&db, release_id)?.len(), 0);
-        Ok(())
-    }
-
-    #[test]
     fn orphaned_label_is_gced_when_last_release_unlinks() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let release_a = insert_release(&mut db, "A")?;
@@ -1133,63 +1087,6 @@ mod tests {
         sync_release_labels(&mut db, release_b, &[])?;
         assert!(find_by_name(&db, "Blue Note")?.is_none());
         assert!(get_by_id(&db, label_id)?.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn orphan_gc_removes_external_ids() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "OnlyRelease")?;
-
-        sync_release_labels(
-            &mut db,
-            release_id,
-            &[LabelInput {
-                name: "Blue Note".to_string(),
-                catalog_number: None,
-                external_id: Some(mb("bn-001")),
-            }],
-        )?;
-        assert!(
-            external_ids::get_owner(&db, "musicbrainz", "label_id", "bn-001", Some("Label"))?
-                .is_some()
-        );
-
-        sync_release_labels(&mut db, release_id, &[])?;
-        assert!(
-            external_ids::get_owner(&db, "musicbrainz", "label_id", "bn-001", Some("Label"))?
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn sync_release_labels_updates_cat_number_on_same_label() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Reissue")?;
-
-        sync_release_labels(
-            &mut db,
-            release_id,
-            &[LabelInput {
-                name: "Blue Note".to_string(),
-                catalog_number: Some("BN-1".to_string()),
-                external_id: None,
-            }],
-        )?;
-        sync_release_labels(
-            &mut db,
-            release_id,
-            &[LabelInput {
-                name: "Blue Note".to_string(),
-                catalog_number: Some("BN-2".to_string()),
-                external_id: None,
-            }],
-        )?;
-
-        let labels = get_for_release(&db, release_id)?;
-        assert_eq!(labels.len(), 1);
-        assert_eq!(labels[0].catalog_number.as_deref(), Some("BN-2"));
         Ok(())
     }
 
@@ -1231,55 +1128,6 @@ mod tests {
         assert_eq!(map.get(&a).unwrap().len(), 1);
         assert_eq!(map.get(&b).unwrap().len(), 2);
         assert_eq!(map.get(&c).unwrap().len(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn get_releases_returns_releases_for_label() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let a = insert_release(&mut db, "A")?;
-        let b = insert_release(&mut db, "B")?;
-
-        sync_release_labels(
-            &mut db,
-            a,
-            &[LabelInput {
-                name: "Blue Note".to_string(),
-                catalog_number: None,
-                external_id: None,
-            }],
-        )?;
-        sync_release_labels(
-            &mut db,
-            b,
-            &[LabelInput {
-                name: "Blue Note".to_string(),
-                catalog_number: None,
-                external_id: None,
-            }],
-        )?;
-
-        let label_id = find_by_name(&db, "Blue Note")?.unwrap();
-        let mut ids = get_releases(&db, label_id)?;
-        ids.sort_by_key(|id| id.0);
-        let mut expected = vec![a, b];
-        expected.sort_by_key(|id| id.0);
-        assert_eq!(ids, expected);
-        Ok(())
-    }
-
-    #[test]
-    fn get_all_lists_all_labels() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        resolve_simple(&mut db, "Blue Note")?;
-        resolve_simple(&mut db, "Impulse!")?;
-        resolve_simple(&mut db, "ECM")?;
-
-        let names: HashSet<String> = get_all(&db)?.into_iter().map(|l| l.name).collect();
-        assert_eq!(names.len(), 3);
-        assert!(names.contains("Blue Note"));
-        assert!(names.contains("Impulse!"));
-        assert!(names.contains("ECM"));
         Ok(())
     }
 

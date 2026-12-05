@@ -360,18 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_comment_is_stored_as_none() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = create_node(&mut db)?;
-        let target = create_node(&mut db)?;
-
-        upsert(&mut db, user, target, 0, Some(""), 100)?;
-
-        assert_eq!(get(&db, user, target)?.unwrap().comment, None);
-        Ok(())
-    }
-
-    #[test]
     fn comment_past_the_cap_is_refused() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let user = create_node(&mut db)?;

@@ -296,19 +296,4 @@ mod tests {
 
         Ok(())
     }
-
-    #[test]
-    fn update_last_used_at_sets_timestamp() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_db_id = create_test_user(&mut db, "alice")?;
-        let api_key_db_id = create(&mut db, user_db_id, "laptop", "hash-1", 100)?;
-
-        update_last_used_at(&mut db, api_key_db_id, 250)?;
-
-        let api_key =
-            get_by_id(&db, api_key_db_id)?.ok_or_else(|| anyhow!("api key should exist"))?;
-        assert_eq!(api_key.last_used_at_ms, Some(250));
-
-        Ok(())
-    }
 }

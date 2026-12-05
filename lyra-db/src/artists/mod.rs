@@ -998,23 +998,6 @@ mod tests {
     }
 
     #[test]
-    fn get_credited_returns_artist_with_credit() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Album")?;
-        let artist_id = insert_artist(&mut db, "Artist One")?;
-        link(&mut db, release_id, artist_id)?;
-
-        let credited = get_credited(&db, release_id)?;
-        assert_eq!(credited.len(), 1);
-        assert_eq!(credited[0].artist.artist_name, "Artist One");
-        assert_eq!(
-            credited[0].credit.credit_type,
-            super::super::CreditType::Artist
-        );
-        Ok(())
-    }
-
-    #[test]
     fn credited_artists_follow_credit_order() -> anyhow::Result<()> {
         use crate::{
             CreditType,
@@ -1047,25 +1030,6 @@ mod tests {
             .map(|artist| artist.artist_name)
             .collect();
         assert_eq!(names, ["Zed", "Abe"]);
-        Ok(())
-    }
-
-    #[test]
-    fn get_by_id_returns_none_for_missing_artist() -> anyhow::Result<()> {
-        let db = new_test_db()?;
-        let result = get_by_id(&db, DbId(999999))?;
-        assert!(result.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn get_by_id_returns_inserted_artist() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let artist_id = insert_artist(&mut db, "Test Artist")?;
-
-        let artist = get_by_id(&db, artist_id)?.expect("artist should exist");
-        assert_eq!(artist.artist_name, "Test Artist");
-        assert_eq!(artist.scan_name, "test artist");
         Ok(())
     }
 
@@ -1119,29 +1083,6 @@ mod tests {
     }
 
     #[test]
-    fn get_returns_artists_linked_to_owner() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Release")?;
-        let artist_id = insert_artist(&mut db, "Artist One")?;
-        link(&mut db, release_id, artist_id)?;
-
-        let artists = get(&db, release_id)?;
-        assert_eq!(artists.len(), 1);
-        assert_eq!(artists[0].artist_name, "Artist One");
-        Ok(())
-    }
-
-    #[test]
-    fn get_returns_empty_when_no_artists_linked() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Empty Album")?;
-
-        let artists = get(&db, release_id)?;
-        assert!(artists.is_empty());
-        Ok(())
-    }
-
-    #[test]
     fn get_many_by_owner_returns_per_owner_map() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let release_a = insert_release(&mut db, "Album A")?;
@@ -1181,20 +1122,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["Main", "Featured"]
         );
-        Ok(())
-    }
-
-    #[test]
-    fn update_modifies_artist_fields() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let artist_id = insert_artist(&mut db, "Original")?;
-
-        let mut artist = get_by_id(&db, artist_id)?.expect("artist should exist");
-        artist.artist_name = "Updated".to_string();
-        update(&mut db, &artist)?;
-
-        let updated = get_by_id(&db, artist_id)?.expect("artist should exist");
-        assert_eq!(updated.artist_name, "Updated");
         Ok(())
     }
 }

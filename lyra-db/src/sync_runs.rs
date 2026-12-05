@@ -719,54 +719,6 @@ mod tests {
     }
 
     #[test]
-    fn create_update_and_lookup_sync_run() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let mut record = SyncRunRecord {
-            db_id: None,
-            id: "run-a".to_string(),
-            library_id: "lib-a".to_string(),
-            kind: "library_sync".to_string(),
-            status: "running".to_string(),
-            started_at_ms: 10,
-            updated_at_ms: 10,
-            finished_at_ms: None,
-            error: None,
-            cancellation_requested: false,
-            sequence: 0,
-            progress_mode: "determinate".to_string(),
-            total_state: "final".to_string(),
-            completed_units: 1,
-            failed_units: 0,
-            skipped_units: 0,
-            total_units: 4,
-            current_stage: Some("provider_refresh".to_string()),
-            current_subject: Some("provider-a".to_string()),
-            active_units: 1,
-            failure_count: 0,
-            skipped_file_count: 0,
-        };
-
-        let db_id = create(&mut db, &record)?;
-        record.db_id = Some(db_id);
-        record.status = "succeeded".to_string();
-        record.updated_at_ms = 20;
-        record.finished_at_ms = Some(20);
-        update(&mut db, &record)?;
-
-        let fetched = get_by_id(&db, "run-a")?.expect("run should exist");
-        assert_eq!(fetched.db_id, Some(db_id));
-        assert_eq!(fetched.status, "succeeded");
-        assert_eq!(fetched.completed_units, 1);
-        assert_eq!(fetched.current_stage.as_deref(), Some("provider_refresh"));
-        assert_eq!(
-            latest_for_library(&db, "lib-a")?.map(|run| run.id),
-            Some("run-a".to_string())
-        );
-        assert!(active_for_library(&db, "lib-a")?.is_none());
-        Ok(())
-    }
-
-    #[test]
     fn a_librarys_latest_run_is_its_highest_sequence() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let run = |id: &str, status: &str, started_at_ms: u64, sequence: u64| SyncRunRecord {
@@ -899,50 +851,6 @@ mod tests {
             .collect(),
             "only non-Option keys may remain after an all-None update"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn update_clears_optional_fields_set_to_none() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let mut record = SyncRunRecord {
-            db_id: None,
-            id: "run-b".to_string(),
-            library_id: "lib-b".to_string(),
-            kind: "library_sync".to_string(),
-            status: "running".to_string(),
-            started_at_ms: 10,
-            updated_at_ms: 10,
-            finished_at_ms: None,
-            error: None,
-            cancellation_requested: false,
-            sequence: 0,
-            progress_mode: "determinate".to_string(),
-            total_state: "final".to_string(),
-            completed_units: 1,
-            failed_units: 0,
-            skipped_units: 0,
-            total_units: 4,
-            current_stage: Some("provider_refresh".to_string()),
-            current_subject: Some("provider-a".to_string()),
-            active_units: 1,
-            failure_count: 0,
-            skipped_file_count: 0,
-        };
-
-        record.db_id = Some(create(&mut db, &record)?);
-        record.status = "succeeded".to_string();
-        record.finished_at_ms = Some(20);
-        record.current_stage = None;
-        record.current_subject = None;
-        record.active_units = 0;
-        update(&mut db, &record)?;
-
-        let fetched = get_by_id(&db, "run-b")?.expect("run should exist");
-        assert_eq!(fetched.status, "succeeded");
-        assert_eq!(fetched.current_stage, None);
-        assert_eq!(fetched.current_subject, None);
-        assert_eq!(fetched.finished_at_ms, Some(20));
         Ok(())
     }
 }

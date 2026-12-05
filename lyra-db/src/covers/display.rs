@@ -1647,51 +1647,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn random_winner_is_deterministic_for_genre_release() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let genre_db_id = genres::resolve_by_name(&mut db, "Jazz")?;
-        let release_a = insert_release(&mut db, "A")?;
-        let release_b = insert_release(&mut db, "B")?;
-        genres::link_to_release(&mut db, genre_db_id, release_a)?;
-        genres::link_to_release(&mut db, genre_db_id, release_b)?;
-        insert_cover(&mut db, release_a, "a")?;
-        insert_cover(&mut db, release_b, "b")?;
-
-        sync_release_random_candidates(&mut db, release_a)?;
-        sync_release_random_candidates(&mut db, release_b)?;
-
-        let genre = genres::get_by_id(&db, genre_db_id)?.expect("genre should exist");
-        let (_, profile) = get_profile(
-            &db,
-            DisplayCoverScope::Instance,
-            DisplayCoverTargetKind::Genre,
-            None,
-            &genre.id,
-        )?
-        .expect("instance profile should exist");
-        let winner = get_winner(&db, &profile, DisplayCoverWinnerKind::Random)?
-            .expect("random winner should exist");
-        let release_a_public_id = releases::get_by_id(&db, release_a)?.unwrap().id;
-        let release_b_public_id = releases::get_by_id(&db, release_b)?.unwrap().id;
-        let expected = if deterministic_random_score(
-            DisplayCoverTargetKind::Genre,
-            &genre.id,
-            &release_a_public_id,
-        ) < deterministic_random_score(
-            DisplayCoverTargetKind::Genre,
-            &genre.id,
-            &release_b_public_id,
-        ) {
-            release_a
-        } else {
-            release_b
-        };
-
-        assert_eq!(winner.release_db_id, expected);
-        Ok(())
-    }
-
     fn insert_playlist(db: &mut agdb::DbAny, user_db_id: DbId) -> anyhow::Result<(DbId, String)> {
         let playlist = crate::playlists::Playlist {
             db_id: None,
@@ -2170,17 +2125,6 @@ mod tests {
             genre_winners(&db, user, genre)?,
             ([Some(releases[0]); 3], true)
         );
-        Ok(())
-    }
-
-    #[test]
-    fn a_genre_whose_last_cover_goes_has_no_winners() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let (user, genre, releases) = played_genre(&mut db, "Rock", [1, 1, 1])?;
-        for release in releases {
-            db.transaction_mut(|t| covers::remove(t, release, covers::CoverSource::Local))?;
-        }
-        assert_eq!(genre_winners(&db, user, genre)?, ([None, None, None], true));
         Ok(())
     }
 

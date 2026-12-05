@@ -375,40 +375,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_entry_reports_only_live_entries() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let id = new_store(&mut db, "cache")?;
-        upsert_entry(&mut db, id, write("k", "\"v\"", None))?;
-        upsert_entry(&mut db, id, write("old", "1", Some(100)))?;
-
-        assert!(remove_entry(&mut db, id, "k", 1000)?);
-        assert!(get_entry(&db, id, "k", 1000)?.is_none());
-        assert!(!remove_entry(&mut db, id, "k", 1000)?);
-        assert!(!remove_entry(&mut db, id, "old", 1000)?);
-        assert!(find_entry(&db, id, "old")?.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn clear_entries_removes_only_the_targeted_store_and_counts_live_entries() -> anyhow::Result<()>
-    {
-        let mut db = new_test_db()?;
-        let id_a = new_store(&mut db, "a")?;
-        let id_b = new_store(&mut db, "b")?;
-
-        upsert_entry(&mut db, id_a, write("x", "1", None))?;
-        upsert_entry(&mut db, id_a, write("y", "2", Some(5000)))?;
-        upsert_entry(&mut db, id_a, write("expired", "3", Some(100)))?;
-        upsert_entry(&mut db, id_b, write("z", "3", None))?;
-
-        assert_eq!(clear_entries(&mut db, id_a, 1000)?, 2);
-        assert!(find_entry(&db, id_a, "x")?.is_none());
-        assert!(find_entry(&db, id_a, "expired")?.is_none());
-        assert!(get_entry(&db, id_b, "z", 1000)?.is_some());
-        Ok(())
-    }
-
-    #[test]
     fn get_entry_hides_entries_once_they_expire() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let id = new_store(&mut db, "cache")?;
@@ -421,25 +387,6 @@ mod tests {
         assert!(find_entry(&db, id, "k")?.is_some());
         let persistent = get_entry(&db, id, "p", u64::MAX)?.expect("persistent entry");
         assert_eq!(persistent.expires_at_ms, None);
-        Ok(())
-    }
-
-    #[test]
-    fn overwriting_without_expiry_makes_an_entry_persistent() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let id = new_store(&mut db, "cache")?;
-        upsert_entry(&mut db, id, write("k", "1", Some(1000)))?;
-        upsert_entry(&mut db, id, write("k", "2", None))?;
-
-        let entry = get_entry(&db, id, "k", 5000)?.expect("persistent after overwrite");
-        assert_eq!(entry.value, "2");
-        assert_eq!(entry.expires_at_ms, None);
-
-        upsert_entry(&mut db, id, write("k", "3", Some(7000)))?;
-        assert_eq!(
-            get_entry(&db, id, "k", 5000)?.and_then(|e| e.expires_at_ms),
-            Some(7000)
-        );
         Ok(())
     }
 

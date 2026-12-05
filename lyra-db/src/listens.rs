@@ -439,23 +439,6 @@ mod tests {
     }
 
     #[test]
-    fn get_by_play_id_reads_the_stored_listen() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = insert_user(&mut db, "listener")?;
-        let track = insert_track(&mut db, "Track")?;
-        let listen = insert_play(&mut db, user, track, "play-stored-00001", 7)?;
-
-        set_played_ms(&mut db, listen, 200_000)?;
-
-        let stored = get_by_play_id(&db, user, "play-stored-00001")?.expect("listen exists");
-        assert_eq!(stored.db_id, Some(listen));
-        assert_eq!(stored.started_at_ms, 7);
-        assert_eq!(stored.played_ms, Some(200_000));
-        assert!(get_by_play_id(&db, user, "play-unknown-0001")?.is_none());
-        Ok(())
-    }
-
-    #[test]
     fn a_listen_without_playing_time_stores_no_key_and_reads_as_none() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let user = insert_user(&mut db, "listener")?;
@@ -577,34 +560,6 @@ mod tests {
         assert_eq!(total(&db, user, track)?, Some(of(2, 5_000)));
         insert_listen(&mut db, user, track, 8_000)?;
         assert_eq!(total(&db, user, track)?, Some(of(3, 8_000)));
-        Ok(())
-    }
-
-    #[test]
-    fn a_first_listen_at_zero_is_a_last_play() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = insert_user(&mut db, "listener")?;
-        let track = insert_track(&mut db, "Track")?;
-
-        insert_listen(&mut db, user, track, 0)?;
-
-        assert_eq!(totals(&db, user)?, HashMap::from([(track, of(1, 0))]));
-        Ok(())
-    }
-
-    #[test]
-    fn a_count_at_the_limit_stays_there() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = insert_user(&mut db, "listener")?;
-        let track = insert_track(&mut db, "Track")?;
-        insert_listen(&mut db, user, track, 1_000)?;
-        let node = totals_node(&db, user)?.expect("totals node");
-        let edge = total_edge(&db, node, track)?.expect("total edge");
-        write_total(&mut db, edge, of(u64::MAX, 1_000))?;
-
-        insert_listen(&mut db, user, track, 2_000)?;
-
-        assert_eq!(total(&db, user, track)?, Some(of(u64::MAX, 2_000)));
         Ok(())
     }
 

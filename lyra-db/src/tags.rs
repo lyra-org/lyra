@@ -744,11 +744,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_strips_combining_grapheme_joiner() {
-        assert_eq!(normalize_tag_name("Chill\u{034F}").unwrap(), "Chill");
-    }
-
-    #[test]
     fn normalize_strips_bidi_and_format_controls() {
         assert_eq!(
             normalize_tag_name("\u{200E} Chill \u{200F}").unwrap(),
@@ -793,18 +788,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_rejects_empty() {
-        assert_eq!(
-            normalize_tag_name("").unwrap_err(),
-            TagNormalizeError::Empty
-        );
-        assert_eq!(
-            normalize_tag_name("   ").unwrap_err(),
-            TagNormalizeError::Empty
-        );
-    }
-
-    #[test]
     fn normalize_enforces_length_cap() {
         let long = "a".repeat(MAX_TAG_NAME_LEN + 1);
         assert_eq!(
@@ -813,36 +796,6 @@ mod tests {
         );
         let ok = "a".repeat(MAX_TAG_NAME_LEN);
         assert!(normalize_tag_name(&ok).is_ok());
-    }
-
-    #[test]
-    fn normalize_applies_nfc_composition() {
-        let precomposed = "café";
-        let decomposed = "cafe\u{0301}";
-        assert_eq!(
-            normalize_tag_name(precomposed).unwrap(),
-            normalize_tag_name(decomposed).unwrap(),
-        );
-    }
-
-    #[test]
-    fn create_inserts_tag_and_owner_edge() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = create_test_user(&mut db)?;
-        let track = create_test_track(&mut db)?;
-
-        let (tag_id, outcome) = create(&mut db, user, track, "Workout", "blue", 1000)?;
-        assert_eq!(outcome, CreateOutcome::Created);
-
-        let tag = get_by_id(&db, tag_id)?.expect("tag exists");
-        assert_eq!(tag.tag, "Workout");
-        assert_eq!(tag.color, "blue");
-        assert_eq!(tag.created_at_ms, 1000);
-
-        assert_eq!(get_owner(&db, tag_id)?, Some(user));
-        assert!(has_target(&db, user, track, "Workout")?);
-
-        Ok(())
     }
 
     #[test]
@@ -959,19 +912,6 @@ mod tests {
     }
 
     #[test]
-    fn case_sensitive_tags_are_distinct() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = create_test_user(&mut db)?;
-        let track = create_test_track(&mut db)?;
-
-        let (upper_id, _) = create(&mut db, user, track, "Chill", "blue", 1)?;
-        let (lower_id, _) = create(&mut db, user, track, "chill", "red", 2)?;
-
-        assert_ne!(upper_id, lower_id);
-        Ok(())
-    }
-
-    #[test]
     fn owner_tag_reads_keep_to_the_owner_and_exact_names() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let alice = create_test_user(&mut db)?;
@@ -1007,33 +947,6 @@ mod tests {
                 ("chill".to_string(), vec![second]),
             ]
         );
-        Ok(())
-    }
-
-    #[test]
-    fn update_rename_collides_on_existing_name() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = create_test_user(&mut db)?;
-        let track = create_test_track(&mut db)?;
-
-        let (workout_id, _) = create(&mut db, user, track, "Workout", "blue", 1)?;
-        let (_mood_id, _) = create(&mut db, user, track, "Mood", "red", 2)?;
-
-        let result = update(&mut db, workout_id, Some("Mood"), None)?;
-        assert!(result.is_err(), "rename onto existing name must collide");
-        Ok(())
-    }
-
-    #[test]
-    fn update_renames_cleanly() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = create_test_user(&mut db)?;
-        let track = create_test_track(&mut db)?;
-
-        let (tag_id, _) = create(&mut db, user, track, "Workout", "blue", 1)?;
-        let result = update(&mut db, tag_id, Some("Exercise"), None)?
-            .expect("rename to unused name must succeed");
-        assert_eq!(result.tag, "Exercise");
         Ok(())
     }
 

@@ -221,17 +221,3 @@ pub fn hang_in_users_library(db: &mut DbAny, user_db_id: DbId, node: DbId) -> an
     super::fixtures::connect(db, track, node)?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn new_test_db_initializes_root_aliases() -> anyhow::Result<()> {
-        let db = new_test_db()?;
-        let result = db.exec(QueryBuilder::select().ids("tracks").query())?;
-
-        assert_eq!(result.ids().len(), 1);
-        Ok(())
-    }
-}

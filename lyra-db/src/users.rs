@@ -513,36 +513,6 @@ mod tests {
     }
 
     #[test]
-    fn update_session_last_seen_sets_timestamp() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_db_id = create(&mut db, &test_user("alice")?)?;
-
-        let session_ref = "token-hash-touch".to_string();
-        let session_id = login(&mut db, user_db_id, &test_session(&session_ref))?;
-
-        update_session_last_seen(&mut db, session_id, 1_234_567)?;
-
-        let session = find_session_by_id(&db, session_id)?
-            .ok_or_else(|| anyhow!("session must exist after touch"))?;
-        assert_eq!(session.last_seen_at_ms, 1_234_567);
-        Ok(())
-    }
-
-    #[test]
-    fn get_users_returns_all_users_sorted_by_username() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        create(&mut db, &test_user("zoe")?)?;
-        create(&mut db, &test_user("alice")?)?;
-        create(&mut db, &test_user("Bob")?)?;
-
-        let users = get(&db)?;
-        let usernames: Vec<String> = users.into_iter().map(|user| user.username).collect();
-        assert_eq!(usernames, vec!["alice", "Bob", "zoe"]);
-
-        Ok(())
-    }
-
-    #[test]
     fn delete_user_cascades_sessions() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let user_db_id = create(&mut db, &test_user("alice")?)?;

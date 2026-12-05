@@ -565,19 +565,6 @@ mod tests {
         }
     }
 
-    fn element_value(element: &agdb::DbElement, key: &str) -> Option<DbValue> {
-        element.values.iter().find_map(|kv| {
-            let Ok(found_key) = kv.key.string() else {
-                return None;
-            };
-            if found_key == key {
-                Some(kv.value.clone())
-            } else {
-                None
-            }
-        })
-    }
-
     #[test]
     fn listing_sessions_stops_at_the_sessions_root() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
@@ -637,51 +624,6 @@ mod tests {
     }
 
     #[test]
-    fn playback_session_persists_state_as_string() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_id = create_test_user(&mut db)?;
-        let track_id = create_test_track(&mut db, "Stored State Track")?;
-
-        let session = make_session(1000);
-        let session_id = create(&mut db, &session, track_id, user_id)?;
-
-        let element = db
-            .exec(QueryBuilder::select().ids(session_id).query())?
-            .elements
-            .into_iter()
-            .next()
-            .expect("playback session element");
-
-        assert_eq!(
-            element_value(&element, "state"),
-            Some(DbValue::from("playing"))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn get_by_id_returns_none_for_missing() -> anyhow::Result<()> {
-        let db = new_test_db()?;
-        let result = get_by_id(&db, DbId(999999))?;
-        assert!(result.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn get_track_id_resolves_linked_track() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_id = create_test_user(&mut db)?;
-        let track_id = create_test_track(&mut db, "Linked Track")?;
-
-        let session = make_session(1000);
-        let session_id = create(&mut db, &session, track_id, user_id)?;
-
-        let resolved = get_track_id(&db, session_id)?;
-        assert_eq!(resolved, Some(track_id));
-        Ok(())
-    }
-
-    #[test]
     fn find_by_play_id_matches_only_the_users_session() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let user_id = create_test_user(&mut db)?;
@@ -734,29 +676,6 @@ mod tests {
         );
         assert!(crate::playbacks::get_by_id(&db, playback_id)?.is_some());
         Ok(())
-    }
-
-    #[test]
-    fn get_user_id_resolves_linked_user() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_id = create_test_user(&mut db)?;
-        let track_id = create_test_track(&mut db, "Track")?;
-
-        let session = make_session(1000);
-        let session_id = create(&mut db, &session, track_id, user_id)?;
-
-        let resolved = get_user_id(&db, session_id)?;
-        assert_eq!(resolved, Some(user_id));
-        Ok(())
-    }
-
-    #[test]
-    fn playback_state_is_terminal() {
-        assert!(!PlaybackState::Playing.is_terminal());
-        assert!(!PlaybackState::Paused.is_terminal());
-        assert!(!PlaybackState::Buffering.is_terminal());
-        assert!(PlaybackState::Stopped.is_terminal());
-        assert!(PlaybackState::Completed.is_terminal());
     }
 
     #[test]

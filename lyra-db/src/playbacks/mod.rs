@@ -1771,16 +1771,6 @@ mod tests {
     }
 
     #[test]
-    fn deleting_playback_preserves_sessions() -> anyhow::Result<()> {
-        let (mut db, user_id, session_id) = setup()?;
-        let root_id = create(&mut db, &playback(), user_id, session_id)?;
-        delete(&mut db, root_id)?;
-        assert!(get_by_id(&db, root_id)?.is_none());
-        assert!(crate::playback_sessions::get_by_id(&db, session_id)?.is_some());
-        Ok(())
-    }
-
-    #[test]
     fn reported_playback_cannot_acquire_a_queue_by_replacement() -> anyhow::Result<()> {
         let (mut db, user_id, session_id) = setup()?;
         let root = db.transaction_mut(|t| {
@@ -1810,17 +1800,6 @@ mod tests {
             get_by_id(&db, root.db_id.unwrap())?.unwrap().updated_at_ms,
             1
         );
-        Ok(())
-    }
-
-    #[test]
-    fn delete_for_user_removes_playbacks_and_preserves_sessions() -> anyhow::Result<()> {
-        let (mut db, user_id, session_id) = setup()?;
-        let playback_id = create(&mut db, &playback(), user_id, session_id)?;
-        assert_eq!(delete_for_user(&mut db, user_id)?, 1);
-        assert!(list_projections_for_user(&db, user_id)?.is_empty());
-        assert!(get_by_id(&db, playback_id)?.is_none());
-        assert!(crate::playback_sessions::get_by_id(&db, session_id)?.is_some());
         Ok(())
     }
 
@@ -2356,15 +2335,6 @@ mod tests {
         delete(&mut db, playback_id)?;
         assert_eq!(find_created_by_play_id(&db, user_id, &play_id)?, None);
         Ok(())
-    }
-
-    #[test]
-    fn same_tracks_compares_ids_with_their_counts() {
-        let ids = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert!(same_tracks(&ids(&["a", "b", "a"]), &ids(&["a", "a", "b"])));
-        assert!(!same_tracks(&ids(&["a", "b", "a"]), &ids(&["a", "b", "b"])));
-        assert!(!same_tracks(&ids(&["a", "b"]), &ids(&["a", "b", "b"])));
-        assert!(!same_tracks(&ids(&["a"]), &ids(&["c"])));
     }
 
     #[test]

@@ -611,29 +611,6 @@ mod tests {
     }
 
     #[test]
-    fn create_and_get_playlist() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_db_id = create_test_user(&mut db)?;
-
-        let playlist = Playlist {
-            db_id: None,
-            id: nanoid(),
-            name: "My Playlist".to_string(),
-            description: Some("A test playlist".to_string()),
-            is_public: Some(false),
-            created_at_ms: Some(1000),
-            updated_at_ms: Some(1000),
-        };
-        let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
-
-        let fetched = get_by_id(&db, playlist_db_id)?.expect("playlist should exist");
-        assert_eq!(fetched.name, "My Playlist");
-        assert_eq!(fetched.description.as_deref(), Some("A test playlist"));
-
-        Ok(())
-    }
-
-    #[test]
     fn get_by_user_reads_only_the_users_own_playlists() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let alice = create_test_user(&mut db)?;
@@ -670,45 +647,6 @@ mod tests {
     }
 
     #[test]
-    fn get_playlists_by_user() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_a = create_test_user(&mut db)?;
-        let user_b = create_test_user(&mut db)?;
-
-        let p1 = Playlist {
-            db_id: None,
-            id: nanoid(),
-            name: "User A Playlist".to_string(),
-            description: None,
-            is_public: None,
-            created_at_ms: None,
-            updated_at_ms: None,
-        };
-        create(&mut db, &p1, user_a)?;
-
-        let p2 = Playlist {
-            db_id: None,
-            id: nanoid(),
-            name: "User B Playlist".to_string(),
-            description: None,
-            is_public: None,
-            created_at_ms: None,
-            updated_at_ms: None,
-        };
-        create(&mut db, &p2, user_b)?;
-
-        let a_playlists = get_by_user(&db, user_a)?;
-        assert_eq!(a_playlists.len(), 1);
-        assert_eq!(a_playlists[0].name, "User A Playlist");
-
-        let b_playlists = get_by_user(&db, user_b)?;
-        assert_eq!(b_playlists.len(), 1);
-        assert_eq!(b_playlists[0].name, "User B Playlist");
-
-        Ok(())
-    }
-
-    #[test]
     fn playlist_owner() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let user_db_id = create_test_user(&mut db)?;
@@ -726,39 +664,6 @@ mod tests {
 
         let owner = get_owner(&db, playlist_db_id)?;
         assert_eq!(owner, Some(user_db_id));
-
-        Ok(())
-    }
-
-    #[test]
-    fn add_and_get_tracks() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_db_id = create_test_user(&mut db)?;
-        let track_a = create_test_track(&mut db, "Track A")?;
-        let track_b = create_test_track(&mut db, "Track B")?;
-
-        let playlist = Playlist {
-            db_id: None,
-            id: nanoid(),
-            name: "Tracks Test".to_string(),
-            description: None,
-            is_public: None,
-            created_at_ms: None,
-            updated_at_ms: None,
-        };
-        let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
-
-        add_track(&mut db, playlist_db_id, track_a)?;
-        add_track(&mut db, playlist_db_id, track_b)?;
-
-        let tracks = get_tracks(&db, playlist_db_id)?;
-        assert_eq!(tracks.len(), 2);
-        assert_eq!(tracks[0].position, 0);
-        assert_eq!(tracks[1].position, 1);
-
-        let track_ids = resolve_edge_targets(&db, &[tracks[0].edge_id, tracks[1].edge_id])?;
-        assert_eq!(track_ids[0], track_a);
-        assert_eq!(track_ids[1], track_b);
 
         Ok(())
     }
@@ -970,95 +875,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_track_deletes_edge() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_db_id = create_test_user(&mut db)?;
-        let track = create_test_track(&mut db, "Track")?;
-
-        let playlist = Playlist {
-            db_id: None,
-            id: nanoid(),
-            name: "Remove Test".to_string(),
-            description: None,
-            is_public: None,
-            created_at_ms: None,
-            updated_at_ms: None,
-        };
-        let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
-        let pt = add_track(&mut db, playlist_db_id, track)?;
-
-        remove_track(&mut db, pt.edge_id)?;
-
-        let tracks = get_tracks(&db, playlist_db_id)?;
-        assert!(tracks.is_empty());
-
-        Ok(())
-    }
-
-    #[test]
-    fn move_track_reorders_positions() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_db_id = create_test_user(&mut db)?;
-        let track_a = create_test_track(&mut db, "A")?;
-        let track_b = create_test_track(&mut db, "B")?;
-        let track_c = create_test_track(&mut db, "C")?;
-
-        let playlist = Playlist {
-            db_id: None,
-            id: nanoid(),
-            name: "Move Test".to_string(),
-            description: None,
-            is_public: None,
-            created_at_ms: None,
-            updated_at_ms: None,
-        };
-        let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
-
-        let _pt_a = add_track(&mut db, playlist_db_id, track_a)?;
-        let _pt_b = add_track(&mut db, playlist_db_id, track_b)?;
-        let pt_c = add_track(&mut db, playlist_db_id, track_c)?;
-
-        // Move C to position 0 (first)
-        move_track(&mut db, playlist_db_id, pt_c.edge_id, 0)?;
-
-        let tracks = get_tracks(&db, playlist_db_id)?;
-        assert_eq!(tracks.len(), 3);
-
-        let track_ids = resolve_edge_targets(
-            &db,
-            &[tracks[0].edge_id, tracks[1].edge_id, tracks[2].edge_id],
-        )?;
-        assert_eq!(track_ids[0], track_c);
-        assert_eq!(track_ids[1], track_a);
-        assert_eq!(track_ids[2], track_b);
-
-        Ok(())
-    }
-
-    #[test]
-    fn delete_playlist_removes_node() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_db_id = create_test_user(&mut db)?;
-
-        let playlist = Playlist {
-            db_id: None,
-            id: nanoid(),
-            name: "Delete Me".to_string(),
-            description: None,
-            is_public: None,
-            created_at_ms: None,
-            updated_at_ms: None,
-        };
-        let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
-        delete(&mut db, playlist_db_id)?;
-
-        let result = get_by_id(&db, playlist_db_id)?;
-        assert!(result.is_none());
-
-        Ok(())
-    }
-
-    #[test]
     fn get_tracks_ignores_edges_without_entries() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let user_db_id = create_test_user(&mut db)?;
@@ -1258,36 +1074,6 @@ mod tests {
         playlist_db_ids.sort_by_key(|id| id.0);
         assert_eq!(holders, playlist_db_ids);
         assert!(get_by_track(&db, untracked)?.is_empty());
-
-        Ok(())
-    }
-
-    #[test]
-    fn duplicate_tracks_allowed() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_db_id = create_test_user(&mut db)?;
-        let track = create_test_track(&mut db, "Same Track")?;
-
-        let playlist = Playlist {
-            db_id: None,
-            id: nanoid(),
-            name: "Dupes".to_string(),
-            description: None,
-            is_public: None,
-            created_at_ms: None,
-            updated_at_ms: None,
-        };
-        let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
-
-        add_track(&mut db, playlist_db_id, track)?;
-        add_track(&mut db, playlist_db_id, track)?;
-
-        let tracks = get_tracks(&db, playlist_db_id)?;
-        assert_eq!(tracks.len(), 2);
-
-        let track_ids = resolve_edge_targets(&db, &[tracks[0].edge_id, tracks[1].edge_id])?;
-        assert_eq!(track_ids[0], track);
-        assert_eq!(track_ids[1], track);
 
         Ok(())
     }

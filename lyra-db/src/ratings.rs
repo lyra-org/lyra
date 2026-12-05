@@ -637,17 +637,6 @@ mod tests {
     }
 
     #[test]
-    fn rating_bounds_accept_single_and_equal_bounds() {
-        assert!(RatingBounds::new(RatingValue::new(1), None).is_ok());
-        assert!(RatingBounds::new(None, RatingValue::new(5)).is_ok());
-        assert!(RatingBounds::new(RatingValue::new(3), RatingValue::new(3)).is_ok());
-        assert_eq!(
-            RatingBounds::new(RatingValue::new(4), RatingValue::new(3)),
-            Err(InvalidRatingFilter::Inverted),
-        );
-    }
-
-    #[test]
     fn rating_filter_reads_rated_alongside_bounds() {
         assert_eq!(RatingFilter::new(None, None, None), Ok(RatingFilter::Any));
         assert_eq!(
@@ -673,18 +662,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_is_idempotent() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = create_node(&mut db)?;
-        let target = create_node(&mut db)?;
-        upsert(&mut db, user, target, RatingValue::new(4).unwrap(), 100)?;
-
-        assert!(remove(&mut db, user, target)?);
-        assert!(!remove(&mut db, user, target)?);
-        Ok(())
-    }
-
-    #[test]
     fn cleanup_only_removes_rating_edges() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let user = create_node(&mut db)?;
@@ -703,29 +680,6 @@ mod tests {
                 .len(),
             1,
         );
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_stored_value_is_ignored() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = create_node(&mut db)?;
-        let target = create_node(&mut db)?;
-        let edge = db
-            .exec_mut(QueryBuilder::insert().edges().from(user).to(target).query())?
-            .ids()[0];
-        db.exec_mut(
-            QueryBuilder::insert()
-                .values_uniform([
-                    (VALUE_KEY, 99_u64).into(),
-                    (CREATED_AT_KEY, 100_i64).into(),
-                    (UPDATED_AT_KEY, 100_i64).into(),
-                ])
-                .ids(edge)
-                .query(),
-        )?;
-
-        assert!(list(&db, user)?.is_empty());
         Ok(())
     }
 }

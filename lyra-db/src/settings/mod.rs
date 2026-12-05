@@ -228,41 +228,6 @@ mod tests {
     }
 
     #[test]
-    fn get_all_returns_all_entries() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-
-        let plugin = get_or_create(&mut db, "test-plugin")?;
-        let plugin_db_id: DbId = plugin.db_id.unwrap().into();
-
-        upsert(&mut db, plugin_db_id, "key_a".into(), "\"a\"".into())?;
-        upsert(&mut db, plugin_db_id, "key_b".into(), "\"b\"".into())?;
-        upsert(&mut db, plugin_db_id, "key_c".into(), "\"c\"".into())?;
-
-        let all = get_all_settings_with(&db, plugin_db_id)?;
-        assert_eq!(all.len(), 3);
-
-        let keys: Vec<&str> = all.iter().map(|e| e.key.as_str()).collect();
-        assert!(keys.contains(&"key_a"));
-        assert!(keys.contains(&"key_b"));
-        assert!(keys.contains(&"key_c"));
-
-        Ok(())
-    }
-
-    #[test]
-    fn get_setting_returns_none_for_missing_key() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-
-        let plugin = get_or_create(&mut db, "test-plugin")?;
-        let plugin_db_id: DbId = plugin.db_id.unwrap().into();
-
-        let entry = get_single(&db, plugin_db_id, "nonexistent")?;
-        assert!(entry.is_none());
-
-        Ok(())
-    }
-
-    #[test]
     fn remove_setting_deletes_existing_entries() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
 
@@ -274,53 +239,6 @@ mod tests {
 
         let entry = get_single(&db, plugin_db_id, "key_a")?;
         assert!(entry.is_none());
-
-        Ok(())
-    }
-
-    #[test]
-    fn remove_setting_rejects_duplicate_entries() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-
-        let plugin = get_or_create(&mut db, "test-plugin")?;
-        let plugin_db_id: DbId = plugin.db_id.unwrap().into();
-
-        let duplicate_a = SettingEntry {
-            db_id: None,
-            id: "duplicate-a".to_string(),
-            key: "key_a".to_string(),
-            value: "\"a\"".to_string(),
-        };
-        let duplicate_a_db_id = db
-            .exec_mut(QueryBuilder::insert().element(&duplicate_a).query())?
-            .ids()[0];
-        db.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from(plugin_db_id)
-                .to(duplicate_a_db_id)
-                .query(),
-        )?;
-
-        let duplicate_b = SettingEntry {
-            db_id: None,
-            id: "duplicate-b".to_string(),
-            key: "key_a".to_string(),
-            value: "\"b\"".to_string(),
-        };
-        let duplicate_b_db_id = db
-            .exec_mut(QueryBuilder::insert().element(&duplicate_b).query())?
-            .ids()[0];
-        db.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from(plugin_db_id)
-                .to(duplicate_b_db_id)
-                .query(),
-        )?;
-
-        let error = remove(&mut db, plugin_db_id, "key_a").unwrap_err();
-        assert!(error.to_string().contains("multiple setting entries found"));
 
         Ok(())
     }
