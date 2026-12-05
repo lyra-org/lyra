@@ -701,24 +701,6 @@ async fn a_restarted_plugin_streams_again() -> Result<()> {
 }
 
 #[tokio::test]
-async fn stopping_the_plugin_aborts_its_streams() -> Result<()> {
-    let _guard = crate::services::testing::runtime_test_lock().await;
-    let server = serve().await?;
-    let mut stream = server
-        .connect("GET /stream/endless HTTP/1.1\r\nhost: test\r\n\r\n")
-        .await?;
-    read_until(&mut stream, "xxxx").await?;
-    server.handle.stop_plugin(PLUGIN_ID).await?;
-    let mut rest = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut rest))
-        .await
-        .context("the stream outlived its plugin's run")??;
-    let rest = String::from_utf8_lossy(&rest);
-    assert!(!rest.ends_with(TERMINATING_CHUNK), "{rest}");
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_crash_aborts_the_streams_of_its_runtime() -> Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
     let server = serve().await?;

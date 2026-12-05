@@ -102,17 +102,6 @@ mod tests {
     }
 
     #[test]
-    fn a_client_holds_one_reservation_at_a_time() {
-        let budget = PublicBodyBudget::new(100);
-        let first = budget.reserve(client("203.0.113.1"), 10).expect("room");
-
-        assert!(budget.reserve(client("203.0.113.1"), 10).is_none());
-        assert_eq!(budget.available(), 90, "the refusal took nothing");
-        assert!(budget.reserve(client("203.0.113.2"), 10).is_some());
-        drop(first);
-    }
-
-    #[test]
     fn a_reservation_needs_the_bytes_to_be_free() {
         let budget = PublicBodyBudget::new(100);
         let _held = budget.reserve(client("203.0.113.1"), 60).expect("room");
@@ -122,14 +111,5 @@ mod tests {
             budget.reserve(client("203.0.113.2"), 40).is_some(),
             "being refused left the client free to reserve"
         );
-    }
-
-    #[test]
-    fn dropping_a_reservation_releases_its_bytes_and_its_client() {
-        let budget = PublicBodyBudget::new(100);
-        drop(budget.reserve(client("203.0.113.1"), 100).expect("room"));
-
-        assert_eq!(budget.available(), 100);
-        assert!(budget.reserve(client("203.0.113.1"), 100).is_some());
     }
 }

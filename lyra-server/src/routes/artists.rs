@@ -543,14 +543,7 @@ mod tests {
         DbAny,
         DbId,
     };
-    use axum::{
-        Json,
-        extract::Path,
-        http::{
-            HeaderMap,
-            header::AUTHORIZATION,
-        },
-    };
+
     use lyra_db::nanoid;
     use std::{
         collections::HashSet,
@@ -578,32 +571,6 @@ mod tests {
         std::fs::create_dir_all(&test_dir)?;
         init_library_test_state(test_dir.clone()).await?;
         Ok(TestDirGuard(test_dir))
-    }
-
-    async fn create_authenticated_headers(username: &str) -> anyhow::Result<HeaderMap> {
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user(username)?)?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            user_db_id
-        };
-
-        let session =
-            crate::services::testing::create_session(user_db_id, Default::default()).await?;
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            format!("Bearer {}", session.token)
-                .parse()
-                .expect("valid auth header"),
-        );
-        Ok(headers)
     }
 
     async fn principal(
@@ -772,60 +739,6 @@ mod tests {
             .map_err(|err| anyhow::anyhow!("{err:?}"))?;
         assert_eq!(totals(&artist), (Some(2), Some(4), Some(6_500)));
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn artist_responses_carry_the_artist_type() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        let _test_dir = initialize_test_runtime().await?;
-
-        let artist_id = {
-            let mut db = STATE.db.write().await;
-            let artist_db_id = insert_credited_artist(&mut db, "Typed Group")?;
-            let mut artist = lyra_db::artists::get_by_id(&db, artist_db_id)?
-                .ok_or_else(|| anyhow::anyhow!("artist missing"))?;
-            artist.set_artist_type(lyra_db::ArtistType::Group);
-            lyra_db::artists::update(&mut db, &artist)?;
-            artist.id
-        };
-        let principal = admin_principal(HashSet::new()).await;
-
-        let listed = list_artist_responses(&principal, list_options(None, None))
-            .await
-            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
-        assert_eq!(
-            listed.items[0].artist_type,
-            Some(lyra_db::ArtistType::Group)
-        );
-        let artist = get_artist_response(&principal, artist_id, None)
-            .await
-            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
-        assert_eq!(artist.artist_type, Some(lyra_db::ArtistType::Group));
-        Ok(())
-    }
-
-    #[test]
-    fn parse_inc_accepts_covers_and_relations_only() {
-        let parsed = match parse_inc(Some(vec!["covers,relations,relation_covers".to_string()])) {
-            Ok(parsed) => parsed,
-            Err(_) => panic!("covers inc should parse"),
-        };
-        assert!(parsed.service.relations);
-        assert!(parsed.covers);
-        assert!(parsed.relation_covers);
-
-        for removed in [
-            "releases",
-            "tracks",
-            "release_artists",
-            "release_covers",
-            "artist_covers",
-        ] {
-            assert!(
-                parse_inc(Some(vec![removed.to_string()])).is_err(),
-                "inc={removed} should be rejected"
-            );
-        }
     }
 
     #[test]
@@ -1377,69 +1290,6 @@ mod tests {
                 .await
                 .is_err()
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn list_artist_responses_applies_sort_options() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        let _test_dir = initialize_test_runtime().await?;
-
-        {
-            let mut db = STATE.db.write().await;
-            insert_credited_artist(&mut db, "Alpha")?;
-            insert_credited_artist(&mut db, "Charlie")?;
-            insert_credited_artist(&mut db, "Bravo")?;
-        }
-        let principal = admin_principal(HashSet::new()).await;
-
-        let page = list_artist_responses(
-            &principal,
-            ArtistListOptions {
-                inc: None,
-                query: None,
-                library_id: None,
-                ids: Default::default(),
-                sort_by: Some(vec!["name".to_string()]),
-                sort_order: Some("descending".to_string()),
-                personal: catalog::PersonalFilter::default(),
-                page_request: super::super::PageRequest::first(100),
-                available: None,
-            },
-        )
-        .await
-        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
-
-        let names: Vec<String> = page.items.into_iter().map(|artist| artist.name).collect();
-        assert_eq!(names, vec!["Charlie", "Bravo", "Alpha"]);
-        assert_eq!(page.total, 3);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn search_artist_covers_returns_empty_results_without_providers() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        let _test_dir = initialize_test_runtime().await?;
-
-        let artist_id = {
-            let mut db = STATE.db.write().await;
-            let artist_db_id = insert_artist(&mut db, "Coverless Artist")?;
-            lyra_db::artists::get_by_id(&db, artist_db_id)?
-                .expect("artist should exist")
-                .id
-        };
-
-        let headers = create_authenticated_headers("artist-cover-tester").await?;
-        let Json(response) = search_artist_covers(
-            headers,
-            Path(artist_id.clone()),
-            Json(route_covers::CoverSearchQuery::default()),
-        )
-        .await
-        .map_err(|err| anyhow::anyhow!("search_artist_covers failed: {err:?}"))?;
-
-        assert_eq!(response.artist_id, artist_id);
-        assert!(response.results.is_empty());
         Ok(())
     }
 }

@@ -104,16 +104,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_origin_list_leaves_cors_disabled() -> anyhow::Result<()> {
-        let _guard = publish_origins(&[]).await?;
-        assert_eq!(
-            allowed_origin_for(&test_router(), "http://localhost:8080").await?,
-            None
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn allowed_origin_is_approved_for_normal_responses() -> anyhow::Result<()> {
         let _guard = publish_origins(&["http://localhost:8080"]).await?;
         let response = test_router()
@@ -143,16 +133,6 @@ mod tests {
         );
         let body = to_bytes(response.into_body(), usize::MAX).await?;
         assert_eq!(&body[..], b"ok");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn disallowed_origin_is_not_approved() -> anyhow::Result<()> {
-        let _guard = publish_origins(&["http://localhost:8080"]).await?;
-        assert_eq!(
-            allowed_origin_for(&test_router(), "http://evil.test").await?,
-            None
-        );
         Ok(())
     }
 

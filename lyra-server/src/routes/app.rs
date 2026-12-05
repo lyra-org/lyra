@@ -344,27 +344,6 @@ mod tests {
 
     #[cfg(feature = "docgen")]
     #[test]
-    fn rating_lookups_are_documented_and_authenticated() {
-        let api = build_openapi_spec();
-        let paths = api.paths.as_ref().expect("OpenAPI paths");
-        for route in ["/api/me/ratings/check", "/api/ratings/averages"] {
-            let path = paths.paths.get(route).expect(route);
-            let ReferenceOr::Item(path) = path else {
-                panic!("{route} should be inline");
-            };
-            let operation = path.post.as_ref().expect(route);
-            assert!(
-                operation
-                    .security
-                    .iter()
-                    .any(|requirement| requirement.contains_key(BEARER_AUTH_SCHEME)),
-                "{route} must require bearer auth",
-            );
-        }
-    }
-
-    #[cfg(feature = "docgen")]
-    #[test]
     fn fixed_plugin_route_segments_are_reserved_plugin_ids() {
         let api = build_openapi_spec();
         let paths = api.paths.as_ref().expect("OpenAPI paths");

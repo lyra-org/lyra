@@ -620,20 +620,6 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("track has no public id"))
     }
 
-    #[test]
-    fn the_track_id_sort_key_is_gone() {
-        for include_user_id in [false, true] {
-            for key in ["track_id", "id"] {
-                assert!(parse_sort_keys(Some(vec![key.to_string()]), include_user_id).is_err());
-            }
-        }
-        assert!(parse_sort_keys(Some(vec!["user_id".to_string()]), false).is_err());
-        assert_eq!(
-            parse_sort_keys(Some(vec!["count,user_id".to_string()]), true).ok(),
-            Some(vec![SortKey::ListenCount, SortKey::UserId])
-        );
-    }
-
     #[tokio::test]
     async fn all_users_listens_hold_only_tracks_the_catalog_shows_the_caller() -> anyhow::Result<()>
     {

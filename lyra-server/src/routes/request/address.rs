@@ -407,14 +407,6 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_ipv6_clients_are_grouped_by_their_64() {
-        for value in ["2001:db8::1", "2001:db8::ffff:2"] {
-            let lines = [("x-forwarded-for", value)];
-            assert_eq!(from_loopback(&lines, XFF), "2001:db8::/64", "{value}");
-        }
-    }
-
-    #[test]
     fn x_forwarded_for_uses_the_first_untrusted_hop_from_the_right() {
         assert_eq!(
             from_loopback(

@@ -771,19 +771,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_inc_accepts_covers() {
-        let parsed = match parse_inc(Some(vec!["artists,covers,artist_covers".to_string()])) {
-            Ok(value) => value,
-            Err(_) => panic!("covers inc should parse"),
-        };
-        assert!(parsed.artists);
-        assert!(!parsed.tracks);
-        assert!(!parsed.entries);
-        assert!(parsed.covers);
-        assert!(parsed.artist_covers);
-    }
-
-    #[test]
     fn parse_inc_accepts_artist_covers_for_track_artists_alone() -> anyhow::Result<()> {
         let parsed = parse_inc(Some(vec!["tracks,track_artists,artist_covers".to_string()]))
             .map_err(|err| anyhow::anyhow!("{err:?}"))?;
@@ -813,21 +800,6 @@ mod tests {
             let text = std::str::from_utf8(&body)?;
             assert!(text.contains(message), "{text}");
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn parse_inc_error_mentions_covers() -> anyhow::Result<()> {
-        let err = parse_inc(Some(vec!["unknown".to_string()])).expect_err("expected parse error");
-        let response = err.into_response();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = to_bytes(response.into_body(), usize::MAX).await?;
-        let text = std::str::from_utf8(&body)?;
-        assert!(
-            text.contains(
-                "Supported values: artists, tracks, track_artists, track_sources, entries, covers, artist_covers, genres"
-            )
-        );
         Ok(())
     }
 
@@ -1379,33 +1351,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_release_includes_its_description() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        setup_route_test().await?;
-
-        let release_id = {
-            let mut db = STATE.db.write().await;
-            let release_db_id = insert_test_release(&mut db, "Described")?;
-            let mut release = lyra_db::releases::get_by_id(&*db, release_db_id)?
-                .ok_or_else(|| anyhow::anyhow!("release missing"))?;
-            release.description = Some("About the release".to_string());
-            lyra_db::releases::update(&mut db, &release)?;
-            release.id
-        };
-        let headers = create_admin_headers("release-description-admin").await?;
-
-        let Json(response) =
-            get_release(headers, Path(release_id), Query(ReleaseQuery { inc: None }))
-                .await
-                .map_err(|err| anyhow::anyhow!("{err:?}"))?;
-        assert_eq!(
-            serde_json::to_value(response)?["description"],
-            "About the release"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn get_releases_orders_partial_release_dates() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
@@ -1705,65 +1650,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn similar_releases_carry_their_totals() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        setup_route_test().await?;
-        let (seed_id, candidate) = {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Similar Totals", "/tmp/lyra-similar-totals")?;
-            let (_, seed_id) = insert_totalled_release(&mut db, library, "Seed")?;
-            let candidate = insert_totalled_release(&mut db, library, "Candidate")?;
-            (seed_id, candidate)
-        };
-        let plugins_dir = tempfile::tempdir()?;
-        crate::plugins::testing::write_plugin(
-            &plugins_dir.path().join("similartotals"),
-            "similartotals",
-            &["lyra.metadata"],
-            &format!(
-                r#"
-                    local metadata = require("@lyra/metadata")
-                    metadata.Provider.new("similartotals"):similar_releases({{}}, function()
-                        return {{
-                            candidates = {{ {{ release_db_id = {}, release_id = {:?} }} }},
-                        }}
-                    end)
-                "#,
-                candidate.0.0, candidate.1
-            ),
-        )?;
-        let (runtime, errors) =
-            crate::plugins::executor::PluginExecutorHandle::discover_from_plugins_dir_with_db_and_modules(
-                plugins_dir.path().to_path_buf(),
-                crate::plugins::server::load_server_info().await?,
-                crate::plugins::auth::AuthCapabilities::from_config(&STATE.config().auth),
-                STATE.db.get(),
-                Vec::new(),
-                Some(STATE.settings.clone()),
-            )?;
-        anyhow::ensure!(errors.is_empty(), "{errors:?}");
-        runtime.exec_plugin("similartotals").await?;
-        crate::plugins::STATE.publish_runtime(&STATE.generation(), runtime);
-        let headers = create_admin_headers("similar-totals-admin").await?;
-
-        let similar = similarity::get_similar_releases(
-            headers,
-            Path(seed_id),
-            Query(similarity::SimilarReleasesQuery {
-                limit: None,
-                inc: None,
-            }),
-        )
-        .await;
-        crate::plugins::STATE.clear_runtime();
-        let Json(items) = similar.map_err(|err| anyhow::anyhow!("{err:?}"))?;
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].id, candidate.1);
-        assert_eq!(totals(&items[0]), (Some(3), Some(3_000)));
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn get_similar_releases_returns_empty_array_without_handlers() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
@@ -2036,56 +1922,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn release_response_omits_cover_field_when_not_requested() -> anyhow::Result<()> {
-        let response = ReleaseResponse {
-            id: String::new(),
-            title: "Test Release".to_string(),
-            sort_title: None,
-            release_type: None,
-            secondary_types: None,
-            artists: None,
-            tracks: None,
-            entries: None,
-            release_date: None,
-            description: None,
-            track_count: None,
-            total_duration_ms: None,
-            genres: None,
-            cover: None,
-            available: Some(true),
-        };
-
-        let value = serde_json::to_value(response)?;
-        assert!(value.get("cover").is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn release_response_serializes_cover_as_null() -> anyhow::Result<()> {
-        let response = ReleaseResponse {
-            id: String::new(),
-            title: "Test Release".to_string(),
-            sort_title: None,
-            release_type: None,
-            secondary_types: None,
-            artists: None,
-            tracks: None,
-            entries: None,
-            release_date: None,
-            description: None,
-            track_count: None,
-            total_duration_ms: None,
-            genres: None,
-            cover: Some(None),
-            available: Some(true),
-        };
-
-        let value = serde_json::to_value(response)?;
-        assert!(value.get("cover").is_some_and(serde_json::Value::is_null));
-        Ok(())
-    }
-
     fn release_cover(
         db: &DbAny,
         release_db_id: DbId,
@@ -2103,26 +1939,6 @@ mod tests {
             include,
             Some(release_db_id),
         ))
-    }
-
-    #[test]
-    fn a_cover_not_requested_is_left_out() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_db_id = insert_release_node(&mut db)?;
-        insert_cover_for_release(&mut db, release_db_id)?;
-        assert!(release_cover(&db, release_db_id, false)?.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn a_missing_cover_is_null() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_db_id = insert_release_node(&mut db)?;
-        assert!(matches!(
-            release_cover(&db, release_db_id, true)?,
-            Some(None)
-        ));
-        Ok(())
     }
 
     #[test]

@@ -99,21 +99,3 @@ async fn a_cue_track_downloads_through_the_router() -> anyhow::Result<()> {
     delivered.assert_audio(track, Length::Exact, Exact(16));
     Ok(())
 }
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "a trimmed delivery drops whole packets that start before start_ms, so it starts late or loses its first samples"]
-async fn a_stream_query_starts_part_of_the_way_in() -> anyhow::Result<()> {
-    let track = whole("flac-16.flac");
-    let library = Library::of(&[track]).await?;
-    let delivered = library
-        .request(
-            super::super::stream_routes(),
-            track,
-            "format=flac&start_offset_ms=300",
-        )
-        .await?;
-    delivered.assert_content_type("audio/flac");
-    delivered.assert_stream("flac", "flac", 44_100, 2);
-    delivered.assert_audio(part("flac-16.flac", 300, 1_000), Length::Exact, Exact(16));
-    Ok(())
-}

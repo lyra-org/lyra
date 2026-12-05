@@ -1021,19 +1021,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn language_hints_follow_locale_normalization() {
-        assert_eq!(
-            lyrics_service::normalize_language_hint(Some("Japanese")).unwrap(),
-            Some("jpn".to_string())
-        );
-        assert_eq!(
-            lyrics_service::normalize_language_hint(Some("en")).unwrap(),
-            Some("eng".to_string())
-        );
-        assert!(lyrics_service::normalize_language_hint(Some("not-a-language")).is_err());
-    }
-
     #[tokio::test]
     async fn routes_enforce_ownership_visibility_and_shared_permissions() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;

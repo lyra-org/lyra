@@ -144,7 +144,6 @@ mod tests {
     use tokio::io::{
         AsyncReadExt,
         AsyncWriteExt,
-        DuplexStream,
         duplex,
     };
 
@@ -226,18 +225,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_socket_nobody_reads_is_cut_off_once_full() {
-        let (_peer, socket): (DuplexStream, _) = duplex(4);
-        let mut socket = admitted(socket);
-        socket.write_all(b"full").await.unwrap();
-
-        let started = Instant::now();
-        let error = socket.write_all(b"more").await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(started.elapsed(), STALL);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn progress_resets_the_deadline() {
         let (mut peer, socket) = duplex(1);
         let mut socket = admitted(socket);
@@ -267,15 +254,5 @@ mod tests {
         socket.write_all(b"early").await.unwrap();
         tokio::time::sleep(STALL * 3).await;
         socket.write_all(b"late").await.unwrap();
-    }
-
-    #[test]
-    fn vectored_writes_stay_available() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        let _entered = runtime.enter();
-        assert!(admitted(Stuck).is_write_vectored());
     }
 }

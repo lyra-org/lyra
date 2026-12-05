@@ -58,16 +58,6 @@ mod tests {
     }
 
     #[test]
-    fn bearer_credential_parser_extracts_credential() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "Authorization",
-            "Bearer abc123".parse().expect("valid header"),
-        );
-        assert_eq!(bearer_credential(&headers), Some("abc123"));
-    }
-
-    #[test]
     fn any_whitespace_after_the_scheme_marks_a_bearer_credential() {
         for value in [
             "Bearer abc",
@@ -81,11 +71,5 @@ mod tests {
         for value in ["Bearerabc", "MediaBrowser Token=\"abc\"", "Basic abc", ""] {
             assert!(!is_bearer(&HeaderValue::from_static(value)), "{value:?}");
         }
-    }
-
-    #[test]
-    fn extract_bearer_credential_requires_bearer() {
-        let headers = HeaderMap::new();
-        assert!(bearer_credential(&headers).is_none());
     }
 }

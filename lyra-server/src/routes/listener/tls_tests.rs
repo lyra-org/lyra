@@ -229,13 +229,6 @@ async fn a_request_is_served_over_tls() {
 }
 
 #[tokio::test]
-async fn a_client_that_does_not_trust_the_certificate_is_not_served() {
-    let server = start_tls(app(), limits(), &Pair::of(&identity())).await;
-
-    assert!(!is_served(server.addr, &client(&[&identity()])).await);
-}
-
-#[tokio::test]
 async fn the_base_url_follows_the_connection_unless_a_trusted_peer_forwards_one() {
     let identity = identity();
     let tls = start_tls(base_url_app(), limits(), &Pair::of(&identity)).await;

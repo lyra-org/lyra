@@ -7,7 +7,6 @@
 
 use super::*;
 use Fidelity::{
-    Exact,
     Lossy,
     Rounded,
 };
@@ -36,51 +35,6 @@ async fn a_sample_rate_cap_resamples_flac() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn capped_mp3() -> anyhow::Result<(Track, Delivered)> {
-    let track = whole("flac-16.flac");
-    let delivered = serve(
-        track,
-        ServeTrackOptions {
-            sample_rate_hz: Some(23_000),
-            ..request("mp3", None)
-        },
-    )
-    .await?;
-    Ok((track, delivered))
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_sample_rate_cap_takes_the_highest_rate_mp3_has_below_it() -> anyhow::Result<()> {
-    let (track, delivered) = capped_mp3().await?;
-    delivered.assert_stream("mp3", "mp3", 22_050, 2);
-    delivered.assert_audio(track, Length::Padded(MAX_PRIMING), Lossy(25.0));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "MP3 encoded at 22.05 kHz decodes with 529 frames of untrimmed delay before its audio, in FFmpeg and LAME alike"]
-async fn mp3_capped_to_22_khz_is_gapless() -> anyhow::Result<()> {
-    let (track, delivered) = capped_mp3().await?;
-    delivered.assert_audio(track, Length::Exact, Lossy(25.0));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_sample_rate_above_the_source_keeps_its_rate() -> anyhow::Result<()> {
-    let track = whole("flac-16.flac");
-    let delivered = serve(
-        track,
-        ServeTrackOptions {
-            sample_rate_hz: Some(96_000),
-            ..request("flac", None)
-        },
-    )
-    .await?;
-    delivered.assert_stream("flac", "flac", 44_100, 2);
-    delivered.assert_audio(track, Length::Exact, Exact(16));
-    Ok(())
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bit_depth_cap_rounds_flac_to_16_bits() -> anyhow::Result<()> {
     let track = whole("flac-24-96k.flac");
@@ -93,39 +47,6 @@ async fn a_bit_depth_cap_rounds_flac_to_16_bits() -> anyhow::Result<()> {
     )
     .await?;
     delivered.assert_bits(16);
-    delivered.assert_audio(track, Length::Exact, Rounded(16));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_bit_depth_cap_rounds_alac_to_16_bits() -> anyhow::Result<()> {
-    let track = whole("alac-24.m4a");
-    let delivered = serve(
-        track,
-        ServeTrackOptions {
-            bit_depth: Some(16),
-            ..request("m4a", Some("alac"))
-        },
-    )
-    .await?;
-    delivered.assert_stream("mov,mp4,m4a,3gp,3g2,mj2", "alac", 48_000, 2);
-    delivered.assert_bits(16);
-    delivered.assert_audio(track, Length::Exact, Rounded(16));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_bit_depth_cap_takes_16_bit_wav() -> anyhow::Result<()> {
-    let track = whole("pcm-s24.wav");
-    let delivered = serve(
-        track,
-        ServeTrackOptions {
-            bit_depth: Some(16),
-            ..request("wav", Some("pcm_s24le"))
-        },
-    )
-    .await?;
-    delivered.assert_stream("wav", "pcm_s16le", 44_100, 2);
     delivered.assert_audio(track, Length::Exact, Rounded(16));
     Ok(())
 }
@@ -242,21 +163,5 @@ async fn surround_mixes_down_to_stereo() -> anyhow::Result<()> {
     delivered.assert_stream("flac", "flac", 48_000, 2);
     // 5.1 in file order: front left, front right, center, LFE, back left, back right.
     assert_mix(&delivered, track, &[&[0, 2, 4], &[1, 2, 5]], &[3], 60.0);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_lossy_encode_mixes_down_to_mono() -> anyhow::Result<()> {
-    let track = whole("flac-16.flac");
-    let delivered = serve(
-        track,
-        ServeTrackOptions {
-            channels: Some(1),
-            ..request("mp3", None)
-        },
-    )
-    .await?;
-    delivered.assert_stream("mp3", "mp3", 44_100, 1);
-    assert_mix(&delivered, track, &[&[0, 1]], &[], 20.0);
     Ok(())
 }

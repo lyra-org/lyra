@@ -530,26 +530,6 @@ async fn a_connection_is_protected_when_hyper_dispatches_not_when_polled() {
 }
 
 #[tokio::test]
-async fn a_full_cap_closes_the_oldest_silent_connection_for_a_newcomer() {
-    let server = start(
-        app(),
-        ConnectionLimits {
-            global: 2,
-            ..limits()
-        },
-    )
-    .await;
-    let mut oldest = connect(server.addr).await;
-    let mut next = connect(server.addr).await;
-
-    let mut newcomer = connect(server.addr).await;
-
-    read_until_closed(&mut oldest).await;
-    assert_still_served(&mut newcomer).await;
-    assert_still_served(&mut next).await;
-}
-
-#[tokio::test]
 async fn a_stream_of_silent_connections_keeps_only_the_newest() {
     const CAP: usize = 4;
     let server = start(

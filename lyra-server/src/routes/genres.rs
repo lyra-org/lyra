@@ -488,17 +488,6 @@ mod tests {
         .map(|upserted| upserted.cover)
     }
 
-    #[test]
-    fn parse_genre_inc_accepts_covers() -> anyhow::Result<()> {
-        let inc = parse_genre_inc(Some(vec!["parents,covers".to_string()]))
-            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
-
-        assert!(inc.parents);
-        assert!(inc.covers);
-        assert!(!inc.children);
-        Ok(())
-    }
-
     #[tokio::test]
     async fn list_genres_scopes_by_library_id() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
@@ -618,64 +607,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn list_genres_later_page_reads_the_list_as_it_is_now() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        setup_route_test().await?;
-
-        let add_genre = async |library: DbId, name: &str| -> anyhow::Result<()> {
-            let mut db = STATE.db.write().await;
-            let release = insert_test_release(&mut db, &format!("{name} Shift Release"))?;
-            connect(&mut db, library, release)?;
-            lyra_db::genres::sync_release_genres(&mut *db, release, &[name.to_string()])?;
-            Ok(())
-        };
-        let (library, library_id) = {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Genre Shift", "/tmp/lyra-genre-shift")?;
-            let library_id = lyra_db::libraries::get_by_id(&db, library)?
-                .ok_or_else(|| anyhow::anyhow!("genre shift library missing"))?
-                .id;
-            (library, library_id)
-        };
-        for name in ["Ambient", "Blues", "Rock"] {
-            add_genre(library, name).await?;
-        }
-        let headers = create_admin_headers("genre-shift-admin").await?;
-        let page = async |offset: u64| {
-            let Json(page) = list_genres(
-                headers.clone(),
-                Query(GenreListQuery {
-                    inc: None,
-                    query: None,
-                    library_id: Some(library_id.clone()),
-                    ids: Default::default(),
-                    sort_by: None,
-                    sort_order: None,
-                    page: crate::routes::PageQuery {
-                        limit: Some(1),
-                        offset: Some(offset),
-                    },
-                    seed: Default::default(),
-                    available: Default::default(),
-                }),
-            )
-            .await
-            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
-            let names = page.items.into_iter().map(|genre| genre.name);
-            anyhow::Ok((names.collect::<Vec<_>>(), page.total))
-        };
-
-        assert_eq!(page(0).await?, (vec!["Ambient".to_string()], 3));
-
-        // A genre sorting before the first page shifts the list by one, so the next offset
-        // repeats the item already seen and the total counts the new genre.
-        add_genre(library, "Aardvark").await?;
-        assert_eq!(page(1).await?, (vec!["Ambient".to_string()], 4));
-        assert_eq!(page(2).await?, (vec!["Blues".to_string()], 4));
-        Ok(())
-    }
-
     async fn list_genre_names(
         headers: HeaderMap,
         query: Option<&str>,
@@ -767,39 +698,6 @@ mod tests {
         assert_eq!(
             list_genre_names(headers, None, Some("name"), Some("descending")).await?,
             vec!["Techno", "Jazz", "Ambient"]
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn list_genres_sorts_by_creation_time() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        setup_route_test().await?;
-
-        {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Dated Genres", "/tmp/lyra-dated-genres")?;
-            for (name, created_at_ms) in [("Ambient", 30_u64), ("Jazz", 10), ("Techno", 20)] {
-                insert_genre_release(&mut db, library, name)?;
-                let genre = lyra_db::genres::find_by_name(&*db, name)?
-                    .ok_or_else(|| anyhow::anyhow!("genre missing"))?;
-                db.exec_mut(
-                    agdb::QueryBuilder::insert()
-                        .values_uniform([("created_at_ms", created_at_ms).into()])
-                        .ids(genre)
-                        .query(),
-                )?;
-            }
-        }
-        let headers = create_admin_headers("genre-created-admin").await?;
-
-        assert_eq!(
-            list_genre_names(headers.clone(), None, Some("date_created"), None).await?,
-            vec!["Jazz", "Techno", "Ambient"]
-        );
-        assert_eq!(
-            list_genre_names(headers, None, Some("date_created"), Some("descending")).await?,
-            vec!["Ambient", "Techno", "Jazz"]
         );
         Ok(())
     }

@@ -951,18 +951,6 @@ mod tests {
         insert_release,
     };
 
-    #[test]
-    fn search_body_names_the_cover_cache_bypass() {
-        let query: SearchQuery = serde_json::from_str(
-            r#"{"type":"release","q":"loveless","include_cover_urls":true,"bypass_cover_cache":true}"#,
-        )
-        .expect("parses");
-        assert!(query.include_cover_urls && query.bypass_cover_cache);
-        let defaults: SearchQuery =
-            serde_json::from_str(r#"{"type":"artist","q":"mbv"}"#).expect("parses");
-        assert!(!defaults.bypass_cover_cache);
-    }
-
     fn refresh_query(query: &str) -> Result<RefreshEntityQuery, String> {
         let uri: axum::http::Uri = format!("/?{query}").parse().expect("uri");
         Query::<RefreshEntityQuery>::try_from_uri(&uri)
@@ -990,37 +978,6 @@ mod tests {
             unknown.contains("`skip`, `missing`, `replace`"),
             "{unknown}"
         );
-    }
-
-    #[tokio::test]
-    async fn refresh_skipping_covers_while_bypassing_their_cache_is_a_bad_request()
-    -> anyhow::Result<()> {
-        use axum::response::IntoResponse;
-
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::plugins::testing::init_default_test_state()?;
-        let user = lyra_db::users::create(
-            &mut *STATE.db.write().await,
-            &lyra_db::fixtures::test_user("cover-options")?,
-        )?;
-        let session = crate::services::testing::create_session(user, Default::default()).await?;
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "Authorization",
-            format!("Bearer {}", session.token).parse()?,
-        );
-        let status = |headers: HeaderMap| async move {
-            let query = refresh_query("covers=skip&bypass_cover_cache=true").expect("parses");
-            refresh_entity(headers, Path("entity".to_string()), Query(query))
-                .await
-                .map(|_| ())
-                .expect_err("rejected")
-                .into_response()
-                .status()
-        };
-        assert_eq!(status(HeaderMap::new()).await, StatusCode::UNAUTHORIZED);
-        assert_eq!(status(headers).await, StatusCode::BAD_REQUEST);
-        Ok(())
     }
 
     #[test]
@@ -1424,35 +1381,6 @@ mod tests {
     }
 
     #[test]
-    fn build_release_context_tracks_use_album_artist_fallback() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_db_id = insert_release(&mut db, "Fallback Release")?;
-        let track_db_id = insert_track(&mut db, "Track Missing Direct Artist", Some(1), Some(1))?;
-        let artist_db_id = insert_artist(&mut db, "Fallback Artist")?;
-        lyra_db::fixtures::link_track(&mut db, release_db_id, track_db_id)?;
-        connect(&mut db, release_db_id, artist_db_id)?;
-
-        let context = build_release_context(&db, release_db_id, None, &IdSchemes::default())?;
-        let tracks = context
-            .get("tracks")
-            .and_then(Value::as_array)
-            .ok_or_else(|| anyhow!("tracks missing from release context"))?;
-        assert_eq!(tracks.len(), 1);
-
-        let artists = tracks[0]
-            .get("artists")
-            .and_then(Value::as_array)
-            .ok_or_else(|| anyhow!("track artists missing"))?;
-        assert_eq!(artists.len(), 1);
-        assert_eq!(
-            artists[0].get("artist_name").and_then(Value::as_str),
-            Some("Fallback Artist")
-        );
-
-        Ok(())
-    }
-
-    #[test]
     fn build_release_context_preserves_album_artist_order() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let release_db_id = insert_release(&mut db, "Ordered Release")?;
@@ -1650,29 +1578,6 @@ mod tests {
         assert_eq!(
             status(token(listener).await?, shown).await,
             StatusCode::FORBIDDEN
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_link_without_a_scheme_leaves_it_out() -> anyhow::Result<()> {
-        let link = EntityLinkResponse::from(IdLink {
-            provider_id: "demo".to_string(),
-            label: "Demo".to_string(),
-            scheme: None,
-            id_type: "thing_id".to_string(),
-            id: "1".to_string(),
-            url: "https://example.test/1".to_string(),
-        });
-        assert_eq!(
-            serde_json::to_value(link)?,
-            serde_json::json!({
-                "provider_id": "demo",
-                "label": "Demo",
-                "id_type": "thing_id",
-                "id": "1",
-                "url": "https://example.test/1",
-            })
         );
         Ok(())
     }

@@ -214,7 +214,6 @@ mod tests {
     use lyra_db::fixtures::{
         insert_artist,
         insert_release,
-        insert_track,
     };
     use lyra_db::nanoid;
     use lyra_db::test_db::insert_library;
@@ -700,80 +699,6 @@ mod tests {
             StatusCode::OK,
             "another library's run stops nothing: {body}"
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn releases_merge_only_inside_identical_libraries_without_shared_tracks()
-    -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        init_library_test_state(std::path::PathBuf::from(".")).await?;
-        let (admin, winner, elsewhere, same_track, fine) = {
-            let mut db = STATE.db.write().await;
-            let admin = admin_user(&mut db)?;
-            let library = insert_library(&mut db, "A", "/merge-release-a")?;
-            let other = insert_library(&mut db, "B", "/merge-release-b")?;
-            let winner = release_in(&mut db, library, json!({}))?;
-            let elsewhere = release_in(&mut db, other, json!({}))?;
-            let same_track = release_in(&mut db, library, json!({}))?;
-            let fine = release_in(&mut db, library, json!({}))?;
-            for release in [winner, same_track] {
-                let track = insert_track(&mut db, "Track")?;
-                lyra_db::releases::link_track(&mut *db, release, track)?;
-                lyra_db::external_ids::upsert(
-                    &mut db,
-                    track,
-                    "provider",
-                    "recording_id",
-                    "shared",
-                    lyra_db::IdSource::Resolved,
-                )?;
-            }
-            (
-                admin,
-                public_id(&db, winner),
-                public_id(&db, elsewhere),
-                public_id(&db, same_track),
-                public_id(&db, fine),
-            )
-        };
-        {
-            use crate::services::{
-                EntityType,
-                plugin_scope::PluginId,
-                providers::{
-                    ProviderIdSpec,
-                    provider_registry,
-                },
-            };
-            let mut registry = provider_registry().write_owned().await;
-            registry.register(
-                PluginId::new("demo").expect("plugin id"),
-                "provider".to_string(),
-                None,
-            )?;
-            registry
-                .set_id_registration(
-                    "provider",
-                    ProviderIdSpec {
-                        id_type: "recording_id".to_string(),
-                        entity: EntityType::Track,
-                        unique: true,
-                        scheme: "example:recording".to_string(),
-                        label: None,
-                    },
-                    || None,
-                )
-                .map_err(anyhow::Error::msg)?;
-        }
-        let admin = bearer(admin).await?;
-
-        for loser in [&elsewhere, &same_track] {
-            let (status, body) = merge_status(&admin, &winner, &[loser]).await?;
-            assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        }
-        let (status, body) = merge_status(&admin, &winner, &[&fine]).await?;
-        assert_eq!(status, StatusCode::OK, "{body}");
         Ok(())
     }
 

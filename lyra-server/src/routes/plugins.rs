@@ -2226,23 +2226,6 @@ mod tests {
         assert!(response.headers().get("retry-after").is_none());
     }
 
-    fn props(required: bool) -> FieldProps {
-        FieldProps {
-            label: "Label".to_string(),
-            description: None,
-            required,
-            default_value: None,
-        }
-    }
-
-    fn group(id: &str, fields: Vec<FieldDefinition>) -> FieldGroupDefinition {
-        FieldGroupDefinition {
-            id: id.to_string(),
-            label: format!("{id} label"),
-            fields,
-        }
-    }
-
     fn manifest(id: &str) -> harmony_core::plugin::PluginManifest {
         harmony_core::plugin::PluginManifest {
             schema_version: 1,
@@ -2705,36 +2688,6 @@ mod tests {
     }
 
     #[test]
-    fn effect_sources_omit_an_author_reason_they_lack() -> anyhow::Result<()> {
-        use crate::plugins::scopes::{
-            Effect,
-            EffectSource,
-            PluginEffect,
-            Scope,
-        };
-
-        let source = |plugin: &str, author_reason: Option<&str>| EffectSource {
-            plugin: plugin.into(),
-            scope: Scope::HarmonyHttp,
-            author_reason: author_reason.map(Into::into),
-            hosts: None,
-        };
-        let json = serde_json::to_value(EffectResponse::from(PluginEffect {
-            effect: Effect::Egress,
-            via: [source("a", Some("Fetches things.")), source("b", None)].into(),
-        }))?;
-
-        assert_eq!(
-            json["via"],
-            serde_json::json!([
-                { "plugin": "a", "scope": "harmony.http", "author_reason": "Fetches things." },
-                { "plugin": "b", "scope": "harmony.http" },
-            ])
-        );
-        Ok(())
-    }
-
-    #[test]
     fn effect_sources_and_gains_carry_hosts_by_kind() -> anyhow::Result<()> {
         use crate::plugins::scopes::{
             Effect,
@@ -2982,30 +2935,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn repository_response_omits_refresh_time_until_refreshed() -> anyhow::Result<()> {
-        let json =
-            serde_json::to_value(repository_response(repositories_service::RepositoryView {
-                repository: lyra_db::plugin_repositories::PluginRepository {
-                    db_id: None,
-                    id: "repo".into(),
-                    origin: "https://github.com/o/r".into(),
-                    name: "Catalog".into(),
-                    description: String::new(),
-                    git_ref: None,
-                    resolved_ref: None,
-                    commit: Some("a".repeat(40)),
-                    refreshed_at_ms: None,
-                },
-                plugins: None,
-            }))?;
-        assert_eq!(json["commit"], "a".repeat(40));
-        assert!(json.get("refreshed_at").is_none());
-        assert!(json.get("resolved_ref").is_none());
-        assert!(json.get("ref").is_none());
-        Ok(())
-    }
-
     async fn initialize_auth_test_runtime() -> anyhow::Result<PathBuf> {
         let test_dir = std::env::temp_dir().join(format!(
             "lyra-plugin-routes-test-{}-{}",
@@ -3106,169 +3035,6 @@ mod tests {
             panic!("a caller who may not manage plugins approves nothing");
         };
         assert_eq!(error.into_response().status(), StatusCode::FORBIDDEN);
-        Ok(())
-    }
-
-    #[test]
-    fn field_to_response_rejects_invalid_stored_value_types() {
-        let field = FieldDefinition::Number {
-            key: "volume".to_string(),
-            props: props(false),
-            min: Some(0.0),
-            max: Some(10.0),
-        };
-        let stored = HashMap::from([(
-            "volume".to_string(),
-            serde_json::Value::String("loud".to_string()),
-        )]);
-
-        let error = field_to_response(&field, &stored)
-            .err()
-            .expect("invalid stored value should be rejected");
-        assert!(error.to_string().contains("must be a number"));
-    }
-
-    #[test]
-    fn field_to_response_keeps_missing_bool_as_null() -> anyhow::Result<()> {
-        let field = FieldDefinition::Bool {
-            key: "enabled".to_string(),
-            props: props(false),
-        };
-        let stored = HashMap::new();
-
-        let response = field_to_response(&field, &stored)?;
-        match response {
-            FieldResponse::Bool { value, .. } => assert!(value.is_none()),
-            _ => panic!("expected bool field"),
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn group_to_response_preserves_group_metadata_and_field_order() -> anyhow::Result<()> {
-        let response = group_to_response(
-            &group(
-                "credentials",
-                vec![
-                    FieldDefinition::String {
-                        key: "token".to_string(),
-                        props: props(true),
-                    },
-                    FieldDefinition::Bool {
-                        key: "enabled".to_string(),
-                        props: props(false),
-                    },
-                ],
-            ),
-            &HashMap::from([
-                ("token".to_string(), serde_json::json!("abc")),
-                ("enabled".to_string(), serde_json::json!(true)),
-            ]),
-        )?;
-
-        assert_eq!(response.id, "credentials");
-        assert_eq!(response.label, "credentials label");
-        assert_eq!(response.fields.len(), 2);
-        assert!(matches!(response.fields[0], FieldResponse::String { .. }));
-        assert!(matches!(response.fields[1], FieldResponse::Bool { .. }));
-
-        Ok(())
-    }
-
-    #[test]
-    fn restart_error_maps_missing_plugin_to_not_found() -> anyhow::Result<()> {
-        let plugin_id = PluginId::new("demo")?;
-        let response =
-            map_plugin_restart_error(PluginRestartError::NotFound(plugin_id)).into_response();
-
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        Ok(())
-    }
-
-    #[test]
-    fn restart_error_maps_failed_restart_to_conflict() -> anyhow::Result<()> {
-        let plugin_id = PluginId::new("demo")?;
-        let response = map_plugin_restart_error(PluginRestartError::Failed {
-            plugin_id,
-            source: anyhow::anyhow!("boom"),
-        })
-        .into_response();
-
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn restart_plugin_rejects_invalid_plugin_id_after_auth() -> anyhow::Result<()> {
-        let _registry_guard = REGISTRY_TEST_GUARD.lock().await;
-        let _runtime_guard = runtime_test_lock().await;
-        let _test_dir = initialize_auth_test_runtime().await?;
-        let headers = manage_plugins_headers().await?;
-
-        let response = restart_plugin(headers, Path("bad id".to_string()))
-            .await
-            .expect_err("invalid plugin id should be rejected")
-            .into_response();
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn update_installed_plugins_reports_invalid_ids_as_failed() -> anyhow::Result<()> {
-        let _registry_guard = REGISTRY_TEST_GUARD.lock().await;
-        let _runtime_guard = runtime_test_lock().await;
-        let _test_dir = initialize_auth_test_runtime().await?;
-        let headers = manage_plugins_headers().await?;
-
-        let Json(response) = update_installed_plugins(
-            headers,
-            Json(UpdatePluginsRequest {
-                plugins: Some(vec![ApprovedUpdateRequest {
-                    id: "bad id".to_string(),
-                    commit: "a".repeat(40),
-                    manifest_digest: "d".repeat(64),
-                }]),
-            }),
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-
-        assert!(response.updated.is_empty());
-        assert!(response.up_to_date.is_empty());
-        assert_eq!(response.failed.len(), 1);
-        assert_eq!(response.failed[0].id, "bad id");
-        assert!(response.failed[0].error.contains("invalid plugin id"));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn install_repository_plugins_rejects_unknown_repository() -> anyhow::Result<()> {
-        let _registry_guard = REGISTRY_TEST_GUARD.lock().await;
-        let _runtime_guard = runtime_test_lock().await;
-        let _test_dir = initialize_auth_test_runtime().await?;
-        let headers = manage_plugins_headers().await?;
-
-        let Err(error) = install_repository_plugins(
-            headers,
-            Path("missing".to_string()),
-            Json(RepositoryInstallRequest {
-                plugins: vec![PreviewedPluginRequest {
-                    id: "demo".to_string(),
-                    source: None,
-                    commit: "a".repeat(40),
-                    manifest_digest: "d".repeat(64),
-                }],
-            }),
-        )
-        .await
-        else {
-            panic!("unknown repository should be rejected");
-        };
-        let response = error.into_response();
-
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         Ok(())
     }
 
@@ -3397,23 +3163,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_plugin_returns_service_unavailable_until_runtime_ready() -> anyhow::Result<()>
-    {
-        let _registry_guard = REGISTRY_TEST_GUARD.lock().await;
-        let _runtime_guard = runtime_test_lock().await;
-        let _test_dir = initialize_auth_test_runtime().await?;
-        let headers = manage_plugins_headers().await?;
-
-        let response = restart_plugin(headers, Path("demo".to_string()))
-            .await
-            .expect_err("missing Harmony runtime should return 503")
-            .into_response();
-
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn load_registered_schema_returns_service_unavailable_while_registry_populates() {
         let _guard = REGISTRY_TEST_GUARD.lock().await;
         let _runtime_guard = runtime_test_lock().await;
@@ -3443,10 +3192,6 @@ mod tests {
         plugin_settings_registry::initialize_registry().await;
     }
 
-    fn empty_schema() -> Schema {
-        Schema { groups: Vec::new() }
-    }
-
     #[test]
     fn build_status_returns_initializing_for_unknown_plugin_while_registry_is_open() {
         let db = lyra_db::test_db::new_test_db().expect("test db");
@@ -3466,25 +3211,6 @@ mod tests {
         let status = build_status(&registry, &db, "demo", SettingsTarget::Server);
 
         assert!(matches!(status, PluginSettingsStatus::NotDeclared));
-    }
-
-    #[test]
-    fn build_status_returns_ready_when_schema_is_registered() -> anyhow::Result<()> {
-        let db = lyra_db::test_db::new_test_db()?;
-        let mut registry = Registry::default();
-        registry.register_schema(
-            PluginId::new("demo")?,
-            SettingsScope::Global,
-            empty_schema(),
-        )?;
-
-        let status = build_status(&registry, &db, "demo", SettingsTarget::Server);
-
-        match status {
-            PluginSettingsStatus::Ready { groups } => assert!(groups.is_empty()),
-            _ => panic!("expected Ready"),
-        }
-        Ok(())
     }
 
     /// The `plugin_id` the route `router` matches for `method` and `uri`

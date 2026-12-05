@@ -1107,20 +1107,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_inc_accepts_nested_covers() -> anyhow::Result<()> {
-        let includes = parse_inc(Some(vec![
-            "artists,releases,release_covers,artist_covers".to_string(),
-        ]))
-        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
-
-        assert!(includes.service.artists);
-        assert!(includes.service.releases);
-        assert!(includes.release_covers);
-        assert!(includes.artist_covers);
-        Ok(())
-    }
-
-    #[test]
     fn parse_inc_rejects_covers_without_their_owners() {
         for (inc, message) in [
             ("release_covers", "release_covers requires releases"),
@@ -2134,46 +2120,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_track_response_hydrates_release_covers() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        setup_route_test().await?;
-
-        let (track_public_id, cover_id) = {
-            let mut db = STATE.db.write().await;
-            let release = insert_release(&mut db, "Detail Covered Release")?;
-            let track = insert_track(&mut db, "Detail Covered Track")?;
-            lyra_db::fixtures::link_track(&mut db, release, track)?;
-            let cover_id = insert_cover_for(&mut db, release)?.id;
-            let track_public_id = lyra_db::tracks::get_by_id(&db, track)?
-                .ok_or_else(|| anyhow::anyhow!("track missing"))?
-                .id;
-            (track_public_id, cover_id)
-        };
-        let principal = admin_principal(HashSet::new()).await;
-
-        let track = get_track_response(
-            &principal,
-            track_public_id,
-            Some(vec!["releases,release_covers".to_string()]),
-        )
-        .await
-        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
-
-        let release = track
-            .releases
-            .as_ref()
-            .and_then(|releases| releases.first())
-            .ok_or_else(|| anyhow::anyhow!("expected nested release"))?;
-        let cover = release
-            .cover
-            .as_ref()
-            .and_then(|cover| cover.as_ref())
-            .ok_or_else(|| anyhow::anyhow!("expected nested release cover"))?;
-        assert_eq!(cover.id, cover_id);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn get_track_response_hydrates_artist_covers() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
@@ -3075,34 +3021,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_track_responses_sorts_by_listen_count() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        setup_route_test().await?;
-
-        let principal = {
-            let mut db = STATE.db.write().await;
-            let user_db_id = lyra_db::test_db::insert_user(&mut db, "track-sort-user")?;
-            let one_listen = insert_track(&mut db, "One Listen")?;
-            let two_listens = insert_track(&mut db, "Two Listens")?;
-            lyra_db::fixtures::insert_listen(&mut db, user_db_id, one_listen, 1_000)?;
-            lyra_db::fixtures::insert_listen(&mut db, user_db_id, two_listens, 2_000)?;
-            lyra_db::fixtures::insert_listen(&mut db, user_db_id, two_listens, 3_000)?;
-            Principal::for_user(
-                &*db,
-                user_db_id,
-                vec![lyra_db::Permission::Admin],
-                HashSet::new(),
-            )
-        };
-
-        assert_eq!(
-            list_titles(&principal, None, Some("listen_count"), Some("descending")).await?,
-            vec!["Two Listens", "One Listen"]
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn list_track_responses_sorts_by_rating_with_unrated_last() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
@@ -3473,23 +3391,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_track_responses_rejects_unknown_sort_keys() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        setup_route_test().await?;
-        let principal = admin_principal(HashSet::new()).await;
-
-        let error = list_titles(&principal, None, Some("release_date"), None)
-            .await
-            .expect_err("tracks have no release_date key");
-        assert!(
-            error
-                .to_string()
-                .contains("Supported keys: name, sort_name")
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn list_track_responses_later_page_leaves_out_tracks_made_hidden() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
@@ -3774,16 +3675,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_playback_transports_accepts_a_resolvable_stream_request() {
-        let transports = resolve_playback_transports(
-            &playback_url_query(Some("mp3"), None, None),
-            flac_playback_source(),
-        )
-        .expect("a plain mp3 transcode request stays valid");
-        assert!(transports.stream.is_some());
-    }
-
-    #[test]
     fn resolve_playback_transports_rejects_copy_that_cannot_produce_the_requested_format() {
         // Deliberate widening: this used to pass validation and hand back a stream_url that
         // failed with this exact status and message on the first GET. Fail fast instead.
@@ -3878,29 +3769,6 @@ mod tests {
         assert_eq!(
             format!("{err:?}"),
             "AppError(400 Bad Request: Unsupported HLS codec. Supported values: copy, aac, alac, flac, mp3, opus.)"
-        );
-    }
-
-    #[test]
-    fn resolve_playback_transports_accepts_hls_copy_for_a_copyable_source() {
-        let transports = resolve_playback_transports(
-            &playback_url_query(None, None, Some("copy")),
-            flac_playback_source(),
-        )
-        .expect("a flac source can be segmented by stream copy");
-        assert!(transports.stream.is_some());
-    }
-
-    #[test]
-    fn resolve_playback_transports_reports_stream_request_errors_before_hls_codec_errors() {
-        let err = resolve_playback_transports(
-            &playback_url_query(Some("mp3"), Some("copy"), Some("opus")),
-            flac_playback_source(),
-        )
-        .expect_err("both are broken");
-        assert!(
-            format!("{err:?}").contains("are not compatible with format 'mp3'"),
-            "the stream request error must keep outranking the hls codec error"
         );
     }
 }

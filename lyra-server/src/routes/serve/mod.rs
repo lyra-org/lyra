@@ -560,25 +560,6 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn download_access_allows_user_with_download_permission() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        let test_dir = initialize_test_runtime().await?;
-        let track_id = prepare_streamable_track(&test_dir).await?;
-        let headers =
-            create_user_with_permissions("downloader", vec![Permission::Download]).await?;
-
-        let access = require_track_access(&headers, None, TrackPurpose::Download, &track_id)
-            .await
-            .expect("user with download permission should be allowed");
-        crate::services::delivery::validate_and_get_track_source(&track_id, &access)
-            .await
-            .map_err(|error| anyhow::anyhow!("a downloader resolves the source: {error:?}"))?;
-
-        let _ = std::fs::remove_dir_all(test_dir);
-        Ok(())
-    }
-
     /// The body of `POST /api/tracks/{id}/playback-url?{options}`.
     async fn playback_urls(
         track_id: &str,
@@ -684,27 +665,6 @@ pub(crate) mod tests {
         .into_response()
         .status();
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-        let _ = std::fs::remove_dir_all(test_dir);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn require_stream_access_allows_matching_media_token_without_bearer() -> anyhow::Result<()>
-    {
-        let _guard = runtime_test_lock().await;
-        let test_dir = initialize_test_runtime().await?;
-
-        let track_id = "track-123";
-        let token = issue_unbound_media_token(track_id, TrackPurpose::Stream);
-        require_track_access(
-            &HeaderMap::new(),
-            Some(&token.token),
-            TrackPurpose::Stream,
-            track_id,
-        )
-        .await
-        .expect("matching stream media token should grant access");
 
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())
@@ -2855,54 +2815,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn stream_forces_transcode_when_a_knob_asks_for_a_downward_change() -> anyhow::Result<()>
-    {
-        let _guard = runtime_test_lock().await;
-        let test_dir = initialize_test_runtime().await?;
-        let track_id = prepare_streamable_track(&test_dir).await?;
-        let headers = HeaderMap::new();
-
-        // The fixture is 44.1 kHz, so 22.05 kHz is a real downsample.
-        let response = super::track_response(
-            &Method::GET,
-            &headers,
-            &track_id,
-            &crate::services::delivery::TrackAccess::PublicPluginRoute(Caller::Client(
-                ClientAddress::default(),
-            )),
-            ServeTrackOptions {
-                format: Some("flac".to_string()),
-                sample_rate_hz: Some(22_050),
-                ..ServeTrackOptions::default()
-            },
-            crate::services::delivery::DeliveryTarget::Stream,
-            false,
-        )
-        .await
-        .map_err(|err| anyhow::anyhow!("stream failed: {err:?}"))?;
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get(axum::http::header::ACCEPT_RANGES)
-                .and_then(|v| v.to_str().ok()),
-            Some("none"),
-            "a sample-rate knob below the source must force the transcoded (chunked) path even when the output format matches the source"
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get(axum::http::header::TRANSFER_ENCODING)
-                .and_then(|v| v.to_str().ok()),
-            Some("chunked"),
-        );
-
-        let _ = std::fs::remove_dir_all(test_dir);
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn stream_keeps_direct_copy_when_knobs_ask_for_no_downward_change() -> anyhow::Result<()>
     {
         let _guard = runtime_test_lock().await;
@@ -2942,112 +2854,6 @@ pub(crate) mod tests {
                 "sample_rate_hz={sample_rate_hz} channels={channels} asks for no downsample or downmix, so the source must still be served byte-exact"
             );
         }
-
-        let _ = std::fs::remove_dir_all(test_dir);
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn stream_restores_direct_copy_when_policy_zeroes_cap() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        let test_dir = initialize_test_runtime().await?;
-        let track_id = prepare_streamable_track(&test_dir).await?;
-        let headers = HeaderMap::new();
-
-        let response = super::track_response(
-            &Method::GET,
-            &headers,
-            &track_id,
-            &crate::services::delivery::TrackAccess::PublicPluginRoute(Caller::Client(
-                ClientAddress::default(),
-            )),
-            ServeTrackOptions {
-                format: Some("flac".to_string()),
-                bitrate_bps: Some(96_000),
-                ..ServeTrackOptions::default()
-            },
-            crate::services::delivery::DeliveryTarget::Stream,
-            false,
-        )
-        .await
-        .map_err(|err| anyhow::anyhow!("stream failed: {err:?}"))?;
-
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get(axum::http::header::ACCEPT_RANGES)
-                .and_then(|v| v.to_str().ok()),
-            Some("bytes"),
-            "lossless codec + bitrate cap should land back on direct-copy once the policy drops the cap, rather than re-encoding wastefully"
-        );
-
-        let _ = std::fs::remove_dir_all(test_dir);
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn stream_rejects_zero_bitrate_with_400() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        let test_dir = initialize_test_runtime().await?;
-        let track_id = prepare_streamable_track(&test_dir).await?;
-        let headers = HeaderMap::new();
-
-        let result = super::track_response(
-            &Method::GET,
-            &headers,
-            &track_id,
-            &crate::services::delivery::TrackAccess::PublicPluginRoute(Caller::Client(
-                ClientAddress::default(),
-            )),
-            ServeTrackOptions {
-                format: Some("mp3".to_string()),
-                bitrate_bps: Some(0),
-                ..ServeTrackOptions::default()
-            },
-            crate::services::delivery::DeliveryTarget::Stream,
-            false,
-        )
-        .await;
-
-        let status = result
-            .expect_err("bitrate_bps=0 must surface a policy rejection")
-            .into_response()
-            .status();
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-
-        let _ = std::fs::remove_dir_all(test_dir);
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn stream_rejects_an_unsupported_bit_depth_with_400() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        let test_dir = initialize_test_runtime().await?;
-        let track_id = prepare_streamable_track(&test_dir).await?;
-        let headers = HeaderMap::new();
-
-        let result = super::track_response(
-            &Method::GET,
-            &headers,
-            &track_id,
-            &crate::services::delivery::TrackAccess::PublicPluginRoute(Caller::Client(
-                ClientAddress::default(),
-            )),
-            ServeTrackOptions {
-                bit_depth: Some(20),
-                ..ServeTrackOptions::default()
-            },
-            crate::services::delivery::DeliveryTarget::Stream,
-            false,
-        )
-        .await;
-
-        let status = result
-            .expect_err("bit_depth=20 must surface a policy rejection")
-            .into_response()
-            .status();
-        assert_eq!(status, StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())

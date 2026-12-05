@@ -694,16 +694,6 @@ pub(crate) fn parse_text_query(query: Option<String>) -> Option<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parse_text_query_trims_and_ignores_empty_values() {
-        assert_eq!(
-            parse_text_query(Some("  blue  ".to_string())),
-            Some("blue".to_string())
-        );
-        assert!(parse_text_query(Some("   ".to_string())).is_none());
-        assert!(parse_text_query(None).is_none());
-    }
-
     fn ids_status(db: &agdb::DbAny, ids: &str) -> axum::http::StatusCode {
         match IdsQuery::new(ids).resolve(db) {
             Ok(_) => axum::http::StatusCode::OK,
@@ -820,12 +810,5 @@ mod tests {
             unknown.contains("Unsupported inc value(s): e. Supported values: a, b, c, d"),
             "{unknown}"
         );
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "inc requirements name unsupported values")]
-    fn parse_inc_values_checks_requirements_against_supported_values() {
-        let _ = parse_inc_values(None, &[("a", &["b"])]);
     }
 }

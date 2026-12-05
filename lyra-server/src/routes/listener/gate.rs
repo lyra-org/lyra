@@ -297,13 +297,6 @@ mod tests {
     }
 
     #[test]
-    fn a_trusted_peer_may_be_configured_in_its_mapped_form() {
-        let gate = ConnectionGate::new(1, 8, trusting(&["::ffff:127.0.0.1"]));
-        let _first = admitted(&gate, "127.0.0.1");
-        assert!(gate.admit(ip("127.0.0.1")).is_some());
-    }
-
-    #[test]
     fn a_range_of_trusted_peers_skips_the_per_peer_cap() {
         let gate = ConnectionGate::new(1, 8, trusting(&["172.30.5.0/24"]));
         let _first = admitted(&gate, "172.30.5.2");

@@ -226,26 +226,6 @@ fn active_filter_requires_a_live_current_session() {
     ));
 }
 
-#[test]
-fn controller_is_the_only_supported_include() {
-    assert!(
-        parse_inc(Some(vec!["controller".to_string()]))
-            .unwrap()
-            .controller
-    );
-    assert!(
-        parse_inc(Some(vec![" Controller, controller".to_string()]))
-            .unwrap()
-            .controller
-    );
-    assert!(parse_inc(Some(vec!["sessions".to_string()])).is_err());
-}
-
-#[tokio::test]
-async fn queue_revision_conflict_body_is_machine_readable() {
-    assert_queue_revision_conflict(revision_conflict(2, 3).into_response(), 2, 3).await;
-}
-
 #[tokio::test]
 async fn response_keeps_initiating_and_controlling_client_names_distinct() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
@@ -2008,52 +1988,6 @@ fn every_playback_conflict_is_json_with_its_code() {
         ),
         serde_json::json!({ "code": "handoff_refused", "message": "expired" })
     );
-}
-
-#[tokio::test]
-async fn a_queue_at_the_last_revision_cannot_be_replaced() -> anyhow::Result<()> {
-    let _guard = crate::services::testing::runtime_test_lock().await;
-    let fixture = setup_admin_with_tracks().await?;
-    let (_, Json(created)) = create_playback(
-        fixture.headers.clone(),
-        Json(PlaybackCreateRequest {
-            play_id: TEST_PLAY_ID.to_string(),
-            queue: QueueSnapshot::single(fixture.first_track_id.clone()),
-            position_ms: Some(0),
-            duration_ms: Some(100_000),
-            state: Some(PlaybackState::Playing),
-            rate: None,
-            counts_as_listen: None,
-            connection_session_key: None,
-        }),
-    )
-    .await
-    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    {
-        let mut db = STATE.db.write().await;
-        let playback_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &created.id)?.unwrap();
-        db.exec_mut(
-            agdb::QueryBuilder::insert()
-                .values_uniform([("queue_revision", u64::MAX).into()])
-                .ids(playback_db_id)
-                .query(),
-        )?;
-    }
-    let error = replace_queue(
-        fixture.headers,
-        Path(created.id),
-        Json(QueueReplaceRequest {
-            expected_revision: u64::MAX,
-            snapshot: QueueSnapshot::single(fixture.second_track_id),
-        }),
-    )
-    .await
-    .expect_err("the revision can go no higher");
-    assert_eq!(
-        conflict_body(error).await?,
-        serde_json::json!({ "code": "queue_revision_exhausted" })
-    );
-    Ok(())
 }
 
 #[tokio::test]

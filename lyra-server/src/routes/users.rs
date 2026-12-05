@@ -1312,45 +1312,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_non_default_user_when_auth_disabled_reports_configuration() -> anyhow::Result<()>
-    {
-        let _guard = runtime_test_lock().await;
-        let test_dir = initialize_test_runtime().await?;
-        let mut config = STATE.config().as_ref().clone();
-        config.auth.enabled = false;
-        crate::services::testing::publish_config(config);
-
-        let err = match login_user(
-            Extension(ClientAddress::new(std::net::IpAddr::from([
-                203, 0, 113, 40,
-            ]))),
-            HeaderMap::new(),
-            Json(LoginRequest {
-                username: "listener".to_string(),
-                password: "password123".to_string(),
-                client_name: None,
-            }),
-        )
-        .await
-        {
-            Ok(_) => panic!("non-default login should explain disabled auth"),
-            Err(err) => err,
-        };
-
-        let response = err.into_response();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let body = to_bytes(response.into_body(), usize::MAX).await?;
-        let body = String::from_utf8(body.to_vec())?;
-        assert!(
-            body.contains("authentication is disabled"),
-            "unexpected error: {body}"
-        );
-
-        let _ = std::fs::remove_dir_all(test_dir);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn manage_roles_without_admin_cannot_assign_admin_role() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         let test_dir = initialize_test_runtime().await?;

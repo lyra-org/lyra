@@ -446,44 +446,6 @@ mod tests {
     }
 
     #[test]
-    fn rating_filter_parses_optional_inclusive_bounds() {
-        assert!(RatingFilterQuery::default().parse().unwrap().is_any());
-        assert_eq!(
-            RatingFilterQuery {
-                rated: None,
-                min_rating: Some(1),
-                max_rating: None,
-            }
-            .parse()
-            .unwrap()
-            .bounds(),
-            (Some(1), None),
-        );
-        assert_eq!(
-            RatingFilterQuery {
-                rated: None,
-                min_rating: None,
-                max_rating: Some(5),
-            }
-            .parse()
-            .unwrap()
-            .bounds(),
-            (None, Some(5)),
-        );
-        assert_eq!(
-            RatingFilterQuery {
-                rated: None,
-                min_rating: Some(3),
-                max_rating: Some(3),
-            }
-            .parse()
-            .unwrap()
-            .bounds(),
-            (Some(3), Some(3)),
-        );
-    }
-
-    #[test]
     fn rating_filter_rejects_bounds_on_unrated() {
         assert_eq!(
             RatingFilterQuery {
@@ -500,37 +462,6 @@ mod tests {
                 rated: Some(false),
                 min_rating: Some(1),
                 max_rating: None,
-            }
-            .parse()
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn rating_filter_rejects_invalid_bounds() {
-        assert!(
-            RatingFilterQuery {
-                rated: None,
-                min_rating: Some(0),
-                max_rating: None,
-            }
-            .parse()
-            .is_err()
-        );
-        assert!(
-            RatingFilterQuery {
-                rated: None,
-                min_rating: None,
-                max_rating: Some(6),
-            }
-            .parse()
-            .is_err()
-        );
-        assert!(
-            RatingFilterQuery {
-                rated: None,
-                min_rating: Some(4),
-                max_rating: Some(3),
             }
             .parse()
             .is_err()

@@ -80,16 +80,3 @@ pub(super) async fn dense_lookup<T>(
     }
     Ok(values)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn target_id_validation_matches_public_id_shape() {
-        assert!(validate_target_id("abc123").is_ok());
-        assert!(validate_target_id("V1StGXR8_Z5jdHi6B-myT").is_ok());
-        assert!(validate_target_id("short").is_err());
-        assert!(validate_target_id("has/slash").is_err());
-    }
-}

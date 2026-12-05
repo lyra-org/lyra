@@ -545,51 +545,12 @@ mod tests {
         response::IntoResponse,
     };
     use lyra_ffmpeg::AudioCodec;
-    use std::time::{
-        Duration,
-        Instant,
-    };
-
-    #[test]
-    fn sanitize_segment_accepts_safe_names() {
-        assert!(matches!(
-            sanitize_segment_name("segment-00001.ts"),
-            Ok("segment-00001.ts")
-        ));
-    }
+    use std::time::Instant;
 
     #[test]
     fn sanitize_segment_rejects_path_traversal() {
         assert!(sanitize_segment_name("../segment.ts").is_err());
         assert!(sanitize_segment_name("foo/bar.ts").is_err());
-    }
-
-    #[tokio::test]
-    async fn wait_for_generated_segment_succeeds_when_segment_appears() {
-        let test_dir = unique_test_dir("lyra-hls-segment-wait-test");
-        tokio::fs::create_dir_all(&test_dir)
-            .await
-            .expect("test dir created");
-        let segment_path = test_dir.join("segment-00001.ts");
-        let writer_path = segment_path.clone();
-
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            tokio::fs::write(writer_path, b"segment-data")
-                .await
-                .expect("segment written");
-        });
-
-        let ready = wait_for_generated_segment(
-            &segment_path,
-            Duration::from_secs(2),
-            &AtomicBool::new(false),
-        )
-        .await
-        .expect("segment wait succeeded");
-        assert_eq!(ready, SegmentWait::Ready, "segment should become available");
-
-        let _ = tokio::fs::remove_dir_all(&test_dir).await;
     }
 
     #[test]

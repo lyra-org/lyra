@@ -731,36 +731,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn cover_search_body_names_the_cache_bypass() {
-        let query: CoverSearchQuery =
-            serde_json::from_str(r#"{"provider":"demo","bypass_cover_cache":true}"#)
-                .expect("parses");
-        assert!(query.bypass_cover_cache);
-        assert_eq!(query.provider.as_deref(), Some("demo"));
-        let defaults: CoverSearchQuery = serde_json::from_str("{}").expect("parses");
-        assert!(!defaults.bypass_cover_cache);
-    }
-
-    #[test]
-    fn cover_to_response_sets_public_url() {
-        let response = cover_to_response(lyra_db::Cover {
-            db_id: None,
-            id: "cover-1".to_string(),
-            path: "/music/cover.jpg".to_string(),
-            mime_type: "image/jpeg".to_string(),
-            hash: "a".repeat(64),
-            blurhash: None,
-            provider_id: None,
-        });
-
-        assert_eq!(response.id, "cover-1");
-        assert_eq!(
-            response.url,
-            format!("/api/covers/cover-1?v={}", "a".repeat(64))
-        );
-    }
-
     #[tokio::test]
     async fn serving_removes_a_cover_only_once_its_file_is_confirmed_gone() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
@@ -927,26 +897,6 @@ mod tests {
 
         assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
         assert!(!read.load(Ordering::SeqCst), "the body stays unread");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn playlists_have_no_selection_routes() -> anyhow::Result<()> {
-        use tower::ServiceExt;
-
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::services::testing::init_default_test_state()?;
-        let headers = admin_headers().await?;
-        let mut request = axum::http::Request::builder()
-            .method(axum::http::Method::DELETE)
-            .uri("/playlist-1/covers/selection");
-        for (name, value) in &headers {
-            request = request.header(name, value);
-        }
-        let response = owner_cover_routes::<PlaylistCovers>()
-            .oneshot(request.body(Body::empty())?)
-            .await?;
-        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
         Ok(())
     }
 

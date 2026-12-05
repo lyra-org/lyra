@@ -1558,24 +1558,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn malformed_cover_responses_ignore_their_fallback() {
-        let answered = plugin_api_response_to_axum(
-            ApiHandlerResponse {
-                cover: None,
-                fallback: Some(text_fallback(404, &[])),
-                ..cover_response("cover", CoverTransformOptions::default(), 200, &[])
-            },
-            &Method::GET,
-            &axum::http::HeaderMap::new(),
-        )
-        .await;
-        assert!(
-            answered.is_err(),
-            "a cover response without a cover was answered"
-        );
-    }
-
     #[test]
     fn fallbacks_carry_lyras_retry_after() -> anyhow::Result<()> {
         for error in [

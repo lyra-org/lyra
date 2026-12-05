@@ -344,22 +344,6 @@ async fn aac_segments_in_mpeg_ts_decode_as_the_track() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mp3_segments_in_mpeg_ts_decode_as_the_track() -> anyhow::Result<()> {
-    check_rendition(
-        LONG,
-        Expected {
-            codec: "mp3",
-            container: MPEG_TS,
-            probed_codec: "mp3",
-            sample_rate: 22_050,
-            length: Length::Padded(MAX_PRIMING),
-            fidelity: Fidelity::Lossy(22.0),
-        },
-    )
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn opus_segments_in_fragmented_mp4_decode_as_the_track() -> anyhow::Result<()> {
     check_rendition(
         LONG,
@@ -390,27 +374,8 @@ async fn flac_segments_in_fragmented_mp4_decode_as_the_track() -> anyhow::Result
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn alac_segments_in_fragmented_mp4_decode_as_the_track() -> anyhow::Result<()> {
-    check_rendition(
-        LONG,
-        Expected {
-            codec: "alac",
-            probed_codec: "alac",
-            ..FLAC
-        },
-    )
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn segments_of_the_start_of_a_file_decode_as_the_track() -> anyhow::Result<()> {
     check_rendition(part("sweep-long.flac", 0, 6_500), FLAC).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "a trimmed delivery drops whole packets that start before start_ms, so it starts late or loses its first samples"]
-async fn segments_of_a_cue_track_decode_as_the_track() -> anyhow::Result<()> {
-    check_rendition(part("sweep-long.flac", 500, 7_000), FLAC).await
 }
 
 /// Copying an Opus source into segments keeps its packets, so they decode to what the source

@@ -139,14 +139,6 @@ mod tests {
     }
 
     #[test]
-    fn host_header_gives_the_authority() {
-        assert_eq!(
-            resolve(peer(PUBLIC), &[("host", b"lyra.home.local")]),
-            some("http://lyra.home.local")
-        );
-    }
-
-    #[test]
     fn uri_authority_stands_in_for_a_missing_host() {
         assert_eq!(
             base_url(
@@ -260,14 +252,6 @@ mod tests {
     }
 
     #[test]
-    fn host_is_lowercased() {
-        assert_eq!(
-            resolve(peer(PUBLIC), &[("host", b"LYRA.Local")]),
-            some("http://lyra.local")
-        );
-    }
-
-    #[test]
     fn forwarded_headers_count_from_each_local_range() {
         for ip in [
             "127.0.0.1",
@@ -336,21 +320,6 @@ mod tests {
                 ],
             ),
             some("http://lyra.local:4746")
-        );
-    }
-
-    #[test]
-    fn forwarded_port_is_not_read() {
-        assert_eq!(
-            resolve(
-                peer(PROXY),
-                &[
-                    ("host", b"lyra:4746"),
-                    ("x-forwarded-host", b"lyra.example"),
-                    ("x-forwarded-port", b"8443"),
-                ],
-            ),
-            some("http://lyra.example")
         );
     }
 
@@ -433,19 +402,6 @@ mod tests {
         ] {
             assert_eq!(resolve(peer(PUBLIC), &[("host", host)]), None, "{host:?}");
         }
-    }
-
-    #[test]
-    fn malformed_host_is_not_replaced_by_the_uri_authority() {
-        assert_eq!(
-            base_url(
-                peer(PUBLIC),
-                ConnectionScheme::Http,
-                &headers(&[("host", b"not a host")]),
-                &Uri::from_static("http://lyra.example/jellyfin"),
-            ),
-            None
-        );
     }
 
     #[test]

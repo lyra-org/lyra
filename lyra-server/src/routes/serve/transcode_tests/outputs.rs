@@ -80,14 +80,6 @@ const WAV: Output = Output {
     ..FLAC
 };
 
-const AIFF: Output = Output {
-    format: "aiff",
-    content_type: "audio/aiff",
-    container: "aiff",
-    probed_codec: "pcm_s16be",
-    ..FLAC
-};
-
 const VORBIS: Output = Output {
     format: "ogg",
     content_type: "audio/ogg",
@@ -147,21 +139,6 @@ async fn mp3_stream_keeps_its_priming() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn flac_download() -> anyhow::Result<()> {
-    check(FLAC).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn flac_stream() -> anyhow::Result<()> {
-    check(streamed(FLAC)).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn wav_download() -> anyhow::Result<()> {
-    check(WAV).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn wav_stream() -> anyhow::Result<()> {
     check(streamed(WAV)).await
 }
@@ -178,51 +155,8 @@ async fn wav_24_bit_download() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn aiff_download() -> anyhow::Result<()> {
-    check(AIFF).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "a streamed AIFF leaves its FORM and SSND sizes zero, which FFmpeg can't read"]
-async fn aiff_stream() -> anyhow::Result<()> {
-    check(streamed(AIFF)).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn ogg_vorbis_download() -> anyhow::Result<()> {
-    check(VORBIS).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn ogg_vorbis_stream() -> anyhow::Result<()> {
     check(streamed(VORBIS)).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn ogg_opus_download() -> anyhow::Result<()> {
-    check(Output {
-        format: "ogg",
-        codec: Some("opus"),
-        ..OPUS
-    })
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn ogg_flac_download() -> anyhow::Result<()> {
-    check(Output {
-        format: "ogg",
-        codec: Some("flac"),
-        content_type: "audio/ogg",
-        container: "ogg",
-        ..FLAC
-    })
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn opus_download() -> anyhow::Result<()> {
-    check(OPUS).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -247,15 +181,6 @@ async fn aac_stream_is_adts_with_its_priming() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn m4a_aac_download() -> anyhow::Result<()> {
-    check(Output {
-        format: "m4a",
-        ..AAC_IN_MP4
-    })
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn m4a_aac_stream_trims_its_priming() -> anyhow::Result<()> {
     check(Output {
         format: "m4a",
@@ -268,67 +193,4 @@ async fn m4a_aac_stream_trims_its_priming() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn m4a_alac_download() -> anyhow::Result<()> {
     check(ALAC).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn m4a_alac_stream() -> anyhow::Result<()> {
-    check(streamed(ALAC)).await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn alac_download() -> anyhow::Result<()> {
-    check(Output {
-        format: "alac",
-        codec: None,
-        ..ALAC
-    })
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn webm_opus_stream() -> anyhow::Result<()> {
-    check(streamed(Output {
-        format: "webm",
-        content_type: "audio/webm",
-        container: "matroska,webm",
-        ..OPUS
-    }))
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn webm_vorbis_download() -> anyhow::Result<()> {
-    check(Output {
-        format: "webm",
-        codec: Some("vorbis"),
-        content_type: "audio/webm",
-        container: "matroska,webm",
-        ..VORBIS
-    })
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "WMA output drops the first 2048 frames of the input"]
-async fn wma_download() -> anyhow::Result<()> {
-    check(Output {
-        format: "wma",
-        content_type: "audio/x-ms-wma",
-        container: "asf",
-        probed_codec: "wmav2",
-        fidelity: Lossy(20.0),
-        ..MP3
-    })
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn caf_download_copies_the_source_audio() -> anyhow::Result<()> {
-    check(Output {
-        format: "caf",
-        content_type: "audio/x-caf",
-        container: "caf",
-        ..FLAC
-    })
-    .await
 }

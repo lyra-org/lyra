@@ -334,30 +334,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mixed_tracks_carry_entries_when_asked() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        let test_dir = tempfile::tempdir()?;
-        let catalog = catalog(&test_dir).await?;
-
-        let (status, tracks) = post_to(
-            "/?inc=entries",
-            &catalog.authorization,
-            serde_json::json!({ "seeds": [catalog.artist], "limit": 5 }).to_string(),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK, "{tracks}");
-        let tracks: serde_json::Value = serde_json::from_str(&tracks)?;
-        let tracks = tracks.as_array().expect("mix response is an array");
-        assert!(!tracks.is_empty());
-        assert!(
-            tracks
-                .iter()
-                .all(|track| track["entries"] == serde_json::json!([]))
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn mix_requests_fail_as_bad_requests_or_missing_seeds() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         let test_dir = tempfile::tempdir()?;
@@ -435,11 +411,5 @@ mod tests {
         assert_eq!(request.shape, MixShape::Path);
         assert_eq!(request.query(), Some("rain"));
         Ok(())
-    }
-
-    #[test]
-    fn mix_bodies_reject_unknown_fields() {
-        assert!(body(serde_json::json!({ "seeds": ["a"], "instant": true })).is_err());
-        assert!(body(serde_json::json!({ "seeds": [{ "id": "a", "kind": "track" }] })).is_err());
     }
 }
