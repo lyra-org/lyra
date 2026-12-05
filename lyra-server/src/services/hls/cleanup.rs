@@ -452,7 +452,7 @@ mod tests {
     };
     use super::*;
     use crate::services::delivery::decision::RateControl;
-    use lyra_ffmpeg::AudioCodec;
+    use lyra_transcode::AudioCodec;
     use std::time::{
         Duration,
         Instant,
@@ -566,7 +566,7 @@ mod tests {
                 None,
             ),
         );
-        let mut job = build_test_job(test_dir.clone(), test_dir.join("index.m3u8"));
+        let mut job = build_test_job(test_dir.clone());
         job.session_ids.insert(session_id.clone());
         {
             let mut jobs = HLS_JOBS.write().await;
@@ -658,9 +658,9 @@ mod tests {
             ),
         );
 
-        let mut older_job = build_test_job(older_dir.clone(), older_dir.join("index.m3u8"));
+        let mut older_job = build_test_job(older_dir.clone());
         older_job.idle_since = Some(Instant::now() - Duration::from_secs(50));
-        let mut newer_job = build_test_job(newer_dir.clone(), newer_dir.join("index.m3u8"));
+        let mut newer_job = build_test_job(newer_dir.clone());
         newer_job.idle_since = Some(Instant::now() - Duration::from_secs(10));
 
         {

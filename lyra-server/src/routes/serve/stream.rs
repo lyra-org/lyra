@@ -45,11 +45,10 @@ struct StreamQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            extend("enum" = lyra_ffmpeg::SUPPORTED_FORMATS),
+            extend("enum" = lyra_transcode::SUPPORTED_FORMATS),
             description = format!(
-                "Optional output format, each taking the codecs listed with it: {}. An unrecognised name fails with 400. Output in {} can't be streamed, so it is taken only for a source sent as it is, and fails with 400 otherwise.",
-                super::query_docs::format_codecs(),
-                super::query_docs::unstreamable_formats()
+                "Optional output format, each taking the codecs listed with it: {}. An unrecognised name fails with 400.",
+                super::query_docs::format_codecs()
             )
         )
     )]
@@ -155,8 +154,7 @@ async fn get_stream(
 fn stream_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Stream audio")
         .description(&format!(
-            "Streams audio data for the track ID, including cue-derived virtual segments, optionally transcoded to the requested format or codec. A CUE segment or a `start_offset_ms` is never cut from the file as it is, which wouldn't be sample-accurate: a source that would otherwise be sent as it is is re-encoded in its own format and codec, a lossy one at the source's bitrate, unless they can't be encoded, that encode would change the audio further, or its encoder can't take the source's audio at that bitrate; the request's next codec preference then applies, and `copy` alone fails with 400. Requires either bearer authentication with access to the track or a scoped `media_token` from `POST /api/tracks/{{track_id}}/playback-url`. The original file streams in any container; transcoded output can be in any format but {}. Direct-copy stream responses and finished transcodes support byte ranges and report their length; a transcode still being encoded streams chunked, without ranges, as it is written, unless `wait_for_transcode` is set. Transcodes are cached briefly, so repeat and ranged requests for the same output are served from the finished file. {} HLS playback is available via `/api/stream/{{track_id}}/hls.m3u8`.",
-            super::query_docs::unstreamable_formats(),
+            "Streams audio data for the track ID, including cue-derived virtual segments, optionally transcoded to the requested format or codec. A CUE segment or a `start_offset_ms` is never cut from the file as it is, which wouldn't be sample-accurate: a source that would otherwise be sent as it is is re-encoded in its own format and codec, a lossy one at the source's bitrate, unless they can't be encoded, that encode would change the audio further, or its encoder can't take the source's audio at that bitrate; the request's next codec preference then applies, and `copy` alone fails with 400. Requires either bearer authentication with access to the track or a scoped `media_token` from `POST /api/tracks/{{track_id}}/playback-url`. Direct-copy stream responses and finished transcodes support byte ranges and report their length; a transcode still being encoded streams chunked, without ranges, as it is written, unless `wait_for_transcode` is set. Transcodes are cached briefly, so repeat and ranged requests for the same output are served from the finished file. {} HLS playback is available via `/api/stream/{{track_id}}/hls.m3u8`.",
             super::VALIDATION_DOCS
         ))
 }

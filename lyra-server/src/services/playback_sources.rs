@@ -7,7 +7,7 @@ use agdb::{
     DbAny,
     DbId,
 };
-use lyra_ffmpeg::{
+use lyra_transcode::{
     AudioCodec,
     AudioFormat,
 };
@@ -138,7 +138,7 @@ pub(crate) fn source_files(db: &DbAny, track_db_id: DbId) -> anyhow::Result<Vec<
         };
         let playable = entry.kind == EntryKind::File
             && entry.file_kind.as_deref() == Some("audio")
-            && lyra_db::track_sources::is_available_from(db, source_db_id, &entry)?;
+            && lyra_db::track_sources::is_available_from(db, &source, &entry)?;
         files.push(SourceFile {
             source,
             source_db_id,
@@ -157,7 +157,7 @@ pub(crate) struct SourceDescription {
     /// The file format holding the audio.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) container: Option<SourceContainer>,
-    /// The audio's encoding inside its container, named as FFmpeg names codecs.
+    /// The audio's encoding inside its container.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) codec: Option<SourceCodec>,
     /// The bitrate of the file's audio, without its tags and artwork, except that an Ogg Vorbis or
@@ -175,6 +175,9 @@ pub(crate) struct SourceDescription {
     /// The length of the whole file, however much of it the source plays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) file_duration_ms: Option<u64>,
+    /// Whether Lyra decodes the audio. Audio it can't is only ever sent whole, as it is: never
+    /// converted, segmented for HLS, or cut.
+    pub(crate) decodable: bool,
 }
 
 impl From<&SourceFormat> for SourceDescription {
@@ -187,6 +190,7 @@ impl From<&SourceFormat> for SourceDescription {
             channels: format.channel_count,
             bit_depth: format.bit_depth,
             file_duration_ms: format.file_duration_ms,
+            decodable: format.decodable(),
         }
     }
 }
@@ -353,6 +357,54 @@ pub(crate) fn transcoder_codec(codec: SourceCodec) -> Option<AudioCodec> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_of_audio_lyra_cant_decode_gives_way_to_another_source() -> anyhow::Result<()> {
+        let mut db = lyra_db::test_db::new_test_db()?;
+        let track_db_id = lyra_db::fixtures::insert_track(&mut db, "Track")?;
+        let folder = db
+            .exec_mut(agdb::QueryBuilder::insert().nodes().count(1).query())?
+            .ids()[0];
+        let image = lyra_db::fixtures::insert_file_entry(&mut db, folder, "image.ape")?;
+        let flac = lyra_db::fixtures::insert_file_entry(&mut db, folder, "track.flac")?;
+        for (entry, codec, cut) in [
+            (image, SourceCodec::Ape, true),
+            (flac, SourceCodec::Flac, false),
+        ] {
+            db.transaction_mut(|t| {
+                lyra_db::track_sources::upsert(
+                    t,
+                    track_db_id,
+                    entry,
+                    lyra_db::track_sources::TrackSourceUpsert {
+                        source_kind: if cut { "cue" } else { "embedded_tags" }.to_string(),
+                        source_key: entry.0.to_string(),
+                        is_primary: cut,
+                        start_ms: cut.then_some(0),
+                        end_ms: cut.then_some(60_000),
+                        format: SourceFormat {
+                            codec: Some(codec),
+                            ..Default::default()
+                        },
+                        gain: Default::default(),
+                    },
+                    None,
+                )
+            })?;
+        }
+        let track = lyra_db::tracks::get_by_id(&db, track_db_id)?.expect("track");
+
+        let candidates = candidates(&db, &track, false)?;
+
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.entry_db_id)
+                .collect::<Vec<_>>(),
+            vec![flac]
+        );
+        Ok(())
+    }
 
     #[cfg(unix)]
     pub(crate) fn changed_ns(version: &SourceVersion) -> i128 {

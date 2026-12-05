@@ -86,7 +86,7 @@ source_format_enum! {
 }
 
 source_format_enum! {
-    /// The encoding of the audio inside its container, named as FFmpeg names codecs.
+    /// The encoding of the audio inside its container.
     SourceCodec {
         Aac => "aac",
         Alac => "alac",
@@ -168,5 +168,55 @@ impl SourceFormat {
             .map(SourceCodec::is_lossless)
             .or_else(|| self.container.map(SourceContainer::is_lossless))
             .unwrap_or(false)
+    }
+
+    /// Whether Lyra decodes audio of this format. Audio it can't is only ever sent whole, as it
+    /// is: never converted, segmented for HLS, cut, or fingerprinted. Audio of unknown container
+    /// or codec is left to the decoder to read.
+    pub fn decodable(&self) -> bool {
+        let container = match self.container {
+            None
+            | Some(
+                SourceContainer::Aac
+                | SourceContainer::Aiff
+                | SourceContainer::Flac
+                | SourceContainer::M4a
+                | SourceContainer::Mp3
+                | SourceContainer::Ogg
+                | SourceContainer::Wav,
+            ) => true,
+            Some(SourceContainer::Ape | SourceContainer::Mpc | SourceContainer::WavPack) => false,
+        };
+        let codec = match self.codec {
+            None
+            | Some(
+                SourceCodec::Aac
+                | SourceCodec::Alac
+                | SourceCodec::Flac
+                | SourceCodec::Mp1
+                | SourceCodec::Mp2
+                | SourceCodec::Mp3
+                | SourceCodec::Opus
+                | SourceCodec::Vorbis
+                | SourceCodec::PcmF32Le
+                | SourceCodec::PcmF64Le
+                | SourceCodec::PcmS8
+                | SourceCodec::PcmS16Be
+                | SourceCodec::PcmS16Le
+                | SourceCodec::PcmS24Be
+                | SourceCodec::PcmS24Le
+                | SourceCodec::PcmS32Be
+                | SourceCodec::PcmS32Le
+                | SourceCodec::PcmU8,
+            ) => true,
+            Some(
+                SourceCodec::Ape
+                | SourceCodec::Musepack7
+                | SourceCodec::Musepack8
+                | SourceCodec::Speex
+                | SourceCodec::WavPack,
+            ) => false,
+        };
+        container && codec
     }
 }

@@ -67,7 +67,7 @@ lofty = "0.25.5"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 lyra-chromaprint = { path = "../lyra-chromaprint" }
 lyra-db = { path = "../lyra-db" }
-lyra-ffmpeg = { path = "../lyra-ffmpeg" }
+lyra-transcode = { path = "../lyra-transcode" }
 lyra-metadata = { path = "../lyra-metadata" }
 celes = "2.8.2"
 ipnet = "2"
@@ -84,6 +84,7 @@ rustix = { workspace = true, features = ["system"] }
 flate2 = { workspace = true }
 harmony-core = { path = "../harmony-core", features = ["testing"] }
 lyra-db = { path = "../lyra-db", features = ["testing"] }
+lyra-transcode = { path = "../lyra-transcode", features = ["testing"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 tar = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

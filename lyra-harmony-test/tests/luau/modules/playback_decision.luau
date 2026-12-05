@@ -36,6 +36,6 @@ assert(string.find(tostring(bad_depth_err), "bit_depth must be 16 or 24", 1, tru
 assert(errors.kind(bad_depth_err) == "invalid", `kind {errors.kind(bad_depth_err)}`)
 
 -- A request the stream would refuse raises its error instead.
-local ok, err = pcall(playback_sources.decide, fixture.ids.song, { format = "caf" })
-assert(not ok, "caf cannot be streamed")
+local ok, err = pcall(playback_sources.decide, fixture.ids.song, { format = "mp3", preferred_codecs = { "flac" } })
+assert(not ok, "mp3 doesn't hold flac")
 assert(errors.kind(err) == "invalid", `kind {errors.kind(err)}`)

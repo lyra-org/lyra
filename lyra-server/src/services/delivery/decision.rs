@@ -7,10 +7,11 @@ use lyra_db::track_sources::{
     SourceCodec,
     SourceContainer,
 };
-use lyra_ffmpeg::{
+use lyra_transcode::{
     AudioCodec,
     AudioFormat,
     AudioVbrMode,
+    EncoderProbe,
     Output,
 };
 use std::path::Path as FsPath;
@@ -18,13 +19,13 @@ use std::path::Path as FsPath;
 use super::{
     DeliveryError,
     ValidatedTrackSource,
-    probe::OwnEncode,
 };
 use crate::services::playback_sources::SourceDescription;
 
 const DEFAULT_LOSSY_BITRATE_KBPS: u32 = 192;
 const DEFAULT_VBR_CHANNELS: u32 = 2;
 
+#[derive(Default)]
 pub(crate) struct ValidatedRequest {
     pub(crate) format: Option<AudioFormat>,
     pub(crate) preferred_codecs: Vec<AudioCodec>,
@@ -87,13 +88,6 @@ fn parse_copy_profiles(
         .map(Some)
 }
 
-/// The formats `format` names, in [`lyra_ffmpeg::SUPPORTED_FORMATS`] order.
-pub(crate) fn supported_formats() -> impl Iterator<Item = AudioFormat> {
-    lyra_ffmpeg::SUPPORTED_FORMATS
-        .iter()
-        .filter_map(|name| AudioFormat::parse(name))
-}
-
 fn parse_preferred_codecs(codec: Option<String>) -> Result<Vec<AudioCodec>, DeliveryError> {
     let Some(codec) = codec else {
         return Ok(Vec::new());
@@ -109,7 +103,7 @@ fn parse_preferred_codecs(codec: Option<String>) -> Result<Vec<AudioCodec>, Deli
             DeliveryError::bad_request(format!(
                 "Unsupported codec: {}. Supported codecs: {:?}",
                 trimmed,
-                lyra_ffmpeg::SUPPORTED_CODECS
+                lyra_transcode::SUPPORTED_CODECS
             ))
         })?;
         preferred_codecs.push(parsed);
@@ -149,7 +143,7 @@ pub(crate) fn validate_request(
                 DeliveryError::bad_request(format!(
                     "Unsupported format: {}. Supported formats: {:?}",
                     fmt,
-                    lyra_ffmpeg::SUPPORTED_FORMATS
+                    lyra_transcode::SUPPORTED_FORMATS
                 ))
             })?;
             Some(parsed)
@@ -276,7 +270,7 @@ impl TranscodeKnobs {
                 "bitrate_bps must be greater than zero",
             ));
         }
-        let rates = lyra_ffmpeg::SUPPORTED_SAMPLE_RATES_HZ;
+        let rates = lyra_transcode::SUPPORTED_SAMPLE_RATES_HZ;
         if self.sample_rate_hz.is_some_and(|hz| !rates.contains(&hz)) {
             return Err(DeliveryError::bad_request(format!(
                 "sample_rate_hz must be between {} and {} Hz",
@@ -422,7 +416,7 @@ pub(crate) fn apply_transcode_policy(
         None => None,
         Some(hz) => {
             let delivered_hz =
-                encoded_sample_rate(output_codec, source.sample_rate_hz.unwrap_or(hz), Some(hz))?;
+                output_codec.encoded_sample_rate_hz(source.sample_rate_hz.unwrap_or(hz), Some(hz));
             if source
                 .sample_rate_hz
                 .is_some_and(|source_hz| delivered_hz >= source_hz)
@@ -547,37 +541,24 @@ pub(crate) fn apply_transcode_policy(
     })
 }
 
-/// The sample rate `codec`'s encoder produces from audio at `source_hz`, capped at `cap_hz`.
-fn encoded_sample_rate(
-    codec: AudioCodec,
-    source_hz: u32,
-    cap_hz: Option<u32>,
-) -> Result<u32, DeliveryError> {
-    codec
-        .encoded_sample_rate_hz(source_hz, cap_hz)
-        .map_err(|error| DeliveryError::Internal(error.into()))
-}
-
 /// The sample rate an encode with `codec` delivers, under a cap of `cap_hz`, of a source at
 /// `source_hz`, when known.
 pub(crate) fn delivered_sample_rate(
     codec: AudioCodec,
     cap_hz: Option<u32>,
     source_hz: Option<u32>,
-) -> Result<Option<u32>, DeliveryError> {
-    Ok(match (cap_hz, source_hz) {
-        (Some(cap), source_hz) => Some(encoded_sample_rate(
-            codec,
-            source_hz.unwrap_or(cap),
-            Some(cap),
-        )?),
-        (None, Some(source_hz)) => Some(encoded_sample_rate(codec, source_hz, None)?),
+) -> Option<u32> {
+    match (cap_hz, source_hz) {
+        (Some(cap), source_hz) => {
+            Some(codec.encoded_sample_rate_hz(source_hz.unwrap_or(cap), Some(cap)))
+        }
+        (None, Some(source_hz)) => Some(codec.encoded_sample_rate_hz(source_hz, None)),
         (None, None) => codec.native_sample_rate_hz(),
-    })
+    }
 }
 
-/// Which endpoint a decision is being resolved for. Decides both whether the
-/// output container has to be streamable and which content type is delivered.
+/// Which endpoint a decision is being resolved for. Decides whether the output is
+/// read as it is written, and which content type is delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeliveryTarget {
     Stream,
@@ -599,17 +580,17 @@ impl DeliveryTarget {
 ///
 /// `TargetBitrate` names the directive, not the outcome: it sets a target
 /// bitrate and nothing else, so an encoder that is variable-bitrate by default
-/// (libopus, for one) stays variable. It is not a claim of constant bitrate.
+/// (Opus, for one) stays variable. It is not a claim of constant bitrate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum RateControl {
     TargetBitrate { bitrate_kbps: u32 },
     Abr { bitrate_kbps: u32 },
-    Quality(i32),
+    Quality(u8),
 }
 
 impl RateControl {
     /// The target bitrate and VBR quality a description reports for `rate_control`.
-    pub(crate) fn described(rate_control: Option<Self>) -> (Option<u32>, Option<i32>) {
+    pub(crate) fn described(rate_control: Option<Self>) -> (Option<u32>, Option<u8>) {
         match rate_control {
             Some(Self::TargetBitrate { bitrate_kbps } | Self::Abr { bitrate_kbps }) => {
                 (Some(bitrate_kbps.saturating_mul(1000)), None)
@@ -647,14 +628,14 @@ impl RateControl {
     /// `output` encoding under this rate control.
     pub(crate) fn apply(self, output: Output) -> Output {
         match self {
-            Self::Quality(quality) => output.audio_global_quality(quality),
+            Self::Quality(quality) => output.audio_quality(quality),
             Self::Abr { bitrate_kbps } => output.audio_abr_bitrate_kbps(bitrate_kbps),
             Self::TargetBitrate { bitrate_kbps } => output.audio_bitrate_kbps(bitrate_kbps),
         }
     }
 }
 
-/// Encoder settings as they are actually handed to ffmpeg, after the lossy
+/// Encoder settings as they are actually handed to the encoder, after the lossy
 /// rate-control defaults and the VBR gate have been applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EncoderSettings {
@@ -732,7 +713,7 @@ pub(crate) struct DeliveryDecision {
     pub(crate) output_format: AudioFormat,
     pub(crate) codec: AudioCodec,
     pub(crate) content_type: &'static str,
-    /// The source file can be served verbatim; no ffmpeg run is needed.
+    /// The source file can be served verbatim; no transcode is needed.
     pub(crate) direct_passthrough: bool,
     pub(crate) encoder: EncoderSettings,
     /// The sample rate of the delivered audio, when known: the encoder's rate for an encode.
@@ -742,11 +723,6 @@ pub(crate) struct DeliveryDecision {
 }
 
 impl DeliveryDecision {
-    /// The source file streams in any container; only an encoded output depends on the muxer.
-    pub(crate) fn is_streamable(&self) -> bool {
-        self.direct_passthrough || self.output_format.supports_streaming()
-    }
-
     pub(crate) fn configure_output(&self, output: Output) -> Output {
         let mut output = output.audio_format(self.output_format).codec(self.codec);
         if let Some(rate_control) = self.encoder.rate_control {
@@ -777,15 +753,15 @@ pub(crate) struct DeliveryDescription {
     pub(crate) reasons: Vec<&'static str>,
     /// The delivered file format, as the `format` request option names it.
     pub(crate) container: &'static str,
-    /// The delivered audio codec, as FFmpeg names it; the source's codec when it is served as it
-    /// is, and absent when that is unknown.
+    /// The delivered audio codec, as the `codec` request option names it; the source's codec when
+    /// it is served as it is, and absent when that is unknown.
     pub(crate) codec: Option<&'static str>,
     pub(crate) content_type: &'static str,
     /// A lossy encode's target bitrate, or the source's bitrate when it is served as it is; absent
     /// for a lossless encode and for quality-based VBR.
     pub(crate) bitrate_bps: Option<u32>,
     /// The encoder's VBR quality, when it encodes by quality rather than bitrate.
-    pub(crate) vbr_quality: Option<i32>,
+    pub(crate) vbr_quality: Option<u8>,
     pub(crate) sample_rate_hz: Option<u32>,
     pub(crate) channels: Option<u32>,
     /// The bits per sample of lossless audio; absent for lossy audio and when unknown.
@@ -834,7 +810,7 @@ impl DeliveryDecision {
 fn source_encoding(source: &ValidatedTrackSource) -> Option<(AudioFormat, AudioCodec)> {
     let format = source.entry_format?;
     let codec = source.source_codec?;
-    (codec.ffmpeg_encoder().is_some() && format.supports_codec(codec)).then_some((format, codec))
+    (codec.encodes() && format.supports_codec(codec)).then_some((format, codec))
 }
 
 /// The policy for re-encoding `source` in its own codec, `codec`, where it would otherwise be
@@ -858,10 +834,34 @@ fn source_codec_policy(
     Ok(policy)
 }
 
+/// An encode of a source in its own codec, as its encoder sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OwnEncode {
+    codec: AudioCodec,
+    sample_rate_hz: u32,
+    channels: u32,
+    rate_control: Option<RateControl>,
+}
+
+impl OwnEncode {
+    /// What this encode's encoder takes, as a delivery configures it; `None` when it refuses
+    /// these settings.
+    fn probe(self) -> Option<EncoderProbe> {
+        let format = self.codec.preferred_format()?;
+        let mut output = Output::stream(std::io::sink())
+            .audio_format(format)
+            .codec(self.codec);
+        if let Some(rate_control) = self.rate_control {
+            output = rate_control.apply(output);
+        }
+        output.probe_encoder(self.sample_rate_hz, self.channels)
+    }
+}
+
 /// The encode of `source` in its lossy own codec, `codec`, under `policy`, as a probe of its encoder
 /// sees it. `None` when the source's sample rate or channel count is unknown, or it has more than
 /// two channels, whose layout a probe can't know: the encode then isn't probed, and isn't used.
-pub(crate) fn own_encode(
+fn own_encode(
     codec: AudioCodec,
     policy: &TranscodePolicy,
     source: &ValidatedTrackSource,
@@ -873,35 +873,10 @@ pub(crate) fn own_encode(
     };
     Ok(Some(OwnEncode {
         codec,
-        sample_rate_hz: encoded_sample_rate(codec, source_hz, policy.sample_rate_hz)?,
+        sample_rate_hz: codec.encoded_sample_rate_hz(source_hz, policy.sample_rate_hz),
         channels,
         rate_control: EncoderSettings::resolve(codec, policy).rate_control,
     }))
-}
-
-/// The encodes of `source` in its own codec that a delivery of it may use, for each way of
-/// preferring VBR: a trimmed lossy source's, which only a probe of the encoder can tell it takes.
-pub(crate) fn own_encodes(source: &ValidatedTrackSource) -> Result<Vec<OwnEncode>, DeliveryError> {
-    let Some(codec) = source
-        .source_codec
-        .filter(|codec| source.is_trimmed() && !codec.is_lossless())
-    else {
-        return Ok(Vec::new());
-    };
-    let mut encodes = Vec::new();
-    for prefer_vbr in [false, true] {
-        let knobs = TranscodeKnobs {
-            prefer_vbr: Some(prefer_vbr),
-            ..TranscodeKnobs::default()
-        };
-        let policy = source_codec_policy(knobs, codec, source)?;
-        if let Some(encode) = own_encode(codec, &policy, source)?
-            && !encodes.contains(&encode)
-        {
-            encodes.push(encode);
-        }
-    }
-    Ok(encodes)
 }
 
 /// The kilobits per second an encoder targets for `bitrate_bps`, rounded up, or the default
@@ -981,12 +956,10 @@ pub(crate) fn choose_source_audio(
         return Ok(SourceAudioChoice::Convert);
     };
     if !codec.is_lossless() {
-        let Some(probe) = own_encode(codec, &policy, source)?
-            .and_then(|encode| source.own_encodes.probe(&encode))
-        else {
+        let Some(probe) = own_encode(codec, &policy, source)?.and_then(OwnEncode::probe) else {
             return Ok(SourceAudioChoice::Convert);
         };
-        // An encoder that lowers a target it can't use, as FFmpeg's AAC encoder does for low
+        // An encoder that lowers a target it can't use, as the AAC encoder does for low
         // sample rates, encodes at what it reports, which the delivery then describes and keys.
         if let Some(bitrate_bps) = probe.bitrate_bps {
             policy.encoder_bitrate_bps = Some(bitrate_bps);
@@ -1002,12 +975,26 @@ pub(crate) fn choose_source_audio(
 /// decides whether it is sent as it is, re-encoded in its own format and codec, or converted
 /// with the codec `copy` falls back to, resolved only then. Otherwise the preferences' codec
 /// encodes it.
+///
+/// A source the transcoder can't decode is sent whole, as it is, whatever the request asks.
 pub(crate) fn resolve_delivery(
     validated: &ValidatedRequest,
     source: &ValidatedTrackSource,
     knobs: TranscodeKnobs,
     target: DeliveryTarget,
 ) -> Result<DeliveryDecision, DeliveryError> {
+    let as_is;
+    let (validated, knobs) = if source.format.decodable() {
+        (validated, knobs)
+    } else if source.is_trimmed() {
+        return Err(DeliveryError::bad_request(
+            "The source's audio can't be decoded, so it is only sent whole, and can't be cut for \
+             a CUE segment or a start offset",
+        ));
+    } else {
+        as_is = ValidatedRequest::default();
+        (&as_is, TranscodeKnobs::default())
+    };
     let allow_copy = validated.allows_copy_of(source);
     let copy_only = !validated.preferred_codecs.is_empty()
         && validated
@@ -1033,16 +1020,7 @@ pub(crate) fn resolve_delivery(
         source.entry_format,
         allow_copy,
     )?;
-    if matches!(copy_codec, AudioCodec::Copy) && !allow_copy {
-        return Err(DeliveryError::bad_request(format!(
-            "Format '{}' only copies its source, and the source is not in copy_profiles",
-            copy_output_format.extension()
-        )));
-    }
-
-    let copies_source =
-        matches!(copy_codec, AudioCodec::Copy) && source.entry_format == Some(copy_output_format);
-    let (output_format, codec, policy) = if copies_source {
+    let (output_format, codec, policy) = if matches!(copy_codec, AudioCodec::Copy) {
         let fallback = resolve_output_format(
             validated.format,
             &validated.preferred_codecs,
@@ -1093,12 +1071,6 @@ pub(crate) fn resolve_delivery(
                 )
             }
         }
-    } else if matches!(copy_codec, AudioCodec::Copy) && source.is_trimmed() {
-        return Err(DeliveryError::bad_request(format!(
-            "Format '{}' only copies its source, which can't be cut sample-accurately for a CUE \
-             segment or a start offset",
-            copy_output_format.extension()
-        )));
     } else {
         (
             copy_output_format,
@@ -1136,7 +1108,7 @@ pub(crate) fn resolve_delivery(
     let sample_rate_hz = if direct_passthrough {
         source.format.sample_rate_hz
     } else {
-        delivered_sample_rate(codec, encoder.sample_rate_hz, source.format.sample_rate_hz)?
+        delivered_sample_rate(codec, encoder.sample_rate_hz, source.format.sample_rate_hz)
     };
     let decision = DeliveryDecision {
         output_format,
@@ -1153,18 +1125,6 @@ pub(crate) fn resolve_delivery(
         sample_rate_hz,
         reasons,
     };
-    if target.is_streaming() && !decision.is_streamable() {
-        let streamable = supported_formats()
-            .filter(AudioFormat::supports_streaming)
-            .map(|format| format.as_str())
-            .collect::<Vec<_>>();
-        return Err(DeliveryError::bad_request(format!(
-            "Format '{}' does not support streaming. Use /api/download or choose a streamable format ({}).",
-            output_format.extension(),
-            streamable.join(", ")
-        )));
-    }
-
     Ok(decision)
 }
 
@@ -1190,13 +1150,12 @@ mod tests {
     use crate::services::delivery::{
         DeliveryError,
         ValidatedTrackSource,
-        probe::probe_own_encodes_now,
     };
     use lyra_db::track_sources::{
         SourceCodec,
         SourceContainer,
     };
-    use lyra_ffmpeg::{
+    use lyra_transcode::{
         AudioCodec,
         AudioFormat,
         Output,
@@ -1240,7 +1199,7 @@ mod tests {
             sample_rate_hz: None,
             reasons: Default::default(),
         }
-        .configure_output(Output::with_callback(|_| 0))
+        .configure_output(Output::stream(std::io::sink()))
     }
 
     fn flac_source(start_ms: Option<u64>, end_ms: Option<u64>) -> ValidatedTrackSource {
@@ -1262,7 +1221,6 @@ mod tests {
                 file_duration_ms: Some(20_000),
                 ..Default::default()
             },
-            own_encodes: Default::default(),
         }
     }
 
@@ -1304,12 +1262,12 @@ mod tests {
         };
         assert_eq!(
             EncoderSettings::resolve(AudioCodec::Mp3, &policy).rate_control,
-            Some(RateControl::Quality(2)),
+            Some(RateControl::Quality(75)),
             "the 192 kbps default must drive the VBR gate when no bitrate is requested, and the quality-mode result must not also carry a bitrate the encoder never receives"
         );
 
         let output = configure(AudioFormat::Mp3, AudioCodec::Mp3, &policy);
-        assert_eq!(output.configured_audio_global_quality(), Some(2));
+        assert_eq!(output.configured_audio_quality(), Some(75));
         assert_eq!(output.configured_audio_bitrate_kbps(), None);
     }
 
@@ -1333,7 +1291,7 @@ mod tests {
         let output = configure(AudioFormat::Mp3, AudioCodec::Mp3, &policy);
         assert_eq!(output.configured_audio_bitrate_kbps(), Some(64));
         assert!(output.configured_audio_abr());
-        assert_eq!(output.configured_audio_global_quality(), None);
+        assert_eq!(output.configured_audio_quality(), None);
     }
 
     #[test]
@@ -1356,7 +1314,7 @@ mod tests {
         let output = configure(AudioFormat::Opus, AudioCodec::Opus, &policy);
         assert_eq!(output.configured_audio_bitrate_kbps(), Some(128));
         assert!(!output.configured_audio_abr());
-        assert_eq!(output.configured_audio_global_quality(), None);
+        assert_eq!(output.configured_audio_quality(), None);
     }
 
     #[test]
@@ -1378,7 +1336,7 @@ mod tests {
 
         let output = configure(AudioFormat::Flac, AudioCodec::Flac, &policy);
         assert_eq!(output.configured_audio_bitrate_kbps(), None);
-        assert_eq!(output.configured_audio_global_quality(), None);
+        assert_eq!(output.configured_audio_quality(), None);
         assert_eq!(
             output.configured_sample_rate_hz(),
             Some(48_000),
@@ -1405,7 +1363,7 @@ mod tests {
 
         let output = configure(AudioFormat::Flac, AudioCodec::Copy, &policy);
         assert_eq!(output.configured_audio_bitrate_kbps(), None);
-        assert_eq!(output.configured_audio_global_quality(), None);
+        assert_eq!(output.configured_audio_quality(), None);
     }
 
     fn knobs(
@@ -1446,7 +1404,7 @@ mod tests {
 
     #[test]
     fn policy_rejects_an_unsupported_sample_rate() {
-        let (min, max) = lyra_ffmpeg::SUPPORTED_SAMPLE_RATES_HZ.into_inner();
+        let (min, max) = lyra_transcode::SUPPORTED_SAMPLE_RATES_HZ.into_inner();
         for hz in [0, 1, min - 1, max + 1, u32::MAX] {
             let err = apply_transcode_policy(
                 knobs(None, Some(hz), None),
@@ -1725,12 +1683,12 @@ mod tests {
     #[test]
     fn validate_request_parses_ordered_codec_preferences() {
         let validated = validate_request(
-            Some("webm".to_string()),
+            Some("ogg".to_string()),
             Some("copy, opus,vorbis".to_string()),
             None,
         )
         .expect("ordered codec preferences should parse");
-        assert_eq!(validated.format, Some(AudioFormat::Webm));
+        assert_eq!(validated.format, Some(AudioFormat::Ogg));
         assert_eq!(
             validated.preferred_codecs,
             vec![AudioCodec::Copy, AudioCodec::Opus, AudioCodec::Vorbis]
@@ -1855,35 +1813,6 @@ mod tests {
             decision.encoder.rate_control, None,
             "lossless re-encodes carry no bitrate"
         );
-    }
-
-    #[test]
-    fn resolve_delivery_rejects_a_non_streamable_final_format() {
-        let source = flac_source(None, None);
-        // This is otherwise a valid remux decision; only the stream target cannot carry it.
-        let validated = validate_request(Some("caf".to_string()), None, None).expect("caf parses");
-
-        let err = resolve_delivery(
-            &validated,
-            &source,
-            TranscodeKnobs::default(),
-            DeliveryTarget::Stream,
-        )
-        .expect_err("caf cannot be streamed");
-        assert_eq!(
-            bad_request_message(err),
-            "Format 'caf' does not support streaming. \
-             Use /api/download or choose a streamable format \
-             (mp3, flac, wav, ogg, webm, aac, m4a, opus, aiff, alac, wma)."
-        );
-
-        resolve_delivery(
-            &validated,
-            &source,
-            TranscodeKnobs::default(),
-            DeliveryTarget::Download,
-        )
-        .expect("the same request is fine for download");
     }
 
     #[test]
@@ -2016,8 +1945,7 @@ mod tests {
         knobs: TranscodeKnobs,
     ) -> DeliveryDecision {
         let validated = validate_request(None, codec.map(str::to_string), None).expect("parses");
-        let source = probe_own_encodes_now(source.clone());
-        resolve_delivery(&validated, &source, knobs, DeliveryTarget::Stream)
+        resolve_delivery(&validated, source, knobs, DeliveryTarget::Stream)
             .expect("the request resolves")
     }
 
@@ -2100,7 +2028,7 @@ mod tests {
             Some(RateControl::TargetBitrate { bitrate_kbps: 24 })
         );
 
-        // libvorbis takes no more than about 42 kbps at 8 kHz mono, so the default can't be
+        // Vorbis takes no more than about 42 kbps at 8 kHz mono, so the default can't be
         // encoded in the source's own codec.
         let unknown = stream_with(
             &vorbis_source(8_000, 1, None),
@@ -2125,29 +2053,26 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "requires FFmpeg C APIs")]
+    #[cfg_attr(miri, ignore = "encodes audio, too slow under Miri")]
     fn trimmed_low_rate_vorbis_encodes_as_resolved() {
         let dir = tempfile::tempdir().expect("tempdir");
         let input = dir.path().join("low.ogg");
-        lyra_ffmpeg::FfmpegContext::builder()
-            .input(concat!(
+        lyra_transcode::Transcode::new(
+            concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/assets/metadata/integration_track.flac"
-            ))
-            .output(
-                Output::new(&input)
-                    .audio_format(AudioFormat::Ogg)
-                    .codec(AudioCodec::Vorbis)
-                    .sample_rate_hz(8_000)
-                    .channels(1)
-                    .audio_bitrate_kbps(24),
-            )
-            .build()
-            .expect("the fixture encode builds")
-            .start()
-            .expect("the fixture encode starts")
-            .wait()
-            .expect("the fixture encodes");
+            ),
+            Output::seekable(std::fs::File::create(&input).expect("fixture file"))
+                .audio_format(AudioFormat::Ogg)
+                .codec(AudioCodec::Vorbis)
+                .sample_rate_hz(8_000)
+                .channels(1)
+                .audio_bitrate_kbps(24),
+        )
+        .start()
+        .expect("the fixture encode starts")
+        .wait()
+        .expect("the fixture encodes");
 
         for bitrate_bps in [Some(24_000), None] {
             let mut source = vorbis_source(8_000, 1, bitrate_bps);
@@ -2155,19 +2080,17 @@ mod tests {
             source.end_ms = Some(1_500);
             let decision = stream_with(&source, Some("copy,opus"), TranscodeKnobs::default());
             let output = dir.path().join(format!("out-{bitrate_bps:?}"));
-            lyra_ffmpeg::FfmpegContext::builder()
-                .input(input.to_string_lossy())
-                .start_ms(source.start_ms)
-                .end_ms(source.end_ms)
-                .output(decision.configure_output(Output::new(&output)))
-                .build()
-                .expect("the encode builds")
-                .start()
-                .expect("the encode starts")
-                .wait()
-                .unwrap_or_else(|err| {
-                    panic!("{bitrate_bps:?}: {:?} failed: {err}", decision.codec)
-                });
+            let file = std::fs::File::create(&output).expect("output file");
+            lyra_transcode::Transcode::new(
+                &input,
+                decision.configure_output(Output::seekable(file)),
+            )
+            .start_ms(source.start_ms)
+            .end_ms(source.end_ms)
+            .start()
+            .expect("the encode starts")
+            .wait()
+            .unwrap_or_else(|err| panic!("{bitrate_bps:?}: {:?} failed: {err}", decision.codec));
             assert!(
                 std::fs::metadata(&output).expect("output written").len() > 0,
                 "{bitrate_bps:?}"
@@ -2229,7 +2152,7 @@ mod tests {
         mono.format.channel_count = Some(1);
         assert_eq!(
             stream_with(&mono, None, vbr).encoder.rate_control,
-            Some(RateControl::Quality(2))
+            Some(RateControl::Quality(75))
         );
 
         let stereo = mp3_source(Some(1_000), Some(96_000));
@@ -2257,7 +2180,7 @@ mod tests {
             let validated = validate_request(None, Some("copy".to_string()), None).expect("parses");
             let err = resolve_delivery(
                 &validated,
-                &probe_own_encodes_now(mp3_source(start_ms, Some(320_000))),
+                &mp3_source(start_ms, Some(320_000)),
                 resample,
                 DeliveryTarget::Stream,
             )
@@ -2301,27 +2224,13 @@ mod tests {
     }
 
     #[test]
-    fn resolve_delivery_takes_no_own_lossy_codec_for_an_unprobed_source() {
-        let validated =
-            validate_request(None, Some("copy,opus".to_string()), None).expect("parses");
-        let decision = resolve_delivery(
-            &validated,
-            &mp3_source(Some(1_000), Some(320_000)),
-            TranscodeKnobs::default(),
-            DeliveryTarget::Stream,
-        )
-        .expect("the request resolves");
-        assert_eq!(decision.codec, AudioCodec::Opus);
-    }
-
-    #[test]
     fn resolve_delivery_judges_vbr_in_the_kilobits_the_encoder_takes() {
         let vbr = TranscodeKnobs {
             prefer_vbr: Some(true),
             ..TranscodeKnobs::default()
         };
         for (bitrate_bps, rate_control) in [
-            (244_000, RateControl::Quality(0)),
+            (244_000, RateControl::Quality(90)),
             (244_999, RateControl::Abr { bitrate_kbps: 245 }),
         ] {
             let source = mp3_source(Some(1_000), Some(bitrate_bps));
@@ -2342,39 +2251,6 @@ mod tests {
                 "{bitrate_bps}"
             );
         }
-    }
-
-    #[test]
-    fn resolve_delivery_refuses_to_remux_a_trimmed_source() {
-        let mut wav = flac_source(None, None);
-        wav.entry_format = Some(AudioFormat::Wav);
-        wav.source_codec = Some(AudioCodec::PcmS16Le);
-        let validated = validate_request(Some("caf".to_string()), None, None).expect("parses");
-
-        let whole = resolve_delivery(
-            &validated,
-            &wav,
-            TranscodeKnobs::default(),
-            DeliveryTarget::Download,
-        )
-        .expect("a whole wav remuxes");
-        assert_eq!(whole.codec, AudioCodec::Copy);
-        assert!(!whole.direct_passthrough);
-
-        let trimmed = crate::services::delivery::apply_request_start_offset(wav, Some(1_001))
-            .expect("the offset applies");
-        let err = resolve_delivery(
-            &validated,
-            &trimmed,
-            TranscodeKnobs::default(),
-            DeliveryTarget::Download,
-        )
-        .expect_err("caf only copies");
-        assert_eq!(
-            bad_request_message(err),
-            "Format 'caf' only copies its source, which can't be cut sample-accurately for a CUE \
-             segment or a start offset"
-        );
     }
 
     #[test]
@@ -2402,7 +2278,7 @@ mod tests {
         let resolve = |source: &ValidatedTrackSource| {
             resolve_delivery(
                 &validated,
-                &probe_own_encodes_now(source.clone()),
+                source,
                 TranscodeKnobs::default(),
                 DeliveryTarget::Stream,
             )
@@ -2543,24 +2419,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_delivery_rejects_caf_when_the_pair_is_not_listed() {
-        let validated =
-            validate_request(Some("caf".to_string()), None, Some("m4a/aac".to_string()))
-                .expect("the request parses");
-        let err = resolve_delivery(
-            &validated,
-            &m4a_source(Some(SourceCodec::Alac)),
-            TranscodeKnobs::default(),
-            DeliveryTarget::Download,
-        )
-        .expect_err("caf only copies");
-        assert_eq!(
-            bad_request_message(err),
-            "Format 'caf' only copies its source, and the source is not in copy_profiles"
-        );
-    }
-
-    #[test]
     fn validate_request_reads_copy_profiles() {
         for copy_profiles in ["", " ", ",,"] {
             let validated =
@@ -2607,10 +2465,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_delivery_clamps_wma_source_bitrate_to_the_opus_channel_limit() {
-        let mut source = flac_source(None, None);
-        source.entry_format = Some(AudioFormat::Wma);
-        source.source_codec = Some(AudioCodec::Wma);
+    fn resolve_delivery_clamps_source_bitrate_to_the_opus_channel_limit() {
+        let mut source = m4a_source(Some(SourceCodec::Aac));
         source.format.bitrate_bps = Some(768_000);
         source.format.channel_count = Some(2);
         let validated =
@@ -2626,7 +2482,7 @@ mod tests {
             },
             DeliveryTarget::Download,
         )
-        .expect("the WMA source can be transcoded to Opus");
+        .expect("the source can be transcoded to Opus");
 
         assert_eq!(decision.output_format, AudioFormat::Opus);
         assert_eq!(decision.codec, AudioCodec::Opus);
@@ -2827,7 +2683,7 @@ mod tests {
         assert_eq!(decision.encoder.bit_depth, Some(24));
         assert_eq!(
             decision
-                .configure_output(Output::with_callback(|_| 0))
+                .configure_output(Output::stream(std::io::sink()))
                 .configured_bit_depth(),
             Some(24)
         );
@@ -2842,5 +2698,56 @@ mod tests {
 
         assert_eq!(decision.encoder.bit_depth, Some(16));
         assert_eq!(decision.reasons.names(), vec!["container"]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sets up encoders, too slow under Miri")]
+    fn own_codec_encodes_are_taken_at_common_rates() {
+        for codec in [
+            AudioCodec::Mp3,
+            AudioCodec::Aac,
+            AudioCodec::Vorbis,
+            AudioCodec::Opus,
+        ] {
+            for (source_hz, channels) in [(44_100, 1), (44_100, 2), (48_000, 1), (48_000, 2)] {
+                let sample_rate_hz = codec.encoded_sample_rate_hz(source_hz, None);
+                for rate_control in [
+                    RateControl::TargetBitrate { bitrate_kbps: 192 },
+                    RateControl::TargetBitrate { bitrate_kbps: 96 },
+                    RateControl::resolve(codec, 128, Some(channels), true),
+                ] {
+                    let encode = super::OwnEncode {
+                        codec,
+                        sample_rate_hz,
+                        channels,
+                        rate_control: Some(rate_control),
+                    };
+                    let probe = encode
+                        .probe()
+                        .unwrap_or_else(|| panic!("{encode:?} is refused"));
+                    match rate_control {
+                        RateControl::TargetBitrate { bitrate_kbps } => assert!(
+                            probe
+                                .bitrate_bps
+                                .is_some_and(|bps| bps > 0 && bps <= bitrate_kbps * 1000),
+                            "{encode:?}: {probe:?}"
+                        ),
+                        RateControl::Quality(_) => {
+                            assert_eq!(probe.bitrate_bps, None, "{encode:?}")
+                        }
+                        RateControl::Abr { .. } => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aac_past_stereo_is_converted_and_segmented() {
+        let mut source = m4a_source(Some(SourceCodec::Aac));
+        source.format.channel_count = Some(6);
+        let decision = stream_with(&source, Some("flac"), TranscodeKnobs::default());
+        assert_eq!(decision.codec, AudioCodec::Flac);
+        assert!(crate::services::delivery::segmentable(&source));
     }
 }

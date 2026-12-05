@@ -31,6 +31,7 @@ use crate::services::plugin_scope::PluginId;
 use crate::services::providers::provider_registry;
 use crate::services::providers::teardown_plugin_providers;
 use crate::services::testing::{
+    CapturedLogs,
     FakePluginDispatch,
     FakeResponse,
     init_default_test_state,
@@ -1118,36 +1119,6 @@ async fn a_reload_during_the_release_refresh_reaches_the_new_handlers() -> anyho
     Ok(())
 }
 
-#[derive(Clone, Default)]
-struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl CapturedLogs {
-    fn count(&self, needle: &str) -> usize {
-        String::from_utf8_lossy(&self.0.lock().expect("logs"))
-            .matches(needle)
-            .count()
-    }
-}
-
-impl std::io::Write for CapturedLogs {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("logs").extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
 /// The current-thread runtime keeps the spawned refresh under the test's log subscriber.
 #[tokio::test]
 async fn a_provider_gone_for_the_rest_of_a_refresh_skips_its_items_with_one_log_line()
@@ -1155,12 +1126,7 @@ async fn a_provider_gone_for_the_rest_of_a_refresh_skips_its_items_with_one_log_
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let logs = CapturedLogs::default();
-    let _logs = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .finish(),
-    );
+    let _logs = logs.capture();
     let dispatch = FakePluginDispatch::install();
     let gate = Arc::new(Semaphore::new(0));
     let handler = dispatch.add(held(&gate));
@@ -1176,8 +1142,13 @@ async fn a_provider_gone_for_the_rest_of_a_refresh_skips_its_items_with_one_log_
 
     assert_eq!(dispatch.calls(handler).len(), 1);
     assert_eq!(settled_units(&progress).await?, (1, 2, 0, 3));
-    assert_eq!(logs.count("provider has no handler registered"), 1);
-    assert_eq!(logs.count("vanishing"), 1);
+    assert_eq!(
+        logs.text()
+            .matches("provider has no handler registered")
+            .count(),
+        1
+    );
+    assert_eq!(logs.text().matches("vanishing").count(), 1);
     Ok(())
 }
 
@@ -1281,12 +1252,7 @@ async fn a_scan_settles_its_planned_units_and_asks_no_other_provider() -> anyhow
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let logs = CapturedLogs::default();
-    let _logs = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .finish(),
-    );
+    let _logs = logs.capture();
     let dispatch = FakePluginDispatch::install();
     let steady = dispatch.add(answering_null());
     let vanished = dispatch.add(answering_null());
@@ -1324,7 +1290,12 @@ async fn a_scan_settles_its_planned_units_and_asks_no_other_provider() -> anyhow
     assert!(dispatch.calls(vanished).is_empty());
     assert!(dispatch.calls(newcomer).is_empty());
     assert_eq!(settled_units(&progress).await?, (2, 2, 0, 4));
-    assert_eq!(logs.count("provider has no handler registered"), 1);
+    assert_eq!(
+        logs.text()
+            .matches("provider has no handler registered")
+            .count(),
+        1
+    );
     Ok(())
 }
 

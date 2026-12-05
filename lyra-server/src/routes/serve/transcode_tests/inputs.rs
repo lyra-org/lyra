@@ -44,6 +44,30 @@ async fn check_lossy(name: &'static str, length: Length, min_snr_db: f64) -> any
 /// their difference.
 const DECODERS_AGREE_DB: f64 = 50.0;
 
+/// Checks the FLAC of `name` against `ffmpeg`'s decode of it, frame for frame: HE-AAC, whose
+/// encoder leaves the SBR decoder's delay out of the priming it gives, so that the audio lags its
+/// signal in both.
+async fn check_decoded(name: &'static str) -> anyhow::Result<()> {
+    let track = whole(name);
+    let library = Library::of(&[track]).await?;
+    let delivered = library
+        .serve(track, request("flac", None), DeliveryTarget::Download)
+        .await?;
+    let clip = track.input().clip;
+    delivered.assert_stream("flac", "flac", clip.rate, clip.channels);
+    let source = decode(&track.input().path(), None);
+    let decoded = &delivered.decoded;
+    assert_eq!(decoded.frames(), source.frames(), "{name}: frames");
+    for channel in 0..clip.channels {
+        let snr = snr_db(&decoded.channel(channel), &source.channel(channel));
+        assert!(
+            snr >= DECODERS_AGREE_DB,
+            "{name}: channel {channel} is {snr:.1} dB above its difference from the input's decode"
+        );
+    }
+    Ok(())
+}
+
 /// Checks that `name` is served as it is, as a stream asking for nothing else gets it.
 async fn check_served_as_is(name: &'static str, content_type: &str) -> anyhow::Result<()> {
     let track = whole(name);
@@ -95,6 +119,36 @@ async fn aac_in_m4a_with_an_edit_list_and_itunsmpb() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn aac_5_1_in_m4a() -> anyhow::Result<()> {
+    check_lossy("aac-51.m4a", Length::Exact, 20.0).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aac_5_1_in_adts_keeps_its_priming() -> anyhow::Result<()> {
+    check_lossy("aac-51.aac", Length::Primed(1_024), 20.0).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn he_aac_in_m4a_with_an_edit_list() -> anyhow::Result<()> {
+    check_decoded("he-aac.m4a").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn he_aac_in_adts_keeps_its_priming() -> anyhow::Result<()> {
+    check_decoded("he-aac.aac").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn he_aac_v2_in_m4a_with_an_edit_list() -> anyhow::Result<()> {
+    check_decoded("he-aac-v2.m4a").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn he_aac_v2_in_adts_keeps_its_priming() -> anyhow::Result<()> {
+    check_decoded("he-aac-v2.aac").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn vorbis_stereo() -> anyhow::Result<()> {
     check_lossy("vorbis-stereo.ogg", Length::Exact, 30.0).await
 }
@@ -105,6 +159,6 @@ async fn opus_stereo() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn aac_5_1_is_served_as_it_is() -> anyhow::Result<()> {
-    check_served_as_is("aac-51.m4a", "audio/mp4").await
+async fn speex_is_served_as_it_is() -> anyhow::Result<()> {
+    check_served_as_is("speex.spx", "audio/ogg").await
 }

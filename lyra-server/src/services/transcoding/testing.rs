@@ -8,6 +8,7 @@
 //! which read outputs back. A test that needs either program fails when it is not on `PATH`.
 
 use std::{
+    ffi::OsStr,
     path::{
         Path,
         PathBuf,
@@ -188,6 +189,11 @@ pub(crate) const INPUTS: &[Input] = &[
     input("aac.aac", Sweep, 44_100, 2, 44_100),
     input("aac.m4a", Sweep, 44_100, 2, 44_100),
     input("aac-51.m4a", Sweep, 48_000, 6, 24_000),
+    input("aac-51.aac", Sweep, 48_000, 6, 24_000),
+    input("he-aac.m4a", Sweep, 44_100, 2, 44_100),
+    input("he-aac.aac", Sweep, 44_100, 2, 44_100),
+    input("he-aac-v2.m4a", Melody, 44_100, 2, 308_700),
+    input("he-aac-v2.aac", Melody, 44_100, 2, 44_100),
     input("vorbis-mono.ogg", Sweep, 44_100, 1, 44_100),
     input("vorbis-stereo.ogg", Sweep, 44_100, 2, 44_100),
     input("vorbis-51.ogg", Sweep, 48_000, 6, 24_000),
@@ -213,7 +219,7 @@ impl Input {
 }
 
 /// Runs one of FFmpeg's programs, failing the test when it is missing or fails.
-fn run_tool(program: &str, args: &[&std::ffi::OsStr]) -> Vec<u8> {
+fn run_tool(program: &str, args: &[&OsStr]) -> Vec<u8> {
     let output = match Command::new(program).args(args).output() {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => panic!(
@@ -246,21 +252,32 @@ pub(crate) struct Probed {
     pub(crate) bits: Option<u32>,
 }
 
-pub(crate) fn probe(path: &Path) -> Probed {
+/// `path` as the input of one of FFmpeg's programs, read with the demuxer it detects or with
+/// `demuxer`, which a stream too short for detection needs.
+fn input_args<'a>(path: &'a Path, demuxer: Option<&'a str>) -> Vec<&'a OsStr> {
+    let mut args: Vec<&OsStr> =
+        demuxer.map_or_else(Vec::new, |demuxer| vec!["-f".as_ref(), demuxer.as_ref()]);
+    args.extend(["-i".as_ref(), path.as_os_str()]);
+    args
+}
+
+pub(crate) fn probe(path: &Path, demuxer: Option<&str>) -> Probed {
     let stdout = run_tool(
         "ffprobe",
         &[
-            "-v".as_ref(),
-            "error".as_ref(),
-            "-select_streams".as_ref(),
-            "a:0".as_ref(),
-            "-show_entries".as_ref(),
-            "format=format_name:stream=codec_name,sample_rate,channels,bits_per_raw_sample,bits_per_sample"
-                .as_ref(),
-            "-of".as_ref(),
-            "json".as_ref(),
-            path.as_os_str(),
-        ],
+            &["-v".as_ref(), "error".as_ref()],
+            input_args(path, demuxer).as_slice(),
+            &[
+                "-select_streams".as_ref(),
+                "a:0".as_ref(),
+                "-show_entries".as_ref(),
+                "format=format_name:stream=codec_name,sample_rate,channels,bits_per_raw_sample,bits_per_sample"
+                    .as_ref(),
+                "-of".as_ref(),
+                "json".as_ref(),
+            ],
+        ]
+        .concat(),
     );
     let json: serde_json::Value = serde_json::from_slice(&stdout).expect("ffprobe writes JSON");
     let stream = &json["streams"][0];
@@ -295,24 +312,24 @@ pub(crate) struct Decoded {
     pub(crate) samples: Vec<i32>,
 }
 
-pub(crate) fn decode(path: &Path) -> Decoded {
-    let probed = probe(path);
+pub(crate) fn decode(path: &Path, demuxer: Option<&str>) -> Decoded {
+    let probed = probe(path, demuxer);
     let stdout = run_tool(
         "ffmpeg",
         &[
-            "-nostdin".as_ref(),
-            "-v".as_ref(),
-            "error".as_ref(),
-            "-i".as_ref(),
-            path.as_os_str(),
-            "-map".as_ref(),
-            "0:a:0".as_ref(),
-            "-f".as_ref(),
-            "s32le".as_ref(),
-            "-c:a".as_ref(),
-            "pcm_s32le".as_ref(),
-            "-".as_ref(),
-        ],
+            &["-nostdin".as_ref(), "-v".as_ref(), "error".as_ref()],
+            input_args(path, demuxer).as_slice(),
+            &[
+                "-map".as_ref(),
+                "0:a:0".as_ref(),
+                "-f".as_ref(),
+                "s32le".as_ref(),
+                "-c:a".as_ref(),
+                "pcm_s32le".as_ref(),
+                "-".as_ref(),
+            ],
+        ]
+        .concat(),
     );
     Decoded {
         rate: probed.sample_rate,
@@ -562,7 +579,7 @@ pub(crate) fn assert_audio(
             }
         }
         Fidelity::Decoded(min_snr_db) => {
-            let source = decode(&input.path());
+            let source = decode(&input.path(), None);
             assert_eq!(decoded.rate, source.rate, "{label}: rate");
             for channel in 0..clip.channels {
                 let reference = &source.channel(channel)[lead + first..][..expected_frames];

@@ -4,7 +4,7 @@
 // www.meshiplaw.com/lyra.
 
 use agdb::DbId;
-use lyra_ffmpeg::{
+use lyra_transcode::{
     AudioCodec,
     AudioFormat,
 };
@@ -15,10 +15,6 @@ use super::{
     TrackAccess,
     access::require_live_principal,
     authorize_track_purpose,
-    probe::{
-        OwnEncodeProbes,
-        probe_own_encodes,
-    },
 };
 use crate::services::{
     STATE,
@@ -44,10 +40,6 @@ pub(crate) struct ValidatedTrackSource {
     pub(crate) end_ms: Option<u64>,
     /// The source file's format, audio properties and length, as scanned.
     pub(crate) format: lyra_db::track_sources::SourceFormat,
-    /// What the encoder takes of the source's own-codec encodes, once [`deliverable_source`]
-    /// probed them; until then, none, and a delivery doesn't re-encode the source in its own lossy
-    /// codec.
-    pub(crate) own_encodes: OwnEncodeProbes,
 }
 
 impl ValidatedTrackSource {
@@ -75,15 +67,6 @@ impl ValidatedTrackSource {
             .filter(|stop_ms| *stop_ms > start_ms)
             .map(|stop_ms| stop_ms - start_ms)
     }
-}
-
-/// `source` as a delivery reads it: with the request's start offset applied, and its own-codec
-/// encodes probed.
-pub(crate) async fn deliverable_source(
-    source: ValidatedTrackSource,
-    start_offset_ms: Option<u64>,
-) -> Result<ValidatedTrackSource, DeliveryError> {
-    probe_own_encodes(apply_request_start_offset(source, start_offset_ms)?).await
 }
 
 pub(crate) fn apply_request_start_offset(
@@ -235,7 +218,6 @@ pub(crate) async fn validate_and_get_track_source(
         start_ms: source.start_ms,
         end_ms: source.end_ms,
         format: source.format,
-        own_encodes: OwnEncodeProbes::default(),
     })
 }
 
@@ -264,7 +246,6 @@ mod tests {
                 file_duration_ms,
                 ..Default::default()
             },
-            own_encodes: Default::default(),
         }
     }
 

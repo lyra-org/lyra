@@ -238,8 +238,9 @@ pub fn read(db: &(impl DbAccess + Sync)) -> anyhow::Result<Catalog> {
     })
 }
 
-/// The tracks some of whose sources' entries are missing or rejected and none of whose sources
-/// can play, as `track_sources::is_available` decides for each. Reads only around those entries.
+/// The tracks none of whose sources can play, as `track_sources::is_available` decides for each,
+/// among those with a source whose entry is missing or rejected, or that cuts a file Lyra can't
+/// decode. Reads only around those entries and the cue tracks, which stored cuts come from.
 fn unavailable_tracks(db: &impl DbAccess) -> anyhow::Result<HashSet<DbId>> {
     let mut tracks = HashSet::new();
     let missing = super::entries::missing_ids(db)?;
@@ -247,6 +248,15 @@ fn unavailable_tracks(db: &impl DbAccess) -> anyhow::Result<HashSet<DbId>> {
     for entry in missing.into_iter().chain(rejected) {
         for source in super::track_sources::depending_on(db, entry)? {
             tracks.extend(super::graph::inbound_neighbor_ids(db, source, "Track")?);
+        }
+    }
+    for cue_track in roots::member_ids(db, Root::CueTracks)? {
+        for source in super::graph::inbound_neighbor_ids(db, cue_track, "TrackSource")? {
+            if super::track_sources::get_by_id(db, source)?
+                .is_some_and(|source| source.cuts() && !source.format().decodable())
+            {
+                tracks.extend(super::graph::inbound_neighbor_ids(db, source, "Track")?);
+            }
         }
     }
     let mut unavailable = HashSet::new();

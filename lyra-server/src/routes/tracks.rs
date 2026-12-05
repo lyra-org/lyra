@@ -590,22 +590,20 @@ fn validate_playback_url_query(query: &PlaybackUrlQuery) -> Result<(), AppError>
 /// What each transport would deliver for this request.
 #[derive(Debug)]
 struct PlaybackTransports {
-    /// Absent when the resolved container cannot be streamed.
-    stream: Option<DeliveryDescription>,
+    stream: DeliveryDescription,
     download: DeliveryDescription,
-    /// Always there: the playlist handler segments whatever the source is, and a codec it cannot
-    /// honor is rejected here as a request error rather than as an absent transport.
-    hls: HlsDeliveryDescription,
+    /// Absent for a source whose audio can't be decoded, which is only sent whole. A codec the
+    /// playlist handler can't honor for any other is rejected here as a request error rather than
+    /// as an absent transport.
+    hls: Option<HlsDeliveryDescription>,
 }
 
-/// Resolves the request once against `source`, with its start offset applied and
-/// probed by [`delivery::deliverable_source`], and reports what each transport
-/// would deliver.
+/// Resolves the request once against `source`, with its start offset applied, and
+/// reports what each transport would deliver.
 ///
 /// Request-level failures — unparseable or incompatible `format`/`codec`/
 /// `hls_codec`, a codec that cannot produce the requested container — fail the
-/// whole request. Only transport *capability*
-/// outcomes, such as a container that cannot be streamed, remove a transport.
+/// whole request.
 fn resolve_playback_transports(
     query: &PlaybackUrlQuery,
     source: delivery::ValidatedTrackSource,
@@ -617,37 +615,33 @@ fn resolve_playback_transports(
     )?;
     let knobs = playback_transcode_knobs(query);
 
-    // The download resolution puts no streaming constraint on the container, so
-    // streamability becomes an availability answer instead of a whole-request failure.
-    // Every other way the request can fail still fails it, for every transport.
     let download = delivery::resolve_delivery(
         &stream_request,
         &source,
         knobs,
         delivery::DeliveryTarget::Download,
     )?;
-    let stream = download
-        .is_streamable()
-        .then(|| {
-            delivery::resolve_delivery(
-                &stream_request,
-                &source,
-                knobs,
-                delivery::DeliveryTarget::Stream,
-            )
-        })
-        .transpose()?;
+    let stream = delivery::resolve_delivery(
+        &stream_request,
+        &source,
+        knobs,
+        delivery::DeliveryTarget::Stream,
+    )?;
 
     // Parsed last so an unusable hls_codec never outranks a stream-request error, then
     // resolved as the playlist handler resolves it, so an hls_url is only minted when that
     // handler would answer the same way, and is described by the output it would segment.
     let hls_request = delivery::validate_request(None, query.hls_codec.clone(), None)?;
-    let hls = delivery::resolve_hls_output(&source, &hls_request, knobs)?;
+    let hls = delivery::segmentable(&source)
+        .then(|| delivery::resolve_hls_output(&source, &hls_request, knobs))
+        .transpose()?;
 
     Ok(PlaybackTransports {
-        stream: stream.map(|decision| decision.describe(&source)),
+        stream: stream.describe(&source),
         download: download.describe(&source),
-        hls: delivery::describe_hls_output(&hls, &source)?,
+        hls: hls
+            .map(|hls| delivery::describe_hls_output(&hls, &source))
+            .transpose()?,
     })
 }
 
@@ -669,24 +663,24 @@ async fn create_track_playback_url(
     )
     .await?;
     let version = source.version.clone();
-    let source = delivery::deliverable_source(source, query.start_offset_ms).await?;
+    let source = delivery::apply_request_start_offset(source, query.start_offset_ms)?;
     let transports = resolve_playback_transports(&query, source)?;
     let issue = |purpose, options| {
         issue_media_token(&id, purpose, holder.clone(), version.clone(), options)
     };
 
-    // HLS always survives, which is what keeps `expires_at` total and the response
-    // non-empty; tokens for the other transports are only minted when they are usable.
-    let hls_token = issue(TrackPurpose::HlsPlaylist, hls_delivery_options(&query));
-    let mut expires_at = hls_token.expires_at;
-    let hls_url = build_hls_url(&id, &hls_token.token, &query);
+    // The stream always survives, which is what keeps `expires_at` total; tokens for the other
+    // transports are only minted when they are usable.
+    let stream_token = issue(TrackPurpose::Stream, file_delivery_options(&query));
+    let mut expires_at = stream_token.expires_at;
+    let stream_url = build_stream_url(&id, &stream_token.token, &query);
 
-    let (stream_url, stream_delivery) = match transports.stream {
+    let (hls_url, hls_delivery) = match transports.hls {
         Some(delivery) => {
-            let stream_token = issue(TrackPurpose::Stream, file_delivery_options(&query));
-            expires_at = expires_at.min(stream_token.expires_at);
+            let hls_token = issue(TrackPurpose::HlsPlaylist, hls_delivery_options(&query));
+            expires_at = expires_at.min(hls_token.expires_at);
             (
-                Some(build_stream_url(&id, &stream_token.token, &query)),
+                Some(build_hls_url(&id, &hls_token.token, &query)),
                 Some(delivery),
             )
         }
@@ -707,9 +701,9 @@ async fn create_track_playback_url(
 
     Ok(Json(PlaybackUrlResponse {
         stream_url,
-        stream_delivery,
+        stream_delivery: transports.stream,
         hls_url,
-        hls_delivery: transports.hls,
+        hls_delivery,
         download_url,
         download_delivery,
         expires_at: crate::services::timestamps::unix_secs_to_rfc3339_i64(expires_at),
@@ -792,11 +786,10 @@ struct PlaybackUrlQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            extend("enum" = lyra_ffmpeg::SUPPORTED_FORMATS),
+            extend("enum" = lyra_transcode::SUPPORTED_FORMATS),
             description = format!(
-                "Optional output format of `stream_url` and `download_url`, each taking the codecs listed with it: {}. An unrecognised name fails with 400. `stream_url` is omitted when the output is in {} and isn't the source sent as it is.",
-                super::serve::query_docs::format_codecs(),
-                super::serve::query_docs::unstreamable_formats()
+                "Optional output format of `stream_url` and `download_url`, each taking the codecs listed with it: {}. An unrecognised name fails with 400.",
+                super::serve::query_docs::format_codecs()
             )
         )
     )]
@@ -873,31 +866,24 @@ struct PlaybackUrlQuery {
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Serialize)]
 struct PlaybackUrlResponse {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_url: String,
     #[cfg_attr(
         feature = "docgen",
-        schemars(description = format!(
-            "Absent when the output is in a container that can't be streamed ({}) and isn't the source sent as it is.",
-            super::serve::query_docs::unstreamable_formats()
-        ))
+        schemars(
+            description = "What `stream_url` delivers as minted. A `start_offset_ms` added per request can still turn a passthrough into a transcode."
+        )
     )]
-    stream_url: Option<String>,
+    stream_delivery: DeliveryDescription,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hls_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "What `stream_url` delivers as minted; present exactly when it is. A `start_offset_ms` added per request can still turn a passthrough into a transcode."
+            description = "What `hls_url` delivers as minted, resolved as its playlist resolves it: the segments' container and audio, and whether the source's audio is segmented as it is; present exactly when it is. A `start_offset_ms` added per request can still turn segmenting the source as it is into an encode."
         )
     )]
-    stream_delivery: Option<DeliveryDescription>,
-    hls_url: String,
-    #[cfg_attr(
-        feature = "docgen",
-        schemars(
-            description = "What `hls_url` delivers as minted, resolved as its playlist resolves it: the segments' container and audio, and whether the source's audio is segmented as it is. A `start_offset_ms` added per request can still turn segmenting the source as it is into an encode."
-        )
-    )]
-    hls_delivery: HlsDeliveryDescription,
+    hls_delivery: Option<HlsDeliveryDescription>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(
         feature = "docgen",
@@ -926,7 +912,7 @@ struct PlaybackUrlResponse {
 
 #[cfg(feature = "docgen")]
 fn create_track_playback_url_docs(op: TransformOperation) -> TransformOperation {
-    op.summary("Create playable track URLs").description(&format!(
+    op.summary("Create playable track URLs").description(
         "Returns browser-friendly stream and HLS URLs containing scoped media tokens for the track. \
          The caller must authenticate with a bearer session token or API key and have access to the \
          track. Returned media tokens are limited to this track and endpoint purpose, expire after \
@@ -946,20 +932,18 @@ fn create_track_playback_url_docs(op: TransformOperation) -> TransformOperation 
          the URLs as minted: the start offset stays free per request for seeking, and an offset \
          turns a source served as it is into a transcode of the rest of it, in the source's own \
          format and codec where they can be encoded, and a lossy one at the source's bitrate.\n\n\
-         The request is resolved once against the track's source, and a transport is omitted when \
-         it cannot carry the result. `stream_url` is omitted when the request encodes into a container \
-         that does not support streaming ({}); use `hls_url` or `download_url` instead. \
-         `download_url` is omitted when the caller lacks download permission. `hls_url` is always \
-         present: HLS delivers any source, segmenting its audio as it is or encoding it, and a \
+         The request is resolved once against the track's source. A source whose audio Lyra can't \
+         decode is only sent whole, as it is, whatever the request asks: `hls_url` is omitted for \
+         it. Otherwise HLS delivers any source, segmenting its audio as it is or encoding it, and a \
          source whose duration is not yet known returns a retryable 503 from the playlist endpoint \
-         rather than being omitted here. A token is minted only for a transport that is present, \
+         rather than being omitted here. `download_url` is omitted when the caller lacks download \
+         permission. A token is minted only for a transport that is present, \
          and `expires_at` is the earliest expiry among them.\n\n\
          Problems with the request itself are still errors rather than omissions: an unsupported or \
          unparseable `format`, `codec`, or `hls_codec`, a zero-valued knob, a `start_offset_ms` past \
          the end of the source, and a `codec` that cannot produce the requested `format` all return \
          400.",
-        super::serve::query_docs::unstreamable_formats()
-    ))
+    )
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
@@ -1490,6 +1474,7 @@ mod tests {
                 "bitrate_bps": 320_000,
                 "sample_rate_hz": 44_100,
                 "channels": 2,
+                "decodable": true,
             })
         );
         let primary = source(&fixture.primary);
@@ -3660,8 +3645,8 @@ mod tests {
             version: crate::services::playback_sources::SourceVersion::fixed("source-pub"),
             track_public_id: "track-pub".to_string(),
             input_path: "track.flac".to_string(),
-            entry_format: Some(lyra_ffmpeg::AudioFormat::Flac),
-            source_codec: Some(lyra_ffmpeg::AudioCodec::Flac),
+            entry_format: Some(lyra_transcode::AudioFormat::Flac),
+            source_codec: Some(lyra_transcode::AudioCodec::Flac),
             full_path: std::path::PathBuf::from("track.flac"),
             start_ms: None,
             end_ms: None,
@@ -3672,7 +3657,6 @@ mod tests {
                 file_duration_ms: Some(20_000),
                 ..Default::default()
             },
-            own_encodes: Default::default(),
         }
     }
 
@@ -3693,29 +3677,17 @@ mod tests {
     }
 
     #[test]
-    fn resolve_playback_transports_omits_stream_for_non_streamable_formats() {
-        // Previously a whole-request 400. A non-streamable container is a transport
-        // capability answer, not a bad request: hls and download still work.
-        let transports = resolve_playback_transports(
-            &playback_url_query(Some("caf"), None, None),
-            flac_playback_source(),
-        )
-        .expect("caf is downloadable even though it cannot be streamed");
-        assert!(transports.stream.is_none());
-    }
-
-    #[test]
     fn resolve_playback_transports_streams_an_unchanged_source_in_any_container() {
         let mut source = flac_playback_source();
-        source.entry_format = Some(lyra_ffmpeg::AudioFormat::M4a);
-        source.source_codec = Some(lyra_ffmpeg::AudioCodec::Alac);
+        source.entry_format = Some(lyra_transcode::AudioFormat::M4a);
+        source.source_codec = Some(lyra_transcode::AudioCodec::Alac);
         source.input_path = "track.m4a".to_string();
         source.full_path = std::path::PathBuf::from("track.m4a");
 
         let transports = resolve_playback_transports(&playback_url_query(None, None, None), source)
             .expect("an m4a source resolves");
         assert!(
-            transports.stream.is_some(),
+            !transports.stream.transcode,
             "the original m4a file streams as it is"
         );
     }
@@ -3723,8 +3695,8 @@ mod tests {
     #[test]
     fn resolve_playback_transports_converts_a_source_outside_the_copy_profiles() {
         let mut source = flac_playback_source();
-        source.entry_format = Some(lyra_ffmpeg::AudioFormat::M4a);
-        source.source_codec = Some(lyra_ffmpeg::AudioCodec::Alac);
+        source.entry_format = Some(lyra_transcode::AudioFormat::M4a);
+        source.source_codec = Some(lyra_transcode::AudioCodec::Alac);
         source.format.container = Some(lyra_db::track_sources::SourceContainer::M4a);
         source.format.codec = Some(lyra_db::track_sources::SourceCodec::Alac);
         let query = PlaybackUrlQuery {
@@ -3733,7 +3705,7 @@ mod tests {
         };
 
         let transports = resolve_playback_transports(&query, source).expect("an alac m4a resolves");
-        let stream = transports.stream.expect("the m4a streams");
+        let stream = transports.stream;
         assert!(stream.transcode);
         assert_eq!(stream.codec, Some("aac"));
         assert!(transports.download.transcode);
@@ -3749,13 +3721,14 @@ mod tests {
         };
 
         let mut m4a = flac_playback_source();
-        m4a.entry_format = Some(lyra_ffmpeg::AudioFormat::M4a);
-        m4a.source_codec = Some(lyra_ffmpeg::AudioCodec::Alac);
+        m4a.entry_format = Some(lyra_transcode::AudioFormat::M4a);
+        m4a.source_codec = Some(lyra_transcode::AudioCodec::Alac);
         let transports = resolve_playback_transports(&downmix("copy,mp3"), m4a)
             .expect("the request is fine for download");
-        assert!(
-            transports.stream.is_some(),
-            "the final mp3 container is streamable, so a stream_url should be minted"
+        assert_eq!(
+            transports.stream.codec,
+            Some("mp3"),
+            "the stream follows the final mp3 container"
         );
     }
 

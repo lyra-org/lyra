@@ -3,7 +3,7 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use lyra_ffmpeg::{
+use lyra_transcode::{
     AudioCodec,
     HlsSegmentType,
     Output,
@@ -15,7 +15,6 @@ use crate::services::delivery::decision::RateControl;
 
 pub(crate) const HLS_SEGMENT_TIME_SECONDS: u32 = 6;
 pub(crate) const HLS_AUDIO_BITRATE_KBPS: u32 = 192;
-pub(crate) const HLS_START_NUMBER: u32 = 0;
 /// The codecs HLS encodes, which [`HlsCodecProfile::from_requested`] takes.
 pub(crate) const HLS_CODECS: &[AudioCodec] = &[
     AudioCodec::Aac,
@@ -39,8 +38,6 @@ pub(crate) struct HlsCodecProfile {
     pub(crate) codec: AudioCodec,
     pub(crate) is_copy: bool,
     pub(crate) segment_type: HlsSegmentType,
-    pub(crate) segment_extension: &'static str,
-    pub(crate) init_filename: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,7 +67,17 @@ impl HlsOutputConfig {
 
 impl HlsCodecProfile {
     pub(crate) fn segment_name(&self, index: u64) -> String {
-        format!("segment-{index:05}.{}", self.segment_extension)
+        self.segment_type.segment_name(index)
+    }
+
+    pub(crate) fn init_segment(&self) -> Option<&'static str> {
+        self.segment_type.init_segment()
+    }
+
+    /// Whether each segment decodes without the one before it. A copied MP3 frame may begin
+    /// its data in the frames before it, which an encode starts each segment without.
+    pub(crate) fn independent_segments(&self) -> bool {
+        !(self.is_copy && self.codec == AudioCodec::Mp3)
     }
 
     pub(crate) fn from_requested(codec: Option<AudioCodec>) -> Result<Self, HlsError> {
@@ -79,36 +86,26 @@ impl HlsCodecProfile {
                 codec: AudioCodec::Aac,
                 is_copy: false,
                 segment_type: HlsSegmentType::MpegTs,
-                segment_extension: "ts",
-                init_filename: None,
             }),
             AudioCodec::Alac => Ok(Self {
                 codec: AudioCodec::Alac,
                 is_copy: false,
                 segment_type: HlsSegmentType::FragmentedMp4,
-                segment_extension: "m4s",
-                init_filename: Some("init.mp4"),
             }),
             AudioCodec::Flac => Ok(Self {
                 codec: AudioCodec::Flac,
                 is_copy: false,
                 segment_type: HlsSegmentType::FragmentedMp4,
-                segment_extension: "m4s",
-                init_filename: Some("init.mp4"),
             }),
             AudioCodec::Opus => Ok(Self {
                 codec: AudioCodec::Opus,
                 is_copy: false,
                 segment_type: HlsSegmentType::FragmentedMp4,
-                segment_extension: "m4s",
-                init_filename: Some("init.mp4"),
             }),
             AudioCodec::Mp3 => Ok(Self {
                 codec: AudioCodec::Mp3,
                 is_copy: false,
                 segment_type: HlsSegmentType::MpegTs,
-                segment_extension: "ts",
-                init_filename: None,
             }),
             _ => Err(HlsError::UnsupportedCodec),
         }
@@ -139,24 +136,15 @@ impl HlsCodecProfile {
     }
 }
 
-pub(crate) fn build_hls_output(
-    playlist_path: &FsPath,
-    segment_pattern: &FsPath,
-    config: HlsOutputConfig,
-) -> Output {
+/// The output of an HLS job whose segments go in `dir`.
+pub(crate) fn build_hls_output(dir: &FsPath, config: HlsOutputConfig) -> Output {
     let output_codec = if config.profile.is_copy {
         AudioCodec::Copy
     } else {
         config.profile.codec
     };
-    let mut output = Output::hls_vod(
-        playlist_path,
-        segment_pattern,
-        config.profile.segment_type,
-        HLS_SEGMENT_TIME_SECONDS,
-        HLS_START_NUMBER,
-    )
-    .codec(output_codec);
+    let mut output =
+        Output::hls(dir, config.profile.segment_type, HLS_SEGMENT_TIME_SECONDS).codec(output_codec);
 
     if !config.profile.is_copy
         && let Some(rate_control) = config.rate_control
@@ -170,10 +158,6 @@ pub(crate) fn build_hls_output(
 
     if let Some(channels) = config.channels {
         output = output.channels(channels);
-    }
-
-    if let Some(init_filename) = config.profile.init_filename {
-        output = output.hls_fmp4_init_filename(init_filename);
     }
 
     output
@@ -191,7 +175,7 @@ pub(crate) fn hls_media_content_type(segment_path: &FsPath) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lyra_ffmpeg::AudioCodec;
+    use lyra_transcode::AudioCodec;
 
     #[test]
     fn codec_profile_defaults_to_aac() {
@@ -199,8 +183,8 @@ mod tests {
         assert!(matches!(profile.codec, AudioCodec::Aac));
         assert!(!profile.is_copy);
         assert_eq!(profile.segment_type, HlsSegmentType::MpegTs);
-        assert_eq!(profile.segment_extension, "ts");
-        assert!(profile.init_filename.is_none());
+        assert_eq!(profile.segment_type.extension(), "ts");
+        assert!(profile.init_segment().is_none());
     }
 
     #[test]
@@ -208,25 +192,25 @@ mod tests {
         let alac =
             HlsCodecProfile::from_requested_codecs(&[AudioCodec::Alac]).expect("alac profile");
         assert_eq!(alac.segment_type, HlsSegmentType::FragmentedMp4);
-        assert_eq!(alac.segment_extension, "m4s");
-        assert_eq!(alac.init_filename, Some("init.mp4"));
+        assert_eq!(alac.segment_type.extension(), "m4s");
+        assert_eq!(alac.init_segment(), Some("init.mp4"));
 
         let flac =
             HlsCodecProfile::from_requested_codecs(&[AudioCodec::Flac]).expect("flac profile");
         assert_eq!(flac.segment_type, HlsSegmentType::FragmentedMp4);
-        assert_eq!(flac.segment_extension, "m4s");
-        assert_eq!(flac.init_filename, Some("init.mp4"));
+        assert_eq!(flac.segment_type.extension(), "m4s");
+        assert_eq!(flac.init_segment(), Some("init.mp4"));
 
         let opus =
             HlsCodecProfile::from_requested_codecs(&[AudioCodec::Opus]).expect("opus profile");
         assert_eq!(opus.segment_type, HlsSegmentType::FragmentedMp4);
-        assert_eq!(opus.segment_extension, "m4s");
-        assert_eq!(opus.init_filename, Some("init.mp4"));
+        assert_eq!(opus.segment_type.extension(), "m4s");
+        assert_eq!(opus.init_segment(), Some("init.mp4"));
     }
 
     #[test]
     fn hls_codecs_are_the_codecs_hls_takes() {
-        for name in lyra_ffmpeg::SUPPORTED_CODECS {
+        for name in lyra_transcode::SUPPORTED_CODECS {
             let codec = AudioCodec::parse(name).expect("supported codecs parse");
             assert_eq!(
                 HlsCodecProfile::from_requested(Some(codec)).is_ok(),
@@ -237,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "requires FFmpeg C APIs")]
+    #[cfg_attr(miri, ignore = "encodes audio, too slow under Miri")]
     fn hls_output_encodes_every_codec_profile() {
         let input = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -246,13 +230,8 @@ mod tests {
         for &codec in HLS_CODECS {
             let dir = tempfile::tempdir().expect("tempdir");
             let profile = HlsCodecProfile::from_requested(Some(codec)).expect("hls profile");
-            let playlist = dir.path().join("index.m3u8");
-            let segments = dir
-                .path()
-                .join(format!("segment-%05d.{}", profile.segment_extension));
             let output = build_hls_output(
-                &playlist,
-                &segments,
+                dir.path(),
                 HlsOutputConfig::new(
                     profile,
                     Some(RateControl::TargetBitrate { bitrate_kbps: 128 }),
@@ -260,20 +239,15 @@ mod tests {
                     None,
                 ),
             );
-            lyra_ffmpeg::FfmpegContext::builder()
-                .input(input)
-                .output(output)
-                .build()
-                .expect("hls output should build")
+            lyra_transcode::Transcode::new(input, output)
                 .start()
                 .expect("hls encode should start")
                 .wait()
                 .unwrap_or_else(|err| panic!("{codec:?} hls encode failed: {err}"));
 
-            let playlist = std::fs::read_to_string(&playlist).expect("playlist");
             assert!(
-                playlist.contains(&format!("segment-00000.{}", profile.segment_extension)),
-                "{codec:?}: {playlist}"
+                dir.path().join(profile.segment_name(0)).is_file(),
+                "{codec:?}"
             );
         }
     }
@@ -311,8 +285,7 @@ mod tests {
         let profile =
             HlsCodecProfile::from_requested_codecs(&[AudioCodec::Aac]).expect("aac profile");
         let output = build_hls_output(
-            std::path::Path::new("index.m3u8"),
-            std::path::Path::new("segment-%05d.ts"),
+            std::path::Path::new("hls"),
             HlsOutputConfig::new(
                 profile,
                 Some(RateControl::TargetBitrate { bitrate_kbps: 96 }),
@@ -330,12 +303,12 @@ mod tests {
     fn codec_profile_supports_copy_for_hls_compatible_sources() {
         let aac = HlsCodecProfile::for_copy_source(AudioCodec::Aac).expect("aac copy profile");
         assert!(aac.is_copy);
-        assert_eq!(aac.segment_extension, "ts");
+        assert_eq!(aac.segment_type.extension(), "ts");
 
         let flac = HlsCodecProfile::for_copy_source(AudioCodec::Flac).expect("flac copy profile");
         assert!(flac.is_copy);
-        assert_eq!(flac.segment_extension, "m4s");
-        assert_eq!(flac.init_filename, Some("init.mp4"));
+        assert_eq!(flac.segment_type.extension(), "m4s");
+        assert_eq!(flac.init_segment(), Some("init.mp4"));
     }
 
     #[test]
@@ -343,8 +316,7 @@ mod tests {
         let profile =
             HlsCodecProfile::from_requested_codecs(&[AudioCodec::Aac]).expect("aac profile");
         let output = build_hls_output(
-            std::path::Path::new("index.m3u8"),
-            std::path::Path::new("segment-%05d.ts"),
+            std::path::Path::new("hls"),
             HlsOutputConfig::new(
                 profile,
                 Some(RateControl::resolve(AudioCodec::Aac, 128, Some(2), true)),
@@ -353,7 +325,7 @@ mod tests {
             ),
         );
 
-        assert_eq!(output.configured_audio_global_quality(), Some(4));
+        assert_eq!(output.configured_audio_quality(), Some(50));
         assert_eq!(output.configured_audio_bitrate_kbps(), None);
     }
 }

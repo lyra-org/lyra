@@ -5,12 +5,12 @@
 
 //! The names delivery accepts in its query parameters, as their OpenAPI descriptions list them.
 
-use lyra_ffmpeg::AudioCodec;
-
-use crate::services::{
-    delivery::decision::supported_formats,
-    hls::codec::HLS_CODECS,
+use lyra_transcode::{
+    AudioCodec,
+    AudioFormat,
 };
+
+use crate::services::hls::codec::HLS_CODECS;
 
 fn ticked<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     names
@@ -22,7 +22,9 @@ fn ticked<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
 
 /// Each format with the codecs it takes, such as `` `ogg` (`vorbis`, `opus`, `flac`) ``.
 pub(crate) fn format_codecs() -> String {
-    supported_formats()
+    lyra_transcode::SUPPORTED_FORMATS
+        .iter()
+        .filter_map(|name| AudioFormat::parse(name))
         .map(|format| {
             let codecs = ticked(format.compatible_codecs().iter().map(AudioCodec::as_str));
             format!("`{}` ({codecs})", format.as_str())
@@ -31,17 +33,8 @@ pub(crate) fn format_codecs() -> String {
         .join(", ")
 }
 
-/// The formats a stream sends only as the source is.
-pub(crate) fn unstreamable_formats() -> String {
-    ticked(
-        supported_formats()
-            .filter(|format| !format.supports_streaming())
-            .map(|format| format.as_str()),
-    )
-}
-
 pub(crate) fn codec_names() -> String {
-    ticked(lyra_ffmpeg::SUPPORTED_CODECS.iter().copied())
+    ticked(lyra_transcode::SUPPORTED_CODECS.iter().copied())
 }
 
 /// The codecs HLS encodes, then `copy`.
@@ -55,7 +48,7 @@ pub(crate) fn hls_codec_names() -> String {
 }
 
 pub(crate) fn sample_rate_hz() -> String {
-    let rates = lyra_ffmpeg::SUPPORTED_SAMPLE_RATES_HZ;
+    let rates = lyra_transcode::SUPPORTED_SAMPLE_RATES_HZ;
     format!(
         "Sample rate cap in Hz, from {} to {}; ignored when the source's sample rate is no higher.",
         rates.start(),

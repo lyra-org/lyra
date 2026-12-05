@@ -38,14 +38,11 @@ pub(crate) enum DeliveryFormat {
     Flac,
     Wav,
     Ogg,
-    Webm,
     Aac,
     M4a,
     Opus,
     Aiff,
     Alac,
-    Caf,
-    Wma,
 }
 
 #[harmony_macros::string_enum(
@@ -68,7 +65,6 @@ pub(crate) enum DeliveryCodec {
     PcmS24Le,
     #[harmony(rename = "pcm_s24be")]
     PcmS24Be,
-    Wma,
 }
 
 #[harmony_macros::string_enum(description = "An image format Lyra serves covers in.")]
@@ -463,7 +459,7 @@ mod tests {
 
     #[test]
     fn delivery_unions_name_what_delivery_supports() {
-        assert_eq!(DeliveryFormat::VALUES, lyra_ffmpeg::SUPPORTED_FORMATS);
-        assert_eq!(DeliveryCodec::VALUES, lyra_ffmpeg::SUPPORTED_CODECS);
+        assert_eq!(DeliveryFormat::VALUES, lyra_transcode::SUPPORTED_FORMATS);
+        assert_eq!(DeliveryCodec::VALUES, lyra_transcode::SUPPORTED_CODECS);
     }
 }

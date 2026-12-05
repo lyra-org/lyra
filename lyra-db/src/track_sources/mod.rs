@@ -67,6 +67,11 @@ impl TrackSource {
         self.source_kind == CUE_SOURCE_KIND
     }
 
+    /// Whether the source plays only part of its file, which must then be decoded to cut it.
+    pub fn cuts(&self) -> bool {
+        self.start_ms.is_some() || self.end_ms.is_some()
+    }
+
     pub fn format(&self) -> SourceFormat {
         SourceFormat {
             container: self.container,
@@ -191,7 +196,8 @@ pub fn depending_on(db: &impl DbAccess, entry_id: DbId) -> anyhow::Result<Vec<Db
 }
 
 /// Whether the source can play: its audio entry is available, and so is the cue sheet entry its
-/// segment comes from, if any. A track is available when any of its sources is.
+/// segment comes from, if any, and a source cutting its file has audio Lyra decodes. A track is
+/// available when any of its sources is.
 pub fn is_available(db: &impl DbAccess, source_id: DbId) -> anyhow::Result<bool> {
     let Some(entry_id) = super::graph::neighbor_ids(db, source_id, "Entry")?
         .into_iter()
@@ -199,19 +205,25 @@ pub fn is_available(db: &impl DbAccess, source_id: DbId) -> anyhow::Result<bool>
     else {
         return Ok(false);
     };
-    match super::entries::get_by_id(db, entry_id)? {
-        Some(entry) => is_available_from(db, source_id, &entry),
-        None => Ok(false),
-    }
+    let (Some(source), Some(entry)) = (
+        get_by_id(db, source_id)?,
+        super::entries::get_by_id(db, entry_id)?,
+    ) else {
+        return Ok(false);
+    };
+    is_available_from(db, &source, &entry)
 }
 
-/// [`is_available`] for a source whose audio entry, `entry`, is already read.
+/// [`is_available`] for a source and its audio entry, `entry`, already read.
 pub fn is_available_from(
     db: &impl DbAccess,
-    source_id: DbId,
+    source: &TrackSource,
     entry: &super::entries::Entry,
 ) -> anyhow::Result<bool> {
-    if entry.is_unavailable() {
+    let Some(source_id) = source.db_id else {
+        return Ok(false);
+    };
+    if entry.is_unavailable() || (source.cuts() && !source.format().decodable()) {
         return Ok(false);
     }
     match cue_entry_id(db, source_id)? {
@@ -589,6 +601,89 @@ mod tests {
             super::super::entries::rejected_ids(&db)?,
             vec![other],
             "the rejected root keeps only the entry still rejected"
+        );
+        Ok(())
+    }
+
+    /// A source playing `entry` for `track`, cutting it as track `cue_track_no` of a cue sheet in
+    /// `sheet_entry` when given one.
+    fn coded_source(
+        db: &mut DbAny,
+        track: DbId,
+        entry: DbId,
+        codec: SourceCodec,
+        cue: Option<(DbId, u32)>,
+    ) -> anyhow::Result<DbId> {
+        db.transaction_mut(|t| {
+            let cue_track = cue
+                .map(|(sheet_entry, track_no)| {
+                    let sheet = crate::cue::sheets::upsert(t, sheet_entry, "hash")?;
+                    crate::cue::tracks::upsert(t, sheet, sheet_entry, track_no, entry, None, 0)
+                })
+                .transpose()?;
+            upsert(
+                t,
+                track,
+                entry,
+                TrackSourceUpsert {
+                    source_kind: if cue.is_some() {
+                        "cue"
+                    } else {
+                        "embedded_tags"
+                    }
+                    .to_string(),
+                    source_key: format!("{}:{}", track.0, entry.0),
+                    is_primary: true,
+                    start_ms: cue.map(|_| 0),
+                    end_ms: cue.map(|_| 60_000),
+                    format: SourceFormat {
+                        codec: Some(codec),
+                        ..Default::default()
+                    },
+                    gain: Default::default(),
+                },
+                cue_track,
+            )
+        })
+    }
+
+    #[test]
+    fn a_cut_of_audio_lyra_cant_decode_does_not_play() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let (sheet, image, whole_file) = (
+            insert_entry(&mut db)?,
+            insert_entry(&mut db)?,
+            insert_entry(&mut db)?,
+        );
+        let ape_cut = insert_track(&mut db, "APE cut")?;
+        let flac_cut = insert_track(&mut db, "FLAC cut")?;
+        let whole = insert_track(&mut db, "Whole APE file")?;
+        let ape_cut_source =
+            coded_source(&mut db, ape_cut, image, SourceCodec::Ape, Some((sheet, 1)))?;
+        let flac_cut_source = coded_source(
+            &mut db,
+            flac_cut,
+            image,
+            SourceCodec::Flac,
+            Some((sheet, 2)),
+        )?;
+        let whole_source = coded_source(&mut db, whole, whole_file, SourceCodec::Ape, None)?;
+
+        assert!(!is_available(&db, ape_cut_source)?);
+        assert!(is_available(&db, flac_cut_source)?);
+        assert!(is_available(&db, whole_source)?);
+        assert_eq!(
+            super::super::catalog::read(&db)?.unavailable_tracks,
+            std::collections::HashSet::from([ape_cut])
+        );
+
+        let alternate = insert_entry(&mut db)?;
+        coded_source(&mut db, ape_cut, alternate, SourceCodec::Flac, None)?;
+        assert!(track_available(&db, ape_cut)?);
+        assert!(
+            super::super::catalog::read(&db)?
+                .unavailable_tracks
+                .is_empty()
         );
         Ok(())
     }

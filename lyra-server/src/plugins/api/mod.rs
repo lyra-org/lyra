@@ -638,7 +638,7 @@ impl ApiModule {
         returns(Option<options::DeliveryFormat>)
     )]
     fn delivery_format(name: String) -> Option<&'static str> {
-        lyra_ffmpeg::AudioFormat::parse(&name).map(|format| format.as_str())
+        lyra_transcode::AudioFormat::parse(&name).map(|format| format.as_str())
     }
 
     #[harmony(

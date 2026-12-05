@@ -3,7 +3,7 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-//! How many encodes may run at once. Every running FFmpeg encode, HLS or progressive, holds a
+//! How many encodes may run at once. Every running encode, HLS or progressive, holds a
 //! permit against `transcoding.max_concurrent` until it stops. Progressive encodes also count
 //! against `transcoding.max_concurrent_per_user` for the [`Caller`] they are charged to, and are
 //! refused rather than queued when a limit is reached. Anonymous callers together get at most

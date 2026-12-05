@@ -209,11 +209,12 @@ impl Library {
             SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::write(&path, &body).expect("the delivery is written");
+        let demuxer = (content_type == "video/mp2t").then_some("mpegts");
         Delivered {
             label,
+            probed: probe(&path, demuxer),
+            decoded: decode(&path, demuxer),
             content_type,
-            probed: probe(&path),
-            decoded: decode(&path),
             body,
         }
     }

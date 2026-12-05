@@ -11,9 +11,9 @@ use base64::{
         general_purpose,
     },
 };
-use lyra_ffmpeg::{
-    FfmpegContext,
-    FfmpegHandle,
+use lyra_transcode::{
+    Transcode,
+    TranscodeHandle,
 };
 use rand::{
     Rng,
@@ -21,7 +21,6 @@ use rand::{
     rngs::SysRng,
 };
 use std::{
-    borrow::Cow,
     collections::{
         HashMap,
         HashSet,
@@ -52,7 +51,6 @@ use tokio::sync::{
 
 use super::HlsError;
 use super::codec::{
-    HLS_START_NUMBER,
     HlsCodecProfile,
     HlsOutputConfig,
     build_hls_output,
@@ -98,8 +96,7 @@ pub(crate) struct HlsJobKey {
 
 pub(crate) struct HlsJob {
     pub(crate) dir_path: PathBuf,
-    pub(crate) playlist_path: PathBuf,
-    pub(crate) transcode_handle: Arc<Mutex<Option<FfmpegHandle>>>,
+    pub(crate) transcode_handle: Arc<Mutex<Option<TranscodeHandle>>>,
     /// Set once the transcode has stopped, by finishing, failing or being taken away, so the
     /// files it wrote are all it will write.
     pub(crate) transcode_stopped: Arc<AtomicBool>,
@@ -113,22 +110,27 @@ const TRANSCODE_PERMIT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Holds `permit` until the transcode in `handle` stops or is taken away, so an HLS job that is
 /// only serving finished segments no longer counts against the transcoding limit, then sets
 /// `stopped`.
+/// Waits for the job's transcode to stop, logs how it failed if it did, then frees its permit and
+/// marks the job stopped.
 async fn release_permit_when_stopped(
     permit: crate::services::transcoding::capacity::TranscodePermit,
-    handle: std::sync::Weak<Mutex<Option<FfmpegHandle>>>,
+    handle: std::sync::Weak<Mutex<Option<TranscodeHandle>>>,
     stopped: Arc<AtomicBool>,
+    track_public_id: String,
 ) {
     loop {
         tokio::time::sleep(TRANSCODE_PERMIT_POLL_INTERVAL).await;
         let Some(handle) = handle.upgrade() else {
             break;
         };
-        if handle
-            .lock()
-            .await
-            .as_ref()
-            .is_none_or(FfmpegHandle::is_finished)
-        {
+        let mut handle = handle.lock().await;
+        let Some(running) = handle.as_mut() else {
+            break;
+        };
+        if running.is_finished() {
+            if let Some(Err(err)) = running.wait_completion_timeout(Duration::ZERO) {
+                tracing::warn!(%track_public_id, error = %err, "HLS transcode failed");
+            }
             break;
         }
     }
@@ -168,18 +170,6 @@ impl HlsJobKey {
     pub(crate) fn profile(&self) -> HlsCodecProfile {
         self.output.profile
     }
-
-    /// The file in the job directory whose presence means the published segment `segment` is
-    /// complete: the segment itself, except for an fMP4 init segment, which the transcode creates
-    /// empty as it starts and closes before it publishes the first media segment.
-    pub(crate) fn ready_marker<'a>(&self, segment: &'a str) -> Cow<'a, str> {
-        let profile = self.output.profile;
-        if profile.init_filename == Some(segment) {
-            Cow::Owned(profile.segment_name(u64::from(HLS_START_NUMBER)))
-        } else {
-            Cow::Borrowed(segment)
-        }
-    }
 }
 
 pub(crate) async fn cleanup_hls_dir(dir_path: &FsPath) {
@@ -194,7 +184,7 @@ pub(crate) async fn cleanup_hls_dir(dir_path: &FsPath) {
     }
 }
 
-pub(crate) async fn stop_hls_transcode(transcode_handle: Arc<Mutex<Option<FfmpegHandle>>>) {
+pub(crate) async fn stop_hls_transcode(transcode_handle: Arc<Mutex<Option<TranscodeHandle>>>) {
     let handle = {
         let mut guard = transcode_handle.lock().await;
         guard.take()
@@ -206,14 +196,16 @@ pub(crate) async fn stop_hls_transcode(transcode_handle: Arc<Mutex<Option<Ffmpeg
         })
         .await
         {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
+            Ok(Ok(()) | Err(lyra_transcode::Error::Aborted)) => {}
+            Ok(Err(err @ lyra_transcode::Error::Timeout)) => {
                 tracing::warn!(
                     error = %err,
                     timeout_ms = crate::services::shutdown::TRANSCODE_ABORT_TIMEOUT.as_millis() as u64,
                     "HLS transcode did not stop cleanly"
                 );
             }
+            // It failed before the job's watcher saw it stop.
+            Ok(Err(err)) => tracing::warn!(error = %err, "HLS transcode failed"),
             Err(err) => {
                 tracing::warn!(
                     error = %err,
@@ -288,26 +280,16 @@ async fn create_hls_job(input_path: &str, job_key: &HlsJobKey) -> Result<HlsJob,
         "{HLS_JOB_TEMP_DIR_PREFIX}{}-{}-{job_id}",
         job_key.track_public_id, job_key.source.source_public_id
     ));
-    let playlist_path = job_dir.join("index.m3u8");
-    let segment_pattern = job_dir.join(format!(
-        "segment-%05d.{}",
-        job_key.output.profile.segment_extension
-    ));
-
     tokio::fs::create_dir_all(&job_dir)
         .await
         .map_err(anyhow::Error::from)?;
 
-    let output = build_hls_output(&playlist_path, &segment_pattern, job_key.output);
-    let context = FfmpegContext::builder()
-        .input(input_path)
+    let output = build_hls_output(&job_dir, job_key.output);
+    let transcode = Transcode::new(input_path, output)
         .start_ms(job_key.start_ms)
-        .end_ms(job_key.end_ms)
-        .output(output)
-        .build()
-        .map_err(anyhow::Error::from)?;
+        .end_ms(job_key.end_ms);
 
-    let transcode_handle = match context.start() {
+    let transcode_handle = match transcode.start() {
         Ok(handle) => handle,
         Err(err) => {
             cleanup_hls_dir(&job_dir).await;
@@ -321,10 +303,10 @@ async fn create_hls_job(input_path: &str, job_key: &HlsJobKey) -> Result<HlsJob,
         transcode_permit,
         Arc::downgrade(&transcode_handle),
         transcode_stopped.clone(),
+        job_key.track_public_id.clone(),
     ));
     Ok(HlsJob {
         dir_path: job_dir,
-        playlist_path,
         transcode_handle,
         transcode_stopped,
         session_ids: HashSet::new(),
@@ -432,14 +414,13 @@ pub(crate) async fn attach_session_to_job(
     playlist_segment_count: u64,
     job_key: HlsJobKey,
     holder: HlsSessionHolder,
-) -> Result<PathBuf, HlsError> {
-    let playlist_path = {
+) -> Result<(), HlsError> {
+    {
         let mut jobs = HLS_JOBS.write().await;
         let job = jobs.get_mut(&job_key).ok_or(HlsError::JobNotFound)?;
         job.session_ids.insert(session_id.to_string());
         job.idle_since = None;
-        job.playlist_path.clone()
-    };
+    }
 
     let mut sessions = HLS_SESSIONS.write().await;
     sessions.insert(
@@ -452,7 +433,7 @@ pub(crate) async fn attach_session_to_job(
         },
     );
 
-    Ok(playlist_path)
+    Ok(())
 }
 
 pub(crate) fn mark_job_session_detached(job: &mut HlsJob, session_id: &str, now: Instant) {
@@ -506,10 +487,9 @@ pub(crate) mod test_helpers {
         teardown_all_hls_jobs().await;
     }
 
-    pub(crate) fn build_test_job(dir_path: PathBuf, playlist_path: PathBuf) -> HlsJob {
+    pub(crate) fn build_test_job(dir_path: PathBuf) -> HlsJob {
         HlsJob {
             dir_path,
-            playlist_path,
             transcode_handle: Arc::new(Mutex::new(None)),
             transcode_stopped: Arc::new(AtomicBool::new(false)),
             session_ids: HashSet::new(),
@@ -528,7 +508,7 @@ mod tests {
     use super::test_helpers::*;
     use super::*;
     use crate::services::delivery::decision::RateControl;
-    use lyra_ffmpeg::AudioCodec;
+    use lyra_transcode::AudioCodec;
 
     #[tokio::test]
     async fn attach_session_to_job_keeps_single_shared_job_for_concurrent_sessions() {
@@ -557,10 +537,7 @@ mod tests {
         );
         {
             let mut jobs = HLS_JOBS.write().await;
-            jobs.insert(
-                job_key.clone(),
-                build_test_job(test_dir.clone(), test_dir.join("index.m3u8")),
-            );
+            jobs.insert(job_key.clone(), build_test_job(test_dir.clone()));
         }
 
         let key_a = job_key.clone();

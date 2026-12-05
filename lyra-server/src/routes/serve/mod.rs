@@ -117,7 +117,7 @@ pub(crate) async fn require_track_access(
 }
 
 /// Serves a track to `target` as `GET` would. A `HEAD` request gets the same decision and
-/// headers without starting FFmpeg, with the length when the transcode is already cached. A stream
+/// headers without starting an encode, with the length when the transcode is already cached. A stream
 /// that waits for its transcode is sent only once the transcode is complete.
 pub(crate) async fn track_response(
     method: &Method,
@@ -436,7 +436,7 @@ pub(crate) mod tests {
         header::AUTHORIZATION,
     };
     use lyra_db::nanoid;
-    use lyra_ffmpeg::{
+    use lyra_transcode::{
         AudioCodec,
         AudioFormat,
     };
@@ -814,7 +814,6 @@ pub(crate) mod tests {
                 file_duration_ms: Some(60_000),
                 ..Default::default()
             },
-            own_encodes: Default::default(),
         };
 
         let err = AppError::from(
@@ -2284,11 +2283,6 @@ pub(crate) mod tests {
         assert_eq!(delivery["bitrate_bps"], 64_000);
         assert_eq!(delivery["bit_depth"], serde_json::Value::Null);
         assert_eq!(delivery["source"]["codec"], "flac");
-
-        let caf = playback_urls(&track_id, &headers, "format=caf").await?;
-        assert!(caf.get("stream_url").is_none());
-        assert!(caf.get("stream_delivery").is_none());
-        assert_eq!(caf["download_delivery"]["container"], "caf");
 
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())

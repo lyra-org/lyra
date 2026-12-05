@@ -186,20 +186,29 @@ async fn wait_for_generated_segment(
 }
 
 fn hls_playlist_version(profile: HlsCodecProfile) -> u32 {
-    if profile.init_filename.is_some() {
+    if profile.init_segment().is_some() {
         HLS_PLAYLIST_VERSION_FMP4
     } else {
         HLS_PLAYLIST_VERSION_MPEGTS
     }
 }
 
-fn hls_target_duration_seconds(duration_ms: u64) -> u64 {
-    let max_segment_ms = duration_ms.min(u64::from(HLS_SEGMENT_TIME_SECONDS) * 1000);
-    max_segment_ms.max(1).div_ceil(1000)
+fn hls_segment_count(duration_ms: u64) -> u64 {
+    lyra_transcode::hls_segment_count(duration_ms, HLS_SEGMENT_TIME_SECONDS)
 }
 
-fn hls_segment_count(duration_ms: u64) -> u64 {
-    duration_ms.div_ceil(u64::from(HLS_SEGMENT_TIME_SECONDS) * 1000)
+/// How long each segment of a rendition `duration_ms` long lasts: the segment duration, but for
+/// the last, which takes whatever remains.
+fn hls_segment_durations_ms(duration_ms: u64) -> impl Iterator<Item = u64> {
+    let segment_ms = u64::from(HLS_SEGMENT_TIME_SECONDS) * 1000;
+    let count = hls_segment_count(duration_ms);
+    (0..count).map(move |index| {
+        if index + 1 < count {
+            segment_ms
+        } else {
+            duration_ms.saturating_sub(index * segment_ms)
+        }
+    })
 }
 
 fn parse_hls_segment_index(segment: &str) -> Option<u64> {
@@ -211,7 +220,7 @@ fn parse_hls_segment_index(segment: &str) -> Option<u64> {
 /// Whether `segment` is a name the session's playlist lists: its init segment or one of its
 /// `segment_count` media segments.
 fn is_listed_hls_segment(profile: HlsCodecProfile, segment: &str, segment_count: u64) -> bool {
-    profile.init_filename == Some(segment)
+    profile.init_segment() == Some(segment)
         || parse_hls_segment_index(segment)
             .is_some_and(|index| index < segment_count && profile.segment_name(index) == segment)
 }
@@ -237,8 +246,8 @@ fn build_hls_media_playlist(
     duration_ms: u64,
     profile: HlsCodecProfile,
 ) -> String {
-    let segment_ms = u64::from(HLS_SEGMENT_TIME_SECONDS) * 1000;
     let segment_count = hls_segment_count(duration_ms);
+    let longest_ms = hls_segment_durations_ms(duration_ms).max().unwrap_or(0);
     let mut playlist = String::with_capacity(256 + (segment_count as usize * 128));
 
     let _ = writeln!(playlist, "#EXTM3U");
@@ -246,20 +255,21 @@ fn build_hls_media_playlist(
     let _ = writeln!(
         playlist,
         "#EXT-X-TARGETDURATION:{}",
-        hls_target_duration_seconds(duration_ms)
+        longest_ms.max(1).div_ceil(1000)
     );
     let _ = writeln!(playlist, "#EXT-X-MEDIA-SEQUENCE:0");
     let _ = writeln!(playlist, "#EXT-X-PLAYLIST-TYPE:VOD");
-    let _ = writeln!(playlist, "#EXT-X-INDEPENDENT-SEGMENTS");
+    if profile.independent_segments() {
+        let _ = writeln!(playlist, "#EXT-X-INDEPENDENT-SEGMENTS");
+    }
 
-    if let Some(init_filename) = profile.init_filename {
-        let init_uri = build_hls_segment_uri(session_id, init_filename);
+    if let Some(init_segment) = profile.init_segment() {
+        let init_uri = build_hls_segment_uri(session_id, init_segment);
         let _ = writeln!(playlist, "#EXT-X-MAP:URI=\"{init_uri}\"");
     }
 
-    for segment_index in 0..segment_count {
-        let segment_start_ms = segment_index * segment_ms;
-        let segment_duration_ms = duration_ms.saturating_sub(segment_start_ms).min(segment_ms);
+    for (segment_index, segment_duration_ms) in hls_segment_durations_ms(duration_ms).enumerate() {
+        let segment_index = segment_index as u64;
         let segment_uri = build_hls_segment_uri(session_id, &profile.segment_name(segment_index));
         let _ = writeln!(
             playlist,
@@ -319,11 +329,12 @@ pub(crate) async fn serve_hls_playlist_for_track(
     if method == Method::HEAD {
         return hls_playlist_response(build_hls_media_playlist(&session_id, duration_ms, profile));
     }
+    // The rendition ends where its playlist does, whatever length the file turns out to have.
     let job_key = HlsJobKey::new(
         source.track_public_id.clone(),
         source.version.clone(),
         source.start_ms,
-        source.end_ms,
+        Some(source.start_ms.unwrap_or(0) + duration_ms),
         output,
     );
 
@@ -416,9 +427,8 @@ async fn get_hls_segment(
 
     let segment_path = segment_dir.join(segment);
     let segment_wait_started = Instant::now();
-    let ready_marker = job_key.ready_marker(segment);
     let segment_wait = wait_for_generated_segment(
-        &segment_dir.join(ready_marker.as_ref()),
+        &segment_path,
         hls_segment_wait_timeout(segment),
         &transcode_stopped,
     )
@@ -437,7 +447,6 @@ async fn get_hls_segment(
             track_public_id = %job_key.track_public_id(),
             %session_id,
             segment,
-            %ready_marker,
             playlist_segment_count,
             "HLS transcode stopped without generating a listed segment"
         );
@@ -453,7 +462,6 @@ async fn get_hls_segment(
             track_public_id = %job_key.track_public_id(),
             %session_id,
             segment,
-            %ready_marker,
             segment_wait_ms,
             playlist_segment_count,
             requested_segment_index,
@@ -551,8 +559,11 @@ mod tests {
         },
         response::IntoResponse,
     };
-    use lyra_ffmpeg::AudioCodec;
-    use std::time::Instant;
+    use lyra_transcode::AudioCodec;
+    use std::time::{
+        Duration,
+        Instant,
+    };
 
     #[test]
     fn sanitize_segment_rejects_path_traversal() {
@@ -572,6 +583,33 @@ mod tests {
         assert!(playlist.contains("#EXTINF:3.452000,"));
         assert!(playlist.contains("/api/stream/hls/sess/segment-00000.ts"));
         assert!(!playlist.contains("?exp="));
+    }
+
+    #[test]
+    fn a_tail_of_half_a_second_or_less_lengthens_the_last_segment() {
+        let profile =
+            HlsCodecProfile::from_requested(Some(AudioCodec::Flac)).expect("flac profile");
+        let durations = |duration_ms| {
+            build_hls_media_playlist("sess", duration_ms, profile)
+                .lines()
+                .filter_map(|line| line.strip_prefix("#EXTINF:"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(durations(6_001), ["6.001000,"]);
+        assert_eq!(durations(12_500), ["6.000000,", "6.500000,"]);
+        assert_eq!(durations(12_501), ["6.000000,", "6.000000,", "0.501000,"]);
+        assert!(
+            build_hls_media_playlist("sess", 6_001, profile).contains("#EXT-X-TARGETDURATION:7")
+        );
+    }
+
+    #[test]
+    fn a_playlist_of_copied_mp3_does_not_claim_independent_segments() {
+        let copied = HlsCodecProfile::for_copy_source(AudioCodec::Mp3).expect("mp3 copy profile");
+        assert!(!build_hls_media_playlist("sess", 21_452, copied).contains("INDEPENDENT"));
+        let encoded = HlsCodecProfile::from_requested(Some(AudioCodec::Mp3)).expect("mp3 profile");
+        assert!(build_hls_media_playlist("sess", 21_452, encoded).contains("INDEPENDENT"));
     }
 
     #[test]
@@ -618,7 +656,7 @@ mod tests {
                 None,
             ),
         );
-        let mut job = build_test_job(test_dir.clone(), test_dir.join("index.m3u8"));
+        let mut job = build_test_job(test_dir.clone());
         job.session_ids.insert(session_id.clone());
         {
             let mut jobs = HLS_JOBS.write().await;
@@ -674,7 +712,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_hls_segment_holds_an_init_segment_until_the_first_media_segment() {
+    async fn get_hls_segment_waits_for_the_init_segment() {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::shutdown::reset();
         reset_hls_state_for_test().await;
@@ -684,9 +722,6 @@ mod tests {
         tokio::fs::create_dir_all(&test_dir)
             .await
             .expect("test dir created");
-        tokio::fs::write(test_dir.join("init.mp4"), b"")
-            .await
-            .expect("empty init segment created");
 
         let profile =
             HlsCodecProfile::from_requested(Some(AudioCodec::Flac)).expect("flac profile");
@@ -697,7 +732,7 @@ mod tests {
             None,
             HlsOutputConfig::new(profile, None, None, None),
         );
-        let mut job = build_test_job(test_dir.clone(), test_dir.join("index.m3u8"));
+        let mut job = build_test_job(test_dir.clone());
         job.session_ids.insert(session_id.clone());
         HLS_JOBS.write().await.insert(job_key.clone(), job);
         HLS_SESSIONS.write().await.insert(
@@ -718,15 +753,12 @@ mod tests {
         missed_twice(misses).await;
         assert!(
             !request.is_finished(),
-            "the init segment was served before the first media segment"
+            "the init segment was answered before it was written"
         );
 
         tokio::fs::write(test_dir.join("init.mp4"), b"init-bytes")
             .await
             .expect("init segment written");
-        tokio::fs::write(test_dir.join("segment-00000.m4s"), b"segment-bytes")
-            .await
-            .expect("first media segment published");
         let response = match request.await.expect("request task finished") {
             Ok(response) => response,
             Err(_) => panic!("init segment request should succeed"),
@@ -773,7 +805,7 @@ mod tests {
             None,
             HlsOutputConfig::new(profile, None, None, None),
         );
-        let mut job = build_test_job(dir.to_path_buf(), dir.join("index.m3u8"));
+        let mut job = build_test_job(dir.to_path_buf());
         job.session_ids.insert(session_id.to_string());
         let stopped = job.transcode_stopped.clone();
         HLS_JOBS.write().await.insert(job_key.clone(), job);

@@ -292,9 +292,10 @@ fn source_to_table(
         channels,
         bit_depth,
         file_duration_ms,
+        decodable,
     } = SourceDescription::from(&source.format);
 
-    let mut table = luau::OwnedTable::with_capacity(0, 12);
+    let mut table = luau::OwnedTable::with_capacity(0, 13);
     table.set_field("container", container.map(SourceContainer::as_str));
     table.set_field("codec", codec.map(SourceCodec::as_str));
     for (name, value) in [
@@ -308,6 +309,7 @@ fn source_to_table(
     table.set_field("file_duration_ms", optional_u64(file_duration_ms));
     table.set_field("track_gain_db", source.gain.track_gain_db);
     table.set_field("album_gain_db", source.gain.album_gain_db);
+    table.set_field("decodable", decodable);
     table.set_field("start_ms", optional_u64(source.start_ms));
     table.set_field("end_ms", optional_u64(source.end_ms));
     if include_entry {
@@ -418,7 +420,7 @@ impl DescribeInterface for DeliveryDescription {
             field("codec", Option::<String>::luau_type(), None),
             field("content_type", String::luau_type(), None),
             field("bitrate_bps", Option::<u32>::luau_type(), None),
-            field("vbr_quality", Option::<i32>::luau_type(), None),
+            field("vbr_quality", Option::<u8>::luau_type(), None),
             field("sample_rate_hz", Option::<u32>::luau_type(), None),
             field("channels", Option::<u32>::luau_type(), None),
             field(
@@ -455,7 +457,7 @@ impl DescribeInterface for SourceDescription {
             field(
                 "codec",
                 LuauType::optional(LuauType::named("SourceCodec")),
-                Some("The audio's encoding inside its container, named as FFmpeg names codecs."),
+                Some("The audio's encoding inside its container."),
             ),
             field(
                 "bitrate_bps",
@@ -475,6 +477,13 @@ impl DescribeInterface for SourceDescription {
                 "file_duration_ms",
                 Option::<u64>::luau_type(),
                 Some("The length of the whole file, however much of it the source plays."),
+            ),
+            field(
+                "decodable",
+                bool::luau_type(),
+                Some(
+                    "Whether Lyra decodes the audio. Audio it can't is only ever sent whole, as it is: never converted, segmented for HLS, or cut.",
+                ),
             ),
         ]);
         descriptor

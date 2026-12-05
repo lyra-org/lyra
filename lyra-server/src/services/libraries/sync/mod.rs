@@ -1498,6 +1498,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::services::testing::CapturedLogs;
 
     const CUE_SHEET: &str = r#"PERFORMER "Cue Artist"
 TITLE "Cue Album"
@@ -1706,34 +1707,6 @@ FILE "album.flac" WAVE
     async fn release_cover(audio_entry: DbId) -> anyhow::Result<Option<lyra_db::Cover>> {
         let release = release_of(audio_entry).await?;
         lyra_db::covers::get(&*STATE.db.read().await, release)
-    }
-
-    #[derive(Clone, Default)]
-    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl CapturedLogs {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().expect("logs")).into_owned()
-        }
-    }
-
-    impl std::io::Write for CapturedLogs {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("logs").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-        type Writer = Self;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
     }
 
     async fn empty_library(name: &str) -> anyhow::Result<(PathBuf, Library)> {
@@ -1988,12 +1961,7 @@ FILE "album.flac" WAVE
         let logs = CapturedLogs::default();
         let progress = super::super::orchestrator::begin_test_run(&library).await;
         {
-            let _logs = tracing::subscriber::set_default(
-                tracing_subscriber::fmt()
-                    .with_writer(logs.clone())
-                    .with_ansi(false)
-                    .finish(),
-            );
+            let _logs = logs.capture();
             let hooks = Hooks {
                 reject_album: Some("Bad Album"),
                 ..Hooks::default()

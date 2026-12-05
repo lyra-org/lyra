@@ -3,7 +3,7 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use lyra_ffmpeg::{
+use lyra_transcode::{
     AudioCodec,
     HlsSegmentType,
 };
@@ -14,6 +14,7 @@ use super::{
     TranscodeKnobs,
     ValidatedRequest,
     ValidatedTrackSource,
+    apply_request_start_offset,
     apply_transcode_policy,
     decision::{
         RateControl,
@@ -22,7 +23,6 @@ use super::{
         choose_source_audio,
         delivered_sample_rate,
     },
-    deliverable_source,
     reject_unbound_options,
     validate_and_get_track_source,
     validate_request,
@@ -99,11 +99,10 @@ pub(crate) async fn resolve_hls(
         prefer_vbr,
         start_offset_ms,
     } = options;
-    let source = deliverable_source(
+    let source = apply_request_start_offset(
         validate_and_get_track_source(track_id, access).await?,
         start_offset_ms,
-    )
-    .await?;
+    )?;
     let duration_ms = source.duration_ms().ok_or_else(|| {
         DeliveryError::service_unavailable("HLS requires a known positive source duration")
     })?;
@@ -153,6 +152,11 @@ fn first_encoded(preferred_codecs: &[AudioCodec]) -> Option<HlsCodecProfile> {
         .find_map(|&codec| HlsCodecProfile::from_requested(Some(codec)).ok())
 }
 
+/// Whether HLS can deliver `source`: whether its audio can be decoded.
+pub(crate) fn segmentable(source: &ValidatedTrackSource) -> bool {
+    source.format.decodable()
+}
+
 /// Picks the HLS output for a request. When its preferences take the source's audio as it is,
 /// [`choose_source_audio`] decides, as for a stream, whether the source is segmented untouched,
 /// re-encoded in its own codec, or converted with the next codec they name; otherwise the first
@@ -165,6 +169,11 @@ pub(crate) fn resolve_hls_output(
     validated: &ValidatedRequest,
     knobs: TranscodeKnobs,
 ) -> Result<HlsOutputConfig, DeliveryError> {
+    if !segmentable(source) {
+        return Err(DeliveryError::bad_request(
+            "The source's audio can't be decoded, so it is only sent whole and HLS can't segment it",
+        ));
+    }
     let knobs = TranscodeKnobs {
         bit_depth: None,
         ..knobs
@@ -230,13 +239,13 @@ pub(crate) struct HlsDeliveryDescription {
     pub(crate) transcode: bool,
     /// The segments' container: `mpegts` (MPEG-TS) or `fmp4` (fragmented MP4).
     pub(crate) segment_container: &'static str,
-    /// The segments' audio codec, as FFmpeg names it.
+    /// The segments' audio codec, as the `codec` request option names it.
     pub(crate) codec: &'static str,
     /// A lossy encode's target bitrate, or the source's bitrate when its audio is segmented as it
     /// is; absent for a lossless encode and for quality-based VBR.
     pub(crate) bitrate_bps: Option<u32>,
     /// The encoder's VBR quality, when it encodes by quality rather than bitrate.
-    pub(crate) vbr_quality: Option<i32>,
+    pub(crate) vbr_quality: Option<u8>,
     pub(crate) sample_rate_hz: Option<u32>,
     pub(crate) channels: Option<u32>,
     /// The bits per sample of lossless audio segmented as it is; absent otherwise.
@@ -279,7 +288,7 @@ pub(crate) fn describe_hls_output(
                 profile.codec,
                 output.sample_rate_hz,
                 format.sample_rate_hz,
-            )?,
+            ),
             channels: output.channels.or(format.channel_count),
             bit_depth: None,
             source: SourceDescription::from(format),
@@ -382,7 +391,6 @@ mod tests {
                 file_duration_ms: Some(20_000),
                 ..Default::default()
             },
-            own_encodes: Default::default(),
         }
     }
 
@@ -396,8 +404,7 @@ mod tests {
         knobs: TranscodeKnobs,
     ) -> HlsOutputConfig {
         let validated = validate_request(None, Some(codec.to_string()), None).expect("parses");
-        let source = super::super::probe::probe_own_encodes_now(source.clone());
-        resolve_hls_output(&source, &validated, knobs).expect("resolves")
+        resolve_hls_output(source, &validated, knobs).expect("resolves")
     }
 
     /// The bitrate `output` targets, when it targets one.
@@ -547,7 +554,7 @@ mod tests {
         mono.format.bitrate_bps = Some(96_000);
         let config = output_with(&mono, "copy", vbr);
         assert_eq!(config.channels, None);
-        assert_eq!(config.rate_control, Some(RateControl::Quality(2)));
+        assert_eq!(config.rate_control, Some(RateControl::Quality(75)));
 
         let mut stereo = source(AudioCodec::Mp3, Some(1_000));
         stereo.format.bitrate_bps = Some(96_000);
@@ -564,7 +571,7 @@ mod tests {
             ..TranscodeKnobs::default()
         };
         for (bitrate_bps, rate_control) in [
-            (244_000, RateControl::Quality(0)),
+            (244_000, RateControl::Quality(90)),
             (244_999, RateControl::Abr { bitrate_kbps: 245 }),
         ] {
             let mut mp3 = source(AudioCodec::Mp3, Some(1_000));

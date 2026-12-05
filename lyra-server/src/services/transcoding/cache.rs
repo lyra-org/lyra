@@ -15,7 +15,7 @@
 //! Finished and running transcodes together stay within the configured size where they can:
 //! running encodes evict finished ones as they grow, and a transcode larger than the size is
 //! served to its readers but not kept. An encode that stops making progress is stopped, and its
-//! source gets no new encode for a while, since FFmpeg's thread may still be stuck reading it. No
+//! source gets no new encode for a while, since its encode thread may still be stuck reading it. No
 //! encode starts while the cache's disk is nearly full.
 //!
 //! Every method here does blocking file I/O; call them off the async workers.
@@ -29,6 +29,7 @@ use std::{
     },
     io::{
         self,
+        Read,
         Seek,
         SeekFrom,
         Write,
@@ -41,6 +42,7 @@ use std::{
         Arc,
         Mutex,
         MutexGuard,
+        RwLock,
         Weak,
         atomic::{
             AtomicBool,
@@ -56,17 +58,11 @@ use std::{
 
 use bytes::Bytes;
 use futures::Stream;
-use lyra_ffmpeg::{
-    FfmpegContext,
+use lyra_transcode::{
     Output,
-    SeekRequest,
-    SeekResult,
-    WriteResult,
+    Transcode,
 };
-use tokio::{
-    io::AsyncReadExt,
-    sync::watch,
-};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::capacity::{
@@ -80,8 +76,8 @@ const ENCODE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// picks it up again.
 const ABANDONED_ENCODE_GRACE: Duration = Duration::from_secs(5);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
-/// How long an encode may write nothing before it is taken for stalled, such as on a hung
-/// network mount, and stopped.
+/// How long an encode may neither decode nor write anything before it is taken for stalled, such
+/// as on a hung network mount, and stopped.
 const STALLED_ENCODE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a source whose encode stalled gets no new one.
 const STALLED_SOURCE_COOLDOWN: Duration = Duration::from_secs(300);
@@ -220,11 +216,15 @@ struct Job {
     keep_running: AtomicBool,
     /// The bytes this encode counts in the cache's `encoding_bytes`.
     accounted: AtomicU64,
-    /// Set once the encode is finished or failed. Writes after that, from an FFmpeg thread that
+    /// Set once the encode is finished or failed. Writes after that, from an encode thread that
     /// outlived its abort, are refused.
     settled: AtomicBool,
     /// Held while the encode runs, and given up as soon as it is asked to stop.
     permit: Mutex<Option<TranscodePermit>>,
+    /// Read while a reader reads the part file, and written while the encode rewrites bytes it
+    /// wrote before, such as a header, so no reader gets them half rewritten. Only held over
+    /// blocking file I/O, never across an await, so a reader that stops polling holds up no one.
+    rewrite: RwLock<()>,
 }
 
 impl Job {
@@ -270,7 +270,7 @@ pub(crate) struct ReadyTranscode {
 /// A running encode, opened for one request. Reading follows the encode as it writes, and the
 /// encode stops a short while after its last reader is dropped.
 pub(crate) struct EncodingTranscode {
-    file: tokio::fs::File,
+    file: File,
     progress: watch::Receiver<Progress>,
     reader: ReaderGuard,
 }
@@ -416,6 +416,7 @@ impl TranscodeCache {
                 accounted: AtomicU64::new(0),
                 settled: AtomicBool::new(false),
                 permit: Mutex::new(Some(permit)),
+                rewrite: RwLock::new(()),
             });
             let reader = EncodingTranscode::attach(self, &job)?;
             // An entry still here is an encode being stopped; it cleans up after itself.
@@ -426,7 +427,7 @@ impl TranscodeCache {
         let final_path = dir.join(format!("{}.{}", key.0, spec.extension));
         let input_unchanged = spec.input_unchanged;
         let input_path = spec.input_path.clone();
-        let context = match build_encode(
+        let transcode = build_encode(
             self,
             &job,
             write_file,
@@ -434,13 +435,7 @@ impl TranscodeCache {
             spec.start_ms,
             spec.end_ms,
             spec.configure,
-        ) {
-            Ok(context) => context,
-            Err(err) => {
-                self.fail(&key, &job, TranscodeFailed::encode(err.to_string()));
-                return Err(err);
-            }
-        };
+        );
         let outcome = EncodeOutcome {
             cache: Arc::downgrade(self),
             key,
@@ -452,7 +447,7 @@ impl TranscodeCache {
         tokio::task::spawn_blocking(move || {
             run_encode(
                 outcome,
-                context,
+                transcode,
                 final_path,
                 input_unchanged,
                 stalled_timeout,
@@ -777,7 +772,7 @@ struct PartWriter {
     cache: Weak<TranscodeCache>,
 }
 
-impl PartWriter {
+impl Write for PartWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let end = self.position + buf.len() as u64;
         if end > self.written {
@@ -787,7 +782,12 @@ impl PartWriter {
                 .ok_or_else(|| io::Error::other("transcode cache was replaced"))?;
             cache.grow(&self.job, end - self.written)?;
         }
-        self.file.write_all(buf)?;
+        if self.position < self.written {
+            let _rewriting = self.job.rewrite.write().expect("transcode cache poisoned");
+            self.file.write_all(buf)?;
+        } else {
+            self.file.write_all(buf)?;
+        }
         self.position = end;
         if self.position > self.written {
             self.written = self.position;
@@ -801,16 +801,14 @@ impl PartWriter {
         Ok(buf.len())
     }
 
-    fn seek(&mut self, request: SeekRequest) -> io::Result<u64> {
-        let target = match request {
-            SeekRequest::Size => return Ok(self.file.metadata()?.len()),
-            SeekRequest::Start(offset) => SeekFrom::Start(u64::try_from(offset).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "negative seek offset")
-            })?),
-            SeekRequest::Current(offset) => SeekFrom::Current(offset),
-            SeekRequest::End(offset) => SeekFrom::End(offset),
-        };
-        self.position = self.file.seek(target)?;
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for PartWriter {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.position = self.file.seek(to)?;
         Ok(self.position)
     }
 }
@@ -823,35 +821,17 @@ fn build_encode(
     start_ms: Option<u64>,
     end_ms: Option<u64>,
     configure: Box<dyn FnOnce(Output) -> Output + Send>,
-) -> anyhow::Result<FfmpegContext> {
-    let writer = Arc::new(Mutex::new(PartWriter {
+) -> Transcode {
+    let output = Output::seekable(PartWriter {
         file,
         position: 0,
         written: 0,
         job: Arc::clone(job),
         cache: Arc::downgrade(cache),
-    }));
-    let seek_writer = Arc::clone(&writer);
-    let output = Output::with_callback(move |buf: &[u8]| -> WriteResult {
-        writer
-            .lock()
-            .expect("transcode writer poisoned")
-            .write(buf)
-            .into()
-    })
-    .set_seek_callback(move |request| -> SeekResult {
-        seek_writer
-            .lock()
-            .expect("transcode writer poisoned")
-            .seek(request)
-            .into()
     });
-    Ok(FfmpegContext::builder()
-        .input(input_path)
+    Transcode::new(input_path, configure(output))
         .start_ms(start_ms)
         .end_ms(end_ms)
-        .output(configure(output))
-        .build()?)
 }
 
 /// Settles an encode's entry exactly once: finished, failed, or, if the encode thread unwinds
@@ -918,7 +898,7 @@ fn written(job: &Job) -> u64 {
 
 fn run_encode(
     outcome: EncodeOutcome,
-    context: FfmpegContext,
+    transcode: Transcode,
     final_path: PathBuf,
     input_unchanged: Box<dyn Fn() -> bool + Send>,
     stalled_timeout: Duration,
@@ -926,12 +906,13 @@ fn run_encode(
     input_path: String,
 ) {
     let job = Arc::clone(&outcome.job);
-    let mut progress = (written(&job), Instant::now());
-    let result = match context.start() {
+    let mut progress = ((written(&job), 0), Instant::now());
+    let result = match transcode.start() {
         Ok(mut handle) => loop {
-            let now_written = written(&job);
-            if now_written != progress.0 {
-                progress = (now_written, Instant::now());
+            // An MP4 download writes nothing until its encode ends, but decodes all along.
+            let now = (written(&job), handle.frames_decoded());
+            if now != progress.0 {
+                progress = (now, Instant::now());
             }
             let stalled = progress.1.elapsed() >= stalled_timeout;
             if shutdown.is_cancelled() || job.abort.load(Ordering::Acquire) || stalled {
@@ -1027,9 +1008,8 @@ impl Drop for ReaderGuard {
 
 impl EncodingTranscode {
     fn attach(cache: &TranscodeCache, job: &Arc<Job>) -> io::Result<Self> {
-        let file = File::open(&job.part_path)?;
         Ok(Self {
-            file: file.into(),
+            file: File::open(&job.part_path)?,
             progress: job.progress.subscribe(),
             reader: ReaderGuard::new(cache, job),
         })
@@ -1063,7 +1043,7 @@ impl EncodingTranscode {
                 Progress::Encoding { .. } => {}
                 Progress::Ready { size } => {
                     return Ok(ReadyTranscode {
-                        file: self.file,
+                        file: self.file.into(),
                         size: *size,
                         encode: self.reader.job.encode,
                     });
@@ -1091,10 +1071,24 @@ impl EncodingTranscode {
                 };
                 if position < available {
                     let len = (available - position).min(READ_CHUNK_SIZE);
-                    let mut chunk = vec![0; len as usize];
-                    return match this.file.read_exact(&mut chunk).await {
-                        Ok(_) => Some((Ok(Bytes::from(chunk)), Some((this, position + len)))),
-                        Err(err) => Some((Err(err), None)),
+                    let job = Arc::clone(&this.reader.job);
+                    let mut file = this.file;
+                    let read = tokio::task::spawn_blocking(move || {
+                        let mut chunk = vec![0; len as usize];
+                        let read = {
+                            let _reading = job.rewrite.read().expect("transcode cache poisoned");
+                            file.read_exact(&mut chunk)
+                        };
+                        (file, read.map(|()| chunk))
+                    })
+                    .await;
+                    return match read {
+                        Ok((file, Ok(chunk))) => {
+                            this.file = file;
+                            Some((Ok(Bytes::from(chunk)), Some((this, position + len))))
+                        }
+                        Ok((_, Err(err))) => Some((Err(err), None)),
+                        Err(err) => Some((Err(io::Error::other(err)), None)),
                     };
                 }
                 if matches!(progress, Progress::Ready { .. }) {
@@ -1118,14 +1112,18 @@ mod tests {
         },
         testing::{
             Clip,
+            Fidelity,
             Input,
+            Length,
+            MAX_PRIMING,
             Signal,
         },
     };
-    use lyra_ffmpeg::{
+    use lyra_transcode::{
         AudioCodec,
         AudioFormat,
     };
+    use tokio::io::AsyncReadExt;
 
     const LARGE: Budget = Budget {
         ttl: Duration::MAX,
@@ -1275,6 +1273,7 @@ mod tests {
             accounted: AtomicU64::new(0),
             settled: AtomicBool::new(false),
             permit: Mutex::new(None),
+            rewrite: RwLock::new(()),
         }))
     }
 
@@ -1485,7 +1484,7 @@ mod tests {
         );
         encoding.keep_running();
         let result = tokio::time::timeout(Duration::from_secs(10), encoding.finished()).await?;
-        // Unblock FFmpeg's open of the input so its thread can end.
+        // Unblock the encode's open of the input so its thread can end.
         drop(std::fs::OpenOptions::new().write(true).open(&fifo));
 
         assert!(
@@ -1505,6 +1504,73 @@ mod tests {
             "a stalled source gets no new encode while it cools down"
         );
         encode(&cache, dir.path(), "other", mp3_spec(fixture(), 128)).await?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_download_written_only_at_its_end_is_not_stalled_while_it_decodes()
+    -> anyhow::Result<()> {
+        use rustix::fs::{
+            CWD,
+            Mode,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let fifo = dir.path().join("slow.wav");
+        rustix::fs::mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR)?;
+        let cache = Arc::new(TranscodeCache::with_stalled_timeout(Duration::from_millis(
+            400,
+        )));
+        // Half a second of mono audio arrives every 100 ms, for 1.5 s; an M4A writes nothing
+        // until its encode ends.
+        let rate = 44_100_u32;
+        let chunk = vec![0_u8; rate as usize];
+        let chunks = 15_u32;
+        let feeder = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || -> io::Result<()> {
+                let mut pipe = std::fs::OpenOptions::new().write(true).open(fifo)?;
+                let data_len = chunks * rate;
+                let mut header = b"RIFF".to_vec();
+                header.extend((36 + data_len).to_le_bytes());
+                header.extend(b"WAVEfmt ");
+                header.extend(16_u32.to_le_bytes());
+                header.extend(1_u16.to_le_bytes());
+                header.extend(1_u16.to_le_bytes());
+                header.extend(rate.to_le_bytes());
+                header.extend((rate * 2).to_le_bytes());
+                header.extend(2_u16.to_le_bytes());
+                header.extend(16_u16.to_le_bytes());
+                header.extend(b"data");
+                header.extend(data_len.to_le_bytes());
+                pipe.write_all(&header)?;
+                for _ in 0..chunks {
+                    pipe.write_all(&chunk)?;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Ok(())
+            })
+        };
+        let spec = EncodeSpec {
+            input_path: fifo.to_string_lossy().into_owned(),
+            start_ms: None,
+            end_ms: None,
+            extension: "m4a",
+            configure: Box::new(|output| {
+                output
+                    .audio_format(AudioFormat::M4a)
+                    .codec(AudioCodec::Alac)
+            }),
+            input_unchanged: Box::new(|| true),
+        };
+
+        let encoding = start(&cache, dir.path(), "slow", spec);
+        encoding.keep_running();
+        let result = tokio::time::timeout(Duration::from_secs(10), encoding.finished()).await?;
+        feeder.join().expect("feeder")?;
+
+        assert!(result.is_ok(), "{:?}", result.err());
         Ok(())
     }
 
@@ -1666,6 +1732,29 @@ mod tests {
 
         assert!(!bytes.is_empty());
         assert!(cache.find_ready(&CacheKey::of(&"key"))?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_that_stops_reading_holds_up_no_rewrite() -> anyhow::Result<()> {
+        use futures::StreamExt;
+
+        let dir = tempfile::tempdir()?;
+        let cache = Arc::new(TranscodeCache::with_budget(LARGE, ABANDONED_ENCODE_GRACE));
+        let job = test_job(dir.path(), "stalled.part")?;
+        std::fs::write(&job.part_path, [0; 16])?;
+        job.progress
+            .send_replace(Progress::Encoding { written: 16 });
+        let mut stream = Box::pin(EncodingTranscode::attach(&cache, &job)?.into_stream());
+
+        // The reader starts a read, then is never polled again.
+        let _ = futures::poll!(stream.next());
+        let rewrite = tokio::task::spawn_blocking(move || {
+            drop(job.rewrite.write().expect("transcode cache poisoned"));
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), rewrite).await??;
+        drop(stream);
         Ok(())
     }
 
@@ -1831,107 +1920,31 @@ mod tests {
         44 + 44_100 * 4 * seconds
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn what_a_stream_reads_as_it_is_written_decodes_as_the_kept_transcode()
-    -> anyhow::Result<()> {
+    type StreamedOutput = (
+        AudioFormat,
+        AudioCodec,
+        &'static str,
+        &'static str,
+        u32,
+        Length,
+        Fidelity,
+    );
+
+    /// Checks that what a stream of each output reads as it is written decodes as the kept
+    /// transcode, and as the input.
+    async fn check_streamed(outputs: &[StreamedOutput]) -> anyhow::Result<()> {
         use futures::StreamExt;
 
         use crate::services::transcoding::testing::{
-            Fidelity,
-            Length,
-            MAX_PRIMING,
             assert_audio,
             decode,
             probe,
         };
 
-        const M4A: &str = "mov,mp4,m4a,3gp,3g2,mj2";
         let dir = tempfile::tempdir()?;
         let cache = Arc::new(TranscodeCache::with_budget(LARGE, ABANDONED_ENCODE_GRACE));
         let (input, wav) = sweep_wav(10);
-        for (format, codec, container, probed_codec, rate, length, fidelity) in [
-            (
-                AudioFormat::Mp3,
-                AudioCodec::Mp3,
-                "mp3",
-                "mp3",
-                44_100,
-                Length::Padded(MAX_PRIMING),
-                Fidelity::Lossy(25.0),
-            ),
-            (
-                AudioFormat::Flac,
-                AudioCodec::Flac,
-                "flac",
-                "flac",
-                44_100,
-                Length::Exact,
-                Fidelity::Exact(16),
-            ),
-            (
-                AudioFormat::Wav,
-                AudioCodec::PcmS16Le,
-                "wav",
-                "pcm_s16le",
-                44_100,
-                Length::Exact,
-                Fidelity::Exact(16),
-            ),
-            (
-                AudioFormat::Ogg,
-                AudioCodec::Vorbis,
-                "ogg",
-                "vorbis",
-                44_100,
-                Length::Exact,
-                Fidelity::Lossy(30.0),
-            ),
-            (
-                AudioFormat::Opus,
-                AudioCodec::Opus,
-                "ogg",
-                "opus",
-                48_000,
-                Length::Exact,
-                Fidelity::Lossy(30.0),
-            ),
-            (
-                AudioFormat::Aac,
-                AudioCodec::Aac,
-                "aac",
-                "aac",
-                44_100,
-                Length::Padded(MAX_PRIMING),
-                Fidelity::Lossy(30.0),
-            ),
-            (
-                AudioFormat::M4a,
-                AudioCodec::Aac,
-                M4A,
-                "aac",
-                44_100,
-                Length::Padded(0),
-                Fidelity::Lossy(30.0),
-            ),
-            (
-                AudioFormat::M4a,
-                AudioCodec::Alac,
-                M4A,
-                "alac",
-                44_100,
-                Length::Exact,
-                Fidelity::Exact(16),
-            ),
-            (
-                AudioFormat::Webm,
-                AudioCodec::Opus,
-                "matroska,webm",
-                "opus",
-                48_000,
-                Length::Exact,
-                Fidelity::Lossy(30.0),
-            ),
-        ] {
+        for &(format, codec, container, probed_codec, rate, length, fidelity) in outputs {
             let key = format!("{format:?}-{codec:?}");
             let fifo = dir.path().join(format!("{key}.wav"));
             // Enough audio for the encode to start writing before it waits for the rest.
@@ -1974,7 +1987,7 @@ mod tests {
             let kept_path = dir.path().join(format!("{key}-kept"));
             std::fs::write(&kept_path, &kept)?;
 
-            let probed = probe(&kept_path);
+            let probed = probe(&kept_path, None);
             assert_eq!(
                 (
                     probed.container.as_str(),
@@ -1985,7 +1998,7 @@ mod tests {
                 (container, probed_codec, rate, 2),
                 "{key}"
             );
-            let kept = decode(&kept_path);
+            let kept = decode(&kept_path, None);
             assert_audio(
                 &key,
                 &kept,
@@ -1994,7 +2007,7 @@ mod tests {
                 length,
                 fidelity,
             );
-            let streamed = decode(&streamed_path);
+            let streamed = decode(&streamed_path, None);
             assert!(
                 streamed.samples == kept.samples,
                 "{key}: what was read as it was written decodes to {} frames, the kept \
@@ -2004,6 +2017,92 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_stream_reads_as_it_is_written_decodes_as_the_kept_transcode()
+    -> anyhow::Result<()> {
+        const M4A: &str = "mov,mp4,m4a,3gp,3g2,mj2";
+        check_streamed(&[
+            (
+                AudioFormat::Mp3,
+                AudioCodec::Mp3,
+                "mp3",
+                "mp3",
+                44_100,
+                Length::Padded(MAX_PRIMING),
+                Fidelity::Lossy(25.0),
+            ),
+            (
+                AudioFormat::Flac,
+                AudioCodec::Flac,
+                "flac",
+                "flac",
+                44_100,
+                Length::Exact,
+                Fidelity::Exact(16),
+            ),
+            (
+                AudioFormat::Wav,
+                AudioCodec::PcmS16Le,
+                "wav",
+                "pcm_s16le",
+                44_100,
+                Length::Exact,
+                Fidelity::Exact(16),
+            ),
+            (
+                AudioFormat::Opus,
+                AudioCodec::Opus,
+                "ogg",
+                "opus",
+                48_000,
+                Length::Exact,
+                Fidelity::Lossy(30.0),
+            ),
+            (
+                AudioFormat::Aac,
+                AudioCodec::Aac,
+                "aac",
+                "aac",
+                44_100,
+                Length::Padded(MAX_PRIMING),
+                Fidelity::Lossy(30.0),
+            ),
+            (
+                AudioFormat::M4a,
+                AudioCodec::Aac,
+                M4A,
+                "aac",
+                44_100,
+                Length::Padded(0),
+                Fidelity::Lossy(30.0),
+            ),
+            (
+                AudioFormat::M4a,
+                AudioCodec::Alac,
+                M4A,
+                "alac",
+                44_100,
+                Length::Exact,
+                Fidelity::Exact(16),
+            ),
+        ])
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_stream_reads_of_vorbis_decodes_as_the_kept_transcode() -> anyhow::Result<()> {
+        check_streamed(&[(
+            AudioFormat::Ogg,
+            AudioCodec::Vorbis,
+            "ogg",
+            "vorbis",
+            44_100,
+            Length::Exact,
+            Fidelity::Lossy(30.0),
+        )])
+        .await
     }
 
     #[tokio::test(flavor = "multi_thread")]

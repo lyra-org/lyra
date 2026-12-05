@@ -11,7 +11,6 @@ pub(crate) mod activity;
 pub(crate) mod decision;
 mod hls;
 mod options;
-mod probe;
 mod source;
 
 pub(crate) use access::{
@@ -38,16 +37,15 @@ pub(crate) use hls::{
     describe_hls_output,
     resolve_hls,
     resolve_hls_output,
+    segmentable,
 };
 pub(crate) use options::{
     ServeTrackOptions,
     reject_unbound_options,
 };
-#[cfg(test)]
-pub(crate) use source::apply_request_start_offset;
 pub(crate) use source::{
     ValidatedTrackSource,
-    deliverable_source,
+    apply_request_start_offset,
     validate_and_get_track_source,
 };
 
@@ -124,11 +122,10 @@ pub(crate) async fn resolve_track_delivery(
         start_offset_ms,
     } = options;
     let validated = validate_request(format, codec, copy_profiles)?;
-    let source = deliverable_source(
+    let source = apply_request_start_offset(
         validate_and_get_track_source(track_id, access).await?,
         start_offset_ms,
-    )
-    .await?;
+    )?;
 
     let delivery = resolve_delivery(
         &validated,

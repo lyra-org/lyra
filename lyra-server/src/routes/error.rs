@@ -518,7 +518,7 @@ macro_rules! internal_app_error_from {
 internal_app_error_from!(
     agdb::DbError,
     axum::http::Error,
-    lyra_ffmpeg::Error,
+    lyra_transcode::Error,
     serde_json::Error,
     std::io::Error,
     tokio::task::JoinError,

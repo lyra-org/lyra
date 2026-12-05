@@ -61,7 +61,6 @@ async fn the_start_of_a_flac_converts_to_mp3() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "a trimmed delivery drops whole packets that start before start_ms, so it starts late or loses its first samples"]
 async fn copying_part_of_a_flac_reencodes_it_exactly() -> anyhow::Result<()> {
     check(
         part("flac-16.flac", 200, 700),
@@ -73,7 +72,6 @@ async fn copying_part_of_a_flac_reencodes_it_exactly() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "part of a WAV is delivered with no audio"]
 async fn copying_part_of_a_wav_reencodes_it_exactly() -> anyhow::Result<()> {
     check(
         part("pcm-s16.wav", 20, 80),
@@ -85,7 +83,6 @@ async fn copying_part_of_a_wav_reencodes_it_exactly() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "a trimmed delivery drops whole packets that start before start_ms, so it starts late or loses its first samples"]
 async fn copying_part_of_an_mp3_reencodes_it_as_mp3() -> anyhow::Result<()> {
     check(
         part("mp3-vbr.mp3", 200, 700),
@@ -97,7 +94,6 @@ async fn copying_part_of_an_mp3_reencodes_it_as_mp3() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "a trimmed delivery drops whole packets that start before start_ms, so it starts late or loses its first samples"]
 async fn a_start_offset_trims_a_flac_exactly() -> anyhow::Result<()> {
     let track = whole("flac-16.flac");
     let library = Library::of(&[track]).await?;
@@ -117,7 +113,6 @@ async fn a_start_offset_trims_a_flac_exactly() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "a trimmed delivery drops whole packets that start before start_ms, so it starts late or loses its first samples"]
 async fn a_start_offset_into_a_cue_track_trims_from_its_start() -> anyhow::Result<()> {
     let track = part("flac-16.flac", 200, 700);
     let library = Library::of(&[track]).await?;
@@ -134,4 +129,50 @@ async fn a_start_offset_into_a_cue_track_trims_from_its_start() -> anyhow::Resul
     delivered.assert_stream("flac", "flac", 44_100, 2);
     delivered.assert_audio(part("flac-16.flac", 300, 700), Length::Exact, Exact(16));
     Ok(())
+}
+
+/// Checks HE-AAC `track` served with `options` as FLAC against `ffmpeg`'s decode of its file, from
+/// the frame `from` places: its encoder leaves the SBR decoder's delay out of the priming, so that
+/// the audio lags its signal in both.
+async fn check_he_aac(track: Track, options: ServeTrackOptions, from: Track) -> anyhow::Result<()> {
+    let library = Library::of(&[track]).await?;
+    let delivered = library
+        .serve(track, options, DeliveryTarget::Download)
+        .await?;
+    delivered.assert_stream("flac", "flac", 44_100, 2);
+    let source = decode(&track.input().path(), None);
+    let decoded = &delivered.decoded;
+    let (first, frames) = from.frames();
+    assert_eq!(decoded.frames(), frames, "{}", delivered.label);
+    for channel in 0..2 {
+        let reference = &source.channel(channel)[first..first + frames];
+        let snr = snr_db(&decoded.channel(channel), reference);
+        assert!(
+            snr >= 50.0,
+            "{}: channel {channel} is {snr:.1} dB above its difference",
+            delivered.label
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn part_of_an_he_aac_m4a_converts_to_flac() -> anyhow::Result<()> {
+    let track = part("he-aac-v2.m4a", 1_500, 4_000);
+    check_he_aac(track, request("flac", None), track).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn part_of_an_he_aac_adts_stream_converts_to_flac() -> anyhow::Result<()> {
+    let track = part("he-aac.aac", 200, 700);
+    check_he_aac(track, request("flac", None), track).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_offset_trims_he_aac() -> anyhow::Result<()> {
+    let options = ServeTrackOptions {
+        start_offset_ms: Some(300),
+        ..request("flac", None)
+    };
+    check_he_aac(whole("he-aac.m4a"), options, part("he-aac.m4a", 300, 1_000)).await
 }
