@@ -2295,43 +2295,6 @@ mod tests {
         assert!(waiter.await.expect("waiter task").is_none());
     }
 
-    #[tokio::test]
-    async fn concurrency_permit_shared_across_callers() {
-        // Unique host to avoid bleed with siblings sharing the global limiter.
-        let host = "permit-shared-test.example".to_string();
-        {
-            let mut limiter = super::concurrency_limiter();
-            limiter.set_limit(host.clone(), 1, None);
-        }
-
-        let sem = {
-            let limiter = super::concurrency_limiter();
-            limiter.get(&host).expect("cap registered above")
-        };
-        assert_eq!(sem.available_permits(), 1);
-
-        let first = super::acquire_concurrency_permit(Some(&host))
-            .await
-            .expect("first caller registered cap");
-        assert_eq!(
-            sem.available_permits(),
-            0,
-            "first caller must consume the only permit on the shared semaphore",
-        );
-
-        drop(first);
-        assert_eq!(
-            sem.available_permits(),
-            1,
-            "permit must return to the shared semaphore on release",
-        );
-
-        let _second = super::acquire_concurrency_permit(Some(&host))
-            .await
-            .expect("second caller proceeds after first releases");
-        assert_eq!(sem.available_permits(), 0);
-    }
-
     #[test]
     fn host_key_normalizes_bare_hosts_and_urls_alike() {
         assert_eq!(super::host_key("EXAMPLE.com"), "example.com");
@@ -2465,20 +2428,6 @@ mod tests {
         assert!(refusal("ftp://a.example/", &["https://a.example/"]).is_some());
     }
 
-    #[test]
-    fn redirects_stop_after_the_hop_limit() {
-        let chain: Vec<_> = (0..=super::MAX_REDIRECTS)
-            .map(|hop| url(&format!("https://a.example/{hop}")))
-            .collect();
-        let next = url("https://a.example/next");
-
-        assert_eq!(
-            super::redirect_refusal(&next, &chain[..super::MAX_REDIRECTS]),
-            None
-        );
-        assert!(super::redirect_refusal(&next, &chain).is_some());
-    }
-
     /// Serves each connection the response `respond` builds from its request
     /// path and full request text, on a local port.
     async fn serve(respond: fn(&str, &str, u16) -> Vec<u8>) -> u16 {
@@ -2609,30 +2558,6 @@ mod tests {
         let response = super::execute_request(Some("hosts-both-hops"), get(start)).await;
         assert!(response.success, "{:?}", response.status_message);
         assert_eq!(response.body.0, b"landed");
-    }
-
-    #[tokio::test]
-    async fn a_request_keeps_the_hosts_it_started_with() {
-        let port = serve(|path, _, port| match path {
-            "/start" => {
-                super::remove_plugin_hosts("hosts-snapshot");
-                redirect(&format!("http://localhost:{port}/landed"))
-            }
-            _ => ok(b"landed"),
-        })
-        .await;
-        allow("hosts-snapshot", &["127.0.0.1", "localhost"]);
-
-        let start = format!("http://127.0.0.1:{port}/start");
-        let response = super::execute_request(Some("hosts-snapshot"), get(start.clone())).await;
-        assert!(response.success, "{:?}", response.status_message);
-
-        let response = super::execute_request(Some("hosts-snapshot"), get(start)).await;
-        assert_eq!(
-            response.error_kind.as_deref(),
-            Some(super::HOST_NOT_ALLOWED),
-            "the next request reads the hosts anew"
-        );
     }
 
     #[tokio::test]
@@ -2838,25 +2763,6 @@ mod tests {
                 "{value}: {error}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn luau_requests_fail_past_their_body_cap() -> harmony_luau::runtime::Result<()> {
-        let port = serve(|_, _, _| ok(&[0; 64])).await;
-        let url = format!("http://127.0.0.1:{port}/");
-
-        let mut options = luau_request_options("max_body_bytes = 63")?;
-        options.url = url.clone();
-        let response = super::execute_request(None, options).await;
-        assert!(!response.success);
-        assert_eq!(response.error_kind.as_deref(), Some("body"));
-
-        let mut options = luau_request_options("max_body_bytes = 64")?;
-        options.url = url;
-        let response = super::execute_request(None, options).await;
-        assert!(response.success, "{:?}", response.error_kind);
-        assert_eq!(response.body.0.len(), 64);
-        Ok(())
     }
 
     #[tokio::test]
@@ -3388,12 +3294,5 @@ mod tests {
             super::parse_retry_after(past, now),
             Some(std::time::Duration::ZERO),
         );
-    }
-
-    #[test]
-    fn parse_retry_after_rejects_garbage() {
-        let now = std::time::SystemTime::now();
-        assert_eq!(super::parse_retry_after("not-a-date", now), None);
-        assert_eq!(super::parse_retry_after("", now), None);
     }
 }

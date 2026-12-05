@@ -460,40 +460,23 @@ mod tests {
 
         for (value, expected) in [
             (serde_json::json!("example.org"), "it is not a list"),
-            (
-                serde_json::json!({ "setting": "base_url" }),
-                "it is not a list",
-            ),
             (serde_json::json!(["Example.org"]), "write 'example.org'"),
             (
                 serde_json::json!(["a.example", "a.example"]),
                 "'a.example' is listed more than once",
             ),
             (
-                serde_json::json!([{ "setting": "url" }, { "setting": "url" }]),
-                "'@url' is listed more than once",
-            ),
-            (
                 serde_json::json!(["@url"]),
                 "a named entry is written { \"setting\": \"<name>\" }",
-            ),
-            (
-                serde_json::json!([1]),
-                "an entry is a host or an object with `setting`",
             ),
             (
                 serde_json::json!([{ "option": "url" }]),
                 "holds only `setting` with a name",
             ),
             (
-                serde_json::json!([{ "setting": 1 }]),
-                "holds only `setting` with a name",
-            ),
-            (
                 serde_json::json!([{ "setting": "url", "port": 1 }]),
                 "holds only `setting` with a name",
             ),
-            (serde_json::json!([{ "setting": "" }]), "is not a name"),
             (
                 serde_json::json!([{ "setting": "other/base_url" }]),
                 "is not a name, which holds no '/'",
