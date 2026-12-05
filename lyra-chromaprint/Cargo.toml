@@ -6,7 +6,7 @@ license-file = "../LICENSE"
 publish = false
 
 [dependencies]
-lyra-ffmpeg = { path = "../lyra-ffmpeg" }
+lyra-transcode = { path = "../lyra-transcode" }
 base64 = { workspace = true }
 thiserror = { workspace = true }
 

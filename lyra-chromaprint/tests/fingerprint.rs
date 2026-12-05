@@ -85,6 +85,20 @@ fn a_lossy_file_at_another_rate_fingerprints_close_to_its_tune() {
     assert!(rate < 0.1, "bit error rate {rate}");
 }
 
+#[test]
+fn he_aac_fingerprints_close_to_its_tune() {
+    let expected = compute_fingerprint_from_samples(&tune(&MELODY, 7), None);
+    let actual = fingerprint("he-aac-v2.m4a", None);
+    assert!(
+        actual.len().abs_diff(expected.len()) <= 1,
+        "{} items for {}",
+        actual.len(),
+        expected.len()
+    );
+    let rate = bit_error_rate(&actual, &expected);
+    assert!(rate < 0.1, "bit error rate {rate}");
+}
+
 /// Decoding stops at the duration rather than at the end of the input: here a FIFO that holds
 /// more audio than that and stays open until the fingerprint is done.
 #[test]

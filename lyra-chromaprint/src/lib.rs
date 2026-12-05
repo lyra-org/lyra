@@ -8,20 +8,15 @@ mod fingerprint;
 
 use std::{
     path::Path,
-    sync::{
-        Arc,
-        Mutex,
+    time::{
+        Duration,
+        Instant,
     },
-    time::Duration,
 };
 
 use base64::{
     Engine,
     engine::general_purpose::URL_SAFE_NO_PAD as BASE64,
-};
-use lyra_ffmpeg::{
-    FfmpegContext,
-    Output,
 };
 use thiserror::Error;
 
@@ -38,14 +33,12 @@ pub use fingerprint::{
 };
 
 const DEFAULT_DURATION_SECS: u32 = 120;
-const BYTES_PER_SAMPLE: usize = 2; // S16 = 16-bit
-const CHANNELS: usize = 1;
-const BYTES_PER_FRAME: usize = BYTES_PER_SAMPLE * CHANNELS;
+const CHANNELS: u32 = 1;
 
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("ffmpeg error: {0}")]
-    Ffmpeg(#[from] lyra_ffmpeg::Error),
+    #[error("transcode error: {0}")]
+    Transcode(#[from] lyra_transcode::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("audio too short to fingerprint")]
@@ -73,8 +66,7 @@ pub fn compute_raw_fingerprint_from_file(
     timeout: Option<Duration>,
 ) -> Result<Vec<u32>, Error> {
     let duration = duration_secs.unwrap_or(DEFAULT_DURATION_SECS);
-    let pcm_bytes = decode_pcm_bytes(path, duration, timeout)?;
-    let samples = pcm_bytes_to_i16(&pcm_bytes);
+    let samples = decode_samples(path, duration, timeout)?;
     let fingerprint = compute_fingerprint_from_samples(&samples, Some(duration));
     if fingerprint.is_empty() {
         return Err(Error::EmptyFingerprint);
@@ -120,47 +112,20 @@ pub fn compute_fingerprint_from_samples(samples: &[i16], duration_secs: Option<u
     calculator.into_fingerprint()
 }
 
-fn decode_pcm_bytes(
+fn decode_samples(
     path: &Path,
     duration_secs: u32,
     timeout: Option<Duration>,
-) -> Result<Vec<u8>, Error> {
-    let pcm_bytes: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let write_callback = {
-        let pcm_bytes = Arc::clone(&pcm_bytes);
-        move |buf: &[u8]| -> usize {
-            let mut locked = pcm_bytes.lock().unwrap();
-            locked.extend_from_slice(buf);
-            buf.len()
-        }
-    };
-
-    let output = Output::pcm_s16le_callback(write_callback, SAMPLE_RATE, CHANNELS as u32);
-
-    let context = FfmpegContext::builder()
-        .input(path.to_string_lossy().into_owned())
-        .output(output)
-        .end_ms(Some(u64::from(duration_secs) * 1000))
-        .build()?;
-
-    match timeout {
-        Some(t) => context.start()?.wait_timeout(t)?,
-        None => context.start()?.wait()?,
-    }
-
-    let bytes = pcm_bytes.lock().unwrap();
-    let max_bytes = duration_secs as usize * SAMPLE_RATE as usize * BYTES_PER_FRAME;
-    let mut output = bytes.clone();
-    if output.len() > max_bytes {
-        output.truncate(max_bytes);
-    }
-
-    Ok(output)
-}
-
-fn pcm_bytes_to_i16(bytes: &[u8]) -> Vec<i16> {
-    let (chunks, _) = bytes.as_chunks::<2>();
-    chunks.iter().copied().map(i16::from_le_bytes).collect()
+) -> Result<Vec<i16>, Error> {
+    let mut samples = lyra_transcode::decode_pcm_s16(
+        path,
+        Some(u64::from(duration_secs) * 1000),
+        SAMPLE_RATE,
+        CHANNELS,
+        timeout.map(|timeout| Instant::now() + timeout),
+    )?;
+    samples.truncate(duration_secs as usize * SAMPLE_RATE as usize * CHANNELS as usize);
+    Ok(samples)
 }
 
 #[cfg(test)]

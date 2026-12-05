@@ -1676,7 +1676,7 @@ name = "lyra-chromaprint"
 version = "0.0.3-dev.3"
 dependencies = [
  "base64 0.22.1",
- "lyra-ffmpeg",
+ "lyra-transcode",
  "rustix",
  "tempfile",
  "thiserror",
