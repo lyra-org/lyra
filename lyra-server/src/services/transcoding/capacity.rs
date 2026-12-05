@@ -120,6 +120,11 @@ pub(crate) struct Saturated {
 static CAPACITY: LazyLock<Arc<TranscodeCapacity>> =
     LazyLock::new(|| Arc::new(TranscodeCapacity::default()));
 
+/// How many times an encode found no permit free and waited for one.
+#[cfg(test)]
+pub(crate) static PERMIT_WAITS: LazyLock<tokio::sync::watch::Sender<usize>> =
+    LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
 impl TranscodeCapacity {
     fn lock(&self) -> std::sync::MutexGuard<'_, Active> {
         self.active.lock().expect("transcode capacity poisoned")
@@ -141,6 +146,8 @@ impl TranscodeCapacity {
                     };
                 }
             }
+            #[cfg(test)]
+            PERMIT_WAITS.send_modify(|waits| *waits += 1);
             changed.await;
         }
     }

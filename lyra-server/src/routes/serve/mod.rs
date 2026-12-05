@@ -2587,6 +2587,8 @@ pub(crate) mod tests {
         crate::services::hls::state::test_helpers::reset_hls_state_for_test().await;
 
         let held = take_all_permits();
+        let mut waits = crate::services::transcoding::capacity::PERMIT_WAITS.subscribe();
+        let waited = *waits.borrow_and_update();
         let waiting = tokio::spawn({
             let track_id = track_id.clone();
             async move {
@@ -2602,7 +2604,11 @@ pub(crate) mod tests {
                 .map(|_| ())
             }
         });
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            waits.wait_for(|waits| *waits > waited),
+        )
+        .await??;
         assert!(!waiting.is_finished(), "the job waits for a permit");
         waiting.abort();
         let _ = waiting.await;

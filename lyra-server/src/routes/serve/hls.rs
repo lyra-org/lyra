@@ -152,6 +152,11 @@ enum SegmentWait {
     TimedOut,
 }
 
+/// How many times a wait for a segment found it missing.
+#[cfg(test)]
+static SEGMENT_MISSES: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
 async fn wait_for_generated_segment(
     segment_path: &FsPath,
     timeout: Duration,
@@ -174,6 +179,8 @@ async fn wait_for_generated_segment(
             return Ok(SegmentWait::TimedOut);
         }
 
+        #[cfg(test)]
+        SEGMENT_MISSES.send_modify(|misses| *misses += 1);
         sleep(HLS_FILE_POLL_INTERVAL).await;
     }
 }
@@ -649,6 +656,23 @@ mod tests {
         reset_hls_state_for_test().await;
     }
 
+    /// The count of [`SEGMENT_MISSES`] so far, for [`missed_twice`].
+    fn segment_misses() -> usize {
+        *SEGMENT_MISSES.borrow()
+    }
+
+    /// Waits until segment waits have looked twice more than `seen` and found nothing.
+    async fn missed_twice(seen: usize) {
+        let mut misses = SEGMENT_MISSES.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            misses.wait_for(|misses| *misses >= seen + 2),
+        )
+        .await
+        .expect("the segment was waited for")
+        .expect("the misses are counted");
+    }
+
     #[tokio::test]
     async fn get_hls_segment_holds_an_init_segment_until_the_first_media_segment() {
         let _guard = crate::services::testing::runtime_test_lock().await;
@@ -686,11 +710,12 @@ mod tests {
             },
         );
 
+        let misses = segment_misses();
         let request = tokio::spawn(get_hls_segment(
             HeaderMap::new(),
             Path((session_id, "init.mp4".to_string())),
         ));
-        tokio::time::sleep(HLS_FILE_POLL_INTERVAL * 4).await;
+        missed_twice(misses).await;
         assert!(
             !request.is_finished(),
             "the init segment was served before the first media segment"
@@ -823,8 +848,9 @@ mod tests {
             .expect("first segment published");
         let stopped = insert_flac_session("stopped-session", &test_dir, 2).await;
 
+        let misses = segment_misses();
         let request = tokio::spawn(request_segment("stopped-session", "segment-00001.m4s"));
-        tokio::time::sleep(HLS_FILE_POLL_INTERVAL * 4).await;
+        missed_twice(misses).await;
         assert!(
             !request.is_finished(),
             "a running transcode's segment is waited for"
