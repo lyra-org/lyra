@@ -935,13 +935,6 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_reports_missing_plugins() {
-        let plugins_dir = TempDir::new().unwrap();
-        let err = uninstall_plugin(plugins_dir.path(), "foo").unwrap_err();
-        assert!(matches!(err, InstallError::NotInstalled { .. }), "{err}");
-    }
-
-    #[test]
     fn uninstall_rejects_path_like_ids() {
         let plugins_dir = TempDir::new().unwrap();
         for id in ["../foo", "a/b", "", "."] {

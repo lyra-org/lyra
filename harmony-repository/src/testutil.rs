@@ -64,16 +64,6 @@ impl CannedResponse {
         }
     }
 
-    pub(crate) fn bytes(body: Vec<u8>) -> Self {
-        Self {
-            status: 200,
-            content_type: "application/octet-stream",
-            body,
-            content_length_override: None,
-            headers: Vec::new(),
-        }
-    }
-
     pub(crate) fn upload_pack(body: &str) -> Self {
         Self {
             status: 200,

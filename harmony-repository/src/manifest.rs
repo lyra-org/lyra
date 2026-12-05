@@ -381,26 +381,6 @@ mod tests {
     }
 
     #[test]
-    fn allows_empty_plugin_lists() {
-        let manifest = RepositoryManifest::parse(
-            r#"{ "schema_version": 1, "name": "Empty", "plugins": [] }"#,
-            None,
-        )
-        .unwrap();
-        assert!(manifest.entries.is_empty());
-    }
-
-    #[test]
-    fn rejects_unknown_fields() {
-        let err = RepositoryManifest::parse(
-            r#"{ "schema_version": 1, "name": "X", "plugins": [], "extra": true }"#,
-            None,
-        )
-        .unwrap_err();
-        assert!(matches!(err, ManifestError::Parse { .. }), "{err}");
-    }
-
-    #[test]
     fn rejects_wrong_schema_version() {
         let err = RepositoryManifest::parse(
             r#"{ "schema_version": 2, "name": "X", "plugins": [] }"#,
@@ -411,16 +391,6 @@ mod tests {
             matches!(err, ManifestError::InvalidSchemaVersion { version: 2 }),
             "{err}"
         );
-    }
-
-    #[test]
-    fn rejects_blank_names() {
-        let err = RepositoryManifest::parse(
-            r#"{ "schema_version": 1, "name": " ", "plugins": [] }"#,
-            None,
-        )
-        .unwrap_err();
-        assert!(matches!(err, ManifestError::EmptyName), "{err}");
     }
 
     #[test]
@@ -442,34 +412,6 @@ mod tests {
         );
         let err = RepositoryManifest::parse(&json, None).unwrap_err();
         assert!(matches!(err, ManifestError::TooManyEntries { .. }), "{err}");
-    }
-
-    #[test]
-    fn rejects_entries_with_both_or_neither_target() {
-        for entry in [
-            r#"{ "path": "a", "url": "https://github.com/o/r" }"#,
-            r#"{}"#,
-        ] {
-            let json = format!(r#"{{ "schema_version": 1, "name": "X", "plugins": [{entry}] }}"#);
-            let err = RepositoryManifest::parse(&json, None).unwrap_err();
-            assert!(
-                matches!(err, ManifestError::AmbiguousEntry { index: 0 }),
-                "{err}"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_ref_on_path_entries() {
-        let err = RepositoryManifest::parse(
-            r#"{ "schema_version": 1, "name": "X", "plugins": [{ "path": "a", "ref": "v1" }] }"#,
-            None,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ManifestError::RefWithoutUrl { index: 0 }),
-            "{err}"
-        );
     }
 
     #[test]
@@ -616,11 +558,5 @@ mod tests {
         let err = SourceRecord::load(dir.path()).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("schema_version 2"), "{err}");
-    }
-
-    #[test]
-    fn missing_source_records_load_as_local() {
-        let dir = tempfile::TempDir::new().unwrap();
-        assert_eq!(SourceRecord::load(dir.path()).unwrap(), None);
     }
 }

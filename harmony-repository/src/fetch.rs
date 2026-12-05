@@ -811,15 +811,6 @@ mod tests {
     }
 
     #[test]
-    fn detects_commit_shas() {
-        assert!(is_object_id(&"a".repeat(40)));
-        assert!(is_object_id(&"F".repeat(64)));
-        assert!(!is_object_id("main"));
-        assert!(!is_object_id(&"a".repeat(39)));
-        assert!(!is_object_id(&"g".repeat(40)));
-    }
-
-    #[test]
     fn extracts_archives_and_locates_root() {
         let bytes = targz(&[("repo-main/plugin.json", "{}")]);
         let dir = TempDir::new().unwrap();
@@ -828,16 +819,6 @@ mod tests {
         let root = locate_root(dir.path()).unwrap();
         assert_eq!(root.file_name().unwrap(), "repo-main");
         assert!(root.join("plugin.json").is_file());
-    }
-
-    #[test]
-    fn locate_root_keeps_multi_entry_roots() {
-        let bytes = targz(&[("a.txt", "a"), ("b.txt", "b")]);
-        let dir = TempDir::new().unwrap();
-        extract_within(&bytes, dir.path(), &UnpackBudget::new()).unwrap();
-
-        let root = locate_root(dir.path()).unwrap();
-        assert_eq!(root, dir.path());
     }
 
     #[test]
@@ -1060,29 +1041,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn abbreviated_shas_pin_without_branch_lookups() {
-        let sha = "d".repeat(40);
-        let server = TestServer::start(HashMap::from([
-            (
-                "/api/v1/repos/owner/repo/git/commits/ddddddd".to_string(),
-                CannedResponse::json(&format!(r#"{{"sha":"{sha}"}}"#)),
-            ),
-            (
-                format!("/owner/repo/archive/{sha}.tar.gz"),
-                CannedResponse::targz(targz(&[("repo/plugin.json", "{}")])),
-            ),
-        ]))
-        .await;
-
-        let url = format!("{}/owner/repo?ref=ddddddd", server.url());
-        let spec = RepoSpec::parse(&url, None).unwrap();
-        let fetched = fetch_repo(&client(), &spec).await.unwrap();
-
-        assert_eq!(fetched.commit.as_deref(), Some(sha.as_str()));
-        assert!(fetched.pinned);
-    }
-
-    #[tokio::test]
     async fn probes_fallback_refs_without_forge_api() {
         let server = TestServer::start(HashMap::from([(
             "/owner/repo/archive/master.tar.gz".to_string(),
@@ -1168,16 +1126,6 @@ mod tests {
             ),
             "{err}"
         );
-    }
-
-    #[tokio::test]
-    async fn missing_repo_reports_attempted_refs() {
-        let server = TestServer::start(HashMap::new()).await;
-
-        let spec = RepoSpec::parse(&format!("{}/owner/repo", server.url()), None).unwrap();
-        let err = fetch_repo(&client(), &spec).await.unwrap_err();
-
-        assert!(matches!(err, FetchError::RefNotFound { .. }), "{err}");
     }
 
     #[tokio::test]

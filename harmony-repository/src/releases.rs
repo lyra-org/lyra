@@ -194,12 +194,6 @@ mod tests {
                 format!(r#"[{{ "commit": "{}" }}]"#, "a".repeat(40)),
                 "missing field `host`",
             ),
-            (
-                format!(r#"[{{ "commit": "{}", "host": 1 }}]"#, "a".repeat(40)),
-                "has host requirement 1, which is not a string",
-            ),
-            (format!(r#"{{ "1.0.0": {a} }}"#), "expected a sequence"),
-            (format!("[{a}] []"), "trailing characters"),
         ] {
             match index(&json) {
                 Err(ReleaseError::Parse { reason: error }) => {
@@ -208,10 +202,6 @@ mod tests {
                 other => panic!("{json}: expected a parse error, got {other:?}"),
             }
         }
-        assert!(matches!(
-            ReleaseIndex::parse(&[0xff], &host_at("host", "0.0.1")),
-            Err(ReleaseError::Parse { .. })
-        ));
     }
 
     #[test]

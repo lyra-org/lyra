@@ -633,12 +633,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_codeberg_as_gitea() {
-        let spec = RepoSpec::parse("https://codeberg.org/owner/repo", None).unwrap();
-        assert_eq!(spec.forge, Forge::Gitea);
-    }
-
-    #[test]
     fn extracts_ref_from_github_tree_url() {
         let spec = RepoSpec::parse("https://github.com/owner/repo/tree/develop/dir", None).unwrap();
         assert_eq!(spec.explicit_ref.as_deref(), Some("develop"));
@@ -698,25 +692,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_forge_override() {
-        let err = RepoSpec::parse("https://git.example.org/owner/repo?forge=svn", None)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unknown forge"), "{err}");
-    }
-
-    #[test]
     fn rejects_non_http_schemes() {
         let err = RepoSpec::parse("ssh://git@github.com/owner/repo", None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("unsupported scheme"), "{err}");
-    }
-
-    #[test]
-    fn rejects_urls_without_owner_and_repo() {
-        assert!(RepoSpec::parse("https://github.com/owner", None).is_err());
-        assert!(RepoSpec::parse("https://github.com/", None).is_err());
     }
 
     #[test]

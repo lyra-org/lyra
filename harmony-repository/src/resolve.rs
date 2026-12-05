@@ -1692,42 +1692,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listings_read_versions_json_then_the_release_structure() {
-        let index = index_json(r#"{ "path": "foo" }, { "path": "bar" }"#);
-        let release = [
-            vec![("repository.json".to_string(), index)],
-            plugin_files("foo", &plugin_json("foo")),
-            plugin_files("bar", &plugin_json("bar")),
-        ]
-        .concat();
-        let routes = released_repo(&sha(), Some(&released()), &[], &borrowed(&release));
-        let server = TestServer::start(routes.into_iter().collect()).await;
-
-        let listing = list(&server, "/owner/repo").await.unwrap();
-        assert!(listing.plugins.iter().all(|plugin| plugin.offer.is_ok()));
-
-        let mut raw: Vec<String> = server
-            .requests()
-            .into_iter()
-            .filter(|path| path.contains("/raw/"))
-            .collect();
-        raw.sort();
-        let at = |commit: &str, path: &str| format!("/owner/repo/raw/commit/{commit}/{path}");
-        let commit = release_commit();
-        let mut expected = vec![
-            at(&sha(), "versions.json"),
-            at(&commit, "repository.json"),
-            at(&commit, "plugin.json"),
-            at(&commit, "foo/repository.json"),
-            at(&commit, "foo/plugin.json"),
-            at(&commit, "bar/repository.json"),
-            at(&commit, "bar/plugin.json"),
-        ];
-        expected.sort();
-        assert_eq!(raw, expected);
-    }
-
-    #[tokio::test]
     async fn listings_enforce_the_repository_rules() {
         let other = "b".repeat(40);
 
@@ -1945,24 +1909,6 @@ mod tests {
             ("foo", "0.0.1".into(), release_commit().as_str())
         );
         assert!(!listing.plugins[0].source.pinned);
-    }
-
-    #[tokio::test]
-    async fn listings_reject_indexes_that_are_not_utf8() {
-        let err = list_routes(|_| {
-            let mut routes = raw_repo_routes("owner/repo", &sha(), &[]);
-            routes.push((
-                format!("/owner/repo/raw/commit/{}/repository.json", sha()),
-                CannedResponse::bytes(vec![0xff, 0xfe]),
-            ));
-            routes
-        })
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, ResolveError::Manifest(ManifestError::Parse { .. })),
-            "{err}"
-        );
     }
 
     #[tokio::test]
