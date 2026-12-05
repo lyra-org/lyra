@@ -13,17 +13,12 @@ use std::collections::{
 };
 use std::fmt;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::IdSource;
 use lyra_db::external_ids::{
     ExternalId,
     ExternalIdAlias,
 };
-
-use crate::services::providers::active_providers;
 
 /// One external ID value, as a provider names it.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,10 +56,9 @@ impl IdValues {
     }
 
     /// Whether these values and `other` name different entities, so the
-    /// entities holding them cannot be one. Differing manual values, or a
-    /// manual value that is none of the other side's values, always
-    /// conflict; resolved values only when `blocks` says their provider may.
-    fn conflicts_with(&self, other: &IdValues, blocks: bool) -> bool {
+    /// entities holding them cannot be one: they share no value, or a manual
+    /// value on one side is none of the other side's values.
+    fn conflicts_with(&self, other: &IdValues) -> bool {
         let overrules = |own: &IdValues, other: &IdValues| {
             !own.manual.is_empty() && own.manual.is_disjoint(&other.values)
         };
@@ -74,7 +68,7 @@ impl IdValues {
         manual_differs
             || overrules(self, other)
             || overrules(other, self)
-            || (blocks && self.values.is_disjoint(&other.values))
+            || self.values.is_disjoint(&other.values)
     }
 }
 
@@ -222,13 +216,12 @@ impl LinkedIds {
 
     /// Joins the entities that share an ID into components, so each component
     /// picks one winner however its IDs are ordered. A join is skipped when
-    /// the two sides share no value from a provider ranked at or above
-    /// the linking one, or when a manual value on one side is none of the
-    /// other's values of its type: a merge cannot be undone, while a missed
-    /// one leaves a visible duplicate.
-    /// A lower-ranked provider's value gives way, as a merge's loser's IDs do.
-    /// Single-member components are left out.
-    pub(crate) fn components(&self, ranks: &ProviderRanks) -> Vec<LinkedComponent<'_>> {
+    /// the two sides hold different values of any ID type naming exactly one
+    /// entity, whichever provider declares it and however it ranks, or when a
+    /// manual value on one side is none of the other's values of its type: a
+    /// merge cannot be undone, while a missed one leaves a visible duplicate,
+    /// which a merge suggestion offers. Single-member components are left out.
+    pub(crate) fn components(&self) -> Vec<LinkedComponent<'_>> {
         fn root(parents: &HashMap<DbId, DbId>, mut id: DbId) -> DbId {
             while let Some(&parent) = parents.get(&id) {
                 id = parent;
@@ -239,13 +232,6 @@ impl LinkedIds {
         let mut parents: HashMap<DbId, DbId> = HashMap::new();
         let mut root_identities = self.identities.clone();
         for (key, ids) in &self.groups {
-            let link_rank = ranks.get(&key.provider_id);
-            // An unranked provider never blocks; an unranked link ranks lowest.
-            let blocks = |provider_id: &str| match (ranks.get(provider_id), link_rank) {
-                (None, _) => false,
-                (Some(_), None) => true,
-                (Some(rank), Some(link_rank)) => rank <= link_rank,
-            };
             // Every pair, so members that conflict with one another can each
             // still join the rest.
             let pairs = ids
@@ -264,7 +250,7 @@ impl LinkedIds {
                         .find_map(|(id_type, values)| {
                             let first_values = first_ids.get(id_type)?;
                             first_values
-                                .conflicts_with(values, blocks(&id_type.0))
+                                .conflicts_with(values)
                                 .then_some((id_type, first_values, values))
                         })
                 });
@@ -313,27 +299,16 @@ impl LinkedIds {
     }
 }
 
-/// Active providers' positions, the admin-set trust order; 0 ranks highest.
-pub(crate) type ProviderRanks = HashMap<String, u32>;
-
-pub(crate) fn provider_ranks(db: &DbAny) -> anyhow::Result<ProviderRanks> {
-    Ok(active_providers(db)?
-        .into_iter()
-        .map(|provider| (provider.provider_id, provider.position))
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn joined(links: &LinkedIds, ranks: &ProviderRanks) -> bool {
-        !links.components(ranks).is_empty()
+    fn joined(links: &LinkedIds) -> bool {
+        !links.components().is_empty()
     }
 
     #[test]
-    fn unranked_providers_link_lowest_and_never_block() {
-        let ranks = ProviderRanks::from([("ranked".to_string(), 0)]);
+    fn a_conflicting_unique_value_blocks_whichever_provider_links() {
         let pair = |link: &str, conflict: &str| {
             let mut links = LinkedIds::default();
             for (entity, value) in [(DbId(1), "one"), (DbId(2), "two")] {
@@ -343,52 +318,39 @@ mod tests {
             links
         };
 
+        assert!(!joined(&pair("first", "second")), "a conflict blocks the link");
         assert!(
-            !joined(&pair("unranked", "ranked"), &ranks),
-            "an unranked link gives way to a ranked conflict"
-        );
-        assert!(
-            joined(&pair("ranked", "unranked"), &ranks),
-            "an unranked conflict never blocks"
-        );
-        assert!(
-            joined(&pair("unranked", "other-unranked"), &ranks),
-            "nor does one under an unranked link"
+            !joined(&pair("second", "first")),
+            "whichever of the two links"
         );
     }
 
     #[test]
-    fn a_value_a_component_gathered_still_links_through_its_own_provider() {
-        let ranks = ProviderRanks::from([
-            ("musicbrainz".to_string(), 0),
-            ("provider-a".to_string(), 1),
-        ]);
+    fn entities_one_provider_links_stay_apart_when_another_names_them_apart() {
         let mut links = LinkedIds::default();
         for (entity, provider_id, value) in [
-            (DbId(1), "musicbrainz", "m"),
-            (DbId(1), "provider-a", "x"),
-            (DbId(2), "musicbrainz", "m"),
-            (DbId(2), "provider-a", "y"),
-            (DbId(3), "provider-a", "x"),
+            (DbId(1), "provider-a", "m"),
+            (DbId(1), "provider-b", "x"),
+            (DbId(2), "provider-a", "m"),
+            (DbId(2), "provider-b", "y"),
+            (DbId(3), "provider-b", "x"),
         ] {
             links.add(entity, provider_id, "id", value, IdSource::Resolved, true);
         }
 
-        let components = links.components(&ranks);
+        let components = links.components();
         assert_eq!(components.len(), 1);
-        assert_eq!(components[0].ids, [DbId(1), DbId(2), DbId(3)]);
+        assert_eq!(components[0].ids, [DbId(1), DbId(3)]);
     }
 
     #[test]
     fn members_that_conflict_with_the_first_still_join_each_other() {
-        let ranks =
-            ProviderRanks::from([("musicbrainz".to_string(), 0), ("provider".to_string(), 1)]);
         let mut links = LinkedIds::default();
         for (entity, value) in [(DbId(1), "one"), (DbId(2), "two"), (DbId(3), "two")] {
             links.add(entity, "provider", "id", "shared", IdSource::Resolved, true);
             links.add(
                 entity,
-                "musicbrainz",
+                "other",
                 "id",
                 value,
                 IdSource::Resolved,
@@ -396,14 +358,13 @@ mod tests {
             );
         }
 
-        let components = links.components(&ranks);
+        let components = links.components();
         assert_eq!(components.len(), 1);
         assert_eq!(components[0].ids, [DbId(2), DbId(3)]);
     }
 
     #[test]
-    fn differing_manual_values_block_whatever_the_ranks() {
-        let ranks = ProviderRanks::from([("link".to_string(), 0), ("pinned".to_string(), 1)]);
+    fn a_manual_value_blocks_unless_the_other_side_holds_it() {
         let pair = |first: IdSource, second: IdSource| {
             let mut links = LinkedIds::default();
             for (entity, value, source) in [(DbId(1), "one", first), (DbId(2), "two", second)] {
@@ -414,39 +375,40 @@ mod tests {
         };
 
         assert!(
-            !joined(&pair(IdSource::Manual, IdSource::Manual), &ranks),
-            "differing manual values outrank the linking provider"
+            !joined(&pair(IdSource::Manual, IdSource::Manual)),
+            "differing manual values block"
         );
         assert!(
-            !joined(&pair(IdSource::Manual, IdSource::Resolved), &ranks),
+            !joined(&pair(IdSource::Manual, IdSource::Resolved)),
             "as does a manual value against a resolved one"
         );
+        let mut overridden = LinkedIds::default();
+        overridden.add(DbId(1), "link", "id", "shared", IdSource::Resolved, true);
+        overridden.add(DbId(2), "link", "id", "shared", IdSource::Resolved, true);
+        overridden.add(DbId(1), "pinned", "id", "one", IdSource::Manual, false);
+        overridden.add(DbId(2), "pinned", "id", "one", IdSource::Resolved, false);
+        overridden.add(DbId(2), "pinned", "id", "two", IdSource::Resolved, false);
         assert!(
-            joined(&pair(IdSource::Resolved, IdSource::Resolved), &ranks),
-            "two resolved values keep the rank rules"
+            joined(&overridden),
+            "a manual value the other side holds among its values links"
         );
     }
 
     #[test]
     fn differing_manual_values_block_components_that_gathered_both() {
-        let ranks = ProviderRanks::from([("top".to_string(), 0)]);
         let mut links = LinkedIds::default();
         for (entities, link, pinned) in [
             ([DbId(1), DbId(2), DbId(3)], "first", "x"),
             ([DbId(4), DbId(5), DbId(6)], "second", "y"),
         ] {
-            for (entity, value, source) in [
-                (entities[0], "x", IdSource::Resolved),
-                (entities[1], "y", IdSource::Resolved),
-                (entities[2], pinned, IdSource::Manual),
-            ] {
+            for &entity in &entities {
                 links.add(entity, "low", "id", link, IdSource::Resolved, true);
-                links.add(entity, "pinned", "id", value, source, false);
             }
+            links.add(entities[2], "pinned", "id", pinned, IdSource::Manual, false);
             links.add(entities[0], "top", "id", "shared", IdSource::Resolved, true);
         }
 
-        let components = links.components(&ranks);
+        let components = links.components();
         let ids: Vec<_> = components.iter().map(|c| c.ids.clone()).collect();
         assert_eq!(
             ids,
@@ -480,18 +442,16 @@ mod tests {
             }
             links
         };
-        let ranks = ProviderRanks::new();
-
         assert!(
-            !joined(&pair("undeclared", IdSource::Manual), &ranks),
+            !joined(&pair("undeclared", IdSource::Manual)),
             "an undeclared provider's manual values keep entities apart"
         );
         assert!(
-            joined(&pair("undeclared", IdSource::Resolved), &ranks),
+            joined(&pair("undeclared", IdSource::Resolved)),
             "its resolved ones say nothing"
         );
         assert!(
-            joined(&pair("declared", IdSource::Manual), &ranks),
+            joined(&pair("declared", IdSource::Manual)),
             "nor do a non-unique type's manual ones"
         );
         let mut undeclared_shared = LinkedIds::default();
@@ -504,7 +464,7 @@ mod tests {
             );
         }
         assert!(
-            !joined(&undeclared_shared, &ranks),
+            !joined(&undeclared_shared),
             "an undeclared value never links"
         );
     }
@@ -522,6 +482,6 @@ mod tests {
             true,
         );
 
-        assert!(joined(&links, &ProviderRanks::new()));
+        assert!(joined(&links));
     }
 }

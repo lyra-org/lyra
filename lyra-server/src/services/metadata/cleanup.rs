@@ -23,7 +23,6 @@ use agdb::{
 use super::id_links::{
     DeclaredIds,
     LinkedIds,
-    provider_ranks,
 };
 use super::layers::{
     LOCAL_SOURCE_ID,
@@ -211,9 +210,8 @@ pub(crate) fn deduplicate_artists_by_external_id(
         }
     }
 
-    let ranks = provider_ranks(db)?;
     let mut merged_count: u32 = 0;
-    for component in linked.components(&ranks) {
+    for component in linked.components() {
         let winner = select_merge_winner(db, &artist_lookup, &component.ids)?;
         for &loser in component.ids.iter().filter(|&&id| id != winner) {
             tracing::info!(
@@ -1663,30 +1661,26 @@ mod tests {
     }
 
     #[test]
-    fn artists_sharing_a_musicbrainz_id_merge_past_a_lower_ranked_conflict() -> anyhow::Result<()> {
-        // provider-a matched each spelling to its own artist by name.
+    fn artists_sharing_an_id_stay_apart_past_a_lower_ranked_conflict() -> anyhow::Result<()> {
+        // provider-b, ranked below provider-a, matched each spelling to its own artist by name: a
+        // merge can't be undone, so its conflict keeps them apart however it ranks.
         let mut db = test_db::new_test_db()?;
         let artists = insert_linked_artists(
             &mut db,
             [1, 0, 0],
             &[
-                (0, "musicbrainz", "shared"),
-                (1, "musicbrainz", "shared"),
-                (0, "provider-a", "one"),
-                (1, "provider-a", "two"),
+                (0, "provider-a", "shared"),
+                (1, "provider-a", "shared"),
+                (0, "provider-b", "one"),
+                (1, "provider-b", "two"),
             ],
         )?;
 
         assert_eq!(
             deduplicate_artists_by_external_id(&mut db, &unique_artist_ids())?,
-            1
+            0
         );
-        assert_eq!(remaining_artists(&db, artists)?, [artists[0], artists[2]]);
-        let provider_a_ids = lyra_db::external_ids::get_for_entity(&db, artists[0])?
-            .into_iter()
-            .filter(|id| id.provider_id == "provider-a")
-            .count();
-        assert_eq!(provider_a_ids, 1);
+        assert_eq!(remaining_artists(&db, artists)?, artists);
         Ok(())
     }
 

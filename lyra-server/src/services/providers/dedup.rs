@@ -22,7 +22,6 @@ use agdb::{
 use crate::services::metadata::id_links::{
     DeclaredIds,
     LinkedIds,
-    provider_ranks,
 };
 use crate::services::metadata::layers::MANUAL_SOURCE_ID;
 use crate::services::metadata::merge_journal::{
@@ -216,10 +215,9 @@ pub(super) fn deduplicate_releases_by_external_id(
         }
     }
 
-    let ranks = provider_ranks(db)?;
     let components: Vec<_> = linked_by_libraries
         .values()
-        .flat_map(|linked| linked.components(&ranks))
+        .flat_map(|linked| linked.components())
         .collect();
     let mut track_ids_cache: HashMap<DbId, HashSet<String>> = HashMap::new();
     if !unique_track_id_pairs.is_empty() {

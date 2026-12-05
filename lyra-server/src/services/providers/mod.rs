@@ -1173,12 +1173,12 @@ mod tests {
     }
 
     #[test]
-    fn deduplicate_releases_merges_past_a_lower_ranked_conflicting_id() -> anyhow::Result<()> {
+    fn deduplicate_releases_keeps_apart_a_lower_ranked_conflicting_id() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let library_db_id = insert_library(&mut db, "Music", "/music")?;
-        // The left pair shares a MusicBrainz ID; provider-a matched each to
-        // its own album.
-        insert_bridged_releases(
+        // The left pair shares the top provider's ID, but provider-a, ranked lower, matched each
+        // to its own album: a merge can't be undone, so the conflict keeps them apart.
+        let releases = insert_bridged_releases(
             &mut db,
             library_db_id,
             ("musicbrainz", "provider-b"),
@@ -1186,14 +1186,10 @@ mod tests {
             &[(0, "provider-a", "one"), (1, "provider-a", "two")],
         )?;
 
-        assert_eq!(deduplicate_bridged_releases(&mut db, library_db_id)?, 2);
+        assert_eq!(deduplicate_bridged_releases(&mut db, library_db_id)?, 1);
         let remaining = release_ids_for_library(&db, library_db_id)?;
-        assert_eq!(remaining.len(), 1);
-        let provider_a_ids = external_ids::get_for_entity(&db, remaining[0])?
-            .into_iter()
-            .filter(|id| id.provider_id == "provider-a")
-            .count();
-        assert_eq!(provider_a_ids, 1);
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&releases[0]), "the left release stays apart");
         Ok(())
     }
 
