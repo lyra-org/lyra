@@ -190,10 +190,19 @@ fn read_ttl_ms(table: &luau::Table, owner: &str) -> luau::runtime::Result<Option
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
+    let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    #[cfg(test)]
+    let now_ms = now_ms + CLOCK_AHEAD_MS.get();
+    now_ms
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How far a test has moved this thread's datastore clock ahead.
+    static CLOCK_AHEAD_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 async fn get_or_create(
@@ -430,7 +439,7 @@ mod tests {
         let store = get_or_create(&db, "demo", "contended".to_string()).await?;
 
         let held = db.write().await;
-        let writer = tokio::spawn({
+        let writer = crate::services::testing::spawn_once_waiting({
             let db = db.clone();
             async move {
                 write_values(
@@ -440,8 +449,10 @@ mod tests {
                 )
                 .await
             }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        })
+        .await?;
+        // The runtime runs every task on this thread, so the writer sees the clock too.
+        CLOCK_AHEAD_MS.set(400);
         drop(held);
         writer.await??;
 
