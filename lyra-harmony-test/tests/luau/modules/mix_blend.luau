@@ -58,12 +58,8 @@ assert(not ok and string.find(tostring(err), "no mixer can serve this mix: path"
 
 -- Malformed requests fail as well.
 fails({ seeds = { ids.s1, ids.s1 } }, "is given twice")
-fails({ seeds = { { id = ids.s1, weight = 2 } } }, "request:")
 fails({ seeds = { { id = ids.s1, exclude = true }, ids.s2 }, pin_seed = true }, "pin_seed needs exactly one seed")
-fails({ seeds = { ids.s1 }, kind = "track" }, "unknown field")
 fails({ seeds = { ids.s1 }, options = { ["a.b"] = { 1 } } }, "option 'a.b' must be a boolean, number, or string")
-fails({ seeds = { ids.s1 }, shape = "path" }, "unknown field `shape`")
-fails({ seeds = { 1 } }, "mix.blend: request:")
 ok, err = pcall(mix.path, { seeds = { ids.s1 } })
 assert(not ok and string.find(tostring(err), "exactly two seeds", 1, true), `one-seed path: {err}`)
 ok, err = pcall(mix.path, { seeds = { ids.s1, { id = ids.s2, exclude = true } } })

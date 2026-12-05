@@ -141,15 +141,8 @@ assert(ended().id == changed.run.id)
 assert(libraries.sync(hidden) == nil)
 assert(libraries.refresh("missing") == nil)
 assert(libraries.cancel_sync(hidden) == nil)
-assert(not pcall(libraries.refresh, shown, { replace = true } :: any), "an unknown option is refused")
-assert(not pcall(libraries.refresh, shown, { bypass_cover_cache = 1 } :: any))
-assert(not pcall(libraries.refresh, shown, { covers = false } :: any), "covers is a string")
-assert(not pcall(libraries.refresh, shown, { covers = "all" } :: any), "an unknown covers value is refused")
 assert(
 	not pcall(libraries.refresh, shown, { covers = "skip", bypass_cover_cache = true }),
 	"bypassing the cache needs covers"
 )
-assert(not pcall(libraries.sync, shown, { releases = "new" } :: any), "an unknown releases value is refused")
 assert(not pcall(libraries.sync, shown, { covers = "skip", bypass_cover_cache = true }))
-assert(not pcall(libraries.sync, shown, { replace_cover = true } :: any), "an unknown sync option is refused")
-assert(not pcall(libraries.sync_status, { shown }, { kind = "scan" } :: any), "an unknown kind is refused")

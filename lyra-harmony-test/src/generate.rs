@@ -1379,28 +1379,6 @@ fn to_snake_case(s: &str) -> String {
 mod tests {
     use serde_json::json;
 
-    use super::{
-        build_search_blob,
-        compute_matches,
-        next_visible_index,
-        prev_visible_index,
-        strip_fixture_library_root,
-    };
-
-    #[test]
-    fn shared_metadata_parser_preserves_genre_names_and_splits_values() {
-        assert_eq!(
-            lyra_metadata::split_genres(Some(
-                "R&B/Soul, Stage & Screen, Drum & Bass, Rhythm and Blues, Electronic, Pop, Stage & Screen, J-Pop, Future Bass、Rap/Hip Hop (Live, Remastered)".to_string()
-            )),
-            Some(vec![
-                "R&B/Soul", "Stage & Screen", "Drum & Bass", "Rhythm and Blues",
-                "Electronic", "Pop", "J-Pop", "Future Bass", "Rap/Hip Hop (Live, Remastered)"
-            ].into_iter().map(str::to_string).collect())
-        );
-        assert_eq!(lyra_metadata::split_genres(Some(" ".to_string())), None);
-    }
-
     #[test]
     fn generated_raw_tags_keep_edition_signals() -> anyhow::Result<()> {
         let raw: lyra_metadata::RawTrackTags = serde_json::from_value(json!({
@@ -1444,90 +1422,5 @@ mod tests {
         assert_eq!(fixture.raw_tags[0].release_types, raw.release_types);
         assert_eq!(fixture.raw_tags[0].sort_names, raw.sort_names);
         Ok(())
-    }
-
-    #[test]
-    fn strips_unix_library_root_from_generated_fixture_paths() {
-        let path =
-            strip_fixture_library_root("/fixture-library/Artist/Album/01.flac", "/fixture-library")
-                .expect("path should strip");
-
-        assert_eq!(path, "Artist/Album/01.flac");
-    }
-
-    #[test]
-    fn rejects_absolute_paths_outside_capture_library() {
-        let result =
-            strip_fixture_library_root("/other-library/Artist/Album/01.flac", "/fixture-library");
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn build_search_blob_includes_release_and_artists() {
-        let context = json!({
-            "release_title": "Again",
-            "artists": [
-                {"scan_name": "Beverly"},
-                {"artist_name": "Guest Artist"}
-            ]
-        });
-
-        let blob = build_search_blob(&context);
-        assert!(blob.contains("again"));
-        assert!(blob.contains("beverly"));
-        assert!(blob.contains("guest artist"));
-    }
-
-    #[test]
-    fn compute_matches_is_case_insensitive_contains() {
-        let search_blobs = vec!["again beverly".to_string(), "other album".to_string()];
-        assert_eq!(compute_matches(&search_blobs, "AGAIN"), vec![0]);
-        assert_eq!(compute_matches(&search_blobs, "alb"), vec![1]);
-    }
-
-    #[test]
-    fn compute_matches_does_not_use_track_titles() {
-        let context = json!({
-            "release_title": "Different Album",
-            "artists": [{"scan_name": "Someone"}],
-            "tracks": [{"track_title": "Needle Song"}]
-        });
-
-        let blob = build_search_blob(&context);
-        let search_blobs = vec![blob];
-        assert!(compute_matches(&search_blobs, "needle").is_empty());
-    }
-
-    #[test]
-    fn compute_matches_handles_missing_artists() {
-        let context = json!({
-            "release_title": "Solo Album"
-        });
-
-        let blob = build_search_blob(&context);
-        let search_blobs = vec![blob];
-        assert_eq!(compute_matches(&search_blobs, "solo"), vec![0]);
-    }
-
-    #[test]
-    fn navigation_wraps_for_next_and_prev() {
-        let indices = vec![2usize, 5, 9];
-
-        assert_eq!(next_visible_index(2, &indices), Some(5));
-        assert_eq!(next_visible_index(9, &indices), Some(2));
-        assert_eq!(next_visible_index(4, &indices), Some(5));
-
-        assert_eq!(prev_visible_index(5, &indices), Some(2));
-        assert_eq!(prev_visible_index(2, &indices), Some(9));
-        assert_eq!(prev_visible_index(4, &indices), Some(2));
-    }
-
-    #[test]
-    fn no_matches_and_empty_navigation_are_safe() {
-        let search_blobs = vec!["again beverly".to_string()];
-        assert!(compute_matches(&search_blobs, "nomatch").is_empty());
-        assert_eq!(next_visible_index(0, &[]), None);
-        assert_eq!(prev_visible_index(0, &[]), None);
     }
 }

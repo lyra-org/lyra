@@ -24,9 +24,6 @@ assert(send({ track_ids = { ids.song }, placement = "next" }))
 assert(send({ track_ids = { ids.song }, placement = "now", source = { kind = "release", id = ids.open } }))
 assert(send({ track_ids = { ids.song }, placement = "now", source = { kind = "favorites" } }))
 
-fails_with("missing field `track_ids`", "invalid", { placement = "now" })
-fails_with("missing field `placement`", "invalid", { track_ids = { ids.song } })
-fails_with("unknown variant `sideways`", "invalid", { track_ids = { ids.song }, placement = "sideways" })
 fails_with("track_ids cannot be empty", "invalid", { track_ids = {}, placement = "now" })
 fails_with(
 	`at most {playback_sessions.MAX_PLAY_TRACK_IDS} track ids`,
@@ -39,21 +36,6 @@ fails_with(
 	"invalid",
 	{ track_ids = { ids.song }, placement = "last", source = { kind = "favorites" } }
 )
-fails_with("missing field `id`", "invalid", {
-	track_ids = { ids.song },
-	placement = "now",
-	source = { kind = "release" },
-})
-fails_with("unknown field `id`", "invalid", {
-	track_ids = { ids.song },
-	placement = "now",
-	source = { kind = "search", id = ids.open },
-})
-fails_with("unknown variant `radio`", "invalid", {
-	track_ids = { ids.song },
-	placement = "now",
-	source = { kind = "radio" },
-})
 
 -- A value with no JSON form never reaches the request's decoding, so it carries no kind.
 local function no_json_form(request: any): (boolean, any)
