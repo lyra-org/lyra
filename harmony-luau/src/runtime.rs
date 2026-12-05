@@ -5885,14 +5885,16 @@ mod tests {
         Ok(())
     }
 
-    /// Runs `test` on a thread of its own with `size` bytes of stack.
+    /// Runs `test` on a thread of its own with `size` bytes of stack left. A thread may get a
+    /// larger stack than it asks for, as glibc reuses a cached stack up to four times the size, so
+    /// the test runs once the stack left is measured below `size`.
     fn with_stack_of<T: Send + 'static>(
         size: usize,
         test: impl FnOnce() -> T + Send + 'static,
     ) -> T {
         std::thread::Builder::new()
-            .stack_size(size)
-            .spawn(test)
+            .stack_size(size + 64 * 1024)
+            .spawn(move || with_native_stack_below(size, test))
             .expect("spawn a test thread")
             .join()
             .expect("the test thread returns")
@@ -6102,13 +6104,18 @@ mod tests {
 
     /// Runs `run` with less of the thread's native stack left than an entry into Luau needs.
     fn short_of_native_stack<T>(run: impl FnOnce() -> T) -> T {
+        with_native_stack_below(NATIVE_STACK_RESERVE, run)
+    }
+
+    /// Runs `run` once less than `limit` of the thread's native stack is left.
+    fn with_native_stack_below<T>(limit: usize, run: impl FnOnce() -> T) -> T {
         let padding = std::hint::black_box([0u8; 4096]);
         let remaining =
             stacker::remaining_stack().expect("the test thread's stack bounds can be read");
-        let result = if remaining < NATIVE_STACK_RESERVE {
+        let result = if remaining < limit {
             run()
         } else {
-            short_of_native_stack(run)
+            with_native_stack_below(limit, run)
         };
         std::hint::black_box(&padding);
         result
