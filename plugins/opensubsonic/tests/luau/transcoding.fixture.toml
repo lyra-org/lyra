@@ -1,8 +1,8 @@
 run_as = "listener"
 
 # The listener sees "Album": Hires, a 24-bit 96 kHz stereo FLAC; Lossy, a stereo MP3; Opus, a mono
-# Ogg Opus; He, an HE-AAC ADTS stream; Span, part of Hires's file as a cue sheet's; and Fileless,
-# which has no file.
+# Ogg Opus; He, an HE-AAC ADTS stream; Packed, a WavPack file; Span, part of Hires's file as a cue
+# sheet's; and Fileless, which has no file.
 # "Secret" is in a library nobody is granted.
 
 [[users]]
@@ -54,6 +54,12 @@ key = "he_aac"
 title = "He"
 release = "album"
 file = "he.aac"
+
+[[tracks]]
+key = "wavpack"
+title = "Packed"
+release = "album"
+file = "song.wv"
 
 [[tracks]]
 key = "span"

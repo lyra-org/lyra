@@ -90,6 +90,12 @@ assert(
 )
 local he_aac = decide(ids.he_aac, { directPlayProfiles = { { containers = { "aac" }, audioCodecs = { "aac" } } } })
 assert(he_aac.canDirectPlay and he_aac.sourceStream.codec == "aac", "HE-AAC is AAC to a client")
+-- Lyra sends audio it can't decode, as WavPack, as it is, so a profile asking for another format
+-- can't take it.
+local mp3_only = { directPlayProfiles = { { containers = { "flac" } } }, transcodingProfiles = { TO_MP3 } }
+local wavpack_as_mp3 = decide(ids.wavpack, mp3_only)
+assert(not wavpack_as_mp3.canTranscode and wavpack_as_mp3.transcodeStream == nil, "no MP3 of WavPack")
+assert(decide(ids.he_aac, mp3_only).canTranscode, "an MP3 of HE-AAC")
 local mp4 = { directPlayProfiles = { { containers = { "mp4" }, audioCodecs = { "flac" } } } }
 assert(not decide(ids.hires, mp4).canDirectPlay, "a FLAC file isn't an MP4 one")
 

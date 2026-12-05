@@ -384,6 +384,13 @@ local function transcode_for(
 	if not plain or not plain.codec then
 		return nil
 	end
+	-- Lyra sends audio it can't decode as it is, whatever was asked for.
+	if
+		not plain.transcode
+		and (plain.container ~= format or (codec ~= nil and not names_codec(codec, plain.codec, plain.container)))
+	then
+		return nil
+	end
 	local lossless = is_lossless(plain.codec)
 	if lossless and source.codec and not is_lossless(source.codec) then
 		return nil
