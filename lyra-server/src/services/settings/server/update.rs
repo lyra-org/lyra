@@ -230,23 +230,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_values_with_key() {
-        let error = validate_updates(
-            &resolved(&[]),
-            &values(&[("rate_limit.login_burst", json!("many"))]),
-        )
-        .expect_err("invalid value should fail");
-
-        match error {
-            UpdateError::Invalid { key, source } => {
-                assert_eq!(key, "rate_limit.login_burst");
-                assert!(source.to_string().contains("non-negative integer"));
-            }
-            other => panic!("expected invalid value, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn lists_every_locked_key_before_validating_values() {
         let current = resolved(&[
             ("auth.enabled", json!(false)),

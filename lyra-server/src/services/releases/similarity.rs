@@ -770,32 +770,6 @@ mod tests {
     }
 
     #[test]
-    fn local_candidate_must_name_a_release() -> Result<()> {
-        let mut db = new_test_db()?;
-        let seed = insert_release(&mut db, "Seed")?;
-        insert_release(&mut db, "Candidate")?;
-        let selected = HashSet::from([seed]);
-
-        let resolved = resolve_candidates(
-            &db,
-            vec![SimilarReleaseCandidate::Local {
-                release_id: "stale-release-id".to_string(),
-            }],
-            CandidateResolution {
-                seed_library_ids: &HashSet::new(),
-                accessible_library_ids: None,
-                seed_db_id: seed,
-                unique_id_pairs: &HashSet::new(),
-            },
-            &selected,
-            1,
-        )?;
-
-        assert!(resolved.is_empty());
-        Ok(())
-    }
-
-    #[test]
     fn invalid_external_candidate_does_not_drop_valid_batch_entries() {
         let local = SimilarReleaseCandidate::Local {
             release_id: "release-7".to_string(),

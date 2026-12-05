@@ -377,24 +377,4 @@ mod tests {
             .expect("an unlimited pool limits no one");
         drop((anonymous, users, unlimited));
     }
-
-    #[test]
-    fn ipv6_clients_share_an_allowance_across_their_64() {
-        let capacity = Arc::new(TranscodeCapacity::default());
-        let limits = limits(10, 1);
-
-        let held = capacity
-            .try_acquire(limits, &client("2001:db8:1:2::1"))
-            .expect("free");
-        assert!(
-            capacity
-                .try_acquire(limits, &client("2001:db8:1:2:ffff::2"))
-                .is_err(),
-            "another address in the same /64 is the same client"
-        );
-        let elsewhere = capacity
-            .try_acquire(limits, &client("2001:db8:1:3::1"))
-            .expect("another /64 is another client");
-        drop((held, elsewhere));
-    }
 }

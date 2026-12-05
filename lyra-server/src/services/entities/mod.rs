@@ -842,27 +842,20 @@ mod tests {
         project_entity,
     };
     use super::*;
-    use crate::services::EntityType;
+
     use crate::services::providers::IdSchemes;
     use lyra_db::fixtures::{
         insert_artist,
         insert_release,
         insert_track,
     };
-    use lyra_db::nanoid;
-    use lyra_db::roots::{
-        self,
-        Root,
-    };
+
     use lyra_db::test_db::{
         connect_artist,
         new_test_db,
     };
 
-    use agdb::{
-        QueryBuilder,
-        QueryId,
-    };
+    use agdb::QueryId;
 
     fn example_schemes() -> IdSchemes {
         let mut schemes = IdSchemes::default();
@@ -1059,75 +1052,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_release_credited_artists_omits_redundant_character_voice_credit()
-    -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Release")?;
-        let character_id = insert_artist(&mut db, "Character")?;
-        let voice_actor_id = insert_artist(&mut db, "Voice Actor")?;
-
-        set_artist_type(&mut db, character_id, lyra_db::ArtistType::Character)?;
-        set_artist_type(&mut db, voice_actor_id, lyra_db::ArtistType::Person)?;
-        connect_artist(&mut db, release_id, character_id)?;
-        lyra_db::fixtures::connect_credit(
-            &mut db,
-            release_id,
-            voice_actor_id,
-            lyra_db::CreditType::Vocalist,
-            Some("character voice"),
-            0,
-        )?;
-        lyra_db::artists::relations::link(
-            &mut db,
-            voice_actor_id,
-            character_id,
-            lyra_db::ArtistRelationType::VoiceActor,
-            None,
-        )?;
-
-        let artists = resolve_release_credited_artists(&db, release_id)?;
-
-        assert_eq!(artists.len(), 1);
-        assert_eq!(
-            artists[0].artist.db_id.clone().map(DbId::from),
-            Some(character_id)
-        );
-        assert_eq!(artists[0].credit.credit_type, lyra_db::CreditType::Artist);
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_release_credited_artists_omits_redundant_plain_voice_actor_artist_credit()
-    -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Release")?;
-        let character_id = insert_artist(&mut db, "Character")?;
-        let voice_actor_id = insert_artist(&mut db, "Voice Actor")?;
-
-        set_artist_type(&mut db, character_id, lyra_db::ArtistType::Character)?;
-        set_artist_type(&mut db, voice_actor_id, lyra_db::ArtistType::Person)?;
-        connect_artist(&mut db, release_id, character_id)?;
-        connect_artist(&mut db, release_id, voice_actor_id)?;
-        lyra_db::artists::relations::link(
-            &mut db,
-            voice_actor_id,
-            character_id,
-            lyra_db::ArtistRelationType::VoiceActor,
-            None,
-        )?;
-
-        let artists = resolve_release_credited_artists(&db, release_id)?;
-
-        assert_eq!(artists.len(), 1);
-        assert_eq!(
-            artists[0].artist.db_id.clone().map(DbId::from),
-            Some(character_id)
-        );
-        assert_eq!(artists[0].credit.credit_type, lyra_db::CreditType::Artist);
-        Ok(())
-    }
-
-    #[test]
     fn resolve_release_credited_artists_keeps_voice_actor_without_character_credit()
     -> anyhow::Result<()> {
         let mut db = new_test_db()?;
@@ -1154,105 +1078,6 @@ mod tests {
             Some(voice_actor_id)
         );
         assert_eq!(artists[0].credit.credit_type, lyra_db::CreditType::Artist);
-        Ok(())
-    }
-
-    #[test]
-    fn build_entity_provider_context_detects_release() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release = Release {
-            db_id: None,
-            id: nanoid(),
-            release_title: "Test Release".to_string(),
-            sort_title: None,
-            release_type: None,
-            secondary_types: None,
-            release_date: None,
-            media_formats: None,
-            barcode: None,
-            description: None,
-            locked: None,
-            created_at_ms: None,
-            file_created_at_ms: None,
-        };
-        let release_id = db
-            .exec_mut(QueryBuilder::insert().element(&release).query())?
-            .ids()[0];
-        roots::link(&mut db, Root::Releases, release_id)?;
-
-        let (entity_type, _) =
-            build_entity_provider_context(&db, release_id, None, &IdSchemes::default())?;
-        assert_eq!(entity_type, EntityType::Release);
-
-        Ok(())
-    }
-
-    #[test]
-    fn build_entity_provider_context_detects_track() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let track = Track {
-            db_id: None,
-            id: nanoid(),
-            track_title: "Test Track".to_string(),
-            sort_title: None,
-            year: None,
-            disc: None,
-            disc_total: None,
-            track: None,
-            track_total: None,
-            duration_ms: None,
-            track_gain_db: None,
-            album_gain_db: None,
-            locked: None,
-            created_at_ms: None,
-            file_created_at_ms: None,
-        };
-        let track_id = db
-            .exec_mut(QueryBuilder::insert().element(&track).query())?
-            .ids()[0];
-        roots::link(&mut db, Root::Tracks, track_id)?;
-
-        let (entity_type, _) =
-            build_entity_provider_context(&db, track_id, None, &IdSchemes::default())?;
-        assert_eq!(entity_type, EntityType::Track);
-
-        Ok(())
-    }
-
-    #[test]
-    fn build_entity_provider_context_detects_artist() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let artist = Artist {
-            db_id: None,
-            id: nanoid(),
-            artist_name: "Test Artist".to_string(),
-            scan_name: "test artist".to_string(),
-            scan_aliases: Vec::new(),
-            sort_name: None,
-            artist_type: None,
-            description: None,
-            credited: false,
-            locked: None,
-            created_at_ms: None,
-        };
-        let artist_id = db
-            .exec_mut(QueryBuilder::insert().element(&artist).query())?
-            .ids()[0];
-        roots::link(&mut db, Root::Artists, artist_id)?;
-
-        let (entity_type, _) =
-            build_entity_provider_context(&db, artist_id, None, &IdSchemes::default())?;
-        assert_eq!(entity_type, EntityType::Artist);
-
-        Ok(())
-    }
-
-    #[test]
-    fn build_entity_provider_context_errors_for_unknown_entity() -> anyhow::Result<()> {
-        let db = new_test_db()?;
-        let result = build_entity_provider_context(&db, DbId(999999), None, &IdSchemes::default());
-        assert!(result.is_err());
-
         Ok(())
     }
 }

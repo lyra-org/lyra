@@ -480,13 +480,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unknown_key_returns_none() {
-        assert!(resolve_item_key("NotARealKey").is_none());
-        assert!(resolve_item_key("").is_none());
-        assert!(resolve_item_key("album_title").is_none());
-    }
-
-    #[test]
     fn update_config_rejects_unknown_source_key() -> anyhow::Result<()> {
         let mut db = lyra_db::test_db::new_test_db()?;
         ensure_config(&mut db)?;

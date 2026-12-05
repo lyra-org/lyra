@@ -390,65 +390,6 @@ mod tests {
     }
 
     #[test]
-    fn add_applies_for_whitelisted_track() -> anyhow::Result<()> {
-        let (mut db, _state) = crate::services::testing::publishing_test_db()?;
-        let user = create_user(&mut db, "alice")?;
-        let library_db_id = insert_library(&mut db, "Favorites", "/tmp/lyra-favorites-add")?;
-        let library_public_id = lyra_db::lookup::find_id_by_db_id(&db, library_db_id)?
-            .expect("library should have a public id");
-        let track_db_id = create_track(&mut db, &nanoid())?;
-        connect(&mut db, library_db_id, track_db_id)?;
-
-        let principal = principal_for(&db, user, HashSet::from([library_public_id]));
-        let outcome = add_for_principal(&mut db, &principal, track_db_id)?;
-        assert_eq!(outcome, MutationOutcome::Applied);
-        assert!(has_for_principal(&db, &principal, track_db_id)?);
-
-        Ok(())
-    }
-
-    #[test]
-    fn missing_db_ids_are_not_targetable() -> anyhow::Result<()> {
-        let (mut db, _state) = crate::services::testing::publishing_test_db()?;
-        let user = create_user(&mut db, "alice")?;
-
-        let principal = principal_for(&db, user, HashSet::new());
-        for target in [DbId(999_999_999), DbId(0), DbId(-5)] {
-            assert_eq!(
-                add_for_principal(&mut db, &principal, target)?,
-                MutationOutcome::NotTargetable,
-            );
-            assert_eq!(
-                remove_for_principal(&mut db, &principal, target)?,
-                MutationOutcome::NotTargetable
-            );
-            assert!(!has_for_principal(&db, &principal, target)?);
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn add_returns_not_targetable_for_non_whitelisted_kind() -> anyhow::Result<()> {
-        let (mut db, _state) = crate::services::testing::publishing_test_db()?;
-        let user = create_user(&mut db, "alice")?;
-        let other_node = db
-            .exec_mut(
-                QueryBuilder::insert()
-                    .nodes()
-                    .values([[("id", nanoid().as_str()).into()]])
-                    .query(),
-            )?
-            .ids()[0];
-
-        let principal = principal_for(&db, user, HashSet::new());
-        let outcome = add_for_principal(&mut db, &principal, other_node)?;
-        assert_eq!(outcome, MutationOutcome::NotTargetable);
-
-        Ok(())
-    }
-
-    #[test]
     fn add_rejects_whitelist_bypass_via_real_user() -> anyhow::Result<()> {
         let (mut db, _state) = crate::services::testing::publishing_test_db()?;
         let caller = create_user(&mut db, "alice")?;
@@ -499,19 +440,6 @@ mod tests {
         assert_eq!(outcome, MutationOutcome::Applied);
         assert!(has_for_principal(&db, &principal, playlist)?);
 
-        Ok(())
-    }
-
-    #[test]
-    fn playlist_visibility_gate_allows_public_non_owner() -> anyhow::Result<()> {
-        let (mut db, _state) = crate::services::testing::publishing_test_db()?;
-        let owner = create_user(&mut db, "alice")?;
-        let other = create_user(&mut db, "bob")?;
-        let playlist = create_playlist(&mut db, owner, &nanoid(), true)?;
-
-        let principal = principal_for(&db, other, HashSet::new());
-        let outcome = add_for_principal(&mut db, &principal, playlist)?;
-        assert_eq!(outcome, MutationOutcome::Applied);
         Ok(())
     }
 

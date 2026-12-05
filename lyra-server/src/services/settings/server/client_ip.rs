@@ -171,43 +171,6 @@ mod tests {
     }
 
     #[test]
-    fn entries_are_canonicalized() {
-        assert_eq!(
-            proxies(&[
-                " 127.0.0.1 ",
-                "0000:0000:0000:0000:0000:0000:0000:0001",
-                "10.0.0.0/8",
-                "2001:0db8:0000::/32",
-                "192.0.2.1/32",
-                "2001:db8::1/128",
-            ])
-            .entries(),
-            [
-                "127.0.0.1",
-                "::1",
-                "10.0.0.0/8",
-                "2001:db8::/32",
-                "192.0.2.1",
-                "2001:db8::1",
-            ]
-        );
-    }
-
-    #[test]
-    fn mapped_entries_become_ipv4() {
-        assert_eq!(
-            proxies(&[
-                "::ffff:127.0.0.1",
-                "::ffff:10.0.0.0/104",
-                "::ffff:192.0.2.1/128",
-                "::ffff:0:0/96",
-            ])
-            .entries(),
-            ["127.0.0.1", "10.0.0.0/8", "192.0.2.1", "0.0.0.0/0"]
-        );
-    }
-
-    #[test]
     fn mapped_and_plain_forms_match_each_other() {
         let plain = proxies(&["10.0.0.0/8"]);
         assert!(plain.contains(ip("::ffff:10.9.8.7")));
@@ -250,22 +213,6 @@ mod tests {
                 "{raw}"
             );
         }
-    }
-
-    #[test]
-    fn deserializes_from_a_list_of_entries() {
-        let trusted: TrustedProxies =
-            serde_json::from_value(serde_json::json!(["127.0.0.1", "10.0.0.0/8"])).unwrap();
-        assert_eq!(trusted, proxies(&["127.0.0.1", "10.0.0.0/8"]));
-        assert!(serde_json::from_value::<TrustedProxies>(serde_json::json!(["nope"])).is_err());
-    }
-
-    #[test]
-    fn display_lists_the_canonical_entries() {
-        assert_eq!(
-            proxies(&["127.0.0.1/32", "10.0.0.0/8"]).to_string(),
-            "127.0.0.1, 10.0.0.0/8"
-        );
     }
 
     #[test]

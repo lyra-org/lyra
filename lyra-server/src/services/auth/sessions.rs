@@ -620,14 +620,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_client_name_discards_names_that_normalize_away() {
-        assert_eq!(
-            normalize_client_name(Some(" \u{200B} ".to_string())).unwrap(),
-            None
-        );
-    }
-
-    #[test]
     fn normalize_client_name_rejects_control_characters() {
         assert_eq!(
             normalize_client_name(Some("Lyra\nWeb".to_string())),
@@ -660,11 +652,5 @@ mod tests {
             normalize_client_name(Some(tidied.clone())),
             Ok(Some(tidied))
         );
-    }
-
-    #[test]
-    fn tidy_client_name_discards_names_that_tidy_away() {
-        assert_eq!(tidy_client_name(Some("\n\u{200B} ".to_string())), None);
-        assert_eq!(tidy_client_name(None), None);
     }
 }

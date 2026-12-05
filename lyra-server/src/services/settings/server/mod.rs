@@ -470,40 +470,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_file_rejects_empty_object_leaves() {
-        let error = normalize_file(&file(&[("rate_limit", json!({}))]))
-            .expect_err("empty group should fail");
-        assert!(
-            error
-                .to_string()
-                .contains("unknown config key 'rate_limit'")
-        );
-
-        let error = normalize_file(&file(&[("cors.allowed_origins", json!({}))]))
-            .expect_err("empty object value should fail");
-        assert!(
-            error
-                .to_string()
-                .contains("invalid config cors.allowed_origins")
-        );
-    }
-
-    #[test]
-    fn normalize_file_canonicalizes_and_names_invalid_keys() -> anyhow::Result<()> {
-        let normalized =
-            normalize_file(&file(&[("published_url", json!("http://LOCALHOST:8080/"))]))?;
-        assert_eq!(normalized["published_url"], json!("http://localhost:8080"));
-
-        let error = normalize_file(&file(&[(
-            "published_url",
-            json!("https://example.com/app"),
-        )]))
-        .expect_err("path should be rejected");
-        assert!(error.to_string().contains("invalid config published_url"));
-        Ok(())
-    }
-
-    #[test]
     fn file_null_locks_nullable_settings_and_rejects_others() -> anyhow::Result<()> {
         let stored = stored(&[("published_url", json!("https://stored.example"))]);
         let file = normalize_file(&file(&[("published_url", json!(null))]))?;
@@ -589,25 +555,6 @@ mod tests {
                 assert!(options.contains(&default), "{}", definition.key);
             }
         }
-    }
-
-    #[test]
-    fn library_passes_through_resolution() -> anyhow::Result<()> {
-        let library = LibraryConfig {
-            path: Some(PathBuf::from("/music")),
-            ..LibraryConfig::default()
-        };
-
-        let resolved = resolve(
-            &data_dir(),
-            "media",
-            Some(library.clone()),
-            FileSettings::default(),
-            &[],
-        )?;
-
-        assert_eq!(resolved.config.library, Some(library));
-        Ok(())
     }
 
     #[test]

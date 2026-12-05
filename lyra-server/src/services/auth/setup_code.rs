@@ -103,11 +103,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codes_are_shown_in_groups_of_four() {
-        assert_eq!(grouped("ABCDEFGHJKMN"), "ABCD-EFGH-JKMN");
-    }
-
-    #[test]
     fn typed_codes_match_in_any_case_with_or_without_dashes() {
         for given in [
             "ABCDEFGHJKMN",

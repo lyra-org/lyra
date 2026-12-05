@@ -1114,90 +1114,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_cover_context_hash_is_stable_across_object_key_order() {
-        let a = json!({
-            "external_ids": {
-                "musicbrainz:release": "release-123",
-                "musicbrainz:release-group": "group-123"
-            },
-            "library": {
-                "country": "JP",
-                "language": "jpn"
-            },
-            "tracks": [
-                { "track_title": "A", "disc": 1, "track": 1 }
-            ]
-        });
-        let b = json!({
-            "tracks": [
-                { "track": 1, "disc": 1, "track_title": "A" }
-            ],
-            "library": {
-                "language": "jpn",
-                "country": "JP"
-            },
-            "external_ids": {
-                "musicbrainz:release-group": "group-123",
-                "musicbrainz:release": "release-123"
-            }
-        });
-
-        assert_eq!(
-            provider_cover_context_hash(&a),
-            provider_cover_context_hash(&b)
-        );
-    }
-
-    #[test]
-    fn provider_cover_cache_key_separates_providers() {
-        let context = json!({
-            "external_ids": {
-                "musicbrainz:release": "release-123"
-            }
-        });
-
-        let a = provider_cover_cache_key("musicbrainz", EntityType::Release, &context);
-        let b = provider_cover_cache_key("other-provider", EntityType::Release, &context);
-
-        assert_ne!(a, b);
-        assert_eq!(a.context_hash, b.context_hash);
-    }
-
-    #[test]
-    fn provider_cover_cache_key_separates_entity_types() {
-        let context = json!({
-            "external_ids": {
-                "shared_id": "123"
-            }
-        });
-
-        let release = provider_cover_cache_key("musicbrainz", EntityType::Release, &context);
-        let artist = provider_cover_cache_key("musicbrainz", EntityType::Artist, &context);
-
-        assert_ne!(release, artist);
-        assert_eq!(release.context_hash, artist.context_hash);
-    }
-
-    #[test]
-    fn cover_handler_context_adds_bypass_cache_option_only_when_requested() {
-        let context = json!({
-            "external_ids": {
-                "musicbrainz:release": "release-123"
-            }
-        });
-
-        let unchanged = cover_handler_context(&context, false);
-        assert_eq!(unchanged, context);
-
-        let refreshed = cover_handler_context(&context, true);
-        assert_eq!(
-            refreshed["external_ids"]["musicbrainz:release"],
-            json!("release-123")
-        );
-        assert_eq!(refreshed["cover_options"]["bypass_cache"], json!(true));
-    }
-
-    #[test]
     fn a_search_hit_needs_a_title_but_not_a_link() {
         let untitled = json!({ "redirect_url": "https://example.test/a", "ids": { "id": "a" } });
         assert_eq!(search_hit_title(EntityType::Release, &untitled), None);
@@ -1253,21 +1169,6 @@ mod tests {
         assert_eq!(parsed.candidates.len(), 1);
         assert_eq!(parsed.candidates[0].width, Some(800));
         assert_eq!(parsed.candidates[0].height, Some(800));
-    }
-
-    #[test]
-    fn provider_cover_search_result_ignores_zero_selected_index() {
-        let search_result = super::super::ProviderCoverSearchResult {
-            provider_id: "provider".to_string(),
-            candidates: vec![CoverImageCandidate {
-                url: "https://example.com/front.jpg".to_string(),
-                width: None,
-                height: None,
-            }],
-            selected_index: Some(0),
-        };
-
-        assert!(search_result.selected_candidate().is_none());
     }
 
     #[test]

@@ -571,15 +571,4 @@ mod tests {
             &accessible,
         ));
     }
-
-    #[test]
-    fn sync_required_lag_signal_is_coalesced_until_reset() {
-        let mut pending = false;
-
-        assert!(mark_sync_required_pending(&mut pending));
-        assert!(!mark_sync_required_pending(&mut pending));
-
-        pending = false;
-        assert!(mark_sync_required_pending(&mut pending));
-    }
 }

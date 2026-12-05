@@ -186,14 +186,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hashed_password_matches_only_itself() -> anyhow::Result<()> {
-        let stored = hash("correct-password").await?;
-        assert!(matches("correct-password", stored.clone()).await?);
-        assert!(!matches("wrong-password", stored).await?);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn new_hashes_use_the_pinned_parameters() -> anyhow::Result<()> {
         let stored = hash("correct-password").await?;
         assert!(

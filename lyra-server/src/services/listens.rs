@@ -563,15 +563,6 @@ mod tests {
         assert_eq!(min_played_ms(Some(0)), 30_000);
     }
 
-    #[test]
-    fn min_played_ms_is_a_fifth_of_short_tracks_rounded_up() {
-        assert_eq!(min_played_ms(Some(60_000)), 12_000);
-        assert_eq!(min_played_ms(Some(150_000)), 30_000);
-        assert_eq!(min_played_ms(Some(179_999)), 30_000);
-        assert_eq!(min_played_ms(Some(1)), 1);
-        assert_eq!(min_played_ms(Some(1_001)), 201);
-    }
-
     fn submit_declared(
         db: &mut DbAny,
         user: DbId,

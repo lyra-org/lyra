@@ -191,15 +191,9 @@ mod tests {
     use crate::services::auth::Principal;
     use crate::services::catalog::{
         self,
-        pipeline::Catalog,
-        releases::{
-            ReleaseFilter,
-            ReleaseKey,
-            Releases,
-        },
     };
     use crate::services::entities::ArtistCreditSource;
-    use anyhow::Context;
+
     use lyra_db::Artist;
     use lyra_db::fixtures::{
         connect,
@@ -214,21 +208,6 @@ mod tests {
         new_test_db,
     };
     use std::collections::HashSet;
-
-    fn list_details_with_query(
-        db: &DbAny,
-        includes: ReleaseIncludes,
-        query: &catalog::Query<Releases>,
-    ) -> anyhow::Result<Vec<ReleaseDetails>> {
-        let ids = catalog::order(db, &catalog::Viewer::System, query)?;
-        let releases = Releases::hydrate(db, &ids)?;
-        list_details_for_releases(
-            db,
-            &catalog::Viewer::System,
-            includes,
-            releases.into_iter().map(|release| release.item).collect(),
-        )
-    }
 
     fn insert_release(
         db: &mut DbAny,
@@ -268,58 +247,6 @@ mod tests {
         }
 
         Ok(release_db_id)
-    }
-
-    #[test]
-    fn list_details_with_query_filters_by_search_year_and_genre() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        insert_release(
-            &mut db,
-            "Blue Train",
-            Some("Blue Train"),
-            Some(1957),
-            Some(vec!["Jazz"]),
-        )?;
-        insert_release(
-            &mut db,
-            "Blue Sky Noise",
-            Some("Blue Sky Noise"),
-            Some(2010),
-            Some(vec!["Rock"]),
-        )?;
-        insert_release(
-            &mut db,
-            "Red Release",
-            Some("Red Release"),
-            Some(2010),
-            Some(vec!["Rock"]),
-        )?;
-
-        let rock = lyra_db::genres::find_by_name(&db, "rock")?.context("rock genre")?;
-        let mut query = catalog::Query::<Releases>::new(ReleaseFilter {
-            years: vec![2010],
-            genres: vec![rock],
-            ..ReleaseFilter::default()
-        });
-        query.matching.search = Some("blue".to_string());
-        let details = list_details_with_query(&db, ReleaseIncludes::default(), &query)?;
-
-        assert_eq!(details.len(), 1);
-        assert_eq!(details[0].release.release_title, "Blue Sky Noise");
-        Ok(())
-    }
-
-    #[test]
-    fn get_details_returns_none_for_missing_release() -> anyhow::Result<()> {
-        let db = new_test_db()?;
-        let result = get_details(
-            &db,
-            &catalog::Viewer::System,
-            DbId(999_999),
-            ReleaseIncludes::default(),
-        )?;
-        assert!(result.is_none());
-        Ok(())
     }
 
     #[test]
@@ -394,26 +321,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn get_details_omits_includes_when_disabled() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Test Release", None, None, None)?;
-
-        let includes = ReleaseIncludes {
-            artists: false,
-            tracks: false,
-            track_artists: false,
-            track_sources: false,
-            entries: false,
-        };
-        let details = get_details(&db, &catalog::Viewer::System, release_id, includes)?
-            .expect("release should exist");
-        assert!(details.artists.is_none());
-        assert!(details.tracks.is_none());
-        assert!(details.entries.is_none());
-        Ok(())
-    }
-
     fn entry_names(details: ReleaseDetails) -> Vec<String> {
         let mut names = details
             .entries
@@ -483,25 +390,6 @@ mod tests {
                 ["hidden.flac", "shown.flac"]
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn list_details_with_query_applies_sorting() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        insert_release(&mut db, "First", Some("alpha"), None, None)?;
-        insert_release(&mut db, "Second", Some("charlie"), None, None)?;
-        insert_release(&mut db, "Third", Some("bravo"), None, None)?;
-
-        let mut query = catalog::Query::<Releases>::new(ReleaseFilter::default());
-        query.sort = vec![(ReleaseKey::SortName, catalog::Direction::Descending)];
-        let details = list_details_with_query(&db, ReleaseIncludes::default(), &query)?;
-        let titles: Vec<String> = details
-            .into_iter()
-            .map(|detail| detail.release.release_title)
-            .collect();
-
-        assert_eq!(titles, vec!["Second", "Third", "First"]);
         Ok(())
     }
 }

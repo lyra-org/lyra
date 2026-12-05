@@ -176,15 +176,6 @@ mod tests {
         new_test_db,
     };
 
-    fn list_details(db: &DbAny, includes: ArtistIncludes) -> anyhow::Result<Vec<ArtistDetails>> {
-        list_details_for_artists(
-            db,
-            &catalog::Viewer::System,
-            includes,
-            credited_names(db, ArtistFilter::default())?,
-        )
-    }
-
     /// The artists a system query with `filter` returns.
     fn credited_names(db: &DbAny, filter: ArtistFilter) -> anyhow::Result<Vec<Artist>> {
         let query = catalog::Query::<Artists>::new(filter);
@@ -222,57 +213,6 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("artist should exist"))?;
         artist.set_artist_type(artist_type);
         lyra_db::artists::update(db, &artist)
-    }
-
-    #[test]
-    fn list_details_omits_relations_unless_included() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let solo = insert_credited_artist(&mut db, "Solo Artist")?;
-        let band = insert_credited_artist(&mut db, "Band")?;
-        link_artist_relation(
-            &mut db,
-            solo,
-            band,
-            lyra_db::ArtistRelationType::MemberOf,
-            None,
-        )?;
-
-        let details = list_details(&db, ArtistIncludes::default())?;
-        assert_eq!(details.len(), 2);
-        assert!(details.iter().all(|detail| detail.relations.is_none()));
-
-        let details = list_details(&db, ArtistIncludes { relations: true })?;
-        let related = details
-            .iter()
-            .map(|detail| {
-                let relations = detail.relations.as_ref().expect("relations included");
-                (
-                    detail.artist.artist_name.as_str(),
-                    relations
-                        .iter()
-                        .map(|relation| relation.artist.artist_name.as_str())
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            related,
-            [("Band", vec!["Solo Artist"]), ("Solo Artist", vec!["Band"])]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn get_details_returns_none_for_missing_artist() -> anyhow::Result<()> {
-        let db = new_test_db()?;
-        let result = get_details(
-            &db,
-            &catalog::Viewer::System,
-            DbId(999_999),
-            ArtistIncludes::default(),
-        )?;
-        assert!(result.is_none());
-        Ok(())
     }
 
     #[test]

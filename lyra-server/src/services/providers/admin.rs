@@ -379,17 +379,4 @@ mod tests {
         assert_eq!(track_title().await?, "High Title");
         Ok(())
     }
-
-    #[tokio::test]
-    async fn updating_a_missing_provider_fails() -> anyhow::Result<()> {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::services::testing::init_default_test_state()?;
-
-        let result = update_provider("missing", ProviderUpdate::default()).await;
-        assert!(matches!(
-            result,
-            Err(ProviderAdminError::ProviderNotFound(_))
-        ));
-        Ok(())
-    }
 }

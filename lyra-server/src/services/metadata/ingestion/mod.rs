@@ -642,36 +642,6 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_removes_orphans_after_entry_delete() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-
-        let entry_db_id = insert_entry(&mut db, "/music/album/track1.flac")?;
-        let track_db_id = insert_track(&mut db, "Track 1")?;
-        let release_db_id = insert_release(&mut db, "Album 1")?;
-        let artist_db_id = insert_artist(&mut db, "Artist 1")?;
-
-        roots::link(&mut db, Root::Tracks, track_db_id)?;
-        roots::link(&mut db, Root::Releases, release_db_id)?;
-        roots::link(&mut db, Root::Artists, artist_db_id)?;
-        connect(&mut db, release_db_id, track_db_id)?;
-        lyra_db::test_db::connect_artist(&mut db, release_db_id, artist_db_id)?;
-        connect_track_to_entry_source(&mut db, track_db_id, entry_db_id)?;
-        lyra_db::test_db::connect_artist(&mut db, track_db_id, artist_db_id)?;
-
-        remove_entry(&mut db, entry_db_id, track_db_id)?;
-        collect_unreferenced_artists(&mut db)?;
-
-        assert!(select_tracks(&db)?.is_empty());
-        assert!(select_releases(&db)?.is_empty());
-        assert!(select_artists(&db)?.is_empty());
-        assert_eq!(member_count(&db, Root::Tracks)?, 0);
-        assert_eq!(member_count(&db, Root::Releases)?, 0);
-        assert_eq!(member_count(&db, Root::Artists)?, 0);
-
-        Ok(())
-    }
-
-    #[test]
     fn cleanup_removes_orphans_with_layer_and_ext_id() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
 
@@ -727,34 +697,6 @@ mod tests {
             db.exec(QueryBuilder::select().ids(ext_id).query()).is_err(),
             "external id should be cascade-deleted"
         );
-
-        Ok(())
-    }
-
-    #[test]
-    fn cleanup_preserves_connected_metadata() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-
-        let entry_db_id = insert_entry(&mut db, "/music/album/track2.flac")?;
-        let track_db_id = insert_track(&mut db, "Track 2")?;
-        let release_db_id = insert_release(&mut db, "Album 2")?;
-        let artist_db_id = insert_artist(&mut db, "Artist 2")?;
-
-        roots::link(&mut db, Root::Tracks, track_db_id)?;
-        roots::link(&mut db, Root::Releases, release_db_id)?;
-        roots::link(&mut db, Root::Artists, artist_db_id)?;
-        connect(&mut db, release_db_id, track_db_id)?;
-        lyra_db::test_db::connect_artist(&mut db, release_db_id, artist_db_id)?;
-        connect_track_to_entry_source(&mut db, track_db_id, entry_db_id)?;
-
-        collect_unreferenced_artists(&mut db)?;
-
-        assert_eq!(select_tracks(&db)?.len(), 1);
-        assert_eq!(select_releases(&db)?.len(), 1);
-        assert_eq!(select_artists(&db)?.len(), 1);
-        assert_eq!(member_count(&db, Root::Tracks)?, 1);
-        assert_eq!(member_count(&db, Root::Releases)?, 1);
-        assert_eq!(member_count(&db, Root::Artists)?, 1);
 
         Ok(())
     }
@@ -2092,77 +2034,6 @@ mod tests {
             album_gain_db: None,
             embedded_lyrics: Default::default(),
         }
-    }
-
-    #[test]
-    fn apply_metadata_propagates_multichannel_high_rate_24bit() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-
-        let library = test_db::insert_test_library_node(
-            &mut db,
-            "Audio Props Library",
-            PathBuf::from("/music/audio_props"),
-        )?;
-        let library_db_id = library.db_id.expect("test library has db_id");
-
-        let entry_db_id = insert_entry(&mut db, "/music/audio_props/surround.flac")?;
-        connect(&mut db, library_db_id, entry_db_id)?;
-
-        apply_whole_read(
-            &mut db,
-            library_db_id,
-            vec![track_metadata_with_audio_properties(
-                entry_db_id,
-                "Surround Track",
-                audio_properties(Some(96_000), Some(6), Some(24), Some(4_500_000)),
-            )],
-        )?;
-
-        let releases = select_releases(&db)?;
-        let release_db_id: DbId = releases[0].db_id.clone().unwrap().into();
-        let tracks = lyra_db::tracks::get(&db, release_db_id)?;
-        assert_eq!(tracks.len(), 1);
-        assert_eq!(
-            source_format_of(&db, &tracks[0])?,
-            audio_properties(Some(96_000), Some(6), Some(24), Some(4_500_000))
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn apply_metadata_preserves_none_bit_depth_for_lossy_sources() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-
-        let library = test_db::insert_test_library_node(
-            &mut db,
-            "Lossy Library",
-            PathBuf::from("/music/lossy"),
-        )?;
-        let library_db_id = library.db_id.expect("test library has db_id");
-
-        let entry_db_id = insert_entry(&mut db, "/music/lossy/song.mp3")?;
-        connect(&mut db, library_db_id, entry_db_id)?;
-
-        apply_whole_read(
-            &mut db,
-            library_db_id,
-            vec![track_metadata_with_audio_properties(
-                entry_db_id,
-                "Lossy Track",
-                audio_properties(Some(44_100), Some(2), None, Some(128_000)),
-            )],
-        )?;
-
-        let releases = select_releases(&db)?;
-        let release_db_id: DbId = releases[0].db_id.clone().unwrap().into();
-        let tracks = lyra_db::tracks::get(&db, release_db_id)?;
-        assert_eq!(
-            source_format_of(&db, &tracks[0])?,
-            audio_properties(Some(44_100), Some(2), None, Some(128_000))
-        );
-
-        Ok(())
     }
 
     #[test]

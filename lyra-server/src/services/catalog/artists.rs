@@ -620,14 +620,6 @@ mod tests {
     }
 
     #[test]
-    fn a_restricted_viewer_browses_the_artists_credited_on_visible_releases_and_their_tracks()
-    -> anyhow::Result<()> {
-        let credits = credits(true, 0)?;
-        assert_eq!(browsed(&credits, false)?, credits.visible_artists);
-        Ok(())
-    }
-
-    #[test]
     fn browsing_keeps_only_artists_flagged_credited() -> anyhow::Result<()> {
         let mut credits = credits(true, 0)?;
         let name = |credits: &Credits, wanted: &str| {
@@ -716,6 +708,21 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn counts_without_a_scope_cover_every_visible_release() -> anyhow::Result<()> {
+        let scoped = scoped()?;
+        let counts = scoped.counts(&ArtistFilter::default())?;
+        assert_eq!(counts[&scoped.first], vec![3, 7]);
+        assert_eq!(counts[&scoped.second], vec![3, 4]);
+        // Choosing which artists appear leaves their counts alone.
+        let counts = scoped.counts(&ArtistFilter {
+            credit_role: Some(CreditRole::Release),
+            ..ArtistFilter::default()
+        })?;
+        assert_eq!(counts[&scoped.first], vec![3, 7]);
+        Ok(())
+    }
+
     /// Two artists with releases in two libraries, one of them in Rock.
     struct Scoped {
         db: DbAny,
@@ -794,21 +801,6 @@ mod tests {
                 &[ArtistKey::ReleaseCount, ArtistKey::TrackCount],
             )?)
         }
-    }
-
-    #[test]
-    fn counts_without_a_scope_cover_every_visible_release() -> anyhow::Result<()> {
-        let scoped = scoped()?;
-        let counts = scoped.counts(&ArtistFilter::default())?;
-        assert_eq!(counts[&scoped.first], vec![3, 7]);
-        assert_eq!(counts[&scoped.second], vec![3, 4]);
-        // Choosing which artists appear leaves their counts alone.
-        let counts = scoped.counts(&ArtistFilter {
-            credit_role: Some(CreditRole::Release),
-            ..ArtistFilter::default()
-        })?;
-        assert_eq!(counts[&scoped.first], vec![3, 7]);
-        Ok(())
     }
 
     #[test]

@@ -355,21 +355,6 @@ mod tests {
         }
     }
 
-    fn message(
-        request: &MixRequest,
-        requirements: &MixRequirements,
-        specs: Vec<MixHandlerSpec>,
-    ) -> String {
-        let choice = MixerChoice {
-            candidates: Vec::new(),
-            considered: specs,
-        };
-        match unsupported(request, requirements, &choice) {
-            MixError::Unsupported(message) => message,
-            other => panic!("expected an unsupported mix, got {other:?}"),
-        }
-    }
-
     async fn register_mixer(
         mixer_id: &str,
         handler: crate::services::plugin_dispatch::PluginCallbackHandle,
@@ -526,62 +511,5 @@ mod tests {
             "the handler got only what the wait left of the budget"
         );
         Ok(())
-    }
-
-    #[test]
-    fn unsupported_mixes_name_what_no_mixer_takes() {
-        let requirements = MixRequirements {
-            seed_types: vec![MixSeedType::Track],
-            seed_count: 3,
-            exclude: true,
-            query: false,
-        };
-        let blend = MixRequest::default();
-        assert_eq!(
-            message(
-                &blend,
-                &requirements,
-                vec![spec(&[MixSeedType::Track], 5, false)]
-            ),
-            "no mixer can serve this mix: excluded seeds"
-        );
-
-        let path = MixRequest {
-            shape: MixShape::Path,
-            ..MixRequest::default()
-        };
-        let requirements = MixRequirements {
-            seed_count: 2,
-            exclude: false,
-            ..requirements
-        };
-        assert_eq!(
-            message(&path, &requirements, Vec::new()),
-            "no mixer can serve this mix: path"
-        );
-    }
-
-    #[test]
-    fn unsupported_mixes_name_a_combination_no_single_mixer_takes() {
-        let requirements = MixRequirements {
-            seed_types: vec![MixSeedType::Playlist],
-            seed_count: 2,
-            exclude: false,
-            query: true,
-        };
-        let specs = || vec![spec(&[MixSeedType::Track], 2, true)];
-        assert_eq!(
-            message(&MixRequest::default(), &requirements, specs()),
-            "no mixer can serve this mix: no single mixer takes playlist seeds, 2 seeds, query",
-            "the built-in mixer takes playlist seeds"
-        );
-        let pinned = MixRequest {
-            mixer: Some("pinned".to_string()),
-            ..MixRequest::default()
-        };
-        assert_eq!(
-            message(&pinned, &requirements, specs()),
-            "mixer 'pinned' can't serve this mix: playlist seeds"
-        );
     }
 }

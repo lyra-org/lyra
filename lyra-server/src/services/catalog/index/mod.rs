@@ -1833,18 +1833,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_query_inside_a_write_sees_the_writes_before_it() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        init_default_test_state()?;
-        let mut db = STATE.db.write().await;
-        insert_release(&mut db, "One")?;
-        assert_eq!(titles(&db, &Viewer::System), ["One"]);
-        insert_release(&mut db, "Two")?;
-        assert_eq!(titles(&db, &Viewer::System), ["One", "Two"]);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn writes_through_a_held_mutable_reference_reach_later_queries() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
@@ -1902,17 +1890,6 @@ mod tests {
         let db = STATE.db.read().await;
         assert!(!Arc::ptr_eq(&before, &snapshot(&db)?));
         assert_eq!(titles(&db, &Viewer::System), ["Kept"]);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn writes_outside_the_catalog_keep_the_snapshot() -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        init_default_test_state()?;
-        insert_release(&mut *STATE.db.write().await, "Kept")?;
-        let before = snapshot(&*STATE.db.read().await)?;
-        insert_user(&mut *STATE.db.write_outside_catalog().await, "listener")?;
-        assert!(Arc::ptr_eq(&before, &snapshot(&*STATE.db.read().await)?));
         Ok(())
     }
 

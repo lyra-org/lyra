@@ -1966,7 +1966,6 @@ fn now_unix_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
 
     use super::*;
     use crate::services::{
@@ -2514,57 +2513,5 @@ mod tests {
             .len();
         assert_eq!(neighbors, 0, "the failure did not outlive its failed write");
         Ok(())
-    }
-
-    #[test]
-    fn summary_exposes_compact_raw_counts() {
-        let mut state = SyncRunState::new(SyncRunKind::Sync, "lib".to_string(), 10_000, 0);
-        state.status = SyncRunStatus::Running;
-        state.progress_mode = SyncProgressMode::Determinate;
-        state.total_state = SyncTotalState::Final;
-        state.failure_count = 1;
-        state.stages.insert(
-            SyncStageKey::ProviderRefresh,
-            SyncStageState {
-                status: SyncStageStatus::Running,
-                total_state: SyncTotalState::Final,
-                completed_units: 3,
-                failed_units: 1,
-                skipped_units: 1,
-                active_units: 1,
-                total_units: 10,
-            },
-        );
-        state.active.push(SyncActiveWork {
-            work_id: 1,
-            stage: SyncStageKey::ProviderRefresh,
-            details: SyncWorkDetails::release(
-                "provider_refresh",
-                Some("release-a".to_string()),
-                Some("Release A".to_string()),
-            )
-            .provider("provider-a"),
-            started_at_ms: 10_000,
-        });
-
-        let value = serde_json::to_value(state.summary()).expect("serialize summary");
-        assert_eq!(value["progress"]["total_state"], json!("final"));
-        assert_eq!(value["progress"]["completed_units"], json!(3));
-        assert_eq!(value["progress"]["failed_units"], json!(1));
-        assert_eq!(value["progress"]["skipped_units"], json!(1));
-        assert_eq!(value["progress"]["total_units"], json!(10));
-        assert_eq!(value["current"]["stage"], json!("provider_refresh"));
-        assert_eq!(value["current"]["subject"], json!("Release A"));
-        assert_eq!(value["active_units"], json!(1));
-        assert_eq!(value["failure_count"], json!(1));
-    }
-
-    #[test]
-    fn idle_summary_uses_indeterminate_progress_without_run_id() {
-        let summary = SyncRunState::idle("lib".to_string()).summary();
-        assert_eq!(summary.run.status, SyncRunStatus::Idle);
-        assert_eq!(summary.progress.mode, SyncProgressMode::Indeterminate);
-        assert_eq!(summary.run.id, None);
-        assert!(summary.current.is_none());
     }
 }

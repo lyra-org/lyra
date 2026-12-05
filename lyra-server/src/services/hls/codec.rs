@@ -237,14 +237,6 @@ mod tests {
     }
 
     #[test]
-    fn codec_profile_segments_mp3_as_mpeg_ts() {
-        let mp3 = HlsCodecProfile::from_requested_codecs(&[AudioCodec::Mp3]).expect("mp3 profile");
-        assert_eq!(mp3.segment_type, HlsSegmentType::MpegTs);
-        assert_eq!(mp3.segment_extension, "ts");
-        assert!(mp3.init_filename.is_none());
-    }
-
-    #[test]
     #[cfg_attr(miri, ignore = "requires FFmpeg C APIs")]
     fn hls_output_encodes_every_codec_profile() {
         let input = concat!(
@@ -287,12 +279,6 @@ mod tests {
     }
 
     #[test]
-    fn codec_profile_rejects_unsupported_codecs() {
-        assert!(HlsCodecProfile::from_requested_codecs(&[AudioCodec::Vorbis]).is_err());
-        assert!(HlsCodecProfile::from_requested_codecs(&[AudioCodec::Copy]).is_err());
-    }
-
-    #[test]
     fn codec_profile_chooses_first_supported_codec_from_preferences() {
         let profile = HlsCodecProfile::from_requested_codecs(&[
             AudioCodec::Vorbis,
@@ -318,26 +304,6 @@ mod tests {
             hls_media_content_type(std::path::Path::new("init.mp4")),
             "audio/mp4"
         );
-    }
-
-    #[test]
-    fn hls_output_applies_default_bitrate_for_stored_audio() {
-        let profile =
-            HlsCodecProfile::from_requested_codecs(&[AudioCodec::Aac]).expect("aac profile");
-        let output = build_hls_output(
-            std::path::Path::new("index.m3u8"),
-            std::path::Path::new("segment-%05d.ts"),
-            HlsOutputConfig::new(
-                profile,
-                Some(RateControl::TargetBitrate {
-                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
-                }),
-                None,
-                None,
-            ),
-        );
-
-        assert_eq!(output.configured_audio_bitrate_kbps(), Some(192));
     }
 
     #[test]

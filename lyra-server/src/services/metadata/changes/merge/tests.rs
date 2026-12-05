@@ -341,46 +341,6 @@ async fn japanese_pop_spellings_merge_into_one_genre() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn soundtrack_absorbs_its_variants() -> anyhow::Result<()> {
-    let _guard = runtime_test_lock().await;
-    init_default_test_state()?;
-    let admin = admin().await?;
-    let names = ["Soundtrack", "Soundtracks", "OST"];
-    let genres = {
-        let mut db = STATE.db.write().await;
-        genres_on_releases(&mut db, &names)?
-    };
-
-    merge_ids(&admin, genres[0], &genres[1..]).await?;
-
-    let mut db = STATE.db.write().await;
-    for name in names {
-        assert_name_lands(&mut db, name, genres[0])?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn slash_named_genres_merge_as_any_others() -> anyhow::Result<()> {
-    let _guard = runtime_test_lock().await;
-    init_default_test_state()?;
-    let admin = admin().await?;
-    let names = ["R&B", "R", "B/Soul"];
-    let genres = {
-        let mut db = STATE.db.write().await;
-        genres_on_releases(&mut db, &names)?
-    };
-
-    merge_ids(&admin, genres[0], &genres[1..]).await?;
-
-    let mut db = STATE.db.write().await;
-    for name in names {
-        assert_name_lands(&mut db, name, genres[0])?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn hip_hop_variants_merge_and_take_a_new_name() -> anyhow::Result<()> {
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;

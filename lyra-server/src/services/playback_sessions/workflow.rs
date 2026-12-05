@@ -552,23 +552,6 @@ fn new_playback_session(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn report_playback(
-    db: &mut DbAny,
-    playback_session_id: DbId,
-    request: ReportPlaybackRequest,
-) -> ServiceResult<PlaybackRecord> {
-    let update = db.transaction_mut(|t| {
-        let playback = map_internal(lyra_db::playback_sessions::get_by_id(
-            t,
-            playback_session_id,
-        ))?
-        .ok_or_else(|| PlaybackServiceError::not_found("playback session not found"))?;
-        report_playback_in_transaction(t, request, playback)
-    })?;
-    Ok(update.playback)
-}
-
 /// The id of `playback`, a stored session, while it is the user's.
 fn owned_session_id(
     db: &impl lyra_db::DbAccess,

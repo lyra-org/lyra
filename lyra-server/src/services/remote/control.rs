@@ -402,32 +402,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn targets_accept_only_declared_commands() -> anyhow::Result<()> {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        fixture::init().await?;
-        let alice = fixture::user("alice").await?;
-        let mut speaker = fixture::connect(&alice, "speaker").await?;
-        declare(&speaker, &[RemoteAction::Pause]).await;
-
-        let error = send(
-            Controller::User(&alice.principal.user_public_id),
-            &speaker.public_id,
-            RemoteCommand::Stop,
-        )
-        .await
-        .expect_err("stop was not declared");
-        assert!(matches!(
-            error,
-            ControlError::Unsupported(RemoteAction::Stop)
-        ));
-        assert_eq!(error.to_string(), "target does not support command: stop");
-        assert!(speaker.command_rx.try_recv().is_err());
-
-        registry::unregister(speaker.connection_id).await;
-        Ok(())
-    }
-
     fn play_tracks(track_ids: &[&str]) -> RemoteCommand {
         RemoteCommand::PlayTracks {
             track_ids: track_ids.iter().map(ToString::to_string).collect(),

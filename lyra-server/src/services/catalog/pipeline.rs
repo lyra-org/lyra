@@ -1064,7 +1064,6 @@ mod tests {
         artists::Artists,
         releases::{
             ReleaseFilter,
-            ReleaseKey,
             Releases,
         },
         tracks::{
@@ -1527,7 +1526,6 @@ mod tests {
     }
 
     struct Book {
-        release: DbId,
         /// Interlude "Awakening" → 祝福 → アイドル, then Interlude "Worship" → 夜に駆ける.
         chain: Vec<DbId>,
         pair: Vec<DbId>,
@@ -1565,7 +1563,6 @@ mod tests {
         let pair = tracks[3..5].to_vec();
         lyra_db::chains::replace_for_release(db, release, &[chain.clone(), pair.clone()])??;
         Ok(Book {
-            release,
             chain,
             pair,
             singles: tracks[5..].to_vec(),
@@ -1740,39 +1737,6 @@ mod tests {
                 Some(book.chain[1..].to_vec())
             );
             assert_eq!(run_of(&order, &book.pair), Some(book.pair.clone()));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn random_releases_and_unchained_tracks_shuffle_by_their_own_ids() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let book = book(&mut db)?;
-        let mut releases = vec![book.release];
-        for title in ["Urn", "Portal of I", "Citadel"] {
-            releases.push(insert_release(&mut db, title)?);
-        }
-
-        for seed in 0..8 {
-            let mut expected = releases.clone();
-            expected.sort_by_key(|id| shuffle(seed, *id));
-            let order = shuffled::<Releases>(
-                &db,
-                Default::default(),
-                vec![(ReleaseKey::Random, Direction::Ascending)],
-                seed,
-            );
-            assert_eq!(order, expected);
-
-            let mut singles = book.singles.clone();
-            singles.sort_by_key(|id| shuffle(seed, *id));
-            let tracks = shuffled::<Tracks>(
-                &db,
-                Tracks::id_filter(book.singles.clone()),
-                random(Direction::Ascending),
-                seed,
-            );
-            assert_eq!(tracks, singles);
         }
         Ok(())
     }

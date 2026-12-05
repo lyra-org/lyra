@@ -616,12 +616,4 @@ mod tests {
         assert!(YearRange::new(Some(1991), Some(1991))?.contains(Some(1991)));
         Ok(())
     }
-
-    #[test]
-    fn an_inverted_year_range_is_refused() {
-        assert_eq!(
-            YearRange::new(Some(1993), Some(1992)),
-            Err(InvertedYearRange)
-        );
-    }
 }

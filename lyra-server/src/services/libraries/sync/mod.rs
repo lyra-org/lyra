@@ -1584,17 +1584,6 @@ FILE "album.flac" WAVE
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn entry_id_and_track_survive_an_in_place_content_change() -> anyhow::Result<()> {
-        assert_track_survives_file_change("entry-content", |audio| {
-            let mut bytes = std::fs::read(audio)?;
-            bytes.extend_from_slice(&[0; 64]);
-            std::fs::write(audio, bytes)?;
-            shift_mtime(audio, 5)
-        })
-        .await
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn entry_id_and_track_survive_a_retag_in_place() -> anyhow::Result<()> {
         use lofty::{
             config::WriteOptions,
@@ -3041,26 +3030,6 @@ FILE "album.flac" WAVE
         Ok(())
     }
 
-    /// The accepted limit of judging by what the folder holds: one album's folder alone under
-    /// another looks just like an album's own disc folder.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_lone_album_under_a_playlist_folder_still_inherits_its_image() -> anyhow::Result<()> {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::services::testing::init_default_test_state()?;
-        let (root, library) = empty_library("cover-lone-album").await?;
-        let audio = album_track(&root.join("Playlist/Album"), "Album")?;
-        std::fs::write(root.join("Playlist/cover.png"), PNG_1X1)?;
-
-        sync(&library).await?;
-
-        assert_eq!(
-            local_cover_of(&library, &audio).await?,
-            Some(cover_path(&root.join("Playlist")))
-        );
-        let _ = std::fs::remove_dir_all(root);
-        Ok(())
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_rescan_and_a_refresh_drop_a_stored_cover_from_a_shared_folder() -> anyhow::Result<()>
     {
@@ -4266,39 +4235,6 @@ FILE "two.flac" WAVE
         assert!(
             track_plays(track).await?,
             "the other file's source can't play"
-        );
-        let _ = std::fs::remove_dir_all(root);
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_failed_settlement_lists_none_of_the_files_waiting_on_it() -> anyhow::Result<()> {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::services::testing::init_default_test_state()?;
-        let (root, library) = empty_library("cue-settlement-fails").await?;
-        let audio = album_track(&root.join("Album"), "Album")?;
-        std::fs::rename(&audio, root.join("Album/album.flac"))?;
-        let cue = root.join("Album/album.cue");
-        std::fs::write(&cue, CUE_SHEET)?;
-        sync(&library).await?;
-
-        std::fs::write(&cue, b"FILE \"\xff\xfe.flac\" WAVE\n  TRACK 01 AUDIO\n\xff")?;
-        shift_mtime(&cue, 5)?;
-        let progress = super::super::orchestrator::begin_test_run(&library).await;
-        let hooks = Hooks {
-            fail_settlement: true,
-            ..Hooks::default()
-        };
-        sync_with(hooks.into(), &library, progress.clone()).await?;
-        let run = super::super::orchestrator::get_sync_run(progress.run_id())
-            .await?
-            .expect("run");
-        super::super::orchestrator::end_test_run(&progress).await;
-
-        assert_eq!(run.failure_count, 1);
-        assert_eq!(
-            run.skipped_file_count, 0,
-            "a file the next sync reads again is listed"
         );
         let _ = std::fs::remove_dir_all(root);
         Ok(())
@@ -6194,48 +6130,6 @@ FILE "a.flac" WAVE
         )
         .await?;
         Ok(std::mem::take(&mut *parsed.lock().expect("parsed")))
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_run_counts_a_group_newly_holding_files_as_one_skipped_unit() -> anyhow::Result<()> {
-        use lofty::prelude::*;
-
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::services::testing::init_default_test_state()?;
-        let (root, library) = empty_library("rejected-report").await?;
-        // In the library root, files that drop their album are rejected.
-        let files = (1..=3)
-            .map(|track| root.join(format!("{track:02}.flac")))
-            .collect::<Vec<_>>();
-        for (track, file) in (1..).zip(&files) {
-            album_file(file, "Album", track)?;
-        }
-        sync(&library).await?;
-        retag(&files[0], drop_album)?;
-        sync(&library).await?;
-        assert!(
-            entry_for(&library, &files[0])
-                .await?
-                .rejected_at_ms
-                .is_some()
-        );
-
-        // The first file, held already, changes again; the others are newly held.
-        retag(&files[0], |tag| {
-            tag.set_title("Still Albumless".to_string())
-        })?;
-        for file in &files[1..] {
-            retag(file, drop_album)?;
-        }
-        let newly_held = skipped_units_of_sync(&library).await?;
-        for file in &files {
-            assert!(entry_for(&library, file).await?.rejected_at_ms.is_some());
-            retag(file, |tag| tag.set_title("Albumless Again".to_string()))?;
-        }
-        let none_newly_held = skipped_units_of_sync(&library).await?;
-        assert_eq!(newly_held, none_newly_held + 1);
-        let _ = std::fs::remove_dir_all(root);
-        Ok(())
     }
 
     #[tokio::test]

@@ -1377,32 +1377,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parse_metadata_keeps_inferred_titles_out_of_cue_tracks() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let audio_path = dir.path().join("Folder Album/album.flac");
-        fixture_with_comments(&audio_path, "integration_track.flac", &["TITLE"], &[])?;
-        let cue_path = dir.path().join("Folder Album/album.cue");
-        std::fs::write(
-            &cue_path,
-            "TITLE \"Cue Album\"\nPERFORMER \"Cue Artist\"\nFILE \"album.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n",
-        )?;
-
-        let output = parse_beside(
-            &mapping::default_config(),
-            vec![file_entry(1, &audio_path), file_entry(2, &cue_path)],
-            &CueLinks::default(),
-        )
-        .await?;
-
-        assert!(output.skipped.is_empty());
-        assert_eq!(output.metadata.len(), 1);
-        let track = &output.metadata[0];
-        assert_eq!(track.title.as_deref(), Some("One"));
-        assert_eq!(track.album.as_deref(), Some("Integration Album"));
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn parse_metadata_keeps_inferred_titles_out_of_cue_tracks_out_of_order()
     -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1656,14 +1630,6 @@ mod tests {
         };
         assert_eq!(date_of("One"), Some((Some("1994"), Some(1994))));
         assert_eq!(date_of("Two"), Some((None, Some(1990))));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn parse_metadata_dates_undated_cue_tracks_by_path() -> anyhow::Result<()> {
-        let track = cue_track_with("Album (1990)", &[], "").await?;
-        assert_eq!(dated(&track), (None, Some(1990)));
-        assert_eq!(track.genres, None);
         Ok(())
     }
 

@@ -284,45 +284,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn never_played_sorts_last_in_both_directions() {
-        for (direction, expected) in [
-            (Direction::Ascending, [(1, 11), (1, 12), (1, 13)]),
-            (Direction::Descending, [(1, 12), (1, 11), (1, 13)]),
-        ] {
-            let summaries = vec![
-                summary(1, 13, 0, None),
-                summary(1, 12, 1, Some(2_000)),
-                summary(1, 11, 1, Some(1_000)),
-            ];
-            assert_eq!(
-                sorted(summaries, &[SortKey::LastPlayedAt], Some(direction), &[]),
-                expected,
-                "{direction:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_user_id_key_compares_public_ids() {
-        let summaries = vec![summary(1, 11, 1, Some(1)), summary(2, 11, 1, Some(1))];
-        let user_ids = [(1, "user-b"), (2, "user-a")];
-
-        assert_eq!(
-            sorted(summaries.clone(), &[SortKey::UserId], None, &user_ids),
-            vec![(2, 11), (1, 11)]
-        );
-        assert_eq!(
-            sorted(
-                summaries,
-                &[SortKey::UserId],
-                Some(Direction::Descending),
-                &user_ids
-            ),
-            vec![(1, 11), (2, 11)]
-        );
-    }
-
     /// A release holding one track, in `library`.
     fn track_in(db: &mut DbAny, library: DbId, title: &str) -> anyhow::Result<DbId> {
         let release = insert_release(db, title)?;

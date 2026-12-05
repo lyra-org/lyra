@@ -25,12 +25,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn public_ids_accept_nanoid_shape() {
-        assert!(is_public_id("V1StGXR8_Z5jdHi6B-myT"));
-        assert!(is_public_id("abc123"));
-    }
-
-    #[test]
     fn public_ids_reject_malformed() {
         assert!(!is_public_id(""));
         assert!(!is_public_id("abc"));

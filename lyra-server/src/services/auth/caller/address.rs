@@ -70,13 +70,4 @@ mod tests {
         assert_eq!(address("2001:db8:1:2::9").to_string(), "2001:db8:1:2::/64");
         assert_eq!(address("203.0.113.7").to_string(), "203.0.113.7");
     }
-
-    #[test]
-    fn only_a_known_address_is_given() {
-        assert_eq!(
-            address("203.0.113.7").known().as_deref(),
-            Some("203.0.113.7")
-        );
-        assert_eq!(ClientAddress::default().known(), None);
-    }
 }

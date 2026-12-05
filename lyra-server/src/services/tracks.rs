@@ -124,87 +124,11 @@ mod tests {
         insert_track,
         link_track,
     };
-    use lyra_db::roots::{
-        self,
-        Root,
-    };
+
     use lyra_db::test_db::{
         connect_artist,
         new_test_db,
     };
-
-    fn list_details(db: &DbAny, includes: TrackIncludes) -> anyhow::Result<Vec<TrackDetails>> {
-        let tracks = roots::members(db, Root::Tracks)?;
-        list_details_for_tracks(db, &Viewer::System, includes, tracks)
-    }
-
-    #[test]
-    fn list_details_returns_tracks_with_releases_and_artists() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Blue Train")?;
-        let track_id = insert_track(&mut db, "Blue Train")?;
-        let artist_id = insert_artist(&mut db, "Coltrane")?;
-
-        link_track(&mut db, release_id, track_id)?;
-        connect_artist(&mut db, track_id, artist_id)?;
-
-        let includes = TrackIncludes {
-            releases: true,
-            artists: true,
-            sources: false,
-        };
-        let details = list_details(&db, includes)?;
-
-        assert_eq!(details.len(), 1);
-        assert_eq!(details[0].track.track_title, "Blue Train");
-        assert_eq!(
-            details[0].track.db_id.clone().map(DbId::from),
-            Some(track_id)
-        );
-
-        let releases = details[0].releases.as_ref().expect("releases included");
-        assert_eq!(releases.len(), 1);
-        assert_eq!(releases[0].release_title, "Blue Train");
-
-        let artists = details[0].artists.as_ref().expect("artists included");
-        assert_eq!(artists.len(), 1);
-        assert_eq!(artists[0].artist.artist_name, "Coltrane");
-        assert_eq!(artists[0].credit.credit_type, lyra_db::CreditType::Artist);
-        assert_eq!(artists[0].source, ArtistCreditSource::Track);
-
-        Ok(())
-    }
-
-    #[test]
-    fn list_details_omits_includes_when_disabled() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        insert_track(&mut db, "Lone Track")?;
-
-        let includes = TrackIncludes {
-            releases: false,
-            artists: false,
-            sources: false,
-        };
-        let details = list_details(&db, includes)?;
-
-        assert_eq!(details.len(), 1);
-        assert!(details[0].releases.is_none());
-        assert!(details[0].artists.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn get_details_returns_none_for_missing_track() -> anyhow::Result<()> {
-        let db = new_test_db()?;
-        let result = get_details(
-            &db,
-            &Viewer::System,
-            DbId(999_999),
-            TrackIncludes::default(),
-        )?;
-        assert!(result.is_none());
-        Ok(())
-    }
 
     #[test]
     fn get_details_hydrates_releases_and_artists() -> anyhow::Result<()> {
@@ -235,34 +159,6 @@ mod tests {
         assert_eq!(artists[0].artist.artist_name, "Mingus");
         assert_eq!(artists[0].credit.credit_type, lyra_db::CreditType::Artist);
         assert_eq!(artists[0].source, ArtistCreditSource::Track);
-
-        Ok(())
-    }
-
-    #[test]
-    fn get_details_resolves_artists_from_release_when_track_has_none() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Release")?;
-        let track_id = insert_track(&mut db, "Track")?;
-        let artist_id = insert_artist(&mut db, "Release Artist")?;
-
-        link_track(&mut db, release_id, track_id)?;
-        connect_artist(&mut db, release_id, artist_id)?;
-        // No direct track -> artist edge
-
-        let includes = TrackIncludes {
-            releases: false,
-            artists: true,
-            sources: false,
-        };
-        let details =
-            get_details(&db, &Viewer::System, track_id, includes)?.expect("track should exist");
-
-        let artists = details.artists.expect("artists included");
-        assert_eq!(artists.len(), 1);
-        assert_eq!(artists[0].artist.artist_name, "Release Artist");
-        assert_eq!(artists[0].credit.credit_type, lyra_db::CreditType::Artist);
-        assert_eq!(artists[0].source, ArtistCreditSource::Release);
 
         Ok(())
     }

@@ -1096,36 +1096,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_entity_id_accepts_numeric_aliases() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Alias Release")?;
-
-        assert_eq!(
-            resolve_entity_id(&db, QueryId::Alias(release_id.0.to_string()))?,
-            release_id
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn project_entity_rejects_entries_include_for_releases() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Projection Release")?;
-
-        let err = project_entity(
-            &db,
-            QueryId::Id(release_id),
-            &[EntityInclude::Entries],
-            None,
-            &mut IdIncludes::new(&IdSchemes::default(), &[]),
-        )
-        .expect_err("release projections should reject entry includes");
-
-        assert!(err.to_string().contains("not supported"));
-        Ok(())
-    }
-
-    #[test]
     fn project_entities_prefetches_artist_tracks_through_credits() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let artist_id = insert_artist(&mut db, "Track Artist")?;

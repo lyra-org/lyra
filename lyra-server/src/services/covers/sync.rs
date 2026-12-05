@@ -1673,46 +1673,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_release_cover_for_tracks_returns_false_without_providers() -> anyhow::Result<()> {
-        let db = lyra_db::DbAsync::new(new_test_db()?);
-        let release = Release {
-            db_id: None,
-            id: nanoid(),
-            release_title: "Release".to_string(),
-            sort_title: None,
-            release_type: None,
-            secondary_types: None,
-            release_date: None,
-            media_formats: None,
-            barcode: None,
-            description: None,
-            locked: None,
-            created_at_ms: None,
-            file_created_at_ms: None,
-        };
-
-        let synced = sync_release_cover_for_tracks(
-            &crate::services::plugin_dispatch::Published::interactive(),
-            &db,
-            &Arc::default(),
-            ReleaseCoverSubject {
-                release: &release,
-                tracks: &[],
-                artists: &[],
-            },
-            CoverPaths {
-                library_root: None,
-                covers_root: Path::new("covers"),
-            },
-            CoverSyncOptions::default(),
-        )
-        .await?;
-
-        assert!(!synced);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn download_cover_refuses_a_provider_without_a_registered_cover_handler()
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;

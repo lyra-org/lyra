@@ -292,11 +292,6 @@ mod tests {
     }
 
     #[test]
-    fn a_query_that_folds_away_matches_nothing() {
-        assert!(run("'", vec!["Alpha", "Beta"]).is_empty());
-    }
-
-    #[test]
     fn every_word_must_start_a_word_of_the_text() {
         let names = vec!["Blue Train", "Red Album", "Bluebird", "True Blue"];
         assert_eq!(

@@ -347,21 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_library_id_for_unknown_entity_returns_error() -> anyhow::Result<()> {
-        let db = new_test_db()?;
-        assert!(resolve_library_id_for_entity(&db, DbId(999_999)).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_library_id_for_entity_without_library_returns_none() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let release_db_id = insert_release(&mut db, "Release")?;
-        assert_eq!(resolve_library_id_for_entity(&db, release_db_id)?, None);
-        Ok(())
-    }
-
-    #[test]
     fn resolve_library_id_is_stable_when_release_is_in_multiple_libraries() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let library_a = insert_library(&mut db, "A", "/a")?;

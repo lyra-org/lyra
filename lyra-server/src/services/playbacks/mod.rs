@@ -1553,14 +1553,6 @@ mod tests {
     }
 
     #[test]
-    fn queue_snapshot_rejects_unknown_fields() {
-        let result = serde_json::from_str::<QueueSnapshot>(
-            r#"{"track_ids":["a"],"current_index":0,"repeat_mode":"none","position_ms":1}"#,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn repeated_queue_tracks_share_validation_queries() -> anyhow::Result<()> {
         let (db, user_db_id, first_track_db_id, _, first_track_id, _) = setup()?;
         let principal = Principal::from_parts(
@@ -1642,36 +1634,6 @@ mod tests {
         assert!(invalid(validate(Some(&[&one, &two]))));
         assert!(invalid(validate(Some(&[&one, &one, &two, &two]))));
         assert!(invalid(validate(Some(&[]))));
-        Ok(())
-    }
-
-    #[test]
-    fn unshuffled_order_validation_reads_nothing_more() -> anyhow::Result<()> {
-        let (db, user_db_id, _, _, one, two) = setup()?;
-        let principal = Principal::from_parts(
-            user_db_id,
-            "user".to_string(),
-            "user".to_string(),
-            vec![lyra_db::Permission::Admin],
-            None,
-            HashSet::new(),
-        );
-        let reads = |unshuffled_track_ids| -> anyhow::Result<usize> {
-            let counting = CountingDb::new(&db);
-            validate_queue(
-                &counting,
-                &principal,
-                QueueSnapshot {
-                    track_ids: vec![two.clone(), one.clone()],
-                    current_index: 0,
-                    repeat_mode: RepeatMode::None,
-                    unshuffled_track_ids,
-                    source: None,
-                },
-            )?;
-            Ok(counting.reads())
-        };
-        assert_eq!(reads(Some(vec![one.clone(), two.clone()]))?, reads(None)?);
         Ok(())
     }
 

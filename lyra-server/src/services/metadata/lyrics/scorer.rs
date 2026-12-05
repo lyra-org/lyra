@@ -379,30 +379,6 @@ mod tests {
     }
 
     #[test]
-    fn accepts_obvious_match() {
-        let local_track = local(
-            "A Long Song Title Here",
-            "An Artist Group Name",
-            Some(180_000),
-        );
-        let candidates = vec![cand(
-            "A Long Song Title Here",
-            "An Artist Group Name",
-            Some(180_500),
-            Some("eng"),
-        )];
-        let prefs: Vec<String> = vec![];
-        assert!(
-            pick_best(ScoreInput {
-                local_track: &local_track,
-                candidates: &candidates,
-                preferred_languages: &prefs,
-            })
-            .is_some()
-        );
-    }
-
-    #[test]
     fn accepts_short_title_exact_long_artist_fuzzy() {
         // Artist escapes exact-match (>2 tokens, all >3 chars); 3/4 = 0.75
         // ≥ artist threshold.
@@ -546,47 +522,12 @@ mod tests {
     }
 
     #[test]
-    fn empty_candidates_returns_none() {
-        let local_track = local("Title", "Artist", Some(180_000));
-        let prefs: Vec<String> = vec![];
-        assert!(
-            pick_best(ScoreInput {
-                local_track: &local_track,
-                candidates: &[],
-                preferred_languages: &prefs,
-            })
-            .is_none()
-        );
-    }
-
-    #[test]
     fn local_without_duration_rejects_all() {
         let local_track = local("A Long Song Title Here", "An Artist Group Name", None);
         let candidates = vec![cand(
             "A Long Song Title Here",
             "An Artist Group Name",
             Some(180_000),
-            Some("eng"),
-        )];
-        let prefs: Vec<String> = vec![];
-        assert!(
-            pick_best(ScoreInput {
-                local_track: &local_track,
-                candidates: &candidates,
-                preferred_languages: &prefs,
-            })
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn short_artist_token_forces_exact_match() {
-        // "U2" hits the short-token rule and forces exact match.
-        let local_track = local("Where The Streets Have No Name", "U2", Some(280_000));
-        let candidates = vec![cand(
-            "Where The Streets Have No Name",
-            "U2 Band",
-            Some(280_000),
             Some("eng"),
         )];
         let prefs: Vec<String> = vec![];

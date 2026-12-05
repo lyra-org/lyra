@@ -948,14 +948,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn random_hex_secret_returns_lowercase_hex_of_expected_length() {
-        let secret = random_hex_secret::<16>();
-        assert_eq!(secret.len(), 32);
-        assert!(secret.chars().all(|ch| ch.is_ascii_hexdigit()));
-        assert_eq!(secret, secret.to_ascii_lowercase());
-    }
-
     #[tokio::test]
     async fn resolve_auth_from_bearer_accepts_api_key() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;

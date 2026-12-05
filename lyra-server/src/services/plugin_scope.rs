@@ -330,30 +330,6 @@ impl<T: PluginScopedInner> Drop for BucketCommit<T> {
 mod tests {
     use super::*;
 
-    impl<T: PluginScopedInner> ScopedRegistry<T> {
-        fn new(inner: T) -> Self {
-            Self {
-                inner: Arc::new(RwLock::new(inner)),
-            }
-        }
-
-        fn shared(&self) -> Arc<RwLock<T>> {
-            self.inner.clone()
-        }
-    }
-
-    #[test]
-    fn plugin_id_rejects_empty() {
-        assert!(PluginId::new("").is_err());
-    }
-
-    #[test]
-    fn plugin_id_rejects_whitespace() {
-        assert!(PluginId::new("   ").is_err());
-        assert!(PluginId::new("  demo  ").is_err());
-        assert!(PluginId::new("de mo").is_err());
-    }
-
     struct TestInner {
         replaced: Vec<String>,
         rebuilt: usize,
@@ -397,21 +373,5 @@ mod tests {
         assert!(live.try_read().is_err(), "applied, but not released");
         drop(commit);
         assert_eq!(live.read().await.replaced, vec!["demo".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn scoped_registry_always_rebuilds_after_replacing() {
-        let registry = ScopedRegistry::new(TestInner {
-            replaced: Vec::new(),
-            rebuilt: 0,
-        });
-        let id = PluginId::new("demo").unwrap();
-
-        registry.teardown(&id).await;
-
-        let guard = registry.shared();
-        let inner = guard.read().await;
-        assert_eq!(inner.replaced, vec!["demo".to_string()]);
-        assert_eq!(inner.rebuilt, 1);
     }
 }

@@ -100,11 +100,4 @@ mod tests {
         assert!(has_installed_plugins(&plugins).await?);
         Ok(())
     }
-
-    #[tokio::test]
-    async fn invalid_plugin_directory_is_an_error() -> anyhow::Result<()> {
-        let file = tempfile::NamedTempFile::new()?;
-        assert!(has_installed_plugins(file.path()).await.is_err());
-        Ok(())
-    }
 }

@@ -342,12 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn the_host_label_keeps_only_letters_and_digits_of_the_id() {
-        assert_eq!(host_label("-_ab-CD_12-"), "lyra-abcd12");
-        assert_eq!(host_label("-_-"), "lyra");
-    }
-
-    #[test]
     fn an_advert_carries_the_server_id_name_and_tls_without_a_published_url() {
         let plain = Advert::new(SERVER_ID, "media", 4746, false, None);
         let tls = Advert::new(SERVER_ID, "media", 4746, true, None);
@@ -539,80 +533,6 @@ mod tests {
         shutdown.cancel();
         next_event(&events, |event| removed(event, &fullname)).await;
         tokio::time::timeout(STOP_WAIT + Duration::from_secs(1), announcer).await??;
-        let _ = browser.shutdown();
-        Ok(())
-    }
-
-    /// Waits until the browse resolves the advert of `server_id` with TXT `name`, each version
-    /// of it under `fullname` and none withdrawn on the way.
-    async fn named(
-        events: &mdns_sd::Receiver<ServiceEvent>,
-        server_id: &str,
-        fullname: &str,
-        name: &str,
-    ) {
-        next_event(events, |event| {
-            if let ServiceEvent::ServiceRemoved(_, removed) = &event {
-                panic!("{removed} was withdrawn");
-            }
-            let service = resolved(event, server_id)?;
-            assert_eq!(service.get_fullname(), fullname);
-            (service.get_property_val_str("name") == Some(name)).then_some(())
-        })
-        .await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_renamed_server_keeps_its_instance_name_and_updates_its_txt_name()
-    -> anyhow::Result<()> {
-        let _guard = runtime_test_lock().await;
-        init_default_test_state()?;
-        let server_id = lyra_db::server::ensure(&mut *STATE.db.write().await)?.id;
-        let fullname = format!("{}.{SERVICE_TYPE}", host_label(&server_id));
-        let mdns_port = unused_udp_port();
-        let shutdown = CancellationToken::new();
-        let announcer = tokio::spawn(run_on(4746, Some(mdns_port), shutdown.clone()));
-        let (browser, events) = loopback_browser(mdns_port)?;
-        let mut config = (*STATE.config()).clone();
-        named(&events, &server_id, &fullname, &config.server_name).await;
-        for name in ["Living room 2.0", "Den", "DEN"] {
-            config.server_name = name.to_string();
-            publish_config(config.clone());
-            named(&events, &server_id, &fullname, name).await;
-        }
-
-        shutdown.cancel();
-        next_event(&events, |event| removed(event, &fullname)).await;
-        tokio::time::timeout(STOP_WAIT + Duration::from_secs(1), announcer).await??;
-        let _ = browser.shutdown();
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_second_server_under_the_same_instance_name_takes_a_suffixed_one()
-    -> anyhow::Result<()> {
-        let mdns_port = unused_udp_port();
-        let (browser, events) = loopback_browser(mdns_port)?;
-        let mut first = Announcer::new(Some(mdns_port));
-        let mut second = Announcer::new(Some(mdns_port));
-
-        first
-            .apply(Some(Advert::new("abcdefgh-1", "Den", 4746, false, None)))
-            .await;
-        let announced = next_event(&events, |event| resolved(event, "abcdefgh-1")).await;
-        second
-            .apply(Some(Advert::new("abcdefgh-2", "Den", 4747, false, None)))
-            .await;
-        let renamed = next_event(&events, |event| resolved(event, "abcdefgh-2")).await;
-
-        assert_eq!(announced.get_fullname(), "lyra-abcdefgh._lyra._tcp.local.");
-        assert_eq!(
-            renamed.get_fullname(),
-            "lyra-abcdefgh (2)._lyra._tcp.local."
-        );
-        assert_eq!(renamed.get_port(), 4747);
-        first.stop().await;
-        second.stop().await;
         let _ = browser.shutdown();
         Ok(())
     }

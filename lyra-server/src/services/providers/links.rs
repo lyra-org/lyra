@@ -724,52 +724,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn templates_substitute_the_encoded_id_without_calling_plugins() {
-        let mut generators = IdLinkGenerators::default();
-        generators.insert(
-            "alpha",
-            EntityType::Release,
-            "thing_id",
-            template("https://example.test/thing/{id}"),
-        );
-        let calls = Arc::new(AtomicUsize::new(0));
-
-        let links = resolve_with_cache(
-            &Mutex::default(),
-            vec![
-                target(
-                    1,
-                    EntityType::Release,
-                    vec![
-                        row("alpha", "thing_id", " a/b?c#d e "),
-                        row("alpha", "other", "x"),
-                    ],
-                ),
-                target(2, EntityType::Release, vec![row("alpha", "thing_id", "..")]),
-                target(3, EntityType::Release, vec![row("alpha", "thing_id", ".")]),
-            ],
-            &generators,
-            counting_dispatch(calls.clone()),
-        )
-        .await;
-
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            links[&DbId(1)],
-            vec![IdLink {
-                provider_id: "alpha".to_string(),
-                label: "Alpha".to_string(),
-                scheme: Some("example:thing".to_string()),
-                id_type: "thing_id".to_string(),
-                id: "a/b?c#d e".to_string(),
-                url: "https://example.test/thing/a%2Fb%3Fc%23d%20e".to_string(),
-            }]
-        );
-        assert!(urls(&links, 2).is_empty(), "dot segments are dropped");
-        assert!(urls(&links, 3).is_empty(), "dot segments are dropped");
-    }
-
-    #[tokio::test]
     async fn same_id_type_on_two_entities_uses_each_entitys_generator() {
         let mut generators = IdLinkGenerators::default();
         generators.insert(

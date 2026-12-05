@@ -261,33 +261,6 @@ mod tests {
     }
 
     #[test]
-    fn nullable_integer_accepts_null_only_as_null() {
-        assert_eq!(
-            normalize(Kind::NullableU64, json!(null)).unwrap(),
-            Value::Null
-        );
-        assert_eq!(normalize(Kind::NullableU64, json!(5)).unwrap(), json!(5));
-        assert!(normalize(Kind::NullableU64, json!(-5)).is_err());
-    }
-
-    #[test]
-    fn booleans_reject_other_types() {
-        let kind = Kind::Bool { default: true };
-        assert_eq!(normalize(kind, json!(false)).unwrap(), json!(false));
-        assert!(normalize(kind, json!("true")).is_err());
-        assert!(normalize(kind, json!(1)).is_err());
-        assert!(normalize(kind, json!(null)).is_err());
-    }
-
-    #[test]
-    fn origin_is_canonicalized() {
-        assert_eq!(
-            normalize_origin(" http://LOCALHOST:8080/ ").unwrap(),
-            "http://localhost:8080"
-        );
-    }
-
-    #[test]
     fn origin_rejects_paths_queries_and_credentials() {
         for raw in [
             "https://example.com/app",

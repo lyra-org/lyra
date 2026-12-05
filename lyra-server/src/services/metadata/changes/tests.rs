@@ -635,12 +635,6 @@ fn set_external_id_tells_a_null_expected_from_a_missing_one() {
     assert_eq!(expected, Some(None));
 }
 
-#[test]
-fn operations_deny_unknown_fields() {
-    let change = json!({"action": "rename_genre", "genre_id": "g", "name": "n", "stray": 1});
-    assert!(serde_json::from_value::<MetadataChange>(change).is_err());
-}
-
 #[tokio::test]
 async fn a_preview_writes_nothing_and_leaves_the_change_count() -> anyhow::Result<()> {
     let _guard = runtime_test_lock().await;

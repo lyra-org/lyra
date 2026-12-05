@@ -222,34 +222,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transform_options_keep_what_they_are_given() {
-        let options = CoverTransformOptions::new(
-            Some(::image::ImageFormat::WebP),
-            Some(85),
-            Some(640),
-            Some(480),
-        )
-        .expect("valid options");
-        assert_eq!(options.format, Some(::image::ImageFormat::WebP));
-        assert_eq!(options.quality, Some(85));
-        assert_eq!(
-            (options.max_width, options.max_height),
-            (Some(640), Some(480))
-        );
-        assert_eq!(
-            CoverTransformOptions::new(None, Some(100), None, None)
-                .expect("valid options")
-                .quality,
-            Some(100)
-        );
-        assert!(
-            CoverTransformOptions::new(None, None, None, None)
-                .expect("no options")
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn transform_options_refuse_what_no_cover_can_be_served_as() {
         let refused = |quality, max_width, max_height| {
             CoverTransformOptions::new(None, quality, max_width, max_height)

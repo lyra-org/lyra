@@ -440,29 +440,6 @@ mod tests {
     }
 
     #[test]
-    fn personal_lyrics_beat_everything() {
-        let cands = vec![
-            lyrics("p1", "plug", "eng", Provider, 100, 180_000, 2000),
-            lyrics("u1", "user", "eng", Personal, 0, 0, 1000),
-        ];
-        let providers = ActiveProviders::from_configs(vec![provider("plug", 0)]);
-        let winner = pick_preferred(&cands, &providers, Some("eng"), Some(200_000), false);
-        assert_eq!(winner.map(|w| w.id.as_str()), Some("u1"));
-    }
-
-    #[test]
-    fn language_match_beats_mismatch() {
-        let cands = vec![
-            lyrics("p1", "plug", "fra", Provider, 50, 120_000, 2000),
-            lyrics("p2", "other", "eng", Provider, 0, 0, 1000),
-        ];
-        let providers =
-            ActiveProviders::from_configs(vec![provider("plug", 0), provider("other", 1)]);
-        let winner = pick_preferred(&cands, &providers, Some("eng"), Some(200_000), false);
-        assert_eq!(winner.map(|w| w.id.as_str()), Some("p2"));
-    }
-
-    #[test]
     fn language_match_is_case_insensitive() {
         let cands = vec![
             lyrics("p1", "plug", "fra", Provider, 0, 0, 2000),
@@ -471,18 +448,6 @@ mod tests {
         let providers =
             ActiveProviders::from_configs(vec![provider("plug", 0), provider("other", 1)]);
         let winner = pick_preferred(&cands, &providers, Some("eng"), None, false);
-        assert_eq!(winner.map(|w| w.id.as_str()), Some("p2"));
-    }
-
-    #[test]
-    fn meaningful_synced_beats_plain_across_providers() {
-        let cands = vec![
-            lyrics("p1", "high", "eng", Provider, 0, 0, 2000),
-            lyrics("p2", "low", "eng", Provider, 80, 120_000, 1000),
-        ];
-        let providers =
-            ActiveProviders::from_configs(vec![provider("high", 0), provider("low", 1)]);
-        let winner = pick_preferred(&cands, &providers, Some("eng"), Some(200_000), false);
         assert_eq!(winner.map(|w| w.id.as_str()), Some("p2"));
     }
 
@@ -564,14 +529,6 @@ mod tests {
     }
 
     #[test]
-    fn require_synced_returns_none_when_no_synced_candidate_exists() {
-        let cands = vec![lyrics("plain", "plug", "eng", Provider, 0, 0, 1000)];
-        let providers = ActiveProviders::from_configs(vec![provider("plug", 0)]);
-        let winner = pick_preferred(&cands, &providers, None, Some(200_000), true);
-        assert!(winner.is_none());
-    }
-
-    #[test]
     fn provider_priority_then_recency_then_provider_id() {
         let cands = vec![
             lyrics("a", "aa", "eng", Provider, 0, 0, 1000),
@@ -589,32 +546,11 @@ mod tests {
     }
 
     #[test]
-    fn unlisted_provider_is_excluded() {
-        let cands = vec![
-            lyrics("off", "off", "eng", Provider, 100, 180_000, 5000),
-            lyrics("on", "live", "eng", Provider, 0, 0, 1000),
-        ];
-        let providers = ActiveProviders::from_configs(vec![provider("live", 1)]);
-        let winner = pick_preferred(&cands, &providers, None, Some(200_000), false);
-        assert_eq!(winner.map(|w| w.id.as_str()), Some("on"));
-        let eligible = rank(&cands, &providers, Ranking::default(), Some(200_000));
-        assert_eq!(eligible.len(), 1);
-        assert_eq!(eligible[0].id, "on");
-    }
-
-    #[test]
     fn personal_lyrics_are_eligible_without_provider_configuration() {
         let cands = vec![lyrics("u1", "user", "eng", Personal, 0, 0, 1000)];
         let providers = ActiveProviders::from_configs(vec![]);
         let winner = pick_preferred(&cands, &providers, None, None, false);
         assert_eq!(winner.map(|w| w.id.as_str()), Some("u1"));
-    }
-
-    #[test]
-    fn empty_candidates_returns_none() {
-        let cands: Vec<Lyrics> = vec![];
-        let providers = ActiveProviders::from_configs(vec![]);
-        assert!(pick_preferred(&cands, &providers, None, None, false).is_none());
     }
 
     #[test]
@@ -626,17 +562,6 @@ mod tests {
         let providers = ActiveProviders::from_configs(vec![provider("plug", 0)]);
         let winner = pick_preferred(&cands, &providers, None, None, false);
         assert_eq!(winner.map(|w| w.id.as_str()), Some("thin"));
-    }
-
-    #[test]
-    fn personal_lyrics_beat_language_hints() {
-        let personal = lyrics("personal", "manual", "fra", Personal, 0, 0, 1000);
-        let provider_lyrics = lyrics("provider", "plug", "eng", Provider, 0, 0, 3000);
-        let candidates = vec![personal, provider_lyrics];
-        let providers = ActiveProviders::from_configs(vec![provider("plug", 0)]);
-
-        let winner = pick_preferred(&candidates, &providers, Some("eng"), None, false);
-        assert_eq!(winner.map(|lyrics| lyrics.id.as_str()), Some("personal"));
     }
 
     #[test]

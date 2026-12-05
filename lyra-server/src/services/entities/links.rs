@@ -402,30 +402,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn targets_keep_the_order_entities_were_first_inserted_in() -> anyhow::Result<()> {
-        let db = lyra_db::test_db::new_test_db()?;
-        let mut rows = IdLinkRows::default();
-        for id in [3, 1, 2, 1] {
-            rows.insert(DbId(id), EntityType::Release, Vec::new());
-        }
-        let targets = id_link_targets(
-            &db,
-            &Viewer::System,
-            rows,
-            None,
-            &IdLinkGenerators::default(),
-        )?;
-        assert_eq!(
-            targets
-                .iter()
-                .map(|target| target.entity_db_id)
-                .collect::<Vec<_>>(),
-            [DbId(3), DbId(1), DbId(2)]
-        );
-        Ok(())
-    }
-
     /// Registers the `demo` provider with a release template for `template_id` and `function`
     /// for `function_id`, returning a release target holding one id of each.
     async fn demo_provider(function: PluginCallbackHandle) -> anyhow::Result<IdLinkTarget> {

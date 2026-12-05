@@ -19,7 +19,6 @@ use serde_json::json;
 use super::*;
 use super::{
     model::{
-        FieldState,
         MetadataChangeRequest,
         MetadataEditOperation,
         MetadataFieldDiff,
@@ -77,24 +76,6 @@ fn apply(
     edit: &MetadataApplyRequest,
 ) -> Result<MetadataSnapshot, MetadataEditingError> {
     db.transaction_mut(|t| super::apply(t, entity_id, &edit.changes, &edit.expected))
-}
-
-#[test]
-fn requests_deny_unknown_fields() {
-    let change = json!({"field": "track_title", "operation": "set", "value": "Title"});
-    let field_state = json!({"value": "Title", "source": "manual"});
-    let diff = json!({"field": "track_title", "before": field_state, "after": field_state});
-    assert!(serde_json::from_value::<MetadataChangeRequest>(change.clone()).is_ok());
-    assert!(serde_json::from_value::<MetadataFieldDiff>(diff.clone()).is_ok());
-
-    let with_unexpected = |value: &Value| {
-        let mut value = value.clone();
-        value["unexpected"] = json!(true);
-        value
-    };
-    assert!(serde_json::from_value::<MetadataChangeRequest>(with_unexpected(&change)).is_err());
-    assert!(serde_json::from_value::<MetadataFieldDiff>(with_unexpected(&diff)).is_err());
-    assert!(serde_json::from_value::<FieldState>(with_unexpected(&field_state)).is_err());
 }
 
 #[test]

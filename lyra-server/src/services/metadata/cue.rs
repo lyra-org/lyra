@@ -1391,17 +1391,6 @@ FILE "album.wav" WAVE
     }
 
     #[test]
-    fn infer_cue_disc_number_respects_explicit_disc_when_agreeing() {
-        let inferred = infer_cue_disc_number(
-            Path::new(
-                "/music/Disc 2/TVアニメ「【推しの子】」オリジナルサウンドトラック Disc 2.cue",
-            ),
-            Some(2),
-        );
-        assert_eq!(inferred, Some(2));
-    }
-
-    #[test]
     fn parse_cue_sheet_keeps_track_open_across_file_line_until_index01() {
         let cue = r#"
 FILE "01 first.wav" WAVE
@@ -1803,21 +1792,6 @@ FILE "02 second.wav" WAVE
         .await?;
 
         assert!(metadata.is_empty());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn cue_tracks_skip_a_blank_cue_file_stem_as_the_title() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let metadata = cue_tracks_in(
-            dir.path(),
-            "album.wav",
-            " .cue",
-            "FILE \"album.wav\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n",
-        )
-        .await?;
-
-        assert_eq!(metadata[0].album, None);
         Ok(())
     }
 

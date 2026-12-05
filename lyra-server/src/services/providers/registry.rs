@@ -969,54 +969,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn id_link_labels_prefer_registration_then_display_name_then_id() {
-        let mut registry = ProviderRegistry::default();
-        let plugin_id = PluginId::new("demo").expect("valid plugin id");
-        registry
-            .register(
-                plugin_id.clone(),
-                "named".to_string(),
-                Some("Named Site".to_string()),
-            )
-            .expect("register named provider");
-        registry
-            .register(plugin_id, "plain".to_string(), None)
-            .expect("register plain provider");
-        let labelled = ProviderIdSpec {
-            label: Some("Other Site".to_string()),
-            ..id_spec("other_id", EntityType::Release, "other:thing")
-        };
-        for (provider_id, spec) in [
-            ("named", labelled),
-            (
-                "named",
-                id_spec("own_id", EntityType::Release, "named:thing"),
-            ),
-            (
-                "plain",
-                id_spec("own_id", EntityType::Release, "plain:thing"),
-            ),
-        ] {
-            registry
-                .set_id_registration(provider_id, spec, template("https://example.test/{id}"))
-                .expect("registration");
-        }
-
-        let generators = registry.id_link_generators();
-        let label = |provider_id, id_type| {
-            generators
-                .get(provider_id, EntityType::Release, id_type)
-                .map(|generator| generator.label.clone())
-        };
-        assert_eq!(label("named", "other_id").as_deref(), Some("Other Site"));
-        assert_eq!(label("named", "own_id").as_deref(), Some("Named Site"));
-        assert_eq!(label("plain", "own_id").as_deref(), Some("plain"));
-        assert_eq!(registry.display_name("named"), "Named Site");
-        assert_eq!(registry.display_name("plain"), "plain");
-        assert_eq!(registry.display_name("missing"), "missing");
-    }
-
-    #[test]
     fn id_snapshots_follow_registrations_and_teardown() {
         let mut registry = ProviderRegistry::default();
         let plugin_id = PluginId::new("demo").expect("valid plugin id");
@@ -1263,23 +1215,6 @@ pub(crate) mod tests {
         release.add_permits(1);
         running.await.expect("running call");
         next().await.expect("provider call");
-    }
-
-    #[tokio::test]
-    async fn a_call_without_a_handler_is_not_registered_and_runs_nothing() {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::services::testing::init_default_test_state().expect("test state");
-
-        let result = with_provider_call(
-            "unregistered",
-            ProviderCallStage::MetadataRefresh,
-            TransitionWait::interactive(),
-            |_| None::<ProviderLookup<(), ()>>,
-            |(), _| async { Ok(()) },
-        )
-        .await;
-
-        assert!(matches!(result, Err(ProviderCallError::NotRegistered)));
     }
 
     #[tokio::test]

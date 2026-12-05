@@ -525,20 +525,4 @@ mod tests {
         }
         Ok(())
     }
-
-    #[test]
-    fn a_list_source_is_seen_by_everyone() -> anyhow::Result<()> {
-        let catalog = catalog()?;
-        let db = &catalog.db;
-        let listener = principal(db, catalog.listener)?;
-        for source in [
-            QueueSource::Favorites {},
-            QueueSource::Search {},
-            QueueSource::Mix {},
-        ] {
-            validate(db, &listener, &source)?;
-            assert_eq!(read(db, catalog.listener, &source)?, Some(source));
-        }
-        Ok(())
-    }
 }

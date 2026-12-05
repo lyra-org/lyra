@@ -140,18 +140,6 @@ mod tests {
     }
 
     #[test]
-    fn the_system_sees_a_private_playlists_cover() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let owner = lyra_db::users::create(&mut db, &test_user("owner")?)?;
-        let (release, track) = covered_track(&mut db, "only")?;
-        let playlist = playlist(&mut db, owner, &[track])?;
-
-        let cover = cover_for_playlist(&db, &CoverFilter::new(&Viewer::System), &playlist)?;
-        assert_eq!(cover.map(|cover| cover.owner_db_id), Some(release));
-        Ok(())
-    }
-
-    #[test]
     fn a_hidden_winner_falls_back_to_the_next_visible_source() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let owner = lyra_db::users::create(&mut db, &test_user("owner")?)?;

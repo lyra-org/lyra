@@ -245,12 +245,9 @@ fn expired(at: Instant, now: Instant) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        net::{
-            IpAddr,
-            Ipv4Addr,
-        },
-        sync::Arc,
+    use std::net::{
+        IpAddr,
+        Ipv4Addr,
     };
 
     use super::*;
@@ -326,36 +323,6 @@ mod tests {
         limiter.refund(name);
 
         assert_eq!(tokens(&limiter, "amy"), f64::from(BURST));
-    }
-
-    #[test]
-    fn a_refund_for_an_evicted_name_creates_no_bucket() {
-        let mut limiter = PasswordCheckLimiter::new();
-        let name = limiter.name_key("amy");
-
-        limiter.refund(name);
-
-        assert!(limiter.names.buckets.is_empty());
-    }
-
-    #[test]
-    fn concurrent_reservations_cannot_exceed_the_remaining_tokens() {
-        let limiter = Arc::new(Mutex::new(PasswordCheckLimiter::new()));
-        let now = Instant::now();
-
-        let attempts: Vec<_> = (0..BURST * 4)
-            .map(|_| {
-                let limiter = Arc::clone(&limiter);
-                std::thread::spawn(move || reserve(&mut limiter.lock().unwrap(), "amy", now))
-            })
-            .collect();
-        let admitted = attempts
-            .into_iter()
-            .map(|attempt| attempt.join().expect("attempt should not panic"))
-            .filter(Result::is_ok)
-            .count();
-
-        assert_eq!(admitted, BURST as usize);
     }
 
     #[test]

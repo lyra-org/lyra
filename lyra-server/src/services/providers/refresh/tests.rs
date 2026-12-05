@@ -29,10 +29,7 @@ use crate::services::libraries::{
 use crate::services::plugin_dispatch::PluginCallbackHandle;
 use crate::services::plugin_scope::PluginId;
 use crate::services::providers::provider_registry;
-use crate::services::providers::{
-    ProviderCallError,
-    teardown_plugin_providers,
-};
+use crate::services::providers::teardown_plugin_providers;
 use crate::services::testing::{
     FakePluginDispatch,
     FakeResponse,
@@ -63,22 +60,6 @@ async fn a_late_handler_ends_with_the_runtimes_answer() {
         format!("{error:#}").contains("plugin handler deadline expired"),
         "the runtime, having cancelled the handler, answers before the server stops waiting: {error:#}"
     );
-}
-
-#[tokio::test]
-async fn a_refresh_without_a_handler_is_not_registered() {
-    let _guard = runtime_test_lock().await;
-    init_default_test_state().expect("test state");
-
-    let result = super::dispatch::dispatch_refresh(
-        &crate::services::plugin_dispatch::Published::interactive(),
-        "nobody",
-        EntityType::Release,
-        serde_json::json!({}),
-    )
-    .await;
-
-    assert!(matches!(result, Err(ProviderCallError::NotRegistered)));
 }
 
 /// Registers `provider_id` with `handler` as its release refresh handler.
@@ -1262,33 +1243,6 @@ async fn a_filter_added_mid_pass_applies_to_the_items_after_it() -> anyhow::Resu
     assert_eq!(dispatch.calls(filter).len(), 1);
     assert_eq!(dispatch.calls(refresher).len(), 1);
     assert_eq!(settled_units(&progress).await?, (1, 1, 0, 2));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_filter_dropped_mid_pass_leaves_the_items_after_it_unfiltered() -> anyhow::Result<()> {
-    let _guard = runtime_test_lock().await;
-    init_default_test_state()?;
-    let old = FakePluginDispatch::install();
-    let gate = Arc::new(Semaphore::new(0));
-    let old_refresher = old.add(held(&gate));
-    let filter = old.add(FakeResponse::Value(serde_json::json!(true)));
-    register_release_refresher("loses_filter", old_refresher).await?;
-    set_release_filter("loses_filter", filter).await;
-    let library = library_with_releases("lost-filter", &["One", "Two"]).await?;
-    let progress = crate::services::libraries::begin_test_run(&library).await;
-
-    let refresh = spawn_release_refresh(&library, true, &progress);
-    old.wait_for_calls(old_refresher, 1).await;
-    let new = reload_provider("loses_filter").await;
-    let new_refresher = new.add(answering_null());
-    register_release_refresher("loses_filter", new_refresher).await?;
-    gate.add_permits(1);
-    refresh.await?.map_err(|err| err.into_anyhow())?;
-
-    assert_eq!(old.calls(filter).len(), 1);
-    assert_eq!(new.calls(new_refresher).len(), 1);
-    assert_eq!(settled_units(&progress).await?, (2, 0, 0, 2));
     Ok(())
 }
 

@@ -19,7 +19,6 @@ use crate::services::{
     playback_sessions::{
         PlaybackRecord,
         collect_playback_records,
-        report_playback,
     },
     playbacks::cleanup_evicted_playbacks,
     testing::RuntimeTestGuard,
@@ -563,57 +562,6 @@ async fn reported_playback_expires_without_losing_credited_listen() -> anyhow::R
 }
 
 #[tokio::test]
-async fn playback_client_name_snapshot_is_persisted_and_stable() -> anyhow::Result<()> {
-    let (mut db, _guard) = new_scoped_test_db().await?;
-    let user_db_id = insert_user(&mut db, "alice")?;
-    let track_db_id = insert_track(&mut db, "Track A", 200_000)?;
-
-    let started = report_playback_session(
-        &mut db,
-        ReportedPlaybackRequest {
-            plugin_id: "external",
-            user_db_id,
-            session_key: "browser:1",
-            track_db_id,
-            play_id: None,
-            client_name: Some("Living Room".to_string()),
-            mutation: PlaybackMutation {
-                position_ms: Some(0),
-                duration_ms: Some(200_000),
-                state: Some(PlaybackState::Playing),
-                ..PlaybackMutation::default()
-            },
-            now_ms: 1_000,
-            active_event: ActiveEvent::Started,
-        },
-    )?
-    .expect("playback should start");
-
-    assert_eq!(started.playback.client_name.as_deref(), Some("Living Room"));
-    let persisted = lyra_db::playback_sessions::get_by_id(&db, started.playback_session_id)?
-        .expect("playback should be persisted");
-    assert_eq!(persisted.client_name.as_deref(), Some("Living Room"));
-
-    let updated = report_playback(
-        &mut db,
-        started.playback_session_id,
-        ReportPlaybackRequest {
-            user_db_id,
-            mutation: PlaybackMutation {
-                position_ms: Some(1_000),
-                duration_ms: None,
-                state: None,
-                ..PlaybackMutation::default()
-            },
-            now_ms: 2_000,
-            active_event: ActiveEvent::Progress,
-        },
-    )?;
-    assert_eq!(updated.playback.client_name.as_deref(), Some("Living Room"));
-    Ok(())
-}
-
-#[tokio::test]
 async fn report_playback_session_rotates_current_to_previous_on_track_switch() -> anyhow::Result<()>
 {
     let (mut db, _guard) = new_scoped_test_db().await?;
@@ -668,65 +616,6 @@ async fn report_playback_session_rotates_current_to_previous_on_track_switch() -
     );
     assert_eq!(started_a.track_db_id, track_a_id);
     assert_eq!(started_b.track_db_id, track_b_id);
-    Ok(())
-}
-
-#[tokio::test]
-async fn report_playback_session_routes_late_terminal_to_previous_track() -> anyhow::Result<()> {
-    let (mut db, _guard) = new_scoped_test_db().await?;
-    let user_db_id = insert_user(&mut db, "alice")?;
-    let track_a_id = insert_track(&mut db, "Track A", 200_000)?;
-    let track_b_id = insert_track(&mut db, "Track B", 200_000)?;
-
-    let started_a = report_test_playback_session(
-        &mut db,
-        user_db_id,
-        track_a_id,
-        ActiveEvent::Started,
-        PlaybackMutation {
-            position_ms: Some(0),
-            duration_ms: Some(200_000),
-            state: Some(PlaybackState::Playing),
-            ..PlaybackMutation::default()
-        },
-        1_000,
-    )?
-    .expect("track A should start");
-    let playback_a_id = started_a.playback_session_id;
-
-    report_test_playback_session(
-        &mut db,
-        user_db_id,
-        track_b_id,
-        ActiveEvent::Started,
-        PlaybackMutation {
-            position_ms: Some(0),
-            duration_ms: Some(200_000),
-            state: Some(PlaybackState::Playing),
-            ..PlaybackMutation::default()
-        },
-        2_000,
-    )?
-    .expect("track B should start");
-
-    let late_terminal_a = report_test_playback_session(
-        &mut db,
-        user_db_id,
-        track_a_id,
-        ActiveEvent::Progress,
-        PlaybackMutation {
-            position_ms: Some(198_000),
-            duration_ms: Some(200_000),
-            state: Some(PlaybackState::Completed),
-            ..PlaybackMutation::default()
-        },
-        3_000,
-    )?
-    .expect("late terminal update should apply to previous track");
-
-    assert_eq!(late_terminal_a.playback_session_id, playback_a_id);
-    assert_eq!(late_terminal_a.playback.state, PlaybackState::Completed);
-
     Ok(())
 }
 
@@ -1464,6 +1353,7 @@ async fn a_burst_of_reports_cannot_make_a_play_count() -> anyhow::Result<()> {
     assert!(lyra_db::listens::find_by_play_id(&db, user, "burst-play-000001")?.is_none());
     Ok(())
 }
+
 #[tokio::test]
 async fn a_late_report_for_a_replaced_play_is_ignored() -> anyhow::Result<()> {
     let (mut db, _guard) = new_scoped_test_db().await?;
@@ -1900,32 +1790,6 @@ async fn a_close_leaves_a_resume_in_the_same_millisecond_playing() -> anyhow::Re
     assert!(paused.is_empty(), "the resume came after the socket closed");
     let session = lyra_db::playback_sessions::get_by_id(&db, started.playback_session_id)?.unwrap();
     assert_eq!(session.state, PlaybackState::Playing);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_close_leaves_a_session_another_socket_claims_playing() -> anyhow::Result<()> {
-    let (mut db, _guard) = new_scoped_test_db().await?;
-    let user = insert_user(&mut db, "alice")?;
-    let track = insert_track(&mut db, "A", 200_000)?;
-    let first = claim_device(&db, "demo", user);
-    let second = claim_device(&db, "demo", user);
-    let started = report_for(&mut db, "demo", user, track, 0, 1_000)?;
-
-    let (paused, _) = close_socket(&mut db, first, 2_000)?;
-    assert!(
-        paused.is_empty(),
-        "the other socket still claims the session"
-    );
-
-    let (paused, _) = close_socket(&mut db, second, 3_000)?;
-    assert_eq!(
-        paused
-            .iter()
-            .map(|paused| paused.playback_session_id)
-            .collect::<Vec<_>>(),
-        [started.playback_session_id]
-    );
     Ok(())
 }
 

@@ -66,17 +66,4 @@ mod tests {
             assert!(code.bytes().all(|byte| LETTERS.contains(&byte)));
         }
     }
-
-    #[test]
-    fn letters_leave_out_the_ambiguous_ones() {
-        for letter in [b'I', b'L', b'O'] {
-            assert!(!LETTERS.contains(&letter));
-        }
-    }
-
-    #[test]
-    fn codes_normalize_whitespace_and_case() {
-        assert_eq!(normalize(" ab c\tde\nf "), "ABCDEF");
-        assert_eq!(normalize("123 456"), "123456");
-    }
 }

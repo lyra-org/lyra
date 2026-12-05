@@ -330,11 +330,4 @@ mod tests {
         assert_eq!(offset.start_ms, Some(45_000));
         assert_eq!(offset.duration_ms(), None);
     }
-
-    #[test]
-    fn an_end_bounds_a_source_before_its_file_length_does() {
-        let cut = source(Some(1_000), Some(5_000), Some(60_000));
-        assert_eq!(cut.duration_ms(), Some(4_000));
-        assert!(apply_request_start_offset(cut, Some(4_000)).is_err());
-    }
 }

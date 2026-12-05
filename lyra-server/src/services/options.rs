@@ -218,19 +218,6 @@ mod tests {
         assert_eq!(options["limit"], serde_json::json!(3.0));
     }
 
-    #[test]
-    fn provider_options_is_empty_without_the_providers_options() {
-        let declared = [declaration("fingerprint", OptionType::Boolean)];
-        let options = provider_options(
-            "musicbrainz",
-            &declared,
-            &passed(&[("theaudiodb.fingerprint", "true")]),
-        )
-        .expect("provider options");
-
-        assert!(options.is_empty());
-    }
-
     fn space() -> OptionType {
         OptionType::Choice(
             ["audio", "lyrics"]

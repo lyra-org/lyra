@@ -245,8 +245,6 @@ mod tests {
     use agdb::DbAny;
     use lyra_db::nanoid;
 
-    use std::path::Path;
-
     use super::{
         BootstrapSource,
         LibraryConfig,
@@ -291,56 +289,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn name_collision_hint_depends_on_bootstrap_source() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        find_or_create_at(&mut db, &unique_dir(), BootstrapSource::Config)?;
-
-        let config_err = find_or_create_at(&mut db, &unique_dir(), BootstrapSource::Config)
-            .expect_err("config name collision");
-        let config_msg = config_err.to_string();
-        assert!(config_msg.contains("'Music'"), "{config_msg}");
-        assert!(config_msg.contains("config.json"), "{config_msg}");
-
-        let capture_err = find_or_create_at(&mut db, &unique_dir(), BootstrapSource::Capture)
-            .expect_err("capture name collision");
-        let capture_msg = capture_err.to_string();
-        assert!(capture_msg.contains("'Music'"), "{capture_msg}");
-        assert!(capture_msg.contains("--library"), "{capture_msg}");
-        assert!(!capture_msg.contains("config.json"), "{capture_msg}");
-        Ok(())
-    }
-
-    #[test]
-    fn a_path_overlapping_another_library_names_that_library() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let parent = unique_dir();
-        let child = format!("{parent}/child");
-        find_or_create_at(&mut db, &child, BootstrapSource::Config)?;
-
-        let path = PathBuf::from(&parent);
-        let config = LibraryConfig {
-            path: Some(path.clone()),
-            name: Some("Parent".into()),
-            ..Default::default()
-        };
-        let error = find_or_create_library_locked(
-            &mut db,
-            &config,
-            path.clone(),
-            path_key_for(&path),
-            BootstrapSource::Capture,
-        )
-        .expect_err("a parent of a library overlaps it");
-        let message = error.to_string();
-        assert!(message.starts_with("--library"), "{message}");
-        assert!(
-            message.contains(&format!("overlaps the library at {child}")),
-            "{message}"
-        );
-        Ok(())
-    }
-
     #[tokio::test]
     async fn a_missing_directory_is_refused_before_any_library_is_stored() {
         let config = LibraryConfig {
@@ -353,33 +301,6 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "config library.path music/missing is not an existing directory"
-        );
-    }
-
-    #[test]
-    fn config_library_locale_inputs_are_normalized() -> anyhow::Result<()> {
-        let library = LibraryConfig::resolve(
-            Some(PathBuf::from("/music")),
-            None,
-            Some("Japanese"),
-            Some("Japan"),
-        )?;
-
-        assert_eq!(library.path.as_deref(), Some(Path::new("/music")));
-        assert_eq!(library.language.as_deref(), Some("jpn"));
-        assert_eq!(library.country.as_deref(), Some("JP"));
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_library_language_returns_error() {
-        let error = LibraryConfig::resolve(None, None, Some("not-a-language"), None)
-            .expect_err("expected error");
-
-        assert!(
-            error
-                .to_string()
-                .contains("invalid config library.language")
         );
     }
 

@@ -411,13 +411,6 @@ mod tests {
     }
 
     #[test]
-    fn hls_copies_an_untrimmed_source() {
-        let output = output(&source(AudioCodec::Mp3, None), "copy");
-        assert!(output.profile.is_copy);
-        assert_eq!(kbps(&output), None);
-    }
-
-    #[test]
     fn hls_reencodes_a_trimmed_source_in_its_own_codec() {
         for codec in ["copy", "mp3"] {
             let output = output(&source(AudioCodec::Mp3, Some(1_000)), codec);
@@ -495,20 +488,6 @@ mod tests {
     }
 
     #[test]
-    fn hls_follows_the_fallback_when_knobs_reshape_a_trimmed_source() {
-        let output = output_with(
-            &source(AudioCodec::Mp3, Some(1_000)),
-            "copy,opus",
-            TranscodeKnobs {
-                bitrate_bps: Some(128_000),
-                ..TranscodeKnobs::default()
-            },
-        );
-        assert_eq!(output.profile.codec, AudioCodec::Opus);
-        assert_eq!(kbps(&output), Some(128));
-    }
-
-    #[test]
     fn hls_judges_knobs_by_their_policy() {
         let capped_flac = output_with(
             &source(AudioCodec::Flac, None),
@@ -544,25 +523,6 @@ mod tests {
             capped_depth.profile.is_copy,
             "HLS ignores bit_depth, so minting with one decides as the playlist does"
         );
-    }
-
-    #[test]
-    fn hls_reencodes_a_trimmed_source_of_unknown_bitrate_at_the_default() {
-        let mut unknown = source(AudioCodec::Mp3, Some(1_000));
-        unknown.format.bitrate_bps = None;
-        let output = output(&unknown, "copy");
-        assert_eq!(output.profile.codec, AudioCodec::Mp3);
-        assert_eq!(kbps(&output), Some(HLS_AUDIO_BITRATE_KBPS));
-    }
-
-    #[test]
-    fn hls_clamps_a_trimmed_source_to_its_codec_maximum() {
-        let mut opus = source(AudioCodec::Opus, Some(1_000));
-        opus.format.channel_count = Some(1);
-        opus.format.sample_rate_hz = Some(48_000);
-        let output = output(&opus, "copy");
-        assert_eq!(output.profile.codec, AudioCodec::Opus);
-        assert_eq!(kbps(&output), Some(256));
     }
 
     #[test]

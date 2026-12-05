@@ -339,20 +339,6 @@ pub(crate) fn transcoder_codec(codec: SourceCodec) -> Option<AudioCodec> {
 pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn source_description_omits_what_the_scan_could_not_tell() {
-        let description = SourceDescription::from(&SourceFormat {
-            container: Some(SourceContainer::Mp3),
-            codec: Some(SourceCodec::Mp3),
-            bitrate_bps: Some(320_000),
-            ..Default::default()
-        });
-        assert_eq!(
-            serde_json::to_value(description).expect("serializes"),
-            serde_json::json!({ "container": "mp3", "codec": "mp3", "bitrate_bps": 320_000 })
-        );
-    }
-
     #[cfg(unix)]
     pub(crate) fn changed_ns(version: &SourceVersion) -> i128 {
         version

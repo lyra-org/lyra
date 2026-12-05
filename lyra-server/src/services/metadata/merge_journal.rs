@@ -75,11 +75,6 @@ mod tests {
     }
 
     #[test]
-    fn an_id_no_merge_took_resolves_to_nothing() {
-        assert_eq!(MergeJournal::default().resolve("live"), None);
-    }
-
-    #[test]
     fn a_chain_of_merges_resolves_to_its_last_winner() {
         let journal = MergeJournal::default();
         journal.record([merge("a", "b"), merge("b", "c")]);

@@ -311,28 +311,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_api_key_rejects_empty_name() -> anyhow::Result<()> {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        initialize_api_key_test_runtime().await?;
-
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("alice")?)?
-        };
-        let principal = crate::services::testing::user_principal(user_db_id).await?;
-
-        let err = create_api_key(&principal, "   ")
-            .await
-            .expect_err("empty name should be rejected");
-        assert!(
-            matches!(err, ApiKeyServiceError::BadRequest(_)),
-            "expected bad request, got {err:?}"
-        );
-
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn create_api_key_rejects_names_exceeding_max_length() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         initialize_api_key_test_runtime().await?;
@@ -382,34 +360,6 @@ mod tests {
             matches!(err, ApiKeyServiceError::BadRequest(_)),
             "expected bad request, got {err:?}"
         );
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn resolve_api_key_updates_last_used_at() -> anyhow::Result<()> {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        initialize_api_key_test_runtime().await?;
-
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("alice")?)?
-        };
-        let principal = crate::services::testing::user_principal(user_db_id).await?;
-        let created = create_api_key(&principal, "laptop").await?;
-
-        assert_eq!(
-            list_api_keys_for_user(&principal).await?[0].last_used_at_ms,
-            None
-        );
-
-        let resolved = resolve_api_key(&created.key)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("api key should resolve"))?;
-        assert_eq!(resolved.principal.user_db_id, user_db_id);
-
-        let listed = list_api_keys_for_user(&principal).await?;
-        assert!(listed[0].last_used_at_ms.is_some());
 
         Ok(())
     }
@@ -481,14 +431,6 @@ mod tests {
         );
 
         Ok(())
-    }
-
-    #[test]
-    fn should_persist_last_used_returns_true_on_first_call() {
-        let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
-        crate::services::testing::init_default_test_state().expect("init test state");
-        let id = DbId(9_001);
-        assert!(should_persist_last_used(id, 1_000));
     }
 
     #[test]

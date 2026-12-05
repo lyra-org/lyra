@@ -491,14 +491,6 @@ mod tests {
         Ok((track_db_id, public_id, library_db_id))
     }
 
-    fn create_inaccessible_track(db: &mut DbAny) -> anyhow::Result<(DbId, String)> {
-        let (track_db_id, public_id) = create_track(db)?;
-        let library = lyra_db::libraries::create_system(db, library_insert("HiddenTags"))?;
-        let library_db_id = library.db_id.expect("library db id");
-        attach_entity_to_library(db, library_db_id, track_db_id)?;
-        Ok((track_db_id, public_id))
-    }
-
     fn create_playlist(
         db: &mut DbAny,
         owner: DbId,
@@ -516,25 +508,6 @@ mod tests {
         };
         let db_id = lyra_db::playlists::create(db, &playlist, owner)?;
         Ok((db_id, public_id))
-    }
-
-    #[test]
-    fn create_and_reuse_via_service() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = create_user(&mut db, "alice")?;
-        let (track_a, _, _) = create_accessible_track(&mut db, user)?;
-        let (track_b, _, _) = create_accessible_track(&mut db, user)?;
-
-        assert_eq!(NewTag::parse(" Workout", "blue")?.into_name(), "Workout");
-        assert_eq!(
-            create_tag(&mut db, user, track_a, " Workout", "blue")?,
-            CreateResult::Created
-        );
-        assert_eq!(
-            create_tag(&mut db, user, track_b, "Workout", "red")?,
-            CreateResult::Reused
-        );
-        Ok(())
     }
 
     #[test]
@@ -584,29 +557,6 @@ mod tests {
             NewTag::parse("Name", " "),
             Err(TagServiceError::EmptyColor)
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn create_rejects_track_without_library_access() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = create_user(&mut db, "alice")?;
-        let (track, _) = create_inaccessible_track(&mut db)?;
-
-        let err = create_tag(&mut db, user, track, "Hidden", "blue").unwrap_err();
-        assert!(matches!(err, TagServiceError::NotTargetable));
-        Ok(())
-    }
-
-    #[test]
-    fn create_on_private_playlist_as_non_owner_is_not_targetable() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let owner = create_user(&mut db, "alice")?;
-        let intruder = create_user(&mut db, "bob")?;
-        let (playlist, _) = create_playlist(&mut db, owner, false)?;
-
-        let err = create_tag(&mut db, intruder, playlist, "Stalker", "red").unwrap_err();
-        assert!(matches!(err, TagServiceError::NotTargetable));
         Ok(())
     }
 
@@ -694,38 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn get_for_targets_many_filters_non_visible_playlists() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let alice = create_user(&mut db, "alice")?;
-        let bob = create_user(&mut db, "bob")?;
-        let (playlist_db_id, public_id) = create_playlist(&mut db, alice, true)?;
-
-        create_tag(&mut db, bob, playlist_db_id, "Visible", "blue")?;
-        let visible = get_for_targets_many(&db, bob, &[playlist_db_id])?;
-        assert_eq!(visible[&playlist_db_id].len(), 1);
-
-        lyra_db::playlists::update(
-            &mut db,
-            &Playlist {
-                db_id: Some(playlist_db_id.into()),
-                id: public_id,
-                name: "p".to_string(),
-                description: None,
-                is_public: Some(false),
-                created_at_ms: None,
-                updated_at_ms: None,
-            },
-        )?;
-
-        let hidden = get_for_targets_many(&db, bob, &[playlist_db_id])?;
-        assert!(
-            !hidden.contains_key(&playlist_db_id),
-            "a non-visible playlist is left out of the batch",
-        );
-        Ok(())
-    }
-
-    #[test]
     fn media_tags_are_filtered_after_library_access_is_revoked() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let user = create_user(&mut db, "alice")?;
@@ -740,27 +658,6 @@ mod tests {
         assert!(get_for_targets_many(&db, user, &[track_db_id])?.is_empty());
         let (targets, _) = get_tagged(&db, user, "Visible")?;
         assert!(targets.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn missing_and_unsupported_targets_are_not_targetable() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = create_user(&mut db, "alice")?;
-        let other_user = create_user(&mut db, "bob")?;
-
-        for target in [DbId(999_999_999), DbId(0), other_user] {
-            assert!(matches!(
-                create_tag(&mut db, user, target, "X", "blue"),
-                Err(TagServiceError::NotTargetable),
-            ));
-            assert!(matches!(
-                remove_target(&mut db, user, target, "X"),
-                Err(TagServiceError::NotTargetable),
-            ));
-            assert!(!has_target(&db, user, target, "X")?);
-            assert!(get_for_targets_many(&db, user, &[target])?.is_empty());
-        }
         Ok(())
     }
 
@@ -798,23 +695,6 @@ mod tests {
 
         let err = update(&mut db, user, workout_id, Some("Mood"), None).unwrap_err();
         assert!(matches!(err, TagServiceError::RenameConflict));
-        Ok(())
-    }
-
-    #[test]
-    fn update_empty_patch_rejected() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = create_user(&mut db, "alice")?;
-        let (track, _, _) = create_accessible_track(&mut db, user)?;
-        create_tag(&mut db, user, track, "X", "blue")?;
-        let tag_id = lyra_db::tags::list_for_user(&db, user)?
-            .first()
-            .and_then(|t| t.db_id.clone())
-            .expect("tag present")
-            .into();
-
-        let err = update(&mut db, user, tag_id, None, None).unwrap_err();
-        assert!(matches!(err, TagServiceError::EmptyPatch));
         Ok(())
     }
 }

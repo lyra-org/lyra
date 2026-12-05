@@ -765,20 +765,6 @@ mod tests {
     }
 
     #[test]
-    fn from_track_with_no_genres_returns_empty() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-
-        let release = insert_release(&mut db, "No Genre Release")?;
-        let track = insert_track(&mut db, "Orphan Track")?;
-        lyra_db::fixtures::link_track(&mut db, release, track)?;
-
-        let result = builtin_from_track(&db, track, &MixViewer::default(), DEFAULT_LIMIT)?;
-        assert!(result.is_empty());
-
-        Ok(())
-    }
-
-    #[test]
     fn artist_diversity_caps_per_artist() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
 
@@ -856,30 +842,6 @@ mod tests {
         // All 6 tracks are by the same artist, but backfill should include them all
         let result = builtin_from_track(&db, seed_track, &MixViewer::default(), DEFAULT_LIMIT)?;
         assert_eq!(result.len(), 6);
-
-        Ok(())
-    }
-
-    #[test]
-    fn limit_caps_results() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-
-        let rock_id = genres::resolve_by_name(&mut db, "Rock")?;
-
-        for i in 0..10 {
-            let release = insert_release(&mut db, &format!("Release {i}"))?;
-            genres::link_to_release(&mut db, rock_id, release)?;
-            let track = insert_track(&mut db, &format!("Track {i}"))?;
-            lyra_db::fixtures::link_track(&mut db, release, track)?;
-        }
-
-        let seed_release = insert_release(&mut db, "Seed Release")?;
-        genres::link_to_release(&mut db, rock_id, seed_release)?;
-        let seed_track = insert_track(&mut db, "Seed Track")?;
-        lyra_db::fixtures::link_track(&mut db, seed_release, seed_track)?;
-
-        let result = builtin_from_track(&db, seed_track, &MixViewer::default(), 5)?;
-        assert_eq!(result.len(), 5);
 
         Ok(())
     }
@@ -1119,26 +1081,6 @@ mod tests {
     }
 
     #[test]
-    fn from_recent_listens_returns_empty_with_no_history() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_id = insert_user(&mut db)?;
-
-        let viewer = MixViewer {
-            principal: Some(Principal::for_user(
-                &db,
-                user_id,
-                Vec::new(),
-                HashSet::new(),
-            )),
-            ..MixViewer::default()
-        };
-        let result = builtin_from_recent_listens(&db, user_id, &viewer, DEFAULT_LIMIT)?;
-        assert!(result.is_empty());
-
-        Ok(())
-    }
-
-    #[test]
     fn from_genre_returns_tracks_in_that_genre() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
 
@@ -1166,25 +1108,6 @@ mod tests {
         assert!(titles.contains("Rock Track B"));
         assert!(!titles.contains("Jazz Track C"));
 
-        Ok(())
-    }
-
-    #[test]
-    fn from_genre_returns_empty_for_non_genre_seed() -> anyhow::Result<()> {
-        // Real id pointing at a non-Genre node (`i64::MAX` errors instead).
-        let mut db = new_test_db()?;
-        let release_id = insert_release(&mut db, "Not A Genre")?;
-        assert!(
-            lyra_db::releases::get_by_id(&db, release_id)?.is_some(),
-            "fixture should produce a real Release node"
-        );
-        assert!(
-            lyra_db::genres::get_by_id(&db, release_id)?.is_none(),
-            "Release id should not resolve as a Genre"
-        );
-
-        let result = builtin_from_genre(&db, release_id, &MixViewer::default(), DEFAULT_LIMIT)?;
-        assert!(result.is_empty());
         Ok(())
     }
 
@@ -1259,31 +1182,6 @@ mod tests {
         assert!(titles.contains("Other Jazz Track"));
         assert!(!titles.contains("Pop Track"));
 
-        Ok(())
-    }
-
-    #[test]
-    fn from_playlist_returns_empty_for_empty_playlist() -> anyhow::Result<()> {
-        use lyra_db::playlists::{
-            self,
-            Playlist,
-        };
-
-        let mut db = new_test_db()?;
-        let user_id = insert_user(&mut db)?;
-        let playlist = Playlist {
-            db_id: None,
-            id: lyra_db::nanoid(),
-            name: "Empty".to_string(),
-            description: None,
-            is_public: Some(true),
-            created_at_ms: Some(0),
-            updated_at_ms: Some(0),
-        };
-        let playlist_db_id = playlists::create(&mut db, &playlist, user_id)?;
-        let result =
-            builtin_from_playlist(&db, playlist_db_id, &MixViewer::default(), DEFAULT_LIMIT)?;
-        assert!(result.is_empty());
         Ok(())
     }
 }

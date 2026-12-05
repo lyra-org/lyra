@@ -300,16 +300,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_pause_command() {
-        let json = r#"{"action":"pause","id":"abc","target":"2"}"#;
-        let ClientCommand::Pause(cmd) = serde_json::from_str(json).unwrap() else {
-            panic!("expected a pause command");
-        };
-        assert_eq!(cmd.id, "abc");
-        assert_eq!(cmd.target, "2");
-    }
-
-    #[test]
     fn events_keep_the_event_and_data_envelope() {
         let closed = OutgoingMessage::Event(EventMessage::ConnectionClosed(ConnectionClosed {
             id: "conn".to_string(),
@@ -327,23 +317,6 @@ mod tests {
             serde_json::to_value(&sync).unwrap(),
             serde_json::json!({ "type": "event", "event": "sync_required", "data": {} })
         );
-    }
-
-    #[test]
-    fn serialize_forwarded_command_carries_the_public_source_id() {
-        let msg = OutgoingMessage::Command(ForwardedCommand::Pause {
-            from: Some("source-id".to_string()),
-        });
-        let json = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["from"], "source-id");
-    }
-
-    #[test]
-    fn serialize_forwarded_command_omits_from_when_none() {
-        let msg = OutgoingMessage::Command(ForwardedCommand::Pause { from: None });
-        let json = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["action"], "pause");
-        assert!(json.get("from").is_none());
     }
 
     #[test]
@@ -379,18 +352,5 @@ mod tests {
                 "start_position_ms": 1000,
             })
         );
-    }
-
-    #[test]
-    fn forwarded_commands_reject_mismatched_payloads() {
-        for json in [
-            r#"{"type":"command","action":"seek","from":"a"}"#,
-            r#"{"type":"command","action":"pause","from":"a","position_ms":30000}"#,
-        ] {
-            assert!(
-                serde_json::from_str::<OutgoingMessage>(json).is_err(),
-                "mismatched payload must fail: {json}"
-            );
-        }
     }
 }

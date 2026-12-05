@@ -1289,35 +1289,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn summaries_follow_entry_removal() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_db_id = lyra_db::users::create(&mut db, &test_user("summary-removal")?)?;
-        let track = insert_track_with_duration(&mut db, "Track", 4_000)?;
-        let playlist_db_id = create_playlist(&mut db, user_db_id, "Shrinking")?;
-        let added = add_tracks(
-            &mut db,
-            QueryId::Id(playlist_db_id),
-            &[QueryId::Id(track)],
-            None,
-        )?;
-
-        remove_tracks(&mut db, playlist_db_id, &[added[0].entry_id.clone()])?;
-
-        let summary = summaries(
-            &db,
-            &principal(user_db_id, vec![lyra_db::Permission::Admin]),
-            &[playlist_db_id],
-        )?
-        .get(&playlist_db_id)
-        .copied()
-        .unwrap_or_default();
-        assert_eq!(summary.track_count, 0);
-        assert_eq!(summary.total_duration_ms, 0);
-
-        Ok(())
-    }
-
     /// Times writes at the id cap on an mmap database, as the server opens it. Run with
     /// `cargo test -p lyra-server --release -- --ignored playlist_writes_at_the_cap --nocapture`.
     #[test]

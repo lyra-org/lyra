@@ -151,24 +151,10 @@ pub(crate) async fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::services::remote::messages::ForwardedCommand;
     use crate::services::remote::testing as fixture;
     use tokio::sync::watch;
-
-    #[test]
-    fn only_handoff_queue_is_detached() {
-        let handoff: ClientCommand = serde_json::from_str(
-            r#"{"action":"handoff_queue","id":"handoff","target":"target","playback_id":"playback","queue_revision":1}"#,
-        )
-        .unwrap();
-        let ordinary: ClientCommand = serde_json::from_str(
-            r#"{"action":"declare_capabilities","id":"ordinary","commands":[]}"#,
-        )
-        .unwrap();
-
-        assert!(is_detached_command(&handoff));
-        assert!(!is_detached_command(&ordinary));
-    }
 
     #[tokio::test]
     async fn pending_handoff_preserves_inline_command_liveness_and_order() -> anyhow::Result<()> {

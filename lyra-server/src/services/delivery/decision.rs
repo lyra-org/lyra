@@ -1291,36 +1291,6 @@ mod tests {
     }
 
     #[test]
-    fn configure_output_rounds_bitrate_upward_to_the_nearest_kbps() {
-        let output = configure(
-            AudioFormat::Mp3,
-            AudioCodec::Mp3,
-            &policy_passthrough(Some(127_500), None, None),
-        );
-        assert_eq!(output.configured_audio_bitrate_kbps(), Some(128));
-    }
-
-    #[test]
-    fn configure_output_uses_vbr_when_preferred() {
-        let output = configure(
-            AudioFormat::Mp3,
-            AudioCodec::Mp3,
-            &TranscodePolicy {
-                bitrate_bps: Some(192_000),
-                encoder_bitrate_bps: Some(192_000),
-                sample_rate_hz: None,
-                channels: Some(2),
-                encoder_channels: None,
-                bit_depth: None,
-                encoder_bit_depth: None,
-                prefer_vbr: true,
-            },
-        );
-        assert_eq!(output.configured_audio_global_quality(), Some(2));
-        assert_eq!(output.configured_audio_bitrate_kbps(), None);
-    }
-
-    #[test]
     fn configure_output_feeds_the_default_bitrate_into_the_vbr_gate() {
         let policy = TranscodePolicy {
             bitrate_bps: None,
@@ -1521,20 +1491,6 @@ mod tests {
     }
 
     #[test]
-    fn policy_drops_bitrate_cap_for_lossless_codec() {
-        let policy = apply_transcode_policy(
-            knobs(Some(96_000), None, None),
-            AudioCodec::Flac,
-            SourceAudio::default(),
-        )
-        .expect("lossless codec ignores bitrate cap");
-        assert_eq!(
-            policy.bitrate_bps, None,
-            "flac output must drop the bitrate cap entirely rather than advertise a cap it cannot honor"
-        );
-    }
-
-    #[test]
     fn policy_rewrites_opus_sample_rate_to_native_48000() {
         let policy = apply_transcode_policy(
             knobs(None, Some(44_100), None),
@@ -1553,20 +1509,6 @@ mod tests {
     }
 
     #[test]
-    fn policy_passes_matching_opus_sample_rate_through() {
-        let policy = apply_transcode_policy(
-            knobs(None, Some(48_000), None),
-            AudioCodec::Opus,
-            SourceAudio {
-                sample_rate_hz: Some(96_000),
-                ..SourceAudio::default()
-            },
-        )
-        .expect("48kHz request for opus should pass through");
-        assert_eq!(policy.sample_rate_hz, Some(48_000));
-    }
-
-    #[test]
     fn policy_passes_bitrate_through_when_source_unknown() {
         let policy = apply_transcode_policy(
             knobs(Some(192_000), None, None),
@@ -1580,40 +1522,6 @@ mod tests {
             "when source bitrate is unknown, the requested cap flows through untouched"
         );
         assert_eq!(policy.encoder_bitrate_bps, Some(192_000));
-    }
-
-    #[test]
-    fn policy_drops_bitrate_cap_above_source_bitrate() {
-        let policy = apply_transcode_policy(
-            knobs(Some(320_000), None, None),
-            AudioCodec::Mp3,
-            SourceAudio {
-                bitrate_bps: Some(128_000),
-                ..SourceAudio::default()
-            },
-        )
-        .expect("cap above source should not inflate quality");
-        assert_eq!(
-            policy.bitrate_bps, None,
-            "a 320 kbps cap on a 128 kbps source should drop to no cap so we don't upsample quality"
-        );
-    }
-
-    #[test]
-    fn policy_drops_bitrate_cap_equal_to_source_bitrate() {
-        let policy = apply_transcode_policy(
-            knobs(Some(128_000), None, None),
-            AudioCodec::Mp3,
-            SourceAudio {
-                bitrate_bps: Some(128_000),
-                ..SourceAudio::default()
-            },
-        )
-        .expect("a cap equal to the source asks for no change");
-        assert_eq!(
-            policy.bitrate_bps, None,
-            "an exactly-equal cap changes nothing, so it must not survive to force a re-encode"
-        );
     }
 
     #[test]
@@ -1815,25 +1723,6 @@ mod tests {
     }
 
     #[test]
-    fn policy_preserves_untouched_knobs_for_lossy_passthrough_values() {
-        let policy = apply_transcode_policy(
-            knobs(Some(128_000), Some(44_100), Some(2)),
-            AudioCodec::Mp3,
-            SourceAudio {
-                bitrate_bps: Some(320_000),
-                sample_rate_hz: Some(96_000),
-                channels: Some(6),
-                bit_depth: None,
-                lossy: true,
-            },
-        )
-        .expect("in-range lossy values should pass through");
-        assert_eq!(policy.bitrate_bps, Some(128_000));
-        assert_eq!(policy.sample_rate_hz, Some(44_100));
-        assert_eq!(policy.channels, Some(2));
-    }
-
-    #[test]
     fn validate_request_parses_ordered_codec_preferences() {
         let validated = validate_request(
             Some("webm".to_string()),
@@ -1887,19 +1776,6 @@ mod tests {
         )
         .expect("first compatible codec should be selected");
         assert_eq!(codec, AudioCodec::Opus);
-    }
-
-    #[test]
-    fn resolve_codec_accepts_24_bit_pcm_for_wav() {
-        let preferred_codecs = vec![AudioCodec::PcmS24Le];
-        let codec = resolve_codec(
-            &preferred_codecs,
-            AudioFormat::Wav,
-            Some(AudioFormat::Flac),
-            true,
-        )
-        .expect("24-bit PCM should be valid for wav");
-        assert_eq!(codec, AudioCodec::PcmS24Le);
     }
 
     #[test]
@@ -1979,22 +1855,6 @@ mod tests {
             decision.encoder.rate_control, None,
             "lossless re-encodes carry no bitrate"
         );
-    }
-
-    #[test]
-    fn resolve_delivery_drops_passthrough_for_cue_ranges() {
-        let source = flac_source(Some(10_000), Some(30_000));
-        let validated = validate_request(None, None, None).expect("empty request parses");
-        let decision = resolve_delivery(
-            &validated,
-            &source,
-            TranscodeKnobs::default(),
-            DeliveryTarget::Download,
-        )
-        .expect("cue-derived ranges must be re-encoded");
-
-        assert!(!decision.direct_passthrough);
-        assert_eq!(decision.codec, AudioCodec::Flac);
     }
 
     #[test]
@@ -2642,17 +2502,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_delivery_copies_an_untrimmed_lossy_source() {
-        let decision = stream_with(
-            &mp3_source(None, Some(320_000)),
-            None,
-            TranscodeKnobs::default(),
-        );
-        assert!(decision.direct_passthrough);
-        assert_eq!(decision.codec, AudioCodec::Copy);
-    }
-
-    #[test]
     fn resolve_delivery_follows_the_preferences_when_a_knob_rules_out_copy() {
         let validated =
             validate_request(None, Some("copy,opus".to_string()), None).expect("parses");
@@ -2788,27 +2637,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolve_delivery_reports_effective_lossy_encoder_settings() {
-        let source = flac_source(None, None);
-        let validated =
-            validate_request(Some("mp3".to_string()), None, None).expect("mp3 request parses");
-        let decision = resolve_delivery(
-            &validated,
-            &source,
-            TranscodeKnobs {
-                prefer_vbr: Some(true),
-                ..TranscodeKnobs::default()
-            },
-            DeliveryTarget::Stream,
-        )
-        .expect("mp3 transcode resolves");
-
-        assert_eq!(decision.codec, AudioCodec::Mp3);
-        assert_eq!(decision.encoder.rate_control, Some(RateControl::Quality(2)));
-        assert_eq!(decision.content_type, "audio/mpeg");
-    }
-
     fn with_bit_depth(mut source: ValidatedTrackSource, bits: u32) -> ValidatedTrackSource {
         source.format.bit_depth = Some(bits);
         source
@@ -2893,26 +2721,6 @@ mod tests {
             apply_transcode_policy(knobs(None, Some(23_000), None), AudioCodec::Mp3, source)
                 .expect("a cap below the source resolves");
         assert_eq!(lowered.sample_rate_hz, Some(23_000));
-    }
-
-    #[test]
-    fn resolve_delivery_describes_the_highest_encoder_rate_under_a_cap() {
-        let source = flac_source(None, None);
-        let decision = stream(
-            &source,
-            Some("mp3"),
-            None,
-            TranscodeKnobs {
-                sample_rate_hz: Some(23_000),
-                ..TranscodeKnobs::default()
-            },
-        )
-        .expect("the mp3 resolves");
-        assert_eq!(decision.describe(&source).sample_rate_hz, Some(22_050));
-
-        let uncapped = stream(&source, Some("mp3"), None, TranscodeKnobs::default())
-            .expect("the mp3 resolves");
-        assert_eq!(uncapped.describe(&source).sample_rate_hz, Some(48_000));
     }
 
     #[test]

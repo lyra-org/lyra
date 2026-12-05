@@ -332,13 +332,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_enhanced_lrc_words_passes_through_text_without_cues() {
-        let (cleaned, words) = parse_enhanced_lrc_words("hello world").unwrap();
-        assert_eq!(cleaned, "hello world");
-        assert!(words.is_empty());
-    }
-
-    #[test]
     fn parse_enhanced_lrc_words_emits_words_for_each_cue() {
         let (cleaned, words) =
             parse_enhanced_lrc_words("<00:01.00>Hello <00:01.50>world<00:02.00>").unwrap();

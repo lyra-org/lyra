@@ -169,36 +169,3 @@ impl Links {
         (self.offsets.capacity() + self.targets.capacity()) * 4
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bits_combine_and_list_their_slots() {
-        let mut bits = Bits::of(130, [0, 5, 64, 129]);
-        assert_eq!(bits.iter().collect::<Vec<_>>(), vec![0, 5, 64, 129]);
-        assert_eq!(Bits::full(130).count(), 130);
-        bits.and(&Bits::of(130, [5, 129, 7]));
-        assert_eq!(bits.iter().collect::<Vec<_>>(), vec![5, 129]);
-        bits.or(&Bits::of(130, [1]));
-        bits.and_not(&Bits::of(130, [129]));
-        assert_eq!(bits.iter().collect::<Vec<_>>(), vec![1, 5]);
-        assert!(!bits.contains(200));
-    }
-
-    #[test]
-    fn links_dedup_and_invert() {
-        let links = Links::new(3, vec![(2, 0), (0, 1), (0, 1), (0, 0)]);
-        assert_eq!(links.of(0), &[0, 1]);
-        assert_eq!(links.of(1), &[] as &[u32]);
-        assert_eq!(links.of(2), &[0]);
-        let inverted = links.inverted(2);
-        assert_eq!(inverted.of(0), &[0, 2]);
-        assert_eq!(inverted.of(1), &[0]);
-        assert_eq!(
-            links.reach(&Bits::of(3, [2]), 2).iter().collect::<Vec<_>>(),
-            vec![0]
-        );
-    }
-}

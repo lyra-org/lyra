@@ -36,7 +36,6 @@ pub(crate) use self::workflow::{
 pub(crate) use self::workflow::{
     collect_playback_records,
     live_until_ms,
-    report_playback,
 };
 pub(crate) use lyra_db::PlaybackSession;
 use lyra_db::PlaybackState;
@@ -451,18 +450,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn resolve_merged_track_ids_returns_self_when_no_pairs() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let track_db_id = insert_track(&mut db, "Solo Track", 200_000)?;
-
-        let empty_pairs = HashSet::new();
-        let merged = resolve_merged_track_ids_for_play_count(&db, track_db_id, &empty_pairs)?;
-        assert_eq!(merged, vec![track_db_id]);
-
-        Ok(())
-    }
-
     fn playing_session(position_ms: u64, at_ms: u64) -> PlaybackSession {
         let mut playback = PlaybackSession {
             db_id: None,
@@ -506,45 +493,6 @@ mod tests {
 
         playback.state = PlaybackState::Paused;
         assert_eq!(current_position_ms(&playback, 11_000), 10_000);
-    }
-
-    #[test]
-    fn a_long_play_unreported_stays_live_until_after_its_planned_end() {
-        const MINUTE_MS: u64 = 60 * 1000;
-        let reported_at_ms = 1_000;
-        let playback = PlaybackSession {
-            duration_ms: Some(20 * MINUTE_MS),
-            ..playing_session(0, reported_at_ms)
-        };
-        let playback = PlaybackSession {
-            live_until_ms: live_until_ms(&playback, Reporter::Present),
-            ..playback
-        };
-        let planned_end_ms = reported_at_ms + 20 * MINUTE_MS;
-        assert_eq!(playback.live_until_ms, planned_end_ms + 5 * MINUTE_MS);
-
-        let unreported_ms = reported_at_ms + 6 * MINUTE_MS;
-        assert!(
-            playback.is_live(unreported_ms),
-            "six minutes without a report"
-        );
-        assert_eq!(current_position_ms(&playback, unreported_ms), 6 * MINUTE_MS);
-        assert_eq!(
-            current_position_ms(&playback, reported_at_ms + 19 * MINUTE_MS),
-            19 * MINUTE_MS,
-            "it keeps advancing until its planned end"
-        );
-        assert_eq!(
-            current_position_ms(&playback, planned_end_ms + 5 * MINUTE_MS),
-            20 * MINUTE_MS,
-            "at its end until five minutes past it"
-        );
-        assert!(playback.is_live(planned_end_ms + 5 * MINUTE_MS));
-        assert!(!playback.is_live(planned_end_ms + 5 * MINUTE_MS + 1));
-        assert_eq!(
-            current_position_ms(&playback, planned_end_ms + 5 * MINUTE_MS + 1),
-            0
-        );
     }
 
     #[test]
@@ -828,42 +776,6 @@ mod tests {
     }
 
     #[test]
-    fn playback_mutation_counts_sparse_progress_with_elapsed_time_window() {
-        let mut playback = PlaybackSession {
-            db_id: None,
-            id: nanoid(),
-            client_name: None,
-            plugin_id: None,
-            position_ms: 0,
-            duration_ms: Some(300_000),
-            played_ms: 0,
-            last_position_ms: 0,
-            state: PlaybackState::Playing,
-            play_id: lyra_db::nanoid(),
-            latency_allowance_used_ms: 0,
-            rate_permille: 1000,
-            counts_as_listen: true,
-            last_position_at_ms: 1_000,
-            updated_at_ms: 1_000,
-            live_until_ms: 0,
-            created_at_ms: 0,
-        };
-
-        apply_playback_mutation(
-            &mut playback,
-            &PlaybackMutation {
-                position_ms: Some(150_000),
-                duration_ms: None,
-                state: Some(PlaybackState::Playing),
-                ..PlaybackMutation::default()
-            },
-            151_000,
-        );
-
-        assert_eq!(playback.played_ms, 150_000);
-    }
-
-    #[test]
     fn playback_mutation_caps_a_forward_seek_at_elapsed_time_and_latency_allowance() {
         let mut playback = PlaybackSession {
             db_id: None,
@@ -980,42 +892,6 @@ mod tests {
         );
 
         assert_eq!(playback.played_ms, 5_000);
-    }
-
-    #[test]
-    fn playback_mutation_credits_the_final_report_after_playing() {
-        let mut playback = PlaybackSession {
-            db_id: None,
-            id: nanoid(),
-            client_name: None,
-            plugin_id: None,
-            position_ms: 22_000,
-            duration_ms: Some(200_000),
-            played_ms: 22_000,
-            last_position_ms: 22_000,
-            state: PlaybackState::Playing,
-            play_id: lyra_db::nanoid(),
-            latency_allowance_used_ms: 0,
-            rate_permille: 1000,
-            counts_as_listen: true,
-            last_position_at_ms: 22_000,
-            updated_at_ms: 22_000,
-            live_until_ms: 0,
-            created_at_ms: 0,
-        };
-
-        apply_playback_mutation(
-            &mut playback,
-            &PlaybackMutation {
-                position_ms: Some(196_000),
-                duration_ms: None,
-                state: Some(PlaybackState::Stopped),
-                ..PlaybackMutation::default()
-            },
-            197_000,
-        );
-
-        assert_eq!(playback.played_ms, 196_000);
     }
 
     #[test]

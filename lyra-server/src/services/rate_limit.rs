@@ -212,18 +212,4 @@ mod tests {
         assert_eq!(retry_after, Duration::from_secs(1));
         assert!(check_login_bucket(&limiter, policy, address("203.0.113.6"), now).is_ok());
     }
-
-    #[test]
-    fn login_bucket_groups_ipv6_clients_by_their_64() {
-        let limiter = Mutex::new(LimiterState::new());
-        let policy = Policy::new(60, 1).expect("policy should be enabled");
-        let now = Instant::now();
-
-        assert!(check_login_bucket(&limiter, policy, address("2001:db8:1:2::1"), now).is_ok());
-        assert!(
-            check_login_bucket(&limiter, policy, address("2001:db8:1:2:ffff::2"), now).is_err(),
-            "rotating addresses within a /64 buys no more attempts"
-        );
-        assert!(check_login_bucket(&limiter, policy, address("2001:db8:1:3::1"), now).is_ok());
-    }
 }

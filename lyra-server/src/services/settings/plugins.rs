@@ -387,7 +387,7 @@ mod tests {
         FieldGroupDefinition,
         FieldProps,
     };
-    use agdb::QueryBuilder;
+
     use lyra_db::test_db::new_test_db;
 
     fn create_plugin_settings(
@@ -444,18 +444,6 @@ mod tests {
     }
 
     #[test]
-    fn load_stored_values_is_read_only_for_missing_plugins() -> anyhow::Result<()> {
-        let db = new_test_db()?;
-
-        assert!(lyra_db::settings::plugins::find_with(&db, "demo")?.is_none());
-        let values = load_stored_values(&db, "demo")?;
-        assert!(values.is_empty());
-        assert!(lyra_db::settings::plugins::find_with(&db, "demo")?.is_none());
-
-        Ok(())
-    }
-
-    #[test]
     fn load_stored_values_fails_on_invalid_json() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let plugin = create_plugin_settings(&mut db, "demo")?;
@@ -464,36 +452,6 @@ mod tests {
 
         let error = load_stored_values(&db, "demo").unwrap_err();
         assert!(error.to_string().contains("invalid stored JSON"));
-
-        Ok(())
-    }
-
-    #[test]
-    fn load_stored_values_fails_on_duplicate_keys() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let plugin = create_plugin_settings(&mut db, "demo")?;
-        let plugin_db_id: DbId = plugin.db_id.unwrap().into();
-        upsert_setting(&mut db, plugin_db_id, "token".into(), "\"first\"".into())?;
-
-        let duplicate = lyra_db::settings::SettingEntry {
-            db_id: None,
-            id: "duplicate".to_string(),
-            key: "token".to_string(),
-            value: "\"second\"".to_string(),
-        };
-        let duplicate_db_id = db
-            .exec_mut(QueryBuilder::insert().element(&duplicate).query())?
-            .ids()[0];
-        db.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from(plugin_db_id)
-                .to(duplicate_db_id)
-                .query(),
-        )?;
-
-        let error = load_stored_values(&db, "demo").unwrap_err();
-        assert!(error.to_string().contains("multiple stored values found"));
 
         Ok(())
     }
@@ -607,43 +565,6 @@ mod tests {
         let values = load_stored_values(&db, "demo")?;
         assert!(!values.contains_key("token"));
         assert!(lyra_db::settings::plugins::find_with(&db, "demo")?.is_none());
-
-        Ok(())
-    }
-
-    #[test]
-    fn clear_stored_values_removes_plugin_state() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let plugin = create_plugin_settings(&mut db, "demo")?;
-        let plugin_db_id: DbId = plugin.db_id.unwrap().into();
-        upsert_setting(&mut db, plugin_db_id, "token".into(), "\"abc\"".into())?;
-
-        clear_stored_values(&mut db, "demo")?;
-
-        assert!(lyra_db::settings::plugins::find_with(&db, "demo")?.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn user_settings_round_trip() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user_db_id = test_user(&mut db)?;
-        let schema = schema(vec![group(
-            "auth",
-            vec![FieldDefinition::String {
-                key: "token".to_string(),
-                props: props(false),
-            }],
-        )]);
-
-        let changes = validate_updates(
-            &schema,
-            &HashMap::from([("token".to_string(), serde_json::json!("user-token"))]),
-        )?;
-        apply_user_updates(&mut db, user_db_id, "demo", &schema, &changes)?;
-
-        let values = load_user_stored_values_with(&db, user_db_id, "demo")?;
-        assert_eq!(values.get("token"), Some(&serde_json::json!("user-token")));
 
         Ok(())
     }

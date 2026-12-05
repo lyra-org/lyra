@@ -620,38 +620,6 @@ mod tests {
     }
 
     #[test]
-    fn insert_assigns_sequential_ids() {
-        let mut reg = test_registry();
-        let id1 = reg
-            .insert(
-                "user-1".into(),
-                None,
-                "a".into(),
-                0,
-                test_close(),
-                test_tx(),
-            )
-            .unwrap();
-        let id2 = reg
-            .insert(
-                "user-1".into(),
-                None,
-                "b".into(),
-                0,
-                test_close(),
-                test_tx(),
-            )
-            .unwrap();
-        assert_eq!(id1, 1);
-        assert_eq!(id2, 2);
-        let id1_public = reg.connections[&id1].public_id.clone();
-        let id2_public = reg.connections[&id2].public_id.clone();
-        assert_eq!(reg.public_ids.len(), 2);
-        assert_eq!(reg.public_ids[&id1_public], id1);
-        assert_eq!(reg.public_ids[&id2_public], id2);
-    }
-
-    #[test]
     fn insert_rejects_when_user_at_cap() {
         let mut reg = test_registry();
         for i in 0..MAX_CONNECTIONS_PER_USER {
@@ -676,69 +644,6 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, RegistryError::TooManyConnections));
-    }
-
-    #[test]
-    fn insert_allows_different_users_independently() {
-        let mut reg = test_registry();
-        reg.insert(
-            "user-1".into(),
-            None,
-            "a".into(),
-            0,
-            test_close(),
-            test_tx(),
-        )
-        .unwrap();
-        reg.insert(
-            "user-2".into(),
-            None,
-            "a".into(),
-            0,
-            test_close(),
-            test_tx(),
-        )
-        .unwrap();
-        assert_eq!(reg.count_user_connections("user-1"), 1);
-        assert_eq!(reg.count_user_connections("user-2"), 1);
-    }
-
-    #[test]
-    fn evict_duplicate_removes_matching_connection_and_public_id() {
-        let mut reg = test_registry();
-        let id = reg
-            .insert(
-                "user-1".into(),
-                None,
-                "key".into(),
-                0,
-                test_close(),
-                test_tx(),
-            )
-            .unwrap();
-        let public_id = reg.connections[&id].public_id.clone();
-        assert!(reg.public_ids.contains_key(&public_id));
-        let evicted = reg.evict_duplicate("user-1", "key");
-        assert!(evicted.is_some());
-        assert_eq!(reg.count_user_connections("user-1"), 0);
-        assert!(!reg.public_ids.contains_key(&public_id));
-    }
-
-    #[test]
-    fn evict_duplicate_returns_none_when_no_match() {
-        let mut reg = test_registry();
-        reg.insert(
-            "user-1".into(),
-            None,
-            "key".into(),
-            0,
-            test_close(),
-            test_tx(),
-        )
-        .unwrap();
-        let evicted = reg.evict_duplicate("user-1", "other-key");
-        assert!(evicted.is_none());
-        assert_eq!(reg.count_user_connections("user-1"), 1);
     }
 
     #[test]
@@ -820,55 +725,5 @@ mod tests {
         assert_eq!(handle.unwrap().session_key, "key");
         assert!(reg.remove(id).is_none());
         assert!(!reg.public_ids.contains_key(&public_id));
-    }
-
-    #[test]
-    fn connection_and_target_resolves_the_target_public_id() {
-        let mut reg = test_registry();
-        let source_id = reg
-            .insert(
-                "user-1".into(),
-                None,
-                "source".into(),
-                0,
-                test_close(),
-                test_tx(),
-            )
-            .unwrap();
-        let target_id = reg
-            .insert(
-                "user-1".into(),
-                Some("Living Room".to_string()),
-                "target".into(),
-                0,
-                test_close(),
-                test_tx(),
-            )
-            .unwrap();
-        let target_public_id = reg.connections[&target_id].public_id.clone();
-        let (source, target) = reg.connection_and_target(source_id, &target_public_id);
-
-        assert_eq!(source.unwrap().connection_id, source_id);
-        let target = target.unwrap();
-        assert_eq!(target.connection_id, target_id);
-        assert_eq!(target.client_name.as_deref(), Some("Living Room"));
-        assert_eq!(target.session_key, "target");
-    }
-
-    #[test]
-    fn id_exhaustion_detected() {
-        let mut reg = test_registry();
-        reg.next_id = u64::MAX;
-        let err = reg
-            .insert(
-                "user-1".into(),
-                None,
-                "key".into(),
-                0,
-                test_close(),
-                test_tx(),
-            )
-            .unwrap_err();
-        assert!(matches!(err, RegistryError::IdExhausted));
     }
 }

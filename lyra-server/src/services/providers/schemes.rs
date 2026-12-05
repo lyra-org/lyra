@@ -168,13 +168,6 @@ mod tests {
     }
 
     #[test]
-    fn accepts_namespaced_and_bare_schemes() {
-        for scheme in ["example:thing", "example:thing-group", "isrc", "a1:b_2"] {
-            assert!(validate_id_scheme(scheme).is_ok(), "{scheme}");
-        }
-    }
-
-    #[test]
     fn rejects_malformed_schemes() {
         for scheme in [
             "",

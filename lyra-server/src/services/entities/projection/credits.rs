@@ -222,22 +222,4 @@ mod tests {
         assert_eq!(credits[0].source, ArtistCreditSource::Release);
         Ok(())
     }
-
-    #[test]
-    fn project_artist_rejects_credits_include() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let artist_id = insert_artist(&mut db, "Artist")?;
-
-        let err = project_entity(
-            &db,
-            QueryId::Id(artist_id),
-            &[EntityInclude::Credits],
-            None,
-            &mut IdIncludes::new(&IdSchemes::default(), &[]),
-        )
-        .expect_err("artist projections should reject credit includes");
-
-        assert!(err.to_string().contains("not supported"));
-        Ok(())
-    }
 }

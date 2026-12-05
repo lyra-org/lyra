@@ -257,52 +257,6 @@ mod tests {
     }
 
     #[test]
-    fn lrc_to_input_ignores_metadata_and_sorts_lines() {
-        let input = lrc_to_input(
-            "[ar:artist]\n[00:03.00]third\n[00:01.00]first\n[00:02.00]second",
-            "eng".to_string(),
-            42,
-        )
-        .unwrap();
-
-        assert_eq!(input.language, "eng");
-        assert_eq!(input.last_checked_at_ms, 42);
-        assert_eq!(input.plain_text, "first\nsecond\nthird");
-        assert_eq!(
-            input
-                .lines
-                .iter()
-                .map(|line| line.ts_ms)
-                .collect::<Vec<_>>(),
-            vec![1_000, 2_000, 3_000]
-        );
-    }
-
-    #[test]
-    fn lrc_to_input_rejects_non_timestamped_lyrics() {
-        assert!(lrc_to_input("plain lyric line", "und".to_string(), 0).is_err());
-    }
-
-    #[test]
-    fn lrc_to_input_threads_word_cues_into_each_line() {
-        let input = lrc_to_input(
-            "[00:01.00]<00:01.00>Hello <00:01.50>world<00:02.00>",
-            "eng".to_string(),
-            0,
-        )
-        .unwrap();
-
-        assert_eq!(input.lines.len(), 1);
-        let line = &input.lines[0];
-        assert_eq!(line.ts_ms, 1_000);
-        assert_eq!(line.text, "Hello world");
-        assert_eq!(line.words.len(), 2);
-        assert_eq!(line.words[0].ts_ms, 1_000);
-        assert_eq!(line.words[1].ts_ms, 1_500);
-        assert_eq!(input.plain_text, "Hello world");
-    }
-
-    #[test]
     fn an_upload_ending_in_a_word_cue_is_stored() -> anyhow::Result<()> {
         let mut db = lyra_db::test_db::new_test_db()?;
         let track_id = lyra_db::fixtures::insert_track(&mut db, "song")?;

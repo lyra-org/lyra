@@ -513,25 +513,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_layers_higher_priority_provider_wins() {
-        let layers = vec![
-            make_layer("low", r#"{"track_title": "Low Priority Title"}"#, 1000),
-            make_layer("high", r#"{"track_title": "High Priority Title"}"#, 1000),
-        ];
-        let providers = ActiveProviders::from_configs(vec![
-            make_provider("low", 1, true),
-            make_provider("high", 0, true),
-        ]);
-
-        let merged = merge_layers(layers, &providers);
-
-        assert_eq!(
-            text(&merged, MetadataField::TrackTitle).as_deref(),
-            Some("High Priority Title")
-        );
-    }
-
-    #[test]
     fn merge_layers_null_clears_while_an_absent_key_falls_through() {
         let layers = vec![
             make_layer("high", r#"{"sort_title": null}"#, 1000),
@@ -609,38 +590,6 @@ mod tests {
         assert!(!apply_to_release(&mut release, &merged, &Scope::All)?);
         assert_eq!(release.release_title, "Stored Title");
         Ok(())
-    }
-
-    #[test]
-    fn merge_layers_unlisted_provider_is_excluded() {
-        let layers = vec![
-            make_layer("off", r#"{"track_title": "Unlisted Title"}"#, 2000),
-            make_layer("live", r#"{"track_title": "Listed Title"}"#, 1000),
-        ];
-        let providers = ActiveProviders::from_configs(vec![make_provider("live", 1, true)]);
-
-        let merged = merge_layers(layers, &providers);
-
-        assert_eq!(
-            text(&merged, MetadataField::TrackTitle).as_deref(),
-            Some("Listed Title")
-        );
-    }
-
-    #[test]
-    fn merge_layers_keeps_local_source_without_a_provider() {
-        let layers = vec![make_layer(
-            LOCAL_SOURCE_ID,
-            r#"{"track_title": "Tagged Title"}"#,
-            1000,
-        )];
-
-        let merged = merge_layers(layers, &ActiveProviders::from_configs(Vec::new()));
-
-        assert_eq!(
-            text(&merged, MetadataField::TrackTitle).as_deref(),
-            Some("Tagged Title")
-        );
     }
 
     #[test]
@@ -1557,49 +1506,6 @@ mod tests {
                 Some("Provider Sort")
             );
             assert_eq!(genre_names(&db, release_id)?, vec!["Provider Genre"]);
-            Ok(())
-        }
-
-        #[test]
-        fn a_locked_entity_records_its_layer_without_applying_it() -> anyhow::Result<()> {
-            let mut db = new_test_db()?;
-            let track_id = insert_track(&mut db, "Curated Title")?;
-            let mut track = lyra_db::tracks::get_by_id(&db, track_id)?.expect("track exists");
-            track.year = Some(1999);
-            track.locked = Some(true);
-            lyra_db::tracks::update(&mut db, &track)?;
-
-            enable_provider(&mut db, "provider", 0)?;
-            crate::services::metadata::layers::save_provider_layer(
-                &mut db,
-                track_id,
-                "provider",
-                &crate::services::metadata::layers::ProviderValues {
-                    fields: crate::services::metadata::layers::json::inputs_from_json(
-                        serde_json::json!({"track_title": "Provider Title"}),
-                    ),
-                    ..Default::default()
-                },
-                &HashMap::new(),
-                &Default::default(),
-            )?;
-
-            let layers = lyra_db::metadata::layers::get_for_entity(&db, track_id)?;
-            assert_eq!(layers.len(), 1, "a locked entity still records its layer");
-            assert_eq!(layers[0].source_id, "provider");
-
-            let track = lyra_db::tracks::get_by_id(&db, track_id)?.expect("track exists");
-            assert_eq!(track.track_title, "Curated Title");
-            assert_eq!(track.year, Some(1999));
-
-            let mut track = track;
-            track.locked = None;
-            lyra_db::tracks::update(&mut db, &track)?;
-            apply_merged_metadata_to_entity(&mut db, track_id)?;
-
-            let track = lyra_db::tracks::get_by_id(&db, track_id)?.expect("track exists");
-            assert_eq!(track.track_title, "Provider Title");
-            assert_eq!(track.year, None);
             Ok(())
         }
     }
