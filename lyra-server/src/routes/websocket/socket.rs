@@ -12,7 +12,6 @@ use axum::extract::ws::{
     WebSocket,
 };
 use tokio::sync::{
-    broadcast,
     mpsc,
     watch,
 };
@@ -26,12 +25,9 @@ use crate::services::auth::{
     CredentialHolder,
     Principal,
 };
-use crate::services::playback_sessions::{
-    self,
-    subscribe_playback_events,
-    watch_connection_changes,
-};
+use crate::services::playback_sessions;
 use crate::services::remote::{
+    channels::watch_connection_changes,
     commands,
     constants::{
         AUTH_CHECK_INTERVAL,
@@ -44,6 +40,7 @@ use crate::services::remote::{
     events::{
         self,
         ConnectionEvents,
+        UserEvents,
     },
     lifecycle::{
         self,
@@ -119,13 +116,12 @@ pub(super) async fn run(
     let mut ping_interval = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
     let mut auth_interval = interval_at(Instant::now() + AUTH_CHECK_INTERVAL, AUTH_CHECK_INTERVAL);
     let user_public_id = principal.user_public_id.clone();
-    let mut event_rx = subscribe_playback_events(&user_public_id);
+    let mut user_events = UserEvents::subscribe(&user_public_id);
     let mut connection_changes = watch_connection_changes(&user_public_id);
     let mut connection_events = ConnectionEvents::default();
     let mut awaiting_pong = false;
     let mut pong_deadline: Option<Instant> = None;
     let mut consecutive_auth_errors: u32 = 0;
-    let mut sync_required_pending = false;
     let mut handoff_responses = JoinSet::new();
 
     'session: {
@@ -203,30 +199,12 @@ pub(super) async fn run(
                     }
                 }
 
-                result = event_rx.recv() => {
-                    match result {
-                        Ok(payload) => {
-                            if let Some(msg) = events::playback_event_message(
-                                payload,
-                                &user_public_id,
-                                &principal.accessible_library_ids,
-                            ) {
-                                if !send(&mut socket, msg).await {
-                                    break;
-                                }
-                                sync_required_pending = false;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::debug!(connection_id, skipped, "broadcast lagged");
-                            if !events::mark_sync_required_pending(&mut sync_required_pending) {
-                                continue;
-                            }
-                            if !send(&mut socket, events::sync_required_message()).await {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
+                event = user_events.next(&principal.accessible_library_ids) => {
+                    let Some(msg) = event else {
+                        break;
+                    };
+                    if !send(&mut socket, msg).await {
+                        break;
                     }
                 }
 
@@ -303,7 +281,7 @@ pub(super) async fn run(
     }
 
     commands::abort_handoff_responses(&mut handoff_responses).await;
-    drop(event_rx);
+    drop(user_events);
     drop(connection_changes);
     lifecycle::disconnect(connection_id, &user_public_id).await;
 }

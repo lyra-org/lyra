@@ -16,6 +16,11 @@ use agdb::{
     QueryBuilder,
 };
 
+use serde::{
+    Deserialize,
+    Serialize,
+};
+
 use super::DbAccess;
 
 const POSITION_KEY: &str = "bookmark_position_ms";
@@ -27,16 +32,18 @@ const UPDATED_AT_KEY: &str = "bookmark_updated_at_ms";
 pub const MAX_COMMENT_CHARS: usize = 1000;
 
 /// A user's saved place in a track.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bookmark {
     pub position_ms: u64,
     pub comment: Option<String>,
     pub created_at_ms: i64,
+    /// When the bookmark was last set.
     pub updated_at_ms: i64,
 }
 
-/// Sets the user's bookmark of the target, keeping when it was first created. An empty
-/// comment is stored as none.
+/// Sets the user's bookmark of the target, keeping when it was first created, and returns it as
+/// stored. An empty comment is stored as none.
 pub fn upsert(
     db: &mut impl DbAccess,
     user_db_id: DbId,
@@ -44,7 +51,7 @@ pub fn upsert(
     position_ms: u64,
     comment: Option<&str>,
     now_ms: i64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Bookmark> {
     let comment = comment.filter(|comment| !comment.is_empty());
     if comment.is_some_and(|comment| comment.chars().count() > MAX_COMMENT_CHARS) {
         anyhow::bail!(
@@ -68,24 +75,24 @@ pub fn upsert(
             now_ms,
         ),
     };
-    write_values(db, edge_id, position_ms, comment, created_at_ms, now_ms)
+    let bookmark = Bookmark {
+        position_ms,
+        comment: comment.map(str::to_string),
+        created_at_ms,
+        updated_at_ms: now_ms,
+    };
+    write_values(db, edge_id, &bookmark)?;
+    Ok(bookmark)
 }
 
-fn write_values(
-    db: &mut impl DbAccess,
-    edge_id: DbId,
-    position_ms: u64,
-    comment: Option<&str>,
-    created_at_ms: i64,
-    updated_at_ms: i64,
-) -> anyhow::Result<()> {
+fn write_values(db: &mut impl DbAccess, edge_id: DbId, bookmark: &Bookmark) -> anyhow::Result<()> {
     let mut values = vec![
-        (POSITION_KEY, position_ms).into(),
-        (CREATED_AT_KEY, created_at_ms).into(),
-        (UPDATED_AT_KEY, updated_at_ms).into(),
+        (POSITION_KEY, bookmark.position_ms).into(),
+        (CREATED_AT_KEY, bookmark.created_at_ms).into(),
+        (UPDATED_AT_KEY, bookmark.updated_at_ms).into(),
     ];
-    match comment {
-        Some(comment) => values.push((COMMENT_KEY, comment).into()),
+    match &bookmark.comment {
+        Some(comment) => values.push((COMMENT_KEY, comment.as_str()).into()),
         None => {
             db.exec_mut(
                 QueryBuilder::remove()
@@ -198,14 +205,7 @@ pub fn retarget(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<
                 moved,
             ),
         };
-        write_values(
-            db,
-            edge_id,
-            bookmark.position_ms,
-            bookmark.comment.as_deref(),
-            bookmark.created_at_ms,
-            bookmark.updated_at_ms,
-        )?;
+        write_values(db, edge_id, &bookmark)?;
     }
     Ok(())
 }
@@ -344,17 +344,18 @@ mod tests {
         let target = create_node(&mut db)?;
 
         upsert(&mut db, user, target, 1_000, Some("intro"), 100)?;
-        upsert(&mut db, user, target, 2_000, None, 200)?;
+        let stored = upsert(&mut db, user, target, 2_000, None, 200)?;
 
         assert_eq!(
-            get(&db, user, target)?,
-            Some(Bookmark {
+            stored,
+            Bookmark {
                 position_ms: 2_000,
                 comment: None,
                 created_at_ms: 100,
                 updated_at_ms: 200,
-            })
+            }
         );
+        assert_eq!(get(&db, user, target)?, Some(stored));
         assert_eq!(target_ids(&db, user)?, HashSet::from([target]));
         Ok(())
     }

@@ -6,8 +6,12 @@
 //! Users, connections and playbacks for remote control tests.
 
 use agdb::DbId;
-use tokio::sync::watch;
+use tokio::sync::{
+    broadcast,
+    watch,
+};
 
+use super::messages::EventMessage;
 use super::registry;
 use crate::services::STATE;
 use crate::services::auth::Principal;
@@ -22,6 +26,21 @@ use crate::services::playbacks::{
 };
 use crate::services::testing;
 use lyra_db::PlaybackState;
+
+/// Every event a socket's receiver holds, failing when it lagged or closed, so an empty list means
+/// none were sent.
+pub(crate) fn received_events(
+    receiver: &mut broadcast::Receiver<EventMessage>,
+) -> Vec<EventMessage> {
+    let mut events = Vec::new();
+    loop {
+        match receiver.try_recv() {
+            Ok(event) => events.push(event),
+            Err(broadcast::error::TryRecvError::Empty) => return events,
+            Err(error) => panic!("events were lost: {error}"),
+        }
+    }
+}
 
 pub(crate) struct TestUser {
     pub(crate) db_id: DbId,

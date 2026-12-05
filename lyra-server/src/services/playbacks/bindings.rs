@@ -115,7 +115,7 @@ fn notify_binding_changes(user_public_ids: impl IntoIterator<Item = String>) {
     let mut notified = Vec::<String>::new();
     for user_public_id in user_public_ids {
         if !notified.contains(&user_public_id) {
-            playback_sessions::notify_connection_change(&user_public_id);
+            crate::services::remote::channels::notify_connection_change(&user_public_id);
             notified.push(user_public_id);
         }
     }

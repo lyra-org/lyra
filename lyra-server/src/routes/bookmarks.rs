@@ -73,30 +73,6 @@ struct SetBookmarkRequest {
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Serialize)]
-struct BookmarkResponse {
-    position_ms: u64,
-    comment: Option<String>,
-    created_at_ms: i64,
-    #[cfg_attr(
-        feature = "docgen",
-        schemars(description = "When the bookmark was last set.")
-    )]
-    updated_at_ms: i64,
-}
-
-impl From<Bookmark> for BookmarkResponse {
-    fn from(bookmark: Bookmark) -> Self {
-        Self {
-            position_ms: bookmark.position_ms,
-            comment: bookmark.comment,
-            created_at_ms: bookmark.created_at_ms,
-            updated_at_ms: bookmark.updated_at_ms,
-        }
-    }
-}
-
-#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
-#[derive(Serialize)]
 struct BookmarkStateResponse {
     #[cfg_attr(
         feature = "docgen",
@@ -104,7 +80,7 @@ struct BookmarkStateResponse {
             description = "The authenticated user's bookmark, or null when the track has none or is missing, not a track, or not visible."
         )
     )]
-    bookmark: Option<BookmarkResponse>,
+    bookmark: Option<Bookmark>,
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
@@ -128,7 +104,7 @@ struct CheckBookmarksResponse {
             description = "Dense `{ [submitted_id]: bookmark | null }` map. Duplicate IDs collapse to one key."
         )
     )]
-    bookmarks: HashMap<String, Option<BookmarkResponse>>,
+    bookmarks: HashMap<String, Option<Bookmark>>,
 }
 
 async fn set_bookmark(
@@ -160,9 +136,7 @@ async fn get_bookmark(
         Some(track_db_id) => bookmark_service::get_for_principal(&db, &principal, track_db_id)?,
         None => None,
     };
-    Ok(Json(BookmarkStateResponse {
-        bookmark: bookmark.map(BookmarkResponse::from),
-    }))
+    Ok(Json(BookmarkStateResponse { bookmark }))
 }
 
 async fn delete_bookmark(
@@ -187,12 +161,7 @@ async fn check_bookmarks(
         &headers,
         request.track_ids,
         "bookmark check",
-        |db, principal, ids| {
-            Ok(bookmark_service::for_principal(db, principal, ids)?
-                .into_iter()
-                .map(|(id, bookmark)| (id, BookmarkResponse::from(bookmark)))
-                .collect())
-        },
+        bookmark_service::for_principal,
     )
     .await?;
     Ok(Json(CheckBookmarksResponse { bookmarks }))

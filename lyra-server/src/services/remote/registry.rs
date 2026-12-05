@@ -19,6 +19,7 @@ use tokio::sync::{
     watch,
 };
 
+use super::channels;
 use super::constants::{
     CloseReason,
     MAX_CONNECTIONS_PER_USER,
@@ -223,7 +224,7 @@ pub(crate) async fn register(
         close,
         command_tx,
     )?;
-    playback_sessions::notify_connection_change(&user_public_id);
+    channels::notify_connection_change(&user_public_id);
     let public_id = registry.connections[&connection_id].public_id.clone();
     Ok(RegisterResult {
         connection_id,
@@ -240,7 +241,7 @@ pub(crate) async fn set_supported_commands(
     let mut registry = REGISTRY.write().await;
     if let Some(handle) = registry.connections.get_mut(&connection_id) {
         handle.supported_commands = commands;
-        playback_sessions::notify_connection_change(&handle.user_public_id);
+        channels::notify_connection_change(&handle.user_public_id);
         true
     } else {
         false
@@ -525,7 +526,7 @@ pub(crate) async fn unregister_with<T>(
     let observed = before_removal(registry.connections.get(&connection_id)?);
     let handle = registry.remove(connection_id)?;
     drop(registry);
-    playback_sessions::notify_connection_change(&handle.user_public_id);
+    channels::notify_connection_change(&handle.user_public_id);
     Some((handle, observed))
 }
 

@@ -10,6 +10,9 @@ use std::collections::{
     HashSet,
 };
 
+use tokio::sync::broadcast;
+
+use super::channels;
 use super::connections::{
     self,
     UserConnection,
@@ -39,31 +42,50 @@ fn playback_event_visible_to_connection(
             .is_some_and(|library_id| accessible_library_ids.contains(library_id))
 }
 
-pub(crate) fn mark_sync_required_pending(sync_required_pending: &mut bool) -> bool {
-    if *sync_required_pending {
-        false
-    } else {
-        *sync_required_pending = true;
-        true
+/// The user's events as one socket receives them. Events that were dropped can't be replayed,
+/// so each time a socket lags it is sent a `sync_required` to refetch state over REST.
+pub(crate) struct UserEvents {
+    user_public_id: String,
+    receiver: broadcast::Receiver<EventMessage>,
+}
+
+impl UserEvents {
+    pub(crate) fn subscribe(user_public_id: &str) -> Self {
+        Self {
+            user_public_id: user_public_id.to_string(),
+            receiver: channels::subscribe_events(user_public_id),
+        }
     }
-}
 
-/// The event a connection is sent for a playback update, when it may see it.
-pub(crate) fn playback_event_message(
-    payload: PlaybackUpdatePayload,
-    user_public_id: &str,
-    accessible_library_ids: &HashSet<String>,
-) -> Option<OutgoingMessage> {
-    playback_event_visible_to_connection(&payload, user_public_id, accessible_library_ids)
-        .then_some(OutgoingMessage::Event(EventMessage::PlaybackStateChanged(
-            payload,
-        )))
-}
-
-/// Tells a connection that missed playback events to resync its state via REST, since they
-/// can't be replayed.
-pub(crate) fn sync_required_message() -> OutgoingMessage {
-    OutgoingMessage::Event(EventMessage::SyncRequired(SyncRequired {}))
+    /// The next message for a socket that sees the libraries in `accessible_library_ids`, or
+    /// `None` once the channel closed. Cancel-safe: an event is taken only when it is returned.
+    pub(crate) async fn next(
+        &mut self,
+        accessible_library_ids: &HashSet<String>,
+    ) -> Option<OutgoingMessage> {
+        loop {
+            match self.receiver.recv().await {
+                Ok(EventMessage::PlaybackStateChanged(payload))
+                    if !playback_event_visible_to_connection(
+                        &payload,
+                        &self.user_public_id,
+                        accessible_library_ids,
+                    ) => {}
+                Ok(event) => return Some(OutgoingMessage::Event(event)),
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::debug!(
+                        user_public_id = %self.user_public_id,
+                        skipped,
+                        "user events lagged"
+                    );
+                    return Some(OutgoingMessage::Event(EventMessage::SyncRequired(
+                        SyncRequired {},
+                    )));
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
 }
 
 /// The user's connections now, for a socket's connection events; `None` when they can't be read,
@@ -329,8 +351,7 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         fixture::init().await?;
         let alice = fixture::user("alice").await?;
-        let mut alice_changes =
-            playback_sessions::watch_connection_changes(&alice.principal.user_public_id);
+        let mut alice_changes = channels::watch_connection_changes(&alice.principal.user_public_id);
         let speaker = fixture::connect(&alice, "speaker").await?;
         let (first, _) = fixture::drive_new_playback(&alice, "speaker").await?;
         notified(&mut alice_changes);
@@ -359,8 +380,7 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         fixture::init().await?;
         let alice = fixture::user("alice").await?;
-        let mut alice_changes =
-            playback_sessions::watch_connection_changes(&alice.principal.user_public_id);
+        let mut alice_changes = channels::watch_connection_changes(&alice.principal.user_public_id);
         let speaker = fixture::connect(&alice, "speaker").await?;
         let (playback_id, _) = fixture::drive_new_playback(&alice, "speaker").await?;
         let mut events = ConnectionEvents::default();
@@ -431,8 +451,7 @@ mod tests {
         let mut events = ConnectionEvents::default();
         let connections = current_connections(&alice.principal).await.unwrap();
         events.connected(&speaker.public_id, &connections);
-        let mut alice_changes =
-            playback_sessions::watch_connection_changes(&alice.principal.user_public_id);
+        let mut alice_changes = channels::watch_connection_changes(&alice.principal.user_public_id);
 
         let dispatched_at_ms = playback_sessions::now_ms()?;
         crate::services::playbacks::bindings::mark_command_dispatched(
@@ -474,8 +493,7 @@ mod tests {
         let degraded_at = connections::list(&alice.principal, dispatched_at_ms + 30_000).await?;
         events.connected(&speaker.public_id, &degraded_at);
         assert!(degraded_at[0].remote_control_degraded);
-        let mut alice_changes =
-            playback_sessions::watch_connection_changes(&alice.principal.user_public_id);
+        let mut alice_changes = channels::watch_connection_changes(&alice.principal.user_public_id);
 
         let first_session_public_id = {
             let db = crate::services::STATE.db.read().await;
@@ -502,7 +520,7 @@ mod tests {
 
     #[tokio::test]
     async fn connection_changes_notify_only_that_users_sockets() -> anyhow::Result<()> {
-        use crate::services::playback_sessions::watch_connection_changes;
+        use crate::services::remote::channels::watch_connection_changes;
         let _guard = crate::services::testing::runtime_test_lock().await;
         fixture::init().await?;
         let alice = fixture::user("alice").await?;
@@ -544,6 +562,82 @@ mod tests {
             played_ms: 0,
             updated_at_ms: 0,
         }
+    }
+
+    fn next_now(events: &mut UserEvents, accessible: &HashSet<String>) -> Option<EventMessage> {
+        use futures::FutureExt;
+        match events.next(accessible).now_or_never()? {
+            Some(OutgoingMessage::Event(event)) => Some(event),
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_socket_is_sent_sync_required_for_every_lag_of_any_kind_of_event() {
+        use super::super::messages::{
+            FavoriteChanged,
+            RatingChanged,
+        };
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
+        let accessible = HashSet::from(["library-a".to_string()]);
+        let mut events = UserEvents::subscribe("user-a");
+        let event = |index: usize| match index % 3 {
+            0 => EventMessage::PlaybackStateChanged(payload("user-a", Some("library-a"))),
+            1 => EventMessage::FavoriteChanged(FavoriteChanged {
+                target_id: format!("target-{index}"),
+                target_type: lyra_db::favorites::FavoriteKind::Track,
+                favorited: true,
+            }),
+            _ => EventMessage::RatingChanged(RatingChanged {
+                target_id: format!("target-{index}"),
+                target_type: lyra_db::entities::MetadataEntityType::Release,
+                rating: Some(4),
+            }),
+        };
+        let flood = |from: usize| {
+            for index in from..=from + channels::EVENT_CAPACITY {
+                channels::publish_event("user-a", event(index));
+            }
+        };
+
+        flood(0);
+        assert_eq!(
+            next_now(&mut events, &accessible),
+            Some(EventMessage::SyncRequired(SyncRequired {}))
+        );
+        flood(1000);
+        assert_eq!(
+            next_now(&mut events, &accessible),
+            Some(EventMessage::SyncRequired(SyncRequired {})),
+            "a second lag before any event reached the socket is announced again",
+        );
+        assert_eq!(next_now(&mut events, &accessible), Some(event(1001)));
+        while let Some(event) = next_now(&mut events, &accessible) {
+            assert_ne!(event, EventMessage::SyncRequired(SyncRequired {}));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_socket_skips_playbacks_of_libraries_it_cant_see_but_not_caller_state() {
+        use super::super::messages::FavoriteChanged;
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
+        let accessible = HashSet::from(["library-a".to_string()]);
+        let mut events = UserEvents::subscribe("user-a");
+        let favorite = EventMessage::FavoriteChanged(FavoriteChanged {
+            target_id: "target".to_string(),
+            target_type: lyra_db::favorites::FavoriteKind::Playlist,
+            favorited: true,
+        });
+
+        channels::publish_event(
+            "user-a",
+            EventMessage::PlaybackStateChanged(payload("user-a", Some("library-b"))),
+        );
+        channels::publish_event("user-a", favorite.clone());
+        assert_eq!(next_now(&mut events, &accessible), Some(favorite));
+        assert_eq!(next_now(&mut events, &accessible), None);
     }
 
     #[test]

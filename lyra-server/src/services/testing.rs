@@ -494,6 +494,7 @@ mod test_state {
     /// A plugin runtime stand-in that keeps the updates services hand it.
     #[derive(Default)]
     pub(crate) struct RecordingDispatch {
+        playback_updates: StdMutex<Vec<crate::services::playback_sessions::PlaybackUpdatePayload>>,
         listen_updates: StdMutex<Vec<crate::services::listens::ListenUpdatePayload>>,
         favorite_updates: StdMutex<Vec<crate::services::favorites::FavoriteUpdatePayload>>,
         rating_updates: StdMutex<Vec<crate::services::ratings::RatingUpdatePayload>>,
@@ -501,6 +502,15 @@ mod test_state {
     }
 
     impl RecordingDispatch {
+        pub(crate) fn playback_updates(
+            &self,
+        ) -> Vec<crate::services::playback_sessions::PlaybackUpdatePayload> {
+            self.playback_updates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
         pub(crate) fn listen_updates(&self) -> Vec<crate::services::listens::ListenUpdatePayload> {
             self.listen_updates
                 .lock()
@@ -577,8 +587,12 @@ mod test_state {
 
         fn dispatch_playback_update(
             &self,
-            _payload: crate::services::playback_sessions::PlaybackUpdatePayload,
+            payload: crate::services::playback_sessions::PlaybackUpdatePayload,
         ) -> anyhow::Result<()> {
+            self.playback_updates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(payload);
             Ok(())
         }
 

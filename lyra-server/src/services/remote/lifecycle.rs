@@ -7,16 +7,14 @@
 
 use std::collections::HashSet;
 
+use super::channels;
 use super::registry::{
     self,
     ConnectionId,
 };
 use crate::services::STATE;
 use crate::services::auth;
-use crate::services::playback_sessions::{
-    self as playbacks,
-    unsubscribe_playback_events,
-};
+use crate::services::playback_sessions as playbacks;
 use crate::services::playbacks::bindings::{
     self,
     ConnectionKey,
@@ -151,7 +149,7 @@ pub(crate) async fn confirm_registration(
 
 /// Releases what a closed connection held and pauses the playback it was driving.
 pub(crate) async fn disconnect(connection_id: ConnectionId, user_public_id: &str) {
-    unsubscribe_playback_events(user_public_id);
+    channels::unsubscribe_events(user_public_id);
     if let Some(closed) = close(connection_id).await {
         tracing::info!(
             connection_id,

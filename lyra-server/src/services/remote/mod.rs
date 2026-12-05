@@ -3,6 +3,7 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+pub(crate) mod channels;
 pub(crate) mod commands;
 pub(crate) mod connections;
 pub(crate) mod constants;

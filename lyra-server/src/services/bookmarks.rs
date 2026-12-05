@@ -21,6 +21,13 @@ use serde::Serialize;
 use crate::services::{
     auth::Principal,
     plugin_dispatch::send_update,
+    remote::{
+        channels,
+        messages::{
+            BookmarkChanged,
+            EventMessage,
+        },
+    },
 };
 use lyra_db::{
     bookmarks::{
@@ -53,30 +60,46 @@ pub(crate) enum BookmarkEvent {
     Removed,
 }
 
-fn update(
+/// What plugins are told of a committed change, and the bookmark it left.
+type Change = (BookmarkUpdatePayload, Option<Bookmark>);
+
+fn change(
     db: &impl lyra_db::DbAccess,
     principal: &Principal,
     track_db_id: DbId,
-    position_ms: Option<u64>,
-) -> anyhow::Result<Option<BookmarkUpdatePayload>> {
+    bookmark: Option<Bookmark>,
+) -> anyhow::Result<Option<Change>> {
     Ok(
-        lyra_db::lookup::find_id_by_db_id(db, track_db_id)?.map(|track_id| BookmarkUpdatePayload {
-            event: if position_ms.is_some() {
-                BookmarkEvent::Set
-            } else {
-                BookmarkEvent::Removed
-            },
-            user_id: principal.user_public_id.clone(),
-            track_id,
-            position_ms,
+        lyra_db::lookup::find_id_by_db_id(db, track_db_id)?.map(|track_id| {
+            let update = BookmarkUpdatePayload {
+                event: if bookmark.is_some() {
+                    BookmarkEvent::Set
+                } else {
+                    BookmarkEvent::Removed
+                },
+                user_id: principal.user_public_id.clone(),
+                track_id,
+                position_ms: bookmark.as_ref().map(|bookmark| bookmark.position_ms),
+            };
+            (update, bookmark)
         }),
     )
 }
 
-/// Announces the change a committed write made, if it made one.
-fn announce<T>(written: (T, Option<BookmarkUpdatePayload>)) -> T {
-    let (outcome, update) = written;
-    if let Some(update) = update {
+/// Announces the change a committed write made, if it made one, to plugins, and to the user's
+/// sockets when the caller may see the track.
+fn announce(written: (MutationOutcome, Option<Change>)) -> MutationOutcome {
+    let (outcome, change) = written;
+    if let Some((update, bookmark)) = change {
+        if outcome == MutationOutcome::Applied {
+            channels::publish_event(
+                &update.user_id,
+                EventMessage::BookmarkChanged(BookmarkChanged {
+                    track_id: update.track_id.clone(),
+                    bookmark,
+                }),
+            );
+        }
         send_update("bookmark", |dispatch| {
             dispatch.dispatch_bookmark_update(update)
         });
@@ -124,7 +147,7 @@ impl BookmarkInput {
 }
 
 /// Sets the caller's bookmark of a track it can see, clamping the position to the track's
-/// duration when that is known, and announcing it to plugins.
+/// duration when that is known, and announcing it.
 pub(crate) fn set_for_principal(
     db: &mut DbAny,
     principal: &Principal,
@@ -141,7 +164,7 @@ pub(crate) fn set_for_principal(
         let position_ms = duration_ms.map_or(input.position_ms, |duration| {
             input.position_ms.min(duration)
         });
-        lyra_db::bookmarks::upsert(
+        let bookmark = lyra_db::bookmarks::upsert(
             t,
             principal.require(t)?,
             track_db_id,
@@ -149,15 +172,16 @@ pub(crate) fn set_for_principal(
             input.comment.as_deref(),
             now_ms,
         )?;
-        let update = update(t, principal, track_db_id, Some(position_ms))?;
-        Ok((MutationOutcome::Applied, update))
+        let change = change(t, principal, track_db_id, Some(bookmark))?;
+        Ok((MutationOutcome::Applied, change))
     })
     .map(announce)
 }
 
 /// Clears the caller's bookmark even of a track it can no longer see, so stored state can be
 /// removed after access changes. A hidden track still answers `NotTargetable`, so removal does
-/// not reveal that it exists. A bookmark that was cleared is announced to plugins.
+/// not reveal that it exists. A bookmark that was cleared is announced to plugins, and to the
+/// user's sockets only when the caller still sees the track.
 pub(crate) fn remove_for_principal(
     db: &mut DbAny,
     principal: &Principal,
@@ -167,8 +191,8 @@ pub(crate) fn remove_for_principal(
         if !is_track(t, track_db_id)? {
             return Ok((MutationOutcome::NotTargetable, None));
         }
-        let update = if lyra_db::bookmarks::remove(t, principal.require(t)?, track_db_id)? {
-            update(t, principal, track_db_id, None)?
+        let change = if lyra_db::bookmarks::remove(t, principal.require(t)?, track_db_id)? {
+            change(t, principal, track_db_id, None)?
         } else {
             None
         };
@@ -177,7 +201,7 @@ pub(crate) fn remove_for_principal(
         } else {
             MutationOutcome::NotTargetable
         };
-        Ok((outcome, update))
+        Ok((outcome, change))
     })
     .map(announce)
 }
@@ -293,35 +317,75 @@ mod tests {
     fn every_change_to_a_bookmark_is_announced_once() -> anyhow::Result<()> {
         let mut setup = setup("announced")?;
         let dispatch = crate::services::testing::record_plugin_dispatch();
+        let hidden = track(&mut setup, None)?;
+        let hidden_id = lyra_db::lookup::find_id_by_db_id(&setup.db, hidden)?.unwrap();
         let track = track(&mut setup, Some(60_000))?;
         let track_id = lyra_db::lookup::find_id_by_db_id(&setup.db, track)?.unwrap();
-        let hidden = insert_track(&mut setup.db, "Hidden")?;
         let principal = setup.principal.clone();
+        let without_access = Principal::for_user(&setup.db, setup.user, Vec::new(), HashSet::new());
+        let other = users::create(&mut setup.db, &test_user("bob")?)?;
+        let other_id = lyra_db::lookup::find_id_by_db_id(&setup.db, other)?.unwrap();
+        let mut sockets = channels::subscribe_events(&principal.user_public_id);
+        let mut other_sockets = channels::subscribe_events(&other_id);
+        let db = &mut setup.db;
         let announced = || dispatch.bookmark_updates();
 
         // Nothing changes: a track that can't be bookmarked, and no bookmark to clear.
-        set_for_principal(&mut setup.db, &principal, hidden, &input(1_000, None))?;
-        remove_for_principal(&mut setup.db, &principal, track)?;
+        set_for_principal(db, &without_access, hidden, &input(1_000, None))?;
+        remove_for_principal(db, &principal, track)?;
         assert_eq!(announced(), vec![]);
 
-        set_for_principal(&mut setup.db, &principal, track, &input(1_000, Some("a")))?;
-        set_for_principal(&mut setup.db, &principal, track, &input(90_000, None))?;
-        remove_for_principal(&mut setup.db, &principal, track)?;
+        set_for_principal(db, &principal, track, &input(1_000, Some("a")))?;
+        let first = get_for_principal(db, &principal, track)?.unwrap();
+        set_for_principal(db, &principal, track, &input(90_000, None))?;
+        let second = get_for_principal(db, &principal, track)?.unwrap();
+        remove_for_principal(db, &principal, track)?;
+        // A bookmark of a track the user no longer sees is still cleared, and announced to
+        // plugins.
+        set_for_principal(db, &principal, hidden, &input(5_000, None))?;
+        let hidden_bookmark = get_for_principal(db, &principal, hidden)?.unwrap();
+        assert_eq!(
+            remove_for_principal(db, &without_access, hidden)?,
+            MutationOutcome::NotTargetable
+        );
 
-        let update = |event, position_ms| BookmarkUpdatePayload {
+        let update = |event, track_id: &str, position_ms| BookmarkUpdatePayload {
             event,
             user_id: principal.user_public_id.clone(),
-            track_id: track_id.clone(),
+            track_id: track_id.to_string(),
             position_ms,
         };
         assert_eq!(
             announced(),
             vec![
-                update(BookmarkEvent::Set, Some(1_000)),
+                update(BookmarkEvent::Set, &track_id, Some(1_000)),
                 // Clamped to the track's duration, as stored.
-                update(BookmarkEvent::Set, Some(60_000)),
-                update(BookmarkEvent::Removed, None),
+                update(BookmarkEvent::Set, &track_id, Some(60_000)),
+                update(BookmarkEvent::Removed, &track_id, None),
+                update(BookmarkEvent::Set, &hidden_id, Some(5_000)),
+                update(BookmarkEvent::Removed, &hidden_id, None),
             ]
+        );
+        // The user's sockets are sent the bookmarks as stored, and hear only of the tracks they
+        // see, so a removal answered `NotTargetable` doesn't reveal that the hidden track exists.
+        let changed = |track_id: &str, bookmark| {
+            EventMessage::BookmarkChanged(BookmarkChanged {
+                track_id: track_id.to_string(),
+                bookmark,
+            })
+        };
+        assert_eq!(
+            crate::services::remote::testing::received_events(&mut sockets),
+            vec![
+                changed(&track_id, Some(first)),
+                changed(&track_id, Some(second)),
+                changed(&track_id, None),
+                changed(&hidden_id, Some(hidden_bookmark)),
+            ]
+        );
+        assert_eq!(
+            crate::services::remote::testing::received_events(&mut other_sockets),
+            vec![]
         );
         Ok(())
     }

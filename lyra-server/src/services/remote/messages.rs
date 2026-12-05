@@ -15,6 +15,11 @@ use asyncapi_rust::{
     AsyncApi,
     ToAsyncApiMessage,
 };
+use lyra_db::{
+    bookmarks::Bookmark,
+    entities::MetadataEntityType,
+    favorites::FavoriteKind,
+};
 use serde::{
     Deserialize,
     Serialize,
@@ -228,30 +233,76 @@ pub(crate) enum ResponseStatus {
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub(crate) enum EventMessage {
     /// A playback the connection may see changed state.
     PlaybackStateChanged(PlaybackUpdatePayload),
-    /// Events were dropped; refetch state over REST.
+    /// Events were dropped; refetch state over REST. Caller state cached per ID, such as
+    /// favorites, ratings and bookmarks, is stale: drop it, and the answers of checks sent before
+    /// this event.
     SyncRequired(SyncRequired),
-    /// Sent first on every connection, describing the connection itself.
+    /// Sent first on every connection, describing the connection itself. A new connection is
+    /// never sent `sync_required` for what happened before it, so a client drops caller state it
+    /// cached per ID, such as favorites, ratings and bookmarks, on every `connected`, and the
+    /// answers of checks sent before it.
     Connected(Connection),
     /// One of the user's connections opened, declared its capabilities, started or stopped
     /// driving a playback, or had its remote control degrade or recover.
     ConnectionUpdated(Connection),
     /// One of the user's connections closed.
     ConnectionClosed(ConnectionClosed),
+    /// The user favorited or unfavorited a target, from any client, plugins included. Only the
+    /// user's own changes are sent; a merge or deletion of the target sends none. For the
+    /// target, this event wins over the answer of a `POST /api/me/favorites/check` in flight
+    /// when it arrives.
+    FavoriteChanged(FavoriteChanged),
+    /// The user rated a target or cleared its rating, from any client, plugins included. Only the
+    /// user's own changes are sent; a merge or deletion of the target sends none. For the
+    /// target, this event wins over the answer of a `POST /api/me/ratings/check` in flight when
+    /// it arrives.
+    RatingChanged(RatingChanged),
+    /// The user set or removed their bookmark of a track, from any client, plugins included. Only
+    /// the user's own changes are sent; a merge or deletion of the track sends none. For the
+    /// track, this event wins over the answer of a `POST /api/me/bookmarks/check` in flight when
+    /// it arrives.
+    BookmarkChanged(BookmarkChanged),
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SyncRequired {}
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ConnectionClosed {
     pub(crate) id: String,
+}
+
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct FavoriteChanged {
+    pub(crate) target_id: String,
+    pub(crate) target_type: FavoriteKind,
+    /// Whether the user favorites the target now, as `POST /api/me/favorites/check` answers.
+    pub(crate) favorited: bool,
+}
+
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RatingChanged {
+    pub(crate) target_id: String,
+    pub(crate) target_type: MetadataEntityType,
+    /// The user's 1-5 rating now, or null once cleared, as `POST /api/me/ratings/check` answers.
+    pub(crate) rating: Option<u8>,
+}
+
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct BookmarkChanged {
+    pub(crate) track_id: String,
+    /// The user's bookmark now, or null once removed, as `POST /api/me/bookmarks/check` answers.
+    pub(crate) bookmark: Option<Bookmark>,
 }
 
 impl ResponseMessage {
@@ -316,6 +367,73 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&sync).unwrap(),
             serde_json::json!({ "type": "event", "event": "sync_required", "data": {} })
+        );
+    }
+
+    #[test]
+    fn caller_state_events_carry_the_check_responses_values() {
+        let favorite = OutgoingMessage::Event(EventMessage::FavoriteChanged(FavoriteChanged {
+            target_id: "release".to_string(),
+            target_type: FavoriteKind::Release,
+            favorited: false,
+        }));
+        assert_eq!(
+            serde_json::to_value(&favorite).unwrap(),
+            serde_json::json!({
+                "type": "event",
+                "event": "favorite_changed",
+                "data": { "target_id": "release", "target_type": "release", "favorited": false },
+            })
+        );
+        let cleared = OutgoingMessage::Event(EventMessage::RatingChanged(RatingChanged {
+            target_id: "artist".to_string(),
+            target_type: MetadataEntityType::Artist,
+            rating: None,
+        }));
+        assert_eq!(
+            serde_json::to_value(&cleared).unwrap(),
+            serde_json::json!({
+                "type": "event",
+                "event": "rating_changed",
+                "data": { "target_id": "artist", "target_type": "artist", "rating": null },
+            })
+        );
+        let bookmarked = OutgoingMessage::Event(EventMessage::BookmarkChanged(BookmarkChanged {
+            track_id: "track".to_string(),
+            bookmark: Some(Bookmark {
+                position_ms: 42_000,
+                comment: None,
+                created_at_ms: 100,
+                updated_at_ms: 200,
+            }),
+        }));
+        assert_eq!(
+            serde_json::to_value(&bookmarked).unwrap(),
+            serde_json::json!({
+                "type": "event",
+                "event": "bookmark_changed",
+                "data": {
+                    "track_id": "track",
+                    "bookmark": {
+                        "position_ms": 42_000,
+                        "comment": null,
+                        "created_at_ms": 100,
+                        "updated_at_ms": 200,
+                    },
+                },
+            })
+        );
+        let removed = OutgoingMessage::Event(EventMessage::BookmarkChanged(BookmarkChanged {
+            track_id: "track".to_string(),
+            bookmark: None,
+        }));
+        assert_eq!(
+            serde_json::to_value(&removed).unwrap(),
+            serde_json::json!({
+                "type": "event",
+                "event": "bookmark_changed",
+                "data": { "track_id": "track", "bookmark": null },
+            })
         );
     }
 

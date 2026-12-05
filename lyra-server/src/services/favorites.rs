@@ -22,6 +22,13 @@ use crate::services::auth::{
 };
 use crate::services::catalog::Viewer;
 use crate::services::plugin_dispatch::send_update;
+use crate::services::remote::{
+    channels,
+    messages::{
+        EventMessage,
+        FavoriteChanged,
+    },
+};
 use lyra_db::favorites::FavoriteKind;
 
 /// One change to a user's favorites, as plugins see it.
@@ -30,7 +37,7 @@ pub(crate) struct FavoriteUpdatePayload {
     pub event: FavoriteEvent,
     pub user_id: String,
     pub target_id: String,
-    pub target_type: &'static str,
+    pub target_type: FavoriteKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -53,16 +60,27 @@ fn update(
                 event,
                 user_id: principal.user_public_id.clone(),
                 target_id,
-                target_type: kind.as_str(),
+                target_type: kind,
             }
         }),
     )
 }
 
-/// Announces the change a committed write made, if it made one.
-fn announce<T>(written: (T, Option<FavoriteUpdatePayload>)) -> T {
+/// Announces the change a committed write made, if it made one, to plugins, and to the user's
+/// sockets when the caller may see the target.
+fn announce(written: (MutationOutcome, Option<FavoriteUpdatePayload>)) -> MutationOutcome {
     let (outcome, update) = written;
     if let Some(update) = update {
+        if outcome == MutationOutcome::Applied {
+            channels::publish_event(
+                &update.user_id,
+                EventMessage::FavoriteChanged(FavoriteChanged {
+                    target_id: update.target_id.clone(),
+                    target_type: update.target_type,
+                    favorited: update.event == FavoriteEvent::Added,
+                }),
+            );
+        }
         send_update("favorite", |dispatch| {
             dispatch.dispatch_favorite_update(update)
         });
@@ -343,6 +361,9 @@ mod tests {
         let (mut db, _state) = crate::services::testing::publishing_test_db()?;
         let dispatch = crate::services::testing::record_plugin_dispatch();
         let user = create_user(&mut db, "alice")?;
+        let other = create_user(&mut db, "bob")?;
+        let other_id = lyra_db::lookup::find_id_by_db_id(&db, other)?.expect("user id");
+        let mut other_sockets = channels::subscribe_events(&other_id);
         let library = insert_library(&mut db, "Favorites", "/tmp/lyra-favorites-announced")?;
         let library_id = lyra_db::lookup::find_id_by_db_id(&db, library)?.expect("library id");
         let track_id = nanoid();
@@ -351,6 +372,7 @@ mod tests {
         let hidden_id = nanoid();
         let hidden = create_track(&mut db, &hidden_id)?;
         let principal = principal_for(&db, user, HashSet::from([library_id]));
+        let mut sockets = channels::subscribe_events(&principal.user_public_id);
         let announced = || {
             dispatch
                 .favorite_updates()
@@ -380,11 +402,32 @@ mod tests {
         assert_eq!(
             announced(),
             vec![
-                (FavoriteEvent::Added, track_id.clone(), "track"),
-                (FavoriteEvent::Added, track_id.clone(), "track"),
-                (FavoriteEvent::Removed, track_id, "track"),
-                (FavoriteEvent::Removed, hidden_id, "track"),
+                (FavoriteEvent::Added, track_id.clone(), FavoriteKind::Track),
+                (FavoriteEvent::Added, track_id.clone(), FavoriteKind::Track),
+                (
+                    FavoriteEvent::Removed,
+                    track_id.clone(),
+                    FavoriteKind::Track
+                ),
+                (FavoriteEvent::Removed, hidden_id, FavoriteKind::Track),
             ]
+        );
+        // The user's sockets hear only of the targets they see, so a removal answered
+        // `NotTargetable` doesn't reveal that the hidden track exists.
+        let changed = |favorited| {
+            EventMessage::FavoriteChanged(FavoriteChanged {
+                target_id: track_id.clone(),
+                target_type: FavoriteKind::Track,
+                favorited,
+            })
+        };
+        assert_eq!(
+            crate::services::remote::testing::received_events(&mut sockets),
+            vec![changed(true), changed(true), changed(false)]
+        );
+        assert_eq!(
+            crate::services::remote::testing::received_events(&mut other_sockets),
+            vec![]
         );
         Ok(())
     }

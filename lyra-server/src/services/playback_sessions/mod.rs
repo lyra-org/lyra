@@ -40,16 +40,12 @@ pub(crate) use self::workflow::{
 pub(crate) use lyra_db::PlaybackSession;
 use lyra_db::PlaybackState;
 pub(crate) use updates::{
+    PlaybackDispatchBuckets,
     PlaybackUpdatePayload,
-    PlaybackUpdateRegistries,
     dispatch_evicted_updates,
     dispatch_evicted_updates_for_caller,
     dispatch_playback_update,
     dispatch_playback_update_for_caller,
-    notify_connection_change,
-    subscribe_playback_events,
-    unsubscribe_playback_events,
-    watch_connection_changes,
 };
 
 /// The grace a playing play stays live past the later of its last report and its planned end, and

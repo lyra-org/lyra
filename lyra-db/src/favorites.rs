@@ -16,6 +16,11 @@ use agdb::{
     QueryBuilder,
 };
 
+use serde::{
+    Deserialize,
+    Serialize,
+};
+
 use super::DbAccess;
 use super::graph::RetargetLookup;
 
@@ -25,7 +30,9 @@ const KIND_KEY: &str = "favorite_kind";
 const FIRST_FAVORITED_KEY: &str = "first_favorited_at_ms";
 const LAST_REFRESHED_KEY: &str = "last_refreshed_at_ms";
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FavoriteKind {
     Track,
     Release,

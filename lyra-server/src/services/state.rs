@@ -39,7 +39,7 @@ use crate::services::{
     hls::cleanup::HlsCleanupState,
     libraries::LibraryConfig,
     libraries::LibrarySyncRegistries,
-    playback_sessions::PlaybackUpdateRegistries,
+    playback_sessions::PlaybackDispatchBuckets,
     playbacks::{
         bindings::ConnectionBindings,
         socket_claims::SocketClaims,
@@ -164,7 +164,8 @@ pub(crate) struct GenerationState {
     pub(crate) providers: ProviderLocks,
     pub(crate) merge_journal: crate::services::metadata::merge_journal::MergeJournal,
     pub(crate) artist_references: crate::services::metadata::cleanup::ArtistReferences,
-    pub(crate) playback_updates: PlaybackUpdateRegistries,
+    pub(crate) playback_dispatch_buckets: PlaybackDispatchBuckets,
+    pub(crate) user_channels: crate::services::remote::channels::UserChannels,
     pub(crate) connection_bindings: ConnectionBindings,
     pub(crate) socket_claims: SocketClaims,
     pub(crate) library_sync: LibrarySyncRegistries,
