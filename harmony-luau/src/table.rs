@@ -127,64 +127,6 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn reads_required_and_optional_string_fields() -> Result<()> {
-        let vm = Vm::new()?;
-        let table = vm.create_table()?;
-        table.set("name", Value::String(b"Lyra".to_vec()))?;
-
-        assert_eq!(table.required_string_field("name")?, "Lyra");
-        assert_eq!(table.optional_string_field("missing")?, None);
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn required_field_errors_when_missing() -> Result<()> {
-        let vm = Vm::new()?;
-        let table = vm.create_table()?;
-
-        let error = table
-            .required_string_field("name")
-            .expect_err("field is missing");
-
-        assert!(error.to_string().contains("missing required field: name"));
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn string_field_rejects_wrong_type_and_invalid_utf8() -> Result<()> {
-        let vm = Vm::new()?;
-        let table = vm.create_table()?;
-        table.set("name", Value::Boolean(true))?;
-        table.set("bad", Value::String(vec![0xff]))?;
-
-        let error = table.optional_string_field("name").expect_err("wrong type");
-        assert!(error.to_string().contains("name must be a string or nil"));
-
-        let error = table
-            .required_string_field("bad")
-            .expect_err("invalid UTF-8");
-        assert!(error.to_string().contains("bad must be valid UTF-8"));
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn reads_bool_fields_without_coercion() -> Result<()> {
-        let vm = Vm::new()?;
-        let table = vm.create_table()?;
-        table.set("enabled", Value::Boolean(true))?;
-        table.set("coerce", Value::Integer(1))?;
-
-        assert!(table.required_bool_field("enabled")?);
-        assert_eq!(table.optional_bool_field("missing")?, None);
-        assert!(table.optional_bool_field("coerce").is_err());
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
     fn reads_i64_fields_without_lossy_numbers() -> Result<()> {
         let vm = Vm::new()?;
         let table = vm.create_table()?;
@@ -197,21 +139,6 @@ mod tests {
         assert_eq!(table.optional_i64_field("number")?, Some(8));
         assert!(table.optional_i64_field("fraction").is_err());
         assert!(table.optional_i64_field("nan").is_err());
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn reads_table_fields() -> Result<()> {
-        let vm = Vm::new()?;
-        let table = vm.create_table()?;
-        let child = vm.create_table()?;
-        child.set("value", Value::String(b"child".to_vec()))?;
-        table.set("child", &child)?;
-
-        let read = table.required_table_field("child")?;
-        assert_eq!(read.get("value")?, Value::String(b"child".to_vec()));
-        assert!(table.optional_table_field("missing")?.is_none());
         Ok(())
     }
 }

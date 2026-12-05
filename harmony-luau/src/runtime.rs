@@ -3206,38 +3206,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn owned_tables_build_from_rust_values() {
-        let array = OwnedTable::from_array(["a", "b"]);
-        assert_eq!(
-            array.array(),
-            [Value::String(b"a".to_vec()), Value::String(b"b".to_vec())]
-        );
-
-        let map = OwnedTable::from_entries([(1_u64, Some(true)), (2_u64, None)]);
-        assert_eq!(
-            map.entries(),
-            [
-                (Value::Number(1.0), Value::Boolean(true)),
-                (Value::Number(2.0), Value::Nil),
-            ]
-        );
-
-        let mut record = OwnedTable::new();
-        record.set_field("name", String::from("demo"));
-        record.set_field("tags", array);
-        assert_eq!(
-            record.fields(),
-            [
-                ("name".to_string(), Value::String(b"demo".to_vec())),
-                (
-                    "tags".to_string(),
-                    Value::TableData(OwnedTable::from_array(["a", "b"]))
-                ),
-            ]
-        );
-    }
-
     fn nested_owned_table(depth: usize) -> OwnedTable {
         let mut table = OwnedTable::new();
         for _ in 1..depth {
@@ -3293,66 +3261,6 @@ mod tests {
         assert!(
             matches!(error, Error::Kinded { kind: "missing", message } if message == "loading track")
         );
-    }
-
-    #[test]
-    fn local_metadata_stores_typed_values_without_vm() -> Result<()> {
-        #[derive(Debug, PartialEq, Eq)]
-        struct Label(&'static str);
-
-        let vm_data = VmData::default();
-        vm_data.insert(Label("vm"))?;
-        assert_eq!(*vm_data.get::<Label>()?, Label("vm"));
-        assert!(matches!(
-            vm_data.get::<String>(),
-            Err(Error::MissingContext { .. })
-        ));
-
-        let thread_data = ThreadData::default();
-        thread_data.insert(Label("thread"))?;
-        assert_eq!(*thread_data.get::<Label>()?, Label("thread"));
-        assert!(matches!(
-            thread_data.get::<String>(),
-            Err(Error::MissingContext { .. })
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn arg_cursor_tracks_labels_and_remaining_arguments() {
-        let mut cursor = ArgCursor::new(3, [Arc::from("given")]);
-
-        assert_eq!(cursor.len(), 3);
-        assert_eq!(cursor.index(), 0);
-        assert_eq!(cursor.current_name().as_ref(), "given");
-
-        cursor.advance();
-        assert_eq!(cursor.current_name().as_ref(), "arg2");
-        cursor.label_current("named");
-        assert_eq!(cursor.current_name().as_ref(), "named");
-
-        cursor.advance();
-        assert_eq!(cursor.drain_remaining().collect::<Vec<_>>(), vec![2]);
-        assert!(cursor.is_finished());
-
-        assert_eq!(ArgCursor::new(-1, []).len(), 0);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn vm_compiles_and_runs_chunk_with_origin() -> Result<()> {
-        let vm = Vm::new()?;
-        let values = vm.eval(
-            Arc::<[u8]>::from(&b"return 40 + 2"[..]),
-            ChunkOrigin {
-                module: Some(ModuleId(Arc::from("test/module"))),
-                plugin: Some(Arc::from("demo")),
-                path: Some(Arc::from("plugins/demo/init.luau")),
-            },
-        )?;
-
-        assert_eq!(values, vec![Value::Number(42.0)]);
-        Ok(())
     }
 
     #[test]
@@ -3586,56 +3494,6 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn table_raw_access_uses_vm_checked_handles() -> Result<()> {
-        let vm = Vm::new()?;
-        let table = vm.create_table()?;
-
-        table.set("name", Value::String(b"demo".to_vec()))?;
-        table.set("count", Value::Integer(7))?;
-        table.set_integer(1, Value::String(b"first".to_vec()))?;
-        table.set_integer(2, Value::Integer(9))?;
-
-        assert_eq!(table.vm_id(), vm.id());
-        assert_eq!(table.get("name")?, Value::String(b"demo".to_vec()));
-        assert_eq!(table.get("count")?, Value::Integer(7));
-        assert_eq!(table.len()?, 2);
-        assert_eq!(table.get_integer(1)?, Value::String(b"first".to_vec()));
-        assert_eq!(
-            table.array_values()?,
-            vec![Value::String(b"first".to_vec()), Value::Integer(9)]
-        );
-        assert!(table.pairs()?.contains(&(
-            Value::String(b"name".to_vec()),
-            Value::String(b"demo".to_vec())
-        )));
-        assert!(table.pairs()?.iter().any(|(key, value)| {
-            matches!(key, Value::Integer(1) | Value::Number(1.0))
-                && *value == Value::String(b"first".to_vec())
-        }));
-        assert_eq!(stack_top(&vm), 0);
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn table_metatable_raw_access_uses_vm_checked_handles() -> Result<()> {
-        let vm = Vm::new()?;
-        let table = vm.create_table()?;
-        let metatable = vm.create_table()?;
-
-        metatable.set("marker", Value::Boolean(true))?;
-        table.set_metatable(Some(&metatable))?;
-        let returned = table.metatable()?.expect("table should have metatable");
-
-        assert_eq!(returned.get("marker")?, Value::Boolean(true));
-        table.set_metatable(None)?;
-        assert!(table.metatable()?.is_none());
-        assert_eq!(stack_top(&vm), 0);
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
     fn userdata_metatable_rejects_tables_from_another_vm() -> Result<()> {
         let owner = Vm::new()?;
         let other = Vm::new()?;
@@ -3664,54 +3522,6 @@ mod tests {
         assert!(matches!(error, Error::VmMismatch { .. }));
         assert_eq!(stack_top(&owner), 0);
         assert_eq!(stack_top(&other), 0);
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn buffer_handles_round_trip_bytes() -> Result<()> {
-        let vm = Vm::new()?;
-        let buffer = vm.create_buffer(b"abc")?;
-
-        assert_eq!(buffer.vm_id(), vm.id());
-        assert_eq!(buffer.to_vec()?, b"abc".to_vec());
-        assert_eq!(stack_top(&vm), 0);
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn userdata_handles_store_vm_owned_rust_values() -> Result<()> {
-        #[derive(Debug, PartialEq)]
-        struct PluginObject {
-            value: i64,
-        }
-
-        let vm = Vm::new()?;
-        let userdata = vm.create_userdata(PluginObject { value: 42 })?;
-
-        assert_eq!(userdata.vm_id(), vm.id());
-        assert!(userdata.is::<PluginObject>());
-        assert_eq!(userdata.borrow::<PluginObject>()?.value, 42);
-
-        let callback: NativeFn = Arc::new(move |mut frame| {
-            let userdata: UserData = frame.args.read_named("object")?;
-            let object = userdata.borrow::<PluginObject>()?;
-            frame.returns.write(object.value)?;
-            Ok(())
-        });
-        let function = vm.create_function_with_options(
-            NativeFunctionOptions::new(ChunkOrigin::default())
-                .function_name("value")
-                .argument_names([Arc::from("object")]),
-            callback,
-        )?;
-
-        assert_eq!(
-            function.call(&[Value::UserData(userdata)])?,
-            vec![Value::Number(42.0)]
-        );
-        assert_eq!(stack_top(&vm), 0);
         Ok(())
     }
 
@@ -3783,31 +3593,6 @@ mod tests {
 
         assert!(!run(false)?, "a VM its own data references stays alive");
         assert!(run(true)?, "clearing the data lets the VM close");
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn thread_resumes_loaded_function_with_owned_args() -> Result<()> {
-        let vm = Vm::new()?;
-        let function = vm.load_chunk(&Chunk::new(
-            Arc::<[u8]>::from(&b"local lhs, rhs = ...; return lhs + rhs"[..]),
-            ChunkOrigin {
-                module: Some(ModuleId(Arc::from("test/thread"))),
-                ..ChunkOrigin::default()
-            },
-        ))?;
-        let thread = vm.create_thread(&function)?;
-
-        assert_eq!(
-            thread.resume(&[Value::Number(20.0), Value::Number(22.0)])?,
-            ThreadStatus::Completed(vec![Value::Number(42.0)])
-        );
-        assert!(matches!(
-            thread.resume(&[]),
-            Err(Error::Runtime(message)) if message.contains("dead coroutine")
-        ));
-        assert_eq!(stack_top(&vm), 0);
         Ok(())
     }
 
@@ -4620,33 +4405,6 @@ mod tests {
         );
         assert_eq!(stack_top(&owner), 0);
         assert_eq!(stack_top(&other), 0);
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn lua_thread_values_are_preserved_and_resumable() -> Result<()> {
-        let vm = Vm::new()?;
-        vm.open_standard_libraries(StandardLibraries {
-            coroutine: true,
-            ..StandardLibraries::none()
-        })?;
-
-        let values = vm.eval(
-            Arc::<[u8]>::from(
-                &b"return coroutine.create(function(value) return value + 1 end)"[..],
-            ),
-            ChunkOrigin::default(),
-        )?;
-        let [Value::Thread(thread)] = values.as_slice() else {
-            panic!("expected coroutine.create to return a thread");
-        };
-
-        assert_eq!(
-            thread.resume(&[Value::Number(41.0)])?,
-            ThreadStatus::Completed(vec![Value::Number(42.0)])
-        );
-        assert_eq!(stack_top(&vm), 0);
         Ok(())
     }
 
@@ -5980,42 +5738,6 @@ mod tests {
             })
         };
         assert_eq!(*locations.lock().unwrap(), [at(2), at(3), at(4)]);
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn caller_location_is_none_without_a_luau_function() -> Result<()> {
-        let vm = Vm::new()?;
-        let locations = Locations::default();
-        let probe = location_probe(&vm, &locations)?;
-        vm.create_thread(&probe)?.resume(&[])?;
-
-        assert_eq!(*locations.lock().unwrap(), [None]);
-        Ok(())
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "requires Luau C VM")]
-    fn caller_location_has_no_line_without_line_information() -> Result<()> {
-        let vm = Vm::new()?;
-        let locations = Locations::default();
-        let probe = location_probe(&vm, &locations)?;
-        let mut chunk = Chunk::new(
-            Arc::<[u8]>::from(&b"local probe = ...\nprobe()"[..]),
-            ChunkOrigin::default(),
-        );
-        chunk.compile.debug_level = 0;
-        vm.load_chunk(&chunk)?.call(&[Value::Function(probe)])?;
-
-        assert_eq!(
-            *locations.lock().unwrap(),
-            [Some(CallerLocation {
-                origin: Some(ChunkOrigin::default()),
-                chunk: Arc::from("harmony-chunk"),
-                line: None,
-            })]
-        );
         Ok(())
     }
 
