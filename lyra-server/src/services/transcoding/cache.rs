@@ -1604,7 +1604,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_abandoned_encode_stops_unless_a_reader_returns_or_it_must_finish()
     -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
