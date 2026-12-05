@@ -241,6 +241,12 @@ impl GenerationState {
         self.transition.borrow().covers_plugin(plugin)
     }
 
+    /// How many calls are waiting for a transition to settle.
+    #[cfg(test)]
+    pub(crate) fn transition_waiters(&self) -> usize {
+        self.transition.receiver_count()
+    }
+
     pub(crate) fn nested_in_transition(&self, admitted: &[PluginId], target: &str) -> bool {
         self.transition.borrow().holds_up_nested(admitted, target)
     }

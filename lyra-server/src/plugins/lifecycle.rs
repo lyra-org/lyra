@@ -613,7 +613,13 @@ mod transition_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugins::testing::published_runtime;
+    use crate::plugins::testing::{
+        TICKS,
+        TestModules,
+        counted,
+        published_runtime,
+        signal_modules,
+    };
 
     async fn is_stopped(runtime: &crate::plugins::bootstrap::PluginRuntime) -> bool {
         runtime
@@ -1016,12 +1022,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn shutdown_cuts_short_the_startup_entrypoints() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
+        let _modules = TestModules::set(signal_modules);
         let plugins_dir = tempfile::tempdir()?;
         crate::plugins::testing::write_plugin(
             &plugins_dir.path().join("slow"),
             "slow",
-            &["harmony.task"],
-            r#"require("@harmony/task").wait(600)"#,
+            &["harmony.crypt", "harmony.task"],
+            r#"
+                require("@harmony/crypt").tick()
+                require("@harmony/task").wait(600)
+            "#,
         )?;
         init_state_over(plugins_dir.path()).await?;
         let startup = crate::plugins::bootstrap::initialize_harmony().await?;
@@ -1037,8 +1047,7 @@ mod tests {
                     .await
             }
         });
-        // Long enough for the entrypoint to be running.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        counted(&TICKS, 1, "the entrypoint").await?;
         shutdown.cancel();
 
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), start)

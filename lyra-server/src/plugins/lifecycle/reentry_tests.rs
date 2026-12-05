@@ -267,7 +267,15 @@ async fn a_nested_refresh_waits_for_the_providers_running_call() -> anyhow::Resu
         release,
         admin_principal().await?,
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while crate::services::providers::registry_tests::calls_at_lock("locked").await < 2 {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "the nested refresh never reached the provider's call lock"
+        );
+        anyhow::ensure!(!nested.is_finished(), "the nested refresh ended early");
+        tokio::task::yield_now().await;
+    }
     assert!(
         !nested.is_finished(),
         "a nested refresh waits for the provider's call lock"

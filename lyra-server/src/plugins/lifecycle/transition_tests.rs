@@ -4,13 +4,7 @@
 // www.meshiplaw.com/lyra.
 
 use std::{
-    sync::{
-        Arc,
-        atomic::{
-            AtomicUsize,
-            Ordering,
-        },
-    },
+    sync::Arc,
     time::{
         Duration,
         Instant,
@@ -36,8 +30,14 @@ use crate::{
             VmCalls,
         },
         testing::{
+            GATE_OPEN,
+            HELD,
+            TICKS,
+            TestModules,
+            counted,
             init_default_test_state,
             published_runtime,
+            signal_functions,
             start_runtime,
             use_plugins_dir,
             write_plugin,
@@ -62,6 +62,7 @@ use crate::{
             provider_registry,
             with_provider_call,
         },
+        testing::spawn_once_waiting,
     },
 };
 
@@ -77,24 +78,30 @@ fn in_transition() -> bool {
     STATE.generation().in_transition("anything")
 }
 
-/// Sets the stand-ins for modules a reload builds its runtimes with, until dropped.
-struct TestModules;
-
-impl TestModules {
-    fn set(modules: fn() -> Vec<ModuleSpec>) -> Self {
-        *crate::plugins::bootstrap::TEST_MODULES
-            .lock()
-            .expect("test modules poisoned") = Some(modules);
-        Self
-    }
+/// Closes the gate, spawns `transition` and waits until a new run reaches the gate.
+async fn held_at_the_gate<F>(transition: F) -> anyhow::Result<tokio::task::JoinHandle<F::Output>>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    GATE_OPEN.send_replace(false);
+    let held = *HELD.borrow();
+    let transition = tokio::spawn(transition);
+    counted(&HELD, held + 1, "the new run's hold").await?;
+    Ok(transition)
 }
 
-impl Drop for TestModules {
-    fn drop(&mut self) {
-        *crate::plugins::bootstrap::TEST_MODULES
-            .lock()
-            .expect("test modules poisoned") = None;
+/// Waits until `count` calls wait for the transition to settle.
+async fn transition_waiters(count: usize) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while STATE.generation().transition_waiters() < count {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "the calls never waited for the transition"
+        );
+        tokio::task::yield_now().await;
     }
+    Ok(())
 }
 
 async fn refresh_call(provider: &str, value: i64) -> Result<i64, ProviderCallError> {
@@ -126,33 +133,36 @@ async fn refresh_call(provider: &str, value: i64) -> Result<i64, ProviderCallErr
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pass_running_through_a_reload_skips_nothing() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     start_plugin(
         &plugins_dir,
         "slow-start",
-        &["harmony.task", "lyra.metadata"],
+        &["harmony.crypt", "lyra.metadata"],
         r#"
             local metadata = require("@lyra/metadata")
             metadata.Provider.new("slow-start"):refresh("release", function(ctx)
                 return ctx.value
             end)
-            require("@harmony/task").wait(0.3)
+            require("@harmony/crypt").hold()
         "#,
     )
     .await?;
 
-    let pass = tokio::spawn(async {
-        let mut answers = Vec::new();
-        for value in 0..40 {
-            answers.push(refresh_call("slow-start", value).await);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        answers
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    reload().await?;
+    let mut answers = vec![refresh_call("slow-start", 0).await];
+    let reloading = held_at_the_gate(reload()).await?;
+    let during: Vec<_> = (1..=3)
+        .map(|value| tokio::spawn(refresh_call("slow-start", value)))
+        .collect();
+    transition_waiters(during.len()).await?;
+    GATE_OPEN.send_replace(true);
+    reloading.await??;
+    for call in during {
+        answers.push(call.await?);
+    }
+    answers.push(refresh_call("slow-start", 4).await);
 
-    for (value, answer) in pass.await?.into_iter().enumerate() {
+    for (value, answer) in answers.into_iter().enumerate() {
         match answer {
             Ok(answer) => assert_eq!(answer, value as i64),
             Err(error) => panic!("item {value} was skipped: {error}"),
@@ -164,48 +174,55 @@ async fn a_pass_running_through_a_reload_skips_nothing() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_never_observes_a_partly_registered_runtime() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     start_plugin(
         &plugins_dir,
         "partial",
-        &["harmony.task", "lyra.metadata"],
+        &["harmony.crypt", "lyra.metadata"],
         r#"
             local metadata = require("@lyra/metadata")
-            local task = require("@harmony/task")
             local handler = function() return nil end
             metadata.Provider.new("first"):refresh("release", handler)
-            task.wait(0.3)
+            require("@harmony/crypt").hold()
             metadata.Provider.new("second"):refresh("release", handler)
         "#,
     )
     .await?;
+    async fn assert_registered_whole() {
+        let registry = provider_registry().read_owned().await;
+        let first = registry.has_refresh_callback("first", EntityType::Release);
+        let second = registry.has_refresh_callback("second", EntityType::Release);
+        assert_eq!(first, second, "a partly registered runtime was published");
+        assert!(first, "the plugin was missing from the published scope");
+    }
 
+    let reloading = held_at_the_gate(reload()).await?;
+    assert_registered_whole().await;
     let stop = CancellationToken::new();
     let watcher = tokio::spawn({
         let stop = stop.clone();
         async move {
             while !stop.is_cancelled() {
-                let registry = provider_registry().read_owned().await;
-                let first = registry.has_refresh_callback("first", EntityType::Release);
-                let second = registry.has_refresh_callback("second", EntityType::Release);
-                assert_eq!(first, second, "a partly registered runtime was published");
-                assert!(first, "the plugin was missing from the published scope");
-                drop(registry);
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert_registered_whole().await;
+                tokio::task::yield_now().await;
             }
         }
     });
-    reload().await?;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    GATE_OPEN.send_replace(true);
+    reloading.await??;
     stop.cancel();
     watcher.await?;
+    assert_registered_whole().await;
     assert!(!in_transition());
     Ok(())
 }
 
-/// Mixes through the VM the way a host function reaches a mixer, and returns the tracks it got.
-fn mix_module() -> ModuleSpec {
-    ModuleSpec::new("harmony/crypt")
+/// The [signals](signal_functions), plus `blend`, which mixes through the VM the way a host
+/// function reaches a mixer and returns how many tracks it got, and `chain_budget`, which records
+/// the call chain's budget.
+fn test_module() -> ModuleSpec {
+    signal_functions(ModuleSpec::new("harmony/crypt"))
         .function(FunctionSpec::new("blend").call_async(Arc::new(|mut frame| {
             let track: String = frame.args.read_named("track")?;
             let mixer: String = frame.args.read_named("mixer")?;
@@ -238,15 +255,11 @@ fn mix_module() -> ModuleSpec {
             *CHAIN_BUDGET.lock().expect("chain budget") = Some(remaining);
             Ok(())
         }))
-        .function(FunctionSpec::new("tick").call(|_frame| {
-            RESCANS.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }))
         .install(|_| Ok(ModuleExport::new(())))
 }
 
-fn mixer_modules() -> Vec<ModuleSpec> {
-    vec![mix_module()]
+fn test_modules() -> Vec<ModuleSpec> {
+    vec![test_module()]
 }
 
 async fn registered_mixer() -> bool {
@@ -260,7 +273,7 @@ async fn registered_mixer() -> bool {
 async fn an_entrypoint_that_calls_a_mixer_completes_at_startup_and_in_a_reload()
 -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
-    let _modules = TestModules::set(mixer_modules);
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     init_default_test_state()?;
     start_runtime().await?;
@@ -342,24 +355,35 @@ async fn a_router_build_failure_publishes_and_leaves_no_transition_open() -> any
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_during_a_reload_clears_the_pointer_and_settles() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
-    start_plugin(&plugins_dir, "stuck", &["harmony.task"], "").await?;
+    start_plugin(
+        &plugins_dir,
+        "stuck",
+        &["harmony.crypt", "harmony.task"],
+        "",
+    )
+    .await?;
     std::fs::write(
         plugins_dir.path().join("stuck/init.luau"),
-        r#"require("@harmony/task").wait(600)"#,
+        r#"
+            require("@harmony/crypt").tick()
+            require("@harmony/task").wait(600)
+        "#,
     )?;
     let first_shutdown = CancellationToken::new();
     let cut = first_shutdown.clone();
     let reloading = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        counted(&TICKS, 1, "the new entrypoint").await?;
         cut.cancel();
+        anyhow::Ok(())
     });
     let outcome = crate::plugins::STATE
         .generation()
         .registries
         .spawn_reload(None, first_shutdown)
         .await?;
-    reloading.await?;
+    reloading.await??;
 
     assert_eq!(outcome, PublishOutcome::ShuttingDown);
     assert!(!in_transition());
@@ -425,64 +449,50 @@ async fn an_old_route_gets_503_and_reaches_no_other_handler() -> anyhow::Result<
     Ok(())
 }
 
-static RESCANS: AtomicUsize = AtomicUsize::new(0);
 static CHAIN_BUDGET: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
-
-fn counting_modules() -> Vec<ModuleSpec> {
-    vec![
-        ModuleSpec::new("harmony/crypt")
-            .function(FunctionSpec::new("tick").call(|_frame| {
-                RESCANS.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }))
-            .install(|_| Ok(ModuleExport::new(()))),
-    ]
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lyrics_handler_registered_during_a_reload_gets_its_rescan() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
-    let _modules = TestModules::set(counting_modules);
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
+    // Only the new run's handler counts, so a rescan of the first run can't stand in for it.
+    let entrypoint = |rest: &str| {
+        format!(
+            r#"
+                local http = require("@harmony/http")
+                local metadata = require("@lyra/metadata")
+                local crypt = require("@harmony/crypt")
+                http.set_rate_limit({{ domain = "lyrics-reload.example" }})
+                metadata.Provider.new("lyrics-reload"):lyrics({{}}, function()
+                    {rest}
+                    return nil
+                end)
+                crypt.hold()
+            "#
+        )
+    };
     start_plugin(
         &plugins_dir,
         "lyrics-reload",
-        &[
-            "harmony.http",
-            "harmony.crypt",
-            "harmony.task",
-            "lyra.metadata",
-        ],
-        r#"
-            local http = require("@harmony/http")
-            local metadata = require("@lyra/metadata")
-            local ticks = require("@harmony/crypt")
-            http.set_rate_limit({ domain = "lyrics-reload.example" })
-            metadata.Provider.new("lyrics-reload"):lyrics({}, function()
-                ticks.tick()
-                return nil
-            end)
-            require("@harmony/task").wait(0.2)
-        "#,
+        &["harmony.http", "harmony.crypt", "lyra.metadata"],
+        &entrypoint(""),
     )
     .await?;
     {
         let mut db = STATE.db.write().await;
         lyra_db::fixtures::insert_track(&mut db, "Track")?;
     }
-    RESCANS.store(0, Ordering::SeqCst);
+    std::fs::write(
+        plugins_dir.path().join("lyrics-reload/init.luau"),
+        entrypoint("crypt.tick()"),
+    )?;
 
-    reload().await?;
+    let reloading = held_at_the_gate(reload()).await?;
+    GATE_OPEN.send_replace(true);
+    reloading.await??;
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while RESCANS.load(Ordering::SeqCst) == 0 {
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "the rescan never reached the new handler"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    Ok(())
+    counted(&TICKS, 1, "the new handler's rescan").await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -593,13 +603,17 @@ async fn write_restart_plugins(plugins_dir: &tempfile::TempDir) -> anyhow::Resul
     Ok(())
 }
 
-const SLOW_RESTARTING: &str = r#"
+const RESTARTING: &str = r#"
     local metadata = require("@lyra/metadata")
     metadata.Provider.new("restarting"):refresh("release", function(ctx)
         return ctx.value
     end)
-    require("@harmony/task").wait(1)
 "#;
+
+/// [`RESTARTING`], with its entrypoint held at the gate.
+fn held_restarting() -> String {
+    format!("{RESTARTING}\nrequire(\"@harmony/crypt\").hold()")
+}
 
 async fn restart(plugin_id: &str) -> Result<(), super::PluginRestartError> {
     crate::plugins::STATE
@@ -622,34 +636,23 @@ async fn wait_for_transition(target: &str) -> anyhow::Result<()> {
 async fn a_pass_through_a_restart_skips_nothing_and_other_plugins_do_not_wait() -> anyhow::Result<()>
 {
     let _guard = crate::services::testing::runtime_test_lock().await;
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     write_restart_plugins(&plugins_dir).await?;
     start_plugin(
         &plugins_dir,
         "restarting",
-        &["harmony.task", "lyra.metadata"],
-        SLOW_RESTARTING,
+        &["harmony.crypt", "lyra.metadata"],
+        &held_restarting(),
     )
     .await?;
 
-    let pass = tokio::spawn(async {
-        let mut answers = Vec::new();
-        for value in 0..30 {
-            answers.push(refresh_call("restarting", value).await);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        answers
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let restarted = tokio::spawn(async { restart("restarting").await });
-    wait_for_transition("restarting").await?;
-
+    let mut answers = vec![refresh_call("restarting", 0).await];
+    let restarted = held_at_the_gate(async { restart("restarting").await }).await?;
     assert!(
         !STATE.generation().in_transition("bystander"),
         "a restart holds up only that plugin's calls"
     );
-    // Well into the new entrypoint, which takes 1 s.
-    tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         refresh_call("bystander", 7)
             .await
@@ -660,9 +663,18 @@ async fn a_pass_through_a_restart_skips_nothing_and_other_plugins_do_not_wait() 
         !restarted.is_finished(),
         "the bystander's call finished while the entrypoint was still running"
     );
+    let during: Vec<_> = (1..=3)
+        .map(|value| tokio::spawn(refresh_call("restarting", value)))
+        .collect();
+    transition_waiters(during.len()).await?;
 
+    GATE_OPEN.send_replace(true);
     restarted.await??;
-    for (value, answer) in pass.await?.into_iter().enumerate() {
+    for call in during {
+        answers.push(call.await?);
+    }
+    answers.push(refresh_call("restarting", 4).await);
+    for (value, answer) in answers.into_iter().enumerate() {
         match answer {
             Ok(answer) => assert_eq!(answer, value as i64),
             Err(error) => panic!("item {value} was skipped: {error}"),
@@ -675,26 +687,30 @@ async fn a_pass_through_a_restart_skips_nothing_and_other_plugins_do_not_wait() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pass_planned_during_a_restart_still_includes_the_plugin() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     start_plugin(
         &plugins_dir,
         "restarting",
-        &["harmony.task", "lyra.metadata"],
-        SLOW_RESTARTING,
+        &["harmony.crypt", "lyra.metadata"],
+        &held_restarting(),
     )
     .await?;
-
-    let restarted = tokio::spawn(async { restart("restarting").await });
-    wait_for_transition("restarting").await?;
-    let deadline = Instant::now() + Duration::from_millis(200);
-    while Instant::now() < deadline {
+    async fn assert_planned() {
         let planned = provider_registry()
             .read()
             .await
             .providers_with_refresh_handler(EntityType::Release);
         assert_eq!(planned, vec!["restarting".to_string()]);
-        tokio::time::sleep(Duration::from_millis(5)).await;
     }
+
+    GATE_OPEN.send_replace(false);
+    let restarted = tokio::spawn(async { restart("restarting").await });
+    wait_for_transition("restarting").await?;
+    assert_planned().await;
+    counted(&HELD, 2, "the new run's hold").await?;
+    assert_planned().await;
+    GATE_OPEN.send_replace(true);
     restarted.await??;
     Ok(())
 }
@@ -710,13 +726,7 @@ async fn has_provider(provider: &str) -> bool {
 async fn a_failed_restart_entrypoint_leaves_the_plugin_absent_and_settles() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
     let plugins_dir = tempfile::tempdir()?;
-    start_plugin(
-        &plugins_dir,
-        "restarting",
-        &["harmony.task", "lyra.metadata"],
-        SLOW_RESTARTING,
-    )
-    .await?;
+    start_plugin(&plugins_dir, "restarting", &["lyra.metadata"], RESTARTING).await?;
     assert!(has_provider("restarting").await);
     std::fs::write(
         plugins_dir.path().join("restarting/init.luau"),
@@ -737,13 +747,7 @@ async fn a_conflict_at_replacement_leaves_the_plugin_absent_and_settles() -> any
     let _guard = crate::services::testing::runtime_test_lock().await;
     let plugins_dir = tempfile::tempdir()?;
     write_restart_plugins(&plugins_dir).await?;
-    start_plugin(
-        &plugins_dir,
-        "restarting",
-        &["harmony.task", "lyra.metadata"],
-        SLOW_RESTARTING,
-    )
-    .await?;
+    start_plugin(&plugins_dir, "restarting", &["lyra.metadata"], RESTARTING).await?;
     std::fs::write(
         plugins_dir.path().join("restarting/init.luau"),
         r#"
@@ -771,29 +775,27 @@ async fn a_conflict_at_replacement_leaves_the_plugin_absent_and_settles() -> any
 #[tokio::test(flavor = "multi_thread")]
 async fn a_handler_running_during_a_restart_finishes_with_its_result() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
-    let first = start_plugin(
+    start_plugin(
         &plugins_dir,
         "held",
-        &["harmony.task", "lyra.metadata"],
+        &["harmony.crypt", "lyra.metadata"],
         r#"
             local metadata = require("@lyra/metadata")
             metadata.Provider.new("held"):refresh("release", function(ctx)
-                require("@harmony/task").wait(0.4)
+                require("@harmony/crypt").hold()
                 return ctx.value
             end)
         "#,
     )
     .await?;
 
-    let call = tokio::spawn(async { refresh_call("held", 42).await });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while first.slots_in_use() == 0 {
-        anyhow::ensure!(Instant::now() < deadline, "the handler never took its slot");
-        tokio::task::yield_now().await;
-    }
-
-    restart("held").await?;
+    let call = held_at_the_gate(async { refresh_call("held", 42).await }).await?;
+    let restarted = tokio::spawn(async { restart("held").await });
+    wait_for_transition("held").await?;
+    GATE_OPEN.send_replace(true);
+    restarted.await??;
 
     let answer = call.await?.map_err(|error| anyhow::anyhow!("{error}"))?;
     assert_eq!(answer, 42);
@@ -941,22 +943,21 @@ async fn a_route_registered_behind_a_commit_lands_in_the_live_registry() -> anyh
 
     let staged = scope.routes_for(&plugin("restarting"));
     let held = staged.clone().write_owned().await;
+    // The lock is fair: the commit is queued first, the registration behind it.
     let commit = {
         let scope = scope.clone();
-        tokio::spawn(async move { scope.commit_staging().await })
+        spawn_once_waiting(async move { scope.commit_staging().await }).await?
     };
-    // The lock is fair: the commit is queued first, the registration behind it.
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let registration = {
         let scope = scope.clone();
-        tokio::spawn(async move {
+        spawn_once_waiting(async move {
             scope
                 .write_routes(&plugin("restarting"))
                 .await
                 .register(route("restarting", "/late", false))
         })
+        .await?
     };
-    tokio::time::sleep(Duration::from_millis(50)).await;
     drop(held);
     commit.await??;
     registration.await??;
@@ -993,12 +994,11 @@ async fn a_restart_queued_behind_the_lock_gives_up_at_shutdown() -> anyhow::Resu
         .hold_restart_lock()
         .await;
     let shutdown = CancellationToken::new();
-    let restart = tokio::spawn({
+    let restart = spawn_once_waiting({
         let shutdown = shutdown.clone();
         async move { restart_detached("queued", shutdown).await }
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!restart.is_finished());
+    })
+    .await?;
 
     shutdown.cancel();
 
@@ -1014,11 +1014,12 @@ async fn a_restart_queued_behind_the_lock_gives_up_at_shutdown() -> anyhow::Resu
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_cuts_short_a_restart_entrypoint_and_settles() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     start_plugin(
         &plugins_dir,
         "stuck",
-        &["harmony.task", "lyra.metadata"],
+        &["harmony.crypt", "harmony.task", "lyra.metadata"],
         r#"
             local metadata = require("@lyra/metadata")
             metadata.Provider.new("stuck"):refresh("release", function()
@@ -1029,15 +1030,17 @@ async fn shutdown_cuts_short_a_restart_entrypoint_and_settles() -> anyhow::Resul
     .await?;
     std::fs::write(
         plugins_dir.path().join("stuck/init.luau"),
-        r#"require("@harmony/task").wait(600)"#,
+        r#"
+            require("@harmony/crypt").tick()
+            require("@harmony/task").wait(600)
+        "#,
     )?;
     let shutdown = CancellationToken::new();
     let restart = tokio::spawn({
         let shutdown = shutdown.clone();
         async move { restart_detached("stuck", shutdown).await }
     });
-    wait_for_transition("stuck").await?;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    counted(&TICKS, 1, "the new entrypoint").await?;
 
     shutdown.cancel();
 
@@ -1106,6 +1109,7 @@ async fn a_running_handlers_nested_call_to_its_own_mixer_finishes_during_a_drain
 #[tokio::test(flavor = "multi_thread")]
 async fn a_nested_call_to_a_restarting_plugin_waits_for_its_new_run() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     init_default_test_state()?;
     start_runtime().await?;
@@ -1118,12 +1122,12 @@ async fn a_nested_call_to_a_restarting_plugin_waits_for_its_new_run() -> anyhow:
     write_plugin(
         &plugins_dir.path().join("target"),
         "target",
-        &["harmony.task", "lyra.mix"],
+        &["harmony.crypt", "lyra.mix"],
         r#"
             require("@lyra/mix").Mixer.new("target"):blend({ query = true }, function(ctx)
                 return { tracks = { { track_id = ctx.q } } }
             end)
-            require("@harmony/task").wait(0.6)
+            require("@harmony/crypt").hold()
         "#,
     )?;
     write_plugin(
@@ -1139,9 +1143,7 @@ async fn a_nested_call_to_a_restarting_plugin_waits_for_its_new_run() -> anyhow:
         .start_plugins(runtime.clone(), CancellationToken::new())
         .await?;
 
-    let restarted = tokio::spawn(async { restart("target").await });
-    wait_for_transition("target").await?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let restarted = held_at_the_gate(async { restart("target").await }).await?;
 
     let call = super::reentry_tests::run_chunk(
         &runtime,
@@ -1154,7 +1156,9 @@ async fn a_nested_call_to_a_restarting_plugin_waits_for_its_new_run() -> anyhow:
         track,
         super::reentry_tests::admin_principal().await?,
     );
+    transition_waiters(1).await?;
 
+    GATE_OPEN.send_replace(true);
     call.await??;
     restarted.await??;
     Ok(())
@@ -1165,14 +1169,14 @@ const WAITED_ROUTE: &str = r#"
     api.get("/waited", function()
         return api.response.empty(204)
     end, { auth = "public" })
-    require("@harmony/task").wait(0.5)
+    require("@harmony/crypt").hold()
 "#;
 
 async fn serve_waited_route(plugins_dir: &tempfile::TempDir) -> anyhow::Result<()> {
     write_plugin(
         &plugins_dir.path().join("waited"),
         "waited",
-        &["harmony.task", "lyra.api"],
+        &["harmony.crypt", "lyra.api"],
         WAITED_ROUTE,
     )?;
     init_default_test_state()?;
@@ -1188,9 +1192,24 @@ async fn serve_waited_route(plugins_dir: &tempfile::TempDir) -> anyhow::Result<(
     Ok(())
 }
 
+/// Requests the route while the new run is held, and lets it go once the request waits.
+async fn request_waiting_out<T>(
+    transition: tokio::task::JoinHandle<T>,
+) -> anyhow::Result<(axum::http::StatusCode, T)> {
+    anyhow::ensure!(
+        STATE.generation().route_is_held(&plugin("waited")),
+        "the route is not held"
+    );
+    let request = tokio::spawn(crate::routes::plugin_api::get_installed("/waited"));
+    transition_waiters(1).await?;
+    GATE_OPEN.send_replace(true);
+    Ok((request.await?, transition.await?))
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_route_request_waits_out_a_restart() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     serve_waited_route(&plugins_dir).await?;
     assert_eq!(
@@ -1198,48 +1217,33 @@ async fn a_route_request_waits_out_a_restart() -> anyhow::Result<()> {
         axum::http::StatusCode::NO_CONTENT
     );
 
-    let restarted = tokio::spawn(async { restart("waited").await });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !plugin_transition_open() {
-        anyhow::ensure!(Instant::now() < deadline, "the restart never began");
-        tokio::task::yield_now().await;
-    }
-
-    let status = crate::routes::plugin_api::get_installed("/waited").await;
+    let restarted = held_at_the_gate(async { restart("waited").await }).await?;
+    let (status, restarted) = request_waiting_out(restarted).await?;
 
     assert_eq!(status, axum::http::StatusCode::NO_CONTENT);
-    restarted.await??;
+    restarted?;
     Ok(())
-}
-
-fn plugin_transition_open() -> bool {
-    STATE.generation().route_is_held(&plugin("waited"))
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_route_request_waits_out_a_reload() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     serve_waited_route(&plugins_dir).await?;
 
-    let reloading = tokio::spawn(async { reload().await });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !plugin_transition_open() {
-        anyhow::ensure!(Instant::now() < deadline, "the reload never began");
-        tokio::task::yield_now().await;
-    }
-
-    let status = crate::routes::plugin_api::get_installed("/waited").await;
+    let reloading = held_at_the_gate(reload()).await?;
+    let (status, reloaded) = request_waiting_out(reloading).await?;
 
     assert_eq!(status, axum::http::StatusCode::NO_CONTENT);
-    reloading.await??;
+    reloaded?;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_entrypoint_calls_the_mixer_it_registers_during_a_restart() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
-    let _modules = TestModules::set(mixer_modules);
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     init_default_test_state()?;
     start_runtime().await?;
@@ -1365,9 +1369,8 @@ async fn commit_behind_a_held_staging() -> anyhow::Result<(
         .await;
     let commit = {
         let scope = scope.clone();
-        tokio::spawn(async move { scope.commit_staging().await })
+        spawn_once_waiting(async move { scope.commit_staging().await }).await?
     };
-    tokio::time::sleep(Duration::from_millis(20)).await;
     Ok((scope, held, commit))
 }
 
@@ -1381,12 +1384,12 @@ async fn a_view_taken_during_a_commit_cannot_wedge_it() -> anyhow::Result<()> {
     // leave it holding what the commit needs next.
     let view = {
         let scope = scope.clone();
-        tokio::spawn(async move {
+        spawn_once_waiting(async move {
             let view = scope.provider_view(Some(&plugin("restarting"))).await;
             view.read().await.provider_ids(&plugin("restarting"))
         })
+        .await?
     };
-    tokio::time::sleep(Duration::from_millis(20)).await;
     drop(held);
 
     let (committed, ids) =
@@ -1417,12 +1420,12 @@ async fn a_view_of_a_discarded_staging_reads_the_live_registry() -> anyhow::Resu
     let view = {
         let scope = scope.clone();
         let owner = owner.clone();
-        tokio::spawn(async move {
+        spawn_once_waiting(async move {
             let view = scope.provider_view(Some(&owner)).await;
             view.read().await.provider_ids(&owner)
         })
+        .await?
     };
-    tokio::time::sleep(Duration::from_millis(20)).await;
     scope.discard_staging();
     drop(held);
 
@@ -1510,7 +1513,7 @@ const ECHO_MIXER: &str = r#"
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chain_back_into_a_draining_plugin_finishes() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
-    let _modules = TestModules::set(mixer_modules);
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     let track = seeded_track(&plugins_dir).await?;
     write_plugin(
@@ -1570,14 +1573,14 @@ async fn a_nested_call_from_an_update_callback_never_waits_on_the_executor() -> 
     use crate::services::plugin_dispatch::PluginDispatch;
 
     let _guard = crate::services::testing::runtime_test_lock().await;
-    let _modules = TestModules::set(mixer_modules);
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     let track = seeded_track(&plugins_dir).await?;
     write_plugin(
         &plugins_dir.path().join("target"),
         "target",
-        &["harmony.task", "lyra.mix"],
-        &format!("{ECHO_MIXER}\nrequire(\"@harmony/task\").wait(1)"),
+        &["harmony.crypt", "lyra.mix"],
+        &format!("{ECHO_MIXER}\nrequire(\"@harmony/crypt\").hold()"),
     )?;
     write_plugin(
         &plugins_dir.path().join("listener"),
@@ -1595,18 +1598,21 @@ async fn a_nested_call_from_an_update_callback_never_waits_on_the_executor() -> 
         ),
     )?;
     let runtime = start_written_plugins().await?;
-    RESCANS.store(0, Ordering::SeqCst);
 
-    let restarted = tokio::spawn(async { restart("target").await });
-    wait_for_transition("echo").await?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let restarted = held_at_the_gate(async { restart("target").await }).await?;
+    anyhow::ensure!(
+        STATE.generation().in_transition("echo"),
+        "the mixer is not held up"
+    );
     runtime.dispatch_listen_update(listen_update())?;
+    counted(&TICKS, 1, "the callback finishing during the restart").await?;
 
+    GATE_OPEN.send_replace(true);
     tokio::time::timeout(Duration::from_secs(5), restarted)
         .await
         .context("the callback's wait held up the restart it was waiting for")???;
     assert_eq!(
-        RESCANS.load(Ordering::SeqCst),
+        *TICKS.borrow(),
         1,
         "the nested call found nothing and went on"
     );
@@ -1616,7 +1622,7 @@ async fn a_nested_call_from_an_update_callback_never_waits_on_the_executor() -> 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_background_task_cannot_start_a_handler_in_a_quiesced_plugin() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
-    let _modules = TestModules::set(mixer_modules);
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     let track = seeded_track(&plugins_dir).await?;
     write_plugin(
@@ -1632,7 +1638,8 @@ async fn a_background_task_cannot_start_a_handler_in_a_quiesced_plugin() -> anyh
         &format!(
             r#"
                 local crypt = require("@harmony/crypt")
-                require("@harmony/task").delay(0.3, function()
+                require("@harmony/task").spawn(function()
+                    crypt.hold()
                     if crypt.blend("{track}", "echo") == 0 then
                         crypt.tick()
                     end
@@ -1640,21 +1647,18 @@ async fn a_background_task_cannot_start_a_handler_in_a_quiesced_plugin() -> anyh
             "#
         ),
     )?;
+    GATE_OPEN.send_replace(false);
     let runtime = start_written_plugins().await?;
-    RESCANS.store(0, Ordering::SeqCst);
+    counted(&HELD, 1, "the background task's hold").await?;
 
     runtime
         .drain_plugin("target", Duration::from_secs(1), &CancellationToken::new())
         .await?;
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while RESCANS.load(Ordering::SeqCst) == 0 {
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "the quiesced plugin ran the handler"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    GATE_OPEN.send_replace(true);
+    counted(&TICKS, 1, "the background task finding no handler")
+        .await
+        .context("the quiesced plugin ran the handler")?;
     runtime.reopen_plugin("target").await?;
     Ok(())
 }
@@ -1664,64 +1668,44 @@ async fn updates_stay_out_of_a_replacement_until_it_is_published() -> anyhow::Re
     use crate::services::plugin_dispatch::PluginDispatch;
 
     let _guard = crate::services::testing::runtime_test_lock().await;
-    let _modules = TestModules::set(mixer_modules);
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     seeded_track(&plugins_dir).await?;
     write_plugin(
         &plugins_dir.path().join("listener"),
         "listener",
-        &[
-            "harmony.crypt",
-            "harmony.task",
-            "lyra.listens",
-            "lyra.listens.all",
-        ],
+        &["harmony.crypt", "lyra.listens", "lyra.listens.all"],
         r#"
             local crypt = require("@harmony/crypt")
             require("@lyra/listens").on_update(function()
                 crypt.tick()
             end)
-            require("@harmony/task").wait(0.6)
+            crypt.hold()
         "#,
     )?;
     let runtime = start_written_plugins().await?;
-    RESCANS.store(0, Ordering::SeqCst);
 
-    let restarted = tokio::spawn(async { restart("listener").await });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !STATE.generation().route_is_held(&plugin("listener")) {
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "the restart never reached its gate"
-        );
-        tokio::task::yield_now().await;
-    }
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    runtime.dispatch_listen_update(listen_update())?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        RESCANS.load(Ordering::SeqCst),
-        0,
-        "the unpublished run got the update"
+    let restarted = held_at_the_gate(async { restart("listener").await }).await?;
+    anyhow::ensure!(
+        STATE.generation().route_is_held(&plugin("listener")),
+        "the restart is not held"
     );
+    runtime.dispatch_listen_update(listen_update())?;
+    // The executor runs its commands in order, so this answer comes after the update ran.
+    runtime.has_plugin("listener").await?;
+    assert_eq!(*TICKS.borrow(), 0, "the unpublished run got the update");
 
+    GATE_OPEN.send_replace(true);
     restarted.await??;
     runtime.dispatch_listen_update(listen_update())?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while RESCANS.load(Ordering::SeqCst) == 0 {
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "the published run never got an update"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    Ok(())
+    counted(&TICKS, 1, "the published run's update").await
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_listing_omits_a_restarting_plugins_links_and_does_not_remember_that()
 -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     init_default_test_state()?;
     start_runtime().await?;
@@ -1745,14 +1729,13 @@ async fn a_listing_omits_a_restarting_plugins_links_and_does_not_remember_that()
     write_plugin(
         &plugins_dir.path().join("linker-plugin"),
         "linker-plugin",
-        &["harmony.task", "lyra.metadata"],
+        &["harmony.crypt", "lyra.metadata"],
         r#"
             local metadata = require("@lyra/metadata")
             metadata.Provider.new("linker"):id(
                 { id_type = "thing_id", entity = "release", scheme = "test:linker" },
                 function(id) return "https://new.example/" .. id end
             )
-            require("@harmony/task").wait(0.8)
         "#,
     )?;
     write_plugin(
@@ -1765,36 +1748,37 @@ async fn a_listing_omits_a_restarting_plugins_links_and_does_not_remember_that()
     let principal = super::reentry_tests::admin_principal().await?;
 
     // A running handler keeps the drain open, so the old run's generator is still callable.
+    GATE_OPEN.send_replace(false);
     let held = super::reentry_tests::run_chunk(
         &runtime,
         "linker-plugin",
-        r#"require("@harmony/task").wait(0.8)"#,
+        r#"require("@harmony/crypt").hold()"#,
         String::new(),
         principal.clone(),
     );
-    super::reentry_tests::wait_for_slot(&runtime).await?;
+    counted(&HELD, 1, "the handler's hold").await?;
     let restarted = tokio::spawn(async { restart("linker-plugin").await });
     wait_for_transition("linker").await?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let started = Instant::now();
-    super::reentry_tests::run_chunk(
-        &runtime,
-        "reader",
-        r#"
-            local id = ...
-            local release = require("@lyra/entities").get({ id }, { include = "links" })[id]
-            local links = release.includes.links
-            assert(links == nil or #links == 0, "a link from a plugin being replaced")
-        "#,
-        release.clone(),
-        principal.clone(),
+    // The restart can't finish while the handler is held, so a listing that waited never ends.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        super::reentry_tests::run_chunk(
+            &runtime,
+            "reader",
+            r#"
+                local id = ...
+                local release = require("@lyra/entities").get({ id }, { include = "links" })[id]
+                local links = release.includes.links
+                assert(links == nil or #links == 0, "a link from a plugin being replaced")
+            "#,
+            release.clone(),
+            principal.clone(),
+        ),
     )
-    .await??;
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "the listing waited"
-    );
+    .await
+    .context("the listing waited")???;
+    GATE_OPEN.send_replace(true);
     held.await??;
 
     restarted.await??;
@@ -1830,7 +1814,7 @@ async fn queued_metadata_handlers_run_with_their_own_deadline_in_the_chain() -> 
     };
 
     let _guard = crate::services::testing::runtime_test_lock().await;
-    let _modules = TestModules::set(mixer_modules);
+    let _modules = TestModules::set(test_modules);
     let plugins_dir = tempfile::tempdir()?;
     seeded_track(&plugins_dir).await?;
     write_plugin(

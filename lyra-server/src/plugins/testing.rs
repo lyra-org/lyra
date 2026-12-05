@@ -6,6 +6,16 @@
 //! State setup for tests of the plugin layer and the layers above it.
 
 #[cfg(test)]
+pub(crate) use self::signals::{
+    GATE_OPEN,
+    HELD,
+    TICKS,
+    TestModules,
+    counted,
+    signal_functions,
+    signal_modules,
+};
+#[cfg(test)]
 pub(crate) use self::test_state::{
     init_default_test_state,
     init_library_test_state,
@@ -121,6 +131,102 @@ pub(crate) fn use_plugins_dir(plugins_dir: &std::path::Path) {
             plugins_dir: plugins_dir.to_path_buf(),
             ..(*boot).clone()
         }));
+}
+
+/// Signals between a test and the plugin Luau it runs, through a stand-in `@harmony/crypt`.
+#[cfg(test)]
+mod signals {
+    use std::{
+        sync::{
+            Arc,
+            LazyLock,
+        },
+        time::Duration,
+    };
+
+    use anyhow::Context;
+    use harmony_core::{
+        FunctionSpec,
+        ModuleExport,
+        ModuleSpec,
+    };
+    use tokio::sync::watch;
+
+    /// Sets the stand-ins for modules the runtimes built from then on load, until dropped, and
+    /// resets the signals.
+    pub(crate) struct TestModules;
+
+    impl TestModules {
+        pub(crate) fn set(modules: fn() -> Vec<ModuleSpec>) -> Self {
+            TICKS.send_replace(0);
+            HELD.send_replace(0);
+            GATE_OPEN.send_replace(true);
+            *crate::plugins::bootstrap::TEST_MODULES
+                .lock()
+                .expect("test modules poisoned") = Some(modules);
+            Self
+        }
+    }
+
+    impl Drop for TestModules {
+        fn drop(&mut self) {
+            GATE_OPEN.send_replace(true);
+            *crate::plugins::bootstrap::TEST_MODULES
+                .lock()
+                .expect("test modules poisoned") = None;
+        }
+    }
+
+    /// Calls of `tick`.
+    pub(crate) static TICKS: LazyLock<watch::Sender<usize>> =
+        LazyLock::new(|| watch::Sender::new(0));
+    /// Calls of `hold` that reached the gate.
+    pub(crate) static HELD: LazyLock<watch::Sender<usize>> =
+        LazyLock::new(|| watch::Sender::new(0));
+    /// Whether `hold` returns; while it's closed, each call waits for it to open.
+    pub(crate) static GATE_OPEN: LazyLock<watch::Sender<bool>> =
+        LazyLock::new(|| watch::Sender::new(true));
+
+    /// Adds `tick`, which counts in [`TICKS`], and `hold`, which counts in [`HELD`] and returns
+    /// once [`GATE_OPEN`] holds.
+    pub(crate) fn signal_functions(module: ModuleSpec) -> ModuleSpec {
+        module
+            .function(FunctionSpec::new("tick").call(|_frame| {
+                TICKS.send_modify(|ticks| *ticks += 1);
+                Ok(())
+            }))
+            .function(FunctionSpec::new("hold").call_async(Arc::new(|_frame| {
+                Ok(harmony_luau::ScheduledFuture::new(async {
+                    HELD.send_modify(|held| *held += 1);
+                    let _ = GATE_OPEN.subscribe().wait_for(|open| *open).await;
+                    Ok(())
+                }))
+            })))
+    }
+
+    /// The signals alone, for [`TestModules::set`].
+    pub(crate) fn signal_modules() -> Vec<ModuleSpec> {
+        vec![
+            signal_functions(ModuleSpec::new("harmony/crypt"))
+                .install(|_| Ok(ModuleExport::new(()))),
+        ]
+    }
+
+    /// Waits until `signal` has counted to `count`.
+    pub(crate) async fn counted(
+        signal: &watch::Sender<usize>,
+        count: usize,
+        what: &str,
+    ) -> anyhow::Result<()> {
+        let mut counter = signal.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            counter.wait_for(|counted| *counted >= count),
+        )
+        .await
+        .with_context(|| format!("{what} never happened"))??;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

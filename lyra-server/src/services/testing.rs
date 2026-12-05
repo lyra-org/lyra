@@ -329,6 +329,25 @@ pub(crate) async fn runtime_test_lock() -> RuntimeTestGuard {
     }
 }
 
+/// Runs `future` until it first waits, then spawns the rest of it, so whatever it waits on (a
+/// lock, say) has it queued before the caller goes on. Fails if it finished without waiting.
+#[cfg(test)]
+pub(crate) async fn spawn_once_waiting<F>(
+    future: F,
+) -> anyhow::Result<tokio::task::JoinHandle<F::Output>>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    // Unconstrained, Tokio's budget can't make a poll pending that isn't really waiting.
+    let mut future = Box::pin(tokio::task::unconstrained(future));
+    anyhow::ensure!(
+        futures::poll!(&mut future).is_pending(),
+        "finished without waiting"
+    );
+    Ok(tokio::spawn(future))
+}
+
 /// The data directory of the current test state, removed when the [`RuntimeTestGuard`] it was
 /// created under drops or the next test state replaces it.
 static DATA_DIR: StdMutex<Option<TempDir>> = StdMutex::new(None);
