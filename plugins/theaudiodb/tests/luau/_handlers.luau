@@ -17,10 +17,16 @@ end
 -- Each saved node's ids, as of its last save.
 module.saved_ids = {} :: { [string]: { [string]: string } }
 
+-- Each id type's declaration, as the plugin registered it.
+module.declared_ids = {} :: { [string]: { entity: string, unique: boolean? } }
+
 local covers: { [any]: (any) -> any } = {}
 local refreshes: { [any]: (any) -> () } = {}
 local function noop() end
 local provider = setmetatable({
+	id = function(_self: any, declaration: any, _url: any)
+		module.declared_ids[declaration.id_type] = { entity = declaration.entity, unique = declaration.unique }
+	end,
 	cover = function(_self: any, entity_type: any, _config: any, handler: (any) -> any)
 		covers[entity_type] = handler
 	end,

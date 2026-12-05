@@ -26,6 +26,11 @@ local ALBUM = {
 	strMusicBrainzArtistID = LISA_MBID,
 }
 
+-- An album id names a release group, shared by its editions, so it doesn't identify one release.
+assert(handlers.declared_ids.album_id.unique ~= true, "an album id is not unique to a release")
+assert(handlers.declared_ids.artist_id.unique == true, "an artist id is unique")
+assert(handlers.declared_ids.track_id.unique == true, "a track id is unique")
+
 -- The free tier finds only the namesake by name: with LiSA's MusicBrainz id, no cover.
 handlers.serve({
 	{ pattern = "artist-mb.php", body = { artists = nil } },

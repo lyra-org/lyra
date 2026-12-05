@@ -510,10 +510,10 @@ function handlers.register(provider: Provider)
 		scheme = ARTIST_SCHEME,
 	}, audiodb_url("artist/{id}"))
 
+	-- An album is looked up by its MusicBrainz release group, so every edition shares its id.
 	provider:id({
 		id_type = "album_id",
 		entity = "release",
-		unique = true,
 		scheme = ALBUM_SCHEME,
 	}, audiodb_url("album/{id}"))
 
