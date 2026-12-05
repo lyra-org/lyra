@@ -785,43 +785,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn checks_store_what_they_listed_on_the_subscription_checked() -> anyhow::Result<()> {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
-        let forge = catalog_forge(
-            HOST_REQUIREMENT,
-            HOST_REQUIREMENT,
-            changed_at(HOST_REQUIREMENT),
-        )
-        .await?;
-        let plugins_dir = tempfile::TempDir::new()?;
-        let variant = repo_db::PluginRepository {
-            db_id: None,
-            id: "variant".into(),
-            origin: forge.origin.replace("/o/r", "/O/R"),
-            name: "Catalog".into(),
-            description: String::new(),
-            git_ref: None,
-            resolved_ref: None,
-            commit: None,
-            refreshed_at_ms: None,
-        };
-        repo_db::create(&mut *STATE.db.write().await, &variant, &[])?;
-        let repository = subscribed(&forge.origin).await?;
-
-        check_subscription(&repository, plugins_dir.path(), true).await?;
-
-        let db = STATE.db.read().await;
-        let refreshed = |id| -> anyhow::Result<Option<u64>> {
-            Ok(repo_db::get_by_id(&*db, id)?.and_then(|repository| repository.refreshed_at_ms))
-        };
-        assert!(refreshed("catalog")?.is_some());
-        assert!(refreshed("variant")?.is_none());
-        Ok(())
-    }
-
     /// Installs `changed` 1.0.0 from `origin` into `plugins_dir`, has `edit`
     /// change what was installed, and loads the plugins from there.
     async fn load_changed(

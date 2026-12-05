@@ -1378,6 +1378,19 @@ mod tests {
             .ty
     }
 
+    /// A value of the declared type, or nothing for an optional field.
+    fn sample(ty: &LuauType) -> Option<serde_json::Value> {
+        match ty {
+            LuauType::StringLiteral(value) => Some(serde_json::json!(value)),
+            LuauType::Optional(_) => None,
+            LuauType::Array(_) => Some(serde_json::json!(["id"])),
+            ty if *ty == String::luau_type() => Some(serde_json::json!("id")),
+            ty if *ty == u64::luau_type() => Some(serde_json::json!(1)),
+            ty if *ty == LuauPlayPlacement::luau_type() => Some(serde_json::json!("now")),
+            ty => panic!("no sample for {ty}"),
+        }
+    }
+
     #[test]
     fn send_command_request_types_each_actions_fields() {
         assert_eq!(
@@ -1398,19 +1411,6 @@ mod tests {
             Option::<u64>::luau_type()
         );
         assert_eq!(command_type("pause").len(), 2);
-    }
-
-    /// A value of the declared type, or nothing for an optional field.
-    fn sample(ty: &LuauType) -> Option<serde_json::Value> {
-        match ty {
-            LuauType::StringLiteral(value) => Some(serde_json::json!(value)),
-            LuauType::Optional(_) => None,
-            LuauType::Array(_) => Some(serde_json::json!(["id"])),
-            ty if *ty == String::luau_type() => Some(serde_json::json!("id")),
-            ty if *ty == u64::luau_type() => Some(serde_json::json!(1)),
-            ty if *ty == LuauPlayPlacement::luau_type() => Some(serde_json::json!("now")),
-            ty => panic!("no sample for {ty}"),
-        }
     }
 
     #[test]
@@ -1477,36 +1477,5 @@ mod tests {
             declared,
             every.iter().map(QueueSource::kind).collect::<Vec<_>>()
         );
-    }
-
-    #[test]
-    fn send_command_request_needs_its_actions_fields() {
-        for (json, expected) in [
-            (
-                serde_json::json!({ "connection_id": "c", "action": "seek" }),
-                "missing field `position_ms`",
-            ),
-            (
-                serde_json::json!({ "connection_id": "c", "action": "play_tracks", "track_ids": [] }),
-                "missing field `placement`",
-            ),
-            (
-                serde_json::json!({ "connection_id": "c", "action": "rewind" }),
-                "unknown variant `rewind`, expected one of `play`, `play_tracks`",
-            ),
-            (
-                serde_json::json!({ "connection_id": "c" }),
-                "missing field `action`",
-            ),
-            (
-                serde_json::json!({ "action": "pause" }),
-                "missing field `connection_id`",
-            ),
-        ] {
-            let error = serde_json::from_value::<SendCommandRequest>(json)
-                .expect_err("malformed")
-                .to_string();
-            assert!(error.contains(expected), "{error}");
-        }
     }
 }

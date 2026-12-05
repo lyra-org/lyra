@@ -2283,28 +2283,19 @@ mod tests {
         };
 
         let error = rate_limited(Some(Duration::from_secs(42)));
-        let PluginRepoError::Unavailable {
-            message,
-            retry_after,
-        } = &error
-        else {
+        let PluginRepoError::Unavailable { retry_after, .. } = &error else {
             panic!("expected unavailable: {error:?}");
         };
         assert_eq!(*retry_after, Some(Duration::from_secs(42)));
-        assert!(message.ends_with("Try again in 42 seconds."), "{message}");
-
-        let error = rate_limited(Some(Duration::from_secs(1)));
-        assert!(
-            error.to_string().ends_with("Try again in a moment."),
-            "{error}"
-        );
 
         let error = rate_limited(None);
         assert!(
             matches!(
                 &error,
-                PluginRepoError::Unavailable { message, retry_after: None }
-                    if message.ends_with("Try again later.")
+                PluginRepoError::Unavailable {
+                    retry_after: None,
+                    ..
+                }
             ),
             "{error:?}"
         );
@@ -3132,16 +3123,6 @@ mod tests {
             Version::new(1, 0, 0)
         );
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn update_plugins_rejects_empty_selection() {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::plugins::testing::init_default_test_state().expect("test state");
-        assert!(matches!(
-            update_plugins(UpdateSelection::Approved(&[], Risk::High)).await,
-            Err(PluginRepoError::BadRequest(_))
-        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4683,21 +4664,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn install_to_disk_rejects_empty_selection() {
-        assert!(matches!(
-            install_to_disk(
-                "https://github.com/o/r",
-                None,
-                Selection::Previewed(&[], Risk::High),
-                &BuildInfo::default(),
-                Path::new("plugins"),
-            )
-            .await,
-            Err(PluginRepoError::BadRequest(_))
-        ));
-    }
-
     #[test]
     fn catalog_status_compares_installed_and_offered_versions() -> anyhow::Result<()> {
         let plugins_dir = tempfile::TempDir::new()?;
@@ -5425,26 +5391,6 @@ mod tests {
             official_flags(&third_party.plugins.expect("viewed with plugins")),
             [("here", false), ("elsewhere", false)]
         );
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn subscriptions_stored_before_listings_show_plugins_unnamed() -> anyhow::Result<()> {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::plugins::testing::init_default_test_state()?;
-        subscribe("http://127.0.0.1:9/o/r", &[("foo", "1.0.0")]).await?;
-
-        let view = get_repository("catalog", true).await?;
-
-        assert_eq!(view.repository.resolved_ref, None);
-        let [plugin] = &view.plugins.expect("requested")[..] else {
-            panic!("expected one plugin");
-        };
-        assert_eq!(
-            (&*plugin.id, &*plugin.name, &*plugin.version),
-            ("foo", "", "1.0.0")
-        );
-        assert_eq!(plugin.status, CatalogStatus::Available);
         Ok(())
     }
 

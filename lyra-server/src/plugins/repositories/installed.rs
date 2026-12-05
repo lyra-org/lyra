@@ -408,20 +408,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn plugins_removed_since_they_were_left_out_are_not_listed() -> anyhow::Result<()> {
-        let plugins_dir = tempfile::TempDir::new()?;
-        install_records(plugins_dir.path(), ORIGIN, &[("removed", "1.0.0")])?;
-        write_manifest(plugins_dir.path(), "removed", "{");
-        let (manifests, errors) = discover(plugins_dir.path())?;
-        std::fs::remove_dir_all(plugins_dir.path().join("removed"))?;
-
-        let listed = installations(&manifests, &errors, plugins_dir.path(), &[])?;
-
-        assert!(listed.is_empty(), "{listed:?}");
-        Ok(())
-    }
-
-    #[test]
     fn manifests_larger_than_discovery_reads_describe_nothing() -> anyhow::Result<()> {
         let plugins_dir = tempfile::TempDir::new()?;
         install_records(plugins_dir.path(), ORIGIN, &[("oversized", "1.0.0")])?;

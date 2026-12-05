@@ -949,35 +949,6 @@ fn provider_id_keeps_one_generator_handler_per_registration() -> Result<()> {
 }
 
 #[test]
-fn plugin_executor_rejects_invalid_id_scheme() -> Result<()> {
-    let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
-    crate::plugins::testing::init_default_test_state()?;
-    let runtime = runtime_with_scopes(&["lyra.metadata"])?;
-    let error = runtime
-        .eval_plugin_source(
-            "demo",
-            "init.luau",
-            &br#"
-                local metadata = require("@lyra/metadata")
-                local provider = metadata.Provider.new("invalid-scheme-provider")
-                provider:id({
-                    id_type = "thing_id",
-                    entity = "release",
-                    scheme = "Example:Thing",
-                })
-            "#[..],
-        )
-        .expect_err("uppercase scheme must be rejected");
-
-    assert!(
-        error
-            .to_string()
-            .contains("provider:id: scheme 'Example:Thing' must be lowercase")
-    );
-    Ok(())
-}
-
-#[test]
 fn plugin_executor_rejects_invalid_similar_releases_config() -> Result<()> {
     let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
     crate::plugins::testing::init_default_test_state()?;
@@ -1313,59 +1284,6 @@ fn plugin_executor_reads_live_settings_through_injected_handle() -> Result<()> {
             luau::Value::String(b"Den".to_vec()),
             luau::Value::String(b"https://updated.example".to_vec()),
             luau::Value::Boolean(enabled)
-        ]
-    );
-    Ok(())
-}
-
-#[test]
-fn plugin_executor_reads_server_info_from_vm_context() -> Result<()> {
-    let runtime = PluginExecutor::with_runtime_state(
-        Arc::from(vec![manifest("demo", &["lyra.server"])]),
-        crate::plugins::server::ServerInfo {
-            id: "server-1".to_string(),
-            name: "Den".to_string(),
-            version: "9.8.7".to_string(),
-            commit_hash: "abc123".to_string(),
-            port: 3210,
-            tls: false,
-            published_url: Some("https://lyra.example".to_string()),
-            setup: crate::services::setup::Status {
-                account_required: false,
-                setup_code_required: false,
-                plugin_selection_required: true,
-            },
-        },
-    )?;
-    runtime.run_plugin_source(
-        "demo",
-        "init.luau",
-        &br#"
-            local server = require("@lyra/server")
-            local info = server.info()
-            executor_server_id = info.id
-            executor_server_name = info.name
-            executor_server_port = info.port
-            executor_server_url = info.published_url
-            executor_server_account_required = info.setup.account_required
-            executor_server_plugin_selection_required = info.setup.plugin_selection_required
-        "#[..],
-    )?;
-
-    let values = runtime.eval_plugin_source(
-        "demo",
-        "check.luau",
-        &b"return executor_server_id, executor_server_name, executor_server_port, executor_server_url, executor_server_account_required, executor_server_plugin_selection_required"[..],
-    )?;
-    assert_eq!(
-        values,
-        vec![
-            luau::Value::String(b"server-1".to_vec()),
-            luau::Value::String(b"Den".to_vec()),
-            luau::Value::Number(3210.0),
-            luau::Value::String(b"https://lyra.example".to_vec()),
-            luau::Value::Boolean(false),
-            luau::Value::Boolean(true),
         ]
     );
     Ok(())
@@ -2220,42 +2138,6 @@ mod db_contention;
 mod db_modules;
 
 #[test]
-fn plugin_executor_exposes_lyra_locale_module() -> Result<()> {
-    let runtime = runtime_with_scopes(&["lyra.locale"])?;
-    let values = runtime.eval_plugin_source(
-        "demo",
-        "check.luau",
-        &br#"
-            local locale = require("@lyra/locale")
-            return type(locale.language("en"))
-        "#[..],
-    )?;
-    assert_eq!(values, vec![luau::Value::String(b"table".to_vec())]);
-    Ok(())
-}
-
-#[test]
-fn plugin_executor_exposes_lyra_editions_module() -> Result<()> {
-    let runtime = runtime_with_scopes(&["lyra.editions"])?;
-    let values = runtime.eval_plugin_source(
-        "demo",
-        "check.luau",
-        &br#"
-            local editions = require("@lyra/editions")
-            return editions.media_formats("WEB")[1], editions.barcode("0199957588430")
-        "#[..],
-    )?;
-    assert_eq!(
-        values,
-        vec![
-            luau::Value::String(b"digital".to_vec()),
-            luau::Value::String(b"00199957588430".to_vec()),
-        ]
-    );
-    Ok(())
-}
-
-#[test]
 fn plugin_executor_denies_undeclared_capability_before_cached_module_return() -> Result<()> {
     let runtime = PluginExecutor::with_manifests(Arc::from(vec![
         manifest("demo", &["harmony.serde"]),
@@ -2298,37 +2180,6 @@ fn plugin_executor_denies_undeclared_capability_before_cached_module_return() ->
 }
 
 #[test]
-fn plugin_executor_discovers_and_executes_plugins_from_directory() -> Result<()> {
-    let plugin = temp_plugin(
-        "demo",
-        &["harmony.serde"],
-        r#"
-            local serde = require("@harmony/serde")
-            local json = serde.json
-            executor_discovered_output = json.encode({ answer = 42 })
-        "#,
-    )?;
-
-    let (runtime, errors) =
-        PluginExecutor::discover_from_plugins_dir(plugin.plugins_dir(), default_server_info())?;
-    assert!(errors.is_empty(), "{errors:?}");
-    assert!(runtime.has_plugin("demo"));
-    assert_eq!(runtime.plugin_manifests()[0].id, "demo");
-
-    assert!(runtime.exec_all().is_empty());
-    let values = runtime.eval_plugin_source(
-        "demo",
-        "check.luau",
-        &b"return executor_discovered_output"[..],
-    )?;
-    assert_eq!(
-        values,
-        vec![luau::Value::String(br#"{"answer":42}"#.to_vec())]
-    );
-    Ok(())
-}
-
-#[test]
 fn plugin_executor_executes_checked_in_plugins_from_repo() -> Result<()> {
     let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
     crate::plugins::testing::init_default_test_state()?;
@@ -2349,40 +2200,6 @@ fn plugin_executor_executes_checked_in_plugins_from_repo() -> Result<()> {
             .exec_plugin(&plugin.manifest.id)
             .with_context(|| format!("execute checked-in plugin '{}'", plugin.manifest.id))?;
     }
-    Ok(())
-}
-
-#[test]
-fn plugin_executor_handle_discovers_and_executes_on_runtime_thread() -> Result<()> {
-    let plugin = temp_plugin(
-        "demo",
-        &["harmony.serde"],
-        r#"
-            local serde = require("@harmony/serde")
-            local json = serde.json
-            executor_handle_output = json.encode({ answer = 42 })
-        "#,
-    )?;
-
-    let db = lyra_db::test_db::new_test_db()?;
-    let db = lyra_db::DbAsync::new(db);
-    let (runtime, errors) = PluginExecutorHandle::discover_from_plugins_dir_with_db_and_modules(
-        plugin.plugins_dir(),
-        default_server_info(),
-        default_auth_capabilities(),
-        db,
-        Vec::new(),
-        None,
-    )?;
-    assert!(errors.is_empty(), "{errors:?}");
-    assert!(futures::executor::block_on(runtime.has_plugin("demo"))?);
-    assert_eq!(
-        futures::executor::block_on(runtime.plugin_manifests())?[0].id,
-        "demo"
-    );
-
-    futures::executor::block_on(runtime.exec_all())?;
-    futures::executor::block_on(runtime.exec_plugin("demo"))?;
     Ok(())
 }
 

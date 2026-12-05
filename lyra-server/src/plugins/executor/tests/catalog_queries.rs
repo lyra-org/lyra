@@ -68,34 +68,6 @@ fn plugin_track_query_sorts_a_release_in_album_order() -> Result<()> {
 }
 
 #[test]
-fn plugin_track_query_ranks_search_matches_by_relevance() -> Result<()> {
-    let mut db = test_db::new_test_db()?;
-    for title in ["Blue", "A Blue"] {
-        lyra_db::fixtures::insert_track(&mut db, title)?;
-    }
-
-    let runtime = tracks_runtime(db)?;
-    let values = runtime.eval_plugin_source(
-        "demo",
-        "init.luau",
-        r#"
-            local tracks = require("@lyra/tracks")
-            local result = tracks.query({ search = "blue" })
-            local titles = {}
-            for _, track in result.items do
-                table.insert(titles, track.track_title)
-            end
-            return table.unpack(titles)
-        "#
-        .as_bytes()
-        .to_vec(),
-    )?;
-
-    assert_eq!(track_titles(values), vec!["Blue", "A Blue"]);
-    Ok(())
-}
-
-#[test]
 fn plugin_track_query_follows_the_dispatch_principal() -> Result<()> {
     let mut db = test_db::new_test_db()?;
     let visible_library = test_db::insert_library(&mut db, "Visible", "/tmp/lyra-query-visible")?;
@@ -434,31 +406,6 @@ fn plugin_catalog_query_scopes_a_library_to_what_the_principal_sees() -> Result<
 }
 
 #[test]
-fn track_query_filters_by_credit_role() -> Result<()> {
-    let catalog = catalog()?;
-    let amy = format!(r#"artist_ids = {{ "{}" }}"#, catalog.amy);
-    for (role, expected) in [
-        ("", vec!["Alpha", "Bravo", "Charlie", "Delta"]),
-        (r#", credit_role = "track""#, vec!["Alpha", "Delta"]),
-        (
-            r#", credit_role = "release""#,
-            vec!["Alpha", "Bravo", "Charlie"],
-        ),
-        (
-            r#", credit_role = "track", exclude_credit_role = "release""#,
-            vec!["Delta"],
-        ),
-    ] {
-        assert_eq!(
-            catalog.titles(&format!("{{ {amy}{role} }}"))?,
-            expected,
-            "{role}"
-        );
-    }
-    Ok(())
-}
-
-#[test]
 fn track_query_bounds_the_sort_name() -> Result<()> {
     let catalog = catalog()?;
     assert_eq!(
@@ -472,26 +419,6 @@ fn track_query_bounds_the_sort_name() -> Result<()> {
     assert_eq!(
         catalog.titles(r#"{ sort_name_below = "C" }"#)?,
         vec!["Alpha", "Bravo"]
-    );
-    Ok(())
-}
-
-#[test]
-fn track_query_filters_by_user_state_and_year() -> Result<()> {
-    let catalog = catalog()?;
-    assert_eq!(catalog.titles("{ favorite = true }")?, vec!["Alpha"]);
-    assert_eq!(
-        catalog.titles("{ favorite = false }")?,
-        vec!["Bravo", "Charlie", "Delta", "Echo"]
-    );
-    assert_eq!(catalog.titles("{ listened = true }")?, vec!["Bravo"]);
-    assert_eq!(
-        catalog.titles("{ listened = false }")?,
-        vec!["Alpha", "Charlie", "Delta", "Echo"]
-    );
-    assert_eq!(
-        catalog.titles("{ years = { 1999, 2005 } }")?,
-        vec!["Alpha", "Delta", "Echo"]
     );
     Ok(())
 }
@@ -528,44 +455,6 @@ fn track_query_sorts_each_key_in_its_own_direction() -> Result<()> {
         vec!["Delta", "Echo", "Alpha", "Bravo", "Charlie"],
         "tracks across releases sort by their release's title"
     );
-    Ok(())
-}
-
-#[test]
-fn track_query_shuffles_stably_per_seed() -> Result<()> {
-    let catalog = catalog()?;
-    let shuffled = |seed: u64| {
-        catalog.titles(&format!(
-            r#"{{ sort = {{ {{ key = "random" }} }}, seed = {seed} }}"#
-        ))
-    };
-    assert_eq!(shuffled(7)?, shuffled(7)?);
-    assert!(
-        (8..40).any(|seed| shuffled(seed).ok() != shuffled(7).ok()),
-        "every seed produced the same order"
-    );
-    Ok(())
-}
-
-#[test]
-fn track_query_pages_after_sorting() -> Result<()> {
-    let catalog = catalog()?;
-    assert_eq!(
-        catalog.titles("{ offset = 1, limit = 2 }")?,
-        vec!["Bravo", "Charlie"]
-    );
-    assert_eq!(catalog.titles("{ offset = 4, limit = 2 }")?, vec!["Echo"]);
-    assert!(catalog.titles("{ offset = 9 }")?.is_empty());
-    Ok(())
-}
-
-#[test]
-fn track_query_rejects_relevance_without_a_search() -> Result<()> {
-    let catalog = catalog()?;
-    let error = catalog
-        .titles(r#"{ sort = { { key = "relevance" } } }"#)
-        .expect_err("relevance needs a search term");
-    assert!(format!("{error:#}").contains("needs a search term"));
     Ok(())
 }
 

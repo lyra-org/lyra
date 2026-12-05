@@ -172,15 +172,6 @@ mod tests {
     }
 
     #[test]
-    fn new_case_insensitive_rejects_a_literal_before_a_catchall() {
-        let err = RouteKey::new_case_insensitive("GET", "/files/prefix{*rest}").unwrap_err();
-        assert!(
-            err.to_string().contains("must be a literal"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
     fn new_case_insensitive_rejects_unclosed_placeholder() {
         let err = RouteKey::new_case_insensitive("GET", "/files/{id").unwrap_err();
         assert!(

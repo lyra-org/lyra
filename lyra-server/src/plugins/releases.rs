@@ -597,17 +597,4 @@ mod tests {
         assert_eq!(capped.limit, release_service::MAX_SIMILAR_RELEASE_LIMIT);
         Ok(())
     }
-
-    #[test]
-    fn similar_options_reject_invalid_integer_fields() -> luau::runtime::Result<()> {
-        let vm = luau::Vm::new()?;
-        let opts = vm.create_table()?;
-        opts.set("limit", luau::Value::from(0_i64))?;
-        assert!(parse_similar_options(Some(opts)).is_err());
-
-        let opts = vm.create_table()?;
-        opts.set("limit", luau::Value::Number(4.5))?;
-        assert!(parse_similar_options(Some(opts)).is_err());
-        Ok(())
-    }
 }

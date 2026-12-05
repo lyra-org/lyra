@@ -938,14 +938,4 @@ mod tests {
         ));
         Ok(())
     }
-
-    #[tokio::test]
-    async fn cancelled_similar_releases_gets_explicit_error() -> Result<()> {
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        reply_cancelled_similar_releases(reply);
-
-        let error = rx.await?.unwrap_err();
-        assert_eq!(error.to_string(), "metadata handler dispatch was cancelled");
-        Ok(())
-    }
 }

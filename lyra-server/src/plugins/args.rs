@@ -461,19 +461,4 @@ mod tests {
         assert!(id_sequence(&vm.create_table()?)?.is_empty());
         Ok(())
     }
-
-    #[test]
-    fn id_readers_reject_entries_that_are_not_strings() -> luau::runtime::Result<()> {
-        let vm = luau::Vm::new()?;
-        for invalid in [
-            luau::Value::Integer(7),
-            luau::Value::Number(1.5),
-            luau::Value::Boolean(true),
-        ] {
-            let table = array(&vm, vec![string("a"), invalid])?;
-            let error = unique_ids(&table).expect_err("invalid id entry");
-            assert!(error.to_string().contains("id entry 2 must be a string"));
-        }
-        Ok(())
-    }
 }

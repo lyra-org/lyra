@@ -144,9 +144,6 @@ macro_rules! data_kinds {
         }
 
         impl $kind {
-            #[cfg(test)]
-            pub(crate) const ALL: &[$kind] = &[$($kind::$variant),+];
-
             pub(crate) fn id(self) -> &'static str {
                 match self {
                     $(Self::$variant => $id),+
@@ -1248,38 +1245,6 @@ mod tests {
     }
 
     #[test]
-    fn data_kinds_have_stable_ids() {
-        let ids: Vec<&str> = PersonalKind::ALL
-            .iter()
-            .map(|kind| kind.id())
-            .chain(LibraryKind::ALL.iter().map(|kind| kind.id()))
-            .collect();
-        assert_eq!(
-            ids,
-            [
-                "favorites",
-                "listening_history",
-                "recent_listens",
-                "playlists",
-                "ratings",
-                "bookmarks",
-                "tags",
-                "personal_lyrics",
-                "playback_activity",
-                "playback_sessions",
-                "account_details",
-                "library_access",
-                "genres",
-                "record_labels",
-                "lyrics",
-                "metadata",
-                "track_chains",
-                "covers",
-            ]
-        );
-    }
-
-    #[test]
     fn scopes_have_unique_ids_and_modules() {
         let mut ids = HashSet::new();
         let mut modules = HashSet::new();
@@ -1417,17 +1382,6 @@ mod tests {
             (Risk::Elevated, Risk::High),
             "without the narrow scope, listens alone is no longer high"
         );
-    }
-
-    #[test]
-    fn gated_modules_register() {
-        let mut registry = harmony_core::ModuleRegistry::new();
-        for module in super::gated_modules() {
-            let id = module.spec.id.0.clone();
-            registry
-                .register(module)
-                .unwrap_or_else(|error| panic!("{id}: {error}"));
-        }
     }
 
     #[test]

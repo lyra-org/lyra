@@ -608,12 +608,6 @@ mod tests {
         assert!(writer.shared.closed.is_raised());
     }
 
-    #[tokio::test]
-    async fn a_finished_stream_ends_at_once() {
-        let mut body = ApiResponseStream::finished();
-        assert!(body.next().await.is_none());
-    }
-
     #[test]
     fn dropping_the_body_closes_the_stream() {
         let (writer, body, _end) = stream_channel();

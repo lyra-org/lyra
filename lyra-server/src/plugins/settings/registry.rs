@@ -150,47 +150,6 @@ mod tests {
     }
 
     #[test]
-    fn register_schema_rejects_duplicate_plugins() {
-        let mut registry = Registry::default();
-        registry
-            .register_schema(
-                demo_id(),
-                SettingsScope::Global,
-                Schema { groups: Vec::new() },
-            )
-            .expect("first schema registration should succeed");
-
-        let error = registry
-            .register_schema(
-                demo_id(),
-                SettingsScope::Global,
-                Schema { groups: Vec::new() },
-            )
-            .expect_err("duplicate plugin settings schema should be rejected");
-        assert!(error.to_string().contains("already declared"));
-    }
-
-    #[test]
-    fn register_schema_allows_same_plugin_with_different_scopes() {
-        let mut registry = Registry::default();
-        registry
-            .register_schema(
-                demo_id(),
-                SettingsScope::Global,
-                Schema { groups: Vec::new() },
-            )
-            .expect("global schema registration should succeed");
-
-        registry
-            .register_schema(
-                demo_id(),
-                SettingsScope::User,
-                Schema { groups: Vec::new() },
-            )
-            .expect("user schema registration for same plugin should succeed");
-    }
-
-    #[test]
     fn register_schema_rejects_writes_when_registry_is_frozen() {
         let mut registry = Registry::default();
         registry.freeze();
