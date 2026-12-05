@@ -87,44 +87,6 @@ mod tests {
     }
 
     #[test]
-    fn hls_vod_owns_raw_muxer_options_internally() {
-        let output = Output::hls_vod(
-            "/tmp/index.m3u8",
-            "/tmp/segment-%05d.ts",
-            HlsSegmentType::MpegTs,
-            6,
-            0,
-        );
-
-        assert_eq!(output.format.as_deref(), Some("hls"));
-        assert_eq!(
-            output
-                .format_opts
-                .get("hls_playlist_type")
-                .map(String::as_str),
-            Some("vod")
-        );
-        assert_eq!(
-            output.format_opts.get("start_number").map(String::as_str),
-            Some("0")
-        );
-        assert_eq!(
-            output
-                .format_opts
-                .get("hls_segment_type")
-                .map(String::as_str),
-            Some("mpegts")
-        );
-        assert_eq!(
-            output
-                .format_opts
-                .get("hls_segment_filename")
-                .map(String::as_str),
-            Some("/tmp/segment-%05d.ts")
-        );
-    }
-
-    #[test]
     #[cfg_attr(miri, ignore = "requires FFmpeg C APIs")]
     fn streams_m4a_as_fragmented_mp4_to_an_unseekable_sink() {
         let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));

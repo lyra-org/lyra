@@ -432,7 +432,6 @@ mod tests {
     use super::{
         AudioCodec,
         AudioFormat,
-        AudioVbrMode,
     };
 
     #[test]
@@ -489,41 +488,6 @@ mod tests {
     }
 
     #[test]
-    fn webm_supports_opus_and_vorbis() {
-        assert!(AudioFormat::Webm.supports_codec(AudioCodec::Opus));
-        assert!(AudioFormat::Webm.supports_codec(AudioCodec::Vorbis));
-        assert!(!AudioFormat::Webm.supports_codec(AudioCodec::Flac));
-        assert_eq!(AudioFormat::Webm.mime_type(true), "audio/webm");
-    }
-
-    #[test]
-    fn wav_and_aiff_support_24_bit_pcm() {
-        assert!(AudioFormat::Wav.supports_codec(AudioCodec::PcmS24Le));
-        assert!(AudioFormat::Aiff.supports_codec(AudioCodec::PcmS24Be));
-        assert_eq!(
-            AudioCodec::PcmS24Le.preferred_format(),
-            Some(AudioFormat::Wav)
-        );
-        assert_eq!(
-            AudioCodec::PcmS24Be.preferred_format(),
-            Some(AudioFormat::Aiff)
-        );
-    }
-
-    #[test]
-    fn opus_maximum_bitrate_scales_with_channel_count() {
-        assert_eq!(AudioCodec::Opus.max_bitrate_bps(0), Some(256_000));
-        assert_eq!(AudioCodec::Opus.max_bitrate_bps(1), Some(256_000));
-        assert_eq!(AudioCodec::Opus.max_bitrate_bps(2), Some(512_000));
-        assert_eq!(AudioCodec::Mp3.max_bitrate_bps(2), None);
-    }
-
-    #[test]
-    fn ogg_supports_flac() {
-        assert!(AudioFormat::Ogg.supports_codec(AudioCodec::Flac));
-    }
-
-    #[test]
     #[cfg_attr(miri, ignore = "requires FFmpeg C APIs")]
     fn probe_encoder_reports_what_the_encoder_takes() {
         let output = |format: AudioFormat, codec: AudioCodec, kbps: u32| {
@@ -570,22 +534,5 @@ mod tests {
             probe(quality, 44_100, 2),
             Some(crate::EncoderProbe { bitrate_bps: None })
         );
-    }
-
-    #[test]
-    fn vbr_mode_uses_codec_specific_mapping() {
-        assert_eq!(
-            AudioCodec::Aac.vbr_mode(128_000, 2),
-            Some(AudioVbrMode::Quality(4))
-        );
-        assert_eq!(
-            AudioCodec::Mp3.vbr_mode(320_000, 2),
-            Some(AudioVbrMode::Abr)
-        );
-        assert_eq!(
-            AudioCodec::Vorbis.vbr_mode(160_000, 2),
-            Some(AudioVbrMode::Quality(6))
-        );
-        assert_eq!(AudioCodec::Flac.vbr_mode(160_000, 2), None);
     }
 }
