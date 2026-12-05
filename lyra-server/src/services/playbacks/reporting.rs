@@ -12,10 +12,7 @@ use agdb::{
     DbAny,
     DbId,
 };
-use lyra_db::{
-    PlaybackSession,
-    PlaybackState,
-};
+use lyra_db::PlaybackSession;
 
 use super::{
     DetachedSession,
@@ -132,8 +129,8 @@ pub(super) fn stored_session(
     )
 }
 
-/// Pauses each playing session where it had reached at its time, as a reporter that went away
-/// leaves it, crediting nothing since its last report; returns the sessions it paused.
+/// Pauses each playing or buffering session where it had reached at its time, as a reporter that
+/// went away leaves it, crediting nothing since its last report; returns the sessions it paused.
 pub(super) fn pause_left_sessions(
     db: &mut DbAny,
     user_db_id: DbId,
@@ -141,9 +138,6 @@ pub(super) fn pause_left_sessions(
 ) -> Result<Vec<PlaybackRecord>, PlaybackError> {
     let mut paused = Vec::new();
     for (session, pause_at_ms) in sessions {
-        if session.state != PlaybackState::Playing {
-            continue;
-        }
         let update = db.transaction_mut(|t| {
             playback_sessions::pause_left_playback_in_transaction(
                 t,
@@ -211,6 +205,7 @@ pub(crate) fn pause_disconnected_connection(
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::PlaybackState;
     use lyra_db::fixtures::{
         insert_track,
         test_user,

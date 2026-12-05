@@ -1656,6 +1656,49 @@ async fn a_close_pauses_the_current_session_after_a_replacement_paused_the_previ
 }
 
 #[tokio::test]
+async fn a_close_pauses_a_buffering_session_where_it_stalled() -> anyhow::Result<()> {
+    let (mut db, _guard) = new_scoped_test_db().await?;
+    let user = insert_user(&mut db, "alice")?;
+    let track = insert_track(&mut db, "A", 200_000)?;
+    let socket = claim_device(&db, "demo", user);
+    report_for(&mut db, "demo", user, track, 10_000, 1_000)?;
+    let buffering = report_playback_session(
+        &mut db,
+        ReportedPlaybackRequest {
+            plugin_id: "demo",
+            user_db_id: user,
+            session_key: "device:1",
+            track_db_id: track,
+            play_id: None,
+            client_name: None,
+            mutation: PlaybackMutation {
+                position_ms: Some(12_000),
+                state: Some(PlaybackState::Buffering),
+                ..PlaybackMutation::default()
+            },
+            now_ms: 2_000,
+            active_event: ActiveEvent::Progress,
+        },
+    )?
+    .expect("the player buffers");
+
+    let (paused, _) = close_socket(&mut db, socket, 5_000)?;
+
+    assert_eq!(paused.len(), 1, "the buffering session pauses");
+    let session = stored(&db, &buffering)?;
+    assert_eq!(
+        (session.state, session.position_ms, session.updated_at_ms),
+        (PlaybackState::Paused, 12_000, 5_000),
+        "a buffering play pauses where it stalled, as buffering advances nothing"
+    );
+    assert!(
+        !session.is_live(5_000),
+        "nobody is left to resume it, so it stops being live at the close"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_player_reconnecting_soon_after_a_close_resumes_its_play() -> anyhow::Result<()> {
     let (mut db, _guard) = new_scoped_test_db().await?;
     let user = insert_user(&mut db, "alice")?;
