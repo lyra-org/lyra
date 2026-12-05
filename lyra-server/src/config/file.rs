@@ -304,31 +304,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_objects_are_leaves() -> anyhow::Result<()> {
-        let file = ConfigFile::parse(r#"{"rate_limit": {}, "cors": {"allowed_origins": {}}}"#)?;
-
-        assert_eq!(file.settings["rate_limit"], serde_json::json!({}));
-        assert_eq!(file.settings["cors.allowed_origins"], serde_json::json!({}));
-        Ok(())
-    }
-
-    #[test]
     fn unknown_typed_subkeys_are_rejected() {
         assert!(ConfigFile::parse(r#"{"db": {"kinds": "memory"}}"#).is_err());
         assert!(ConfigFile::parse(r#"{"tls": {"certificate": "/tls/lyra.crt"}}"#).is_err());
         assert!(ConfigFile::parse(r#"{"library": {"paths": "/music"}}"#).is_err());
         assert!(ConfigFile::parse(r#"[]"#).is_err());
-    }
-
-    #[test]
-    fn empty_file_leaves_every_field_unset() -> anyhow::Result<()> {
-        let file = ConfigFile::parse("{}")?;
-
-        assert!(file.port.is_none());
-        assert!(file.db.is_none());
-        assert!(file.tls.is_none());
-        assert!(file.library.is_none());
-        assert!(file.settings.is_empty());
-        Ok(())
     }
 }

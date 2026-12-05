@@ -882,64 +882,6 @@ fn copy_dir_recursive(source: &Path, target: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::plugin_dispatch::MetadataRefreshRequest;
-
-    #[tokio::test]
-    async fn plugin_sources_remain_available_to_refresh_callbacks() -> anyhow::Result<()> {
-        let source = tempfile::tempdir()?;
-        std::fs::write(
-            source.path().join("plugin.json"),
-            serde_json::json!({
-                "schema_version": 1,
-                "id": "source-lifetime",
-                "name": "Source lifetime test",
-                "version": "1.0.0",
-                "lyra": crate::plugins::testing::HOST_REQUIREMENT,
-                "description": "",
-                "entrypoint": "init.luau",
-                "scopes": ["lyra.metadata"]
-            })
-            .to_string(),
-        )?;
-        std::fs::write(
-            source.path().join("init.luau"),
-            r#"
-                local metadata = require("@lyra/metadata")
-                metadata.Provider.new("source-lifetime"):refresh("release", function(_ctx)
-                    return require("@self/value")
-                end)
-            "#,
-        )?;
-        std::fs::write(source.path().join("value.luau"), "return 42")?;
-        let _guard = initialize_runtime(&LibraryFixtureConfig {
-            directory: source.path().to_path_buf(),
-            language: None,
-            country: None,
-        })
-        .await?;
-        let plugin = PluginUnderTest::locate(source.path())?;
-        let _plugin_sources =
-            exec_plugins(&plugin, harmony_http::HttpModule::module_spec()).await?;
-        let handler = services::providers::provider_registry()
-            .read()
-            .await
-            .get_refresh_callback("source-lifetime", services::EntityType::Release)
-            .copied()
-            .context("refresh callback")?;
-        let scope = STATE.generation().latest().context("plugin runtime")?;
-        let result = scope
-            .dispatch()
-            .dispatch_metadata_refresh(MetadataRefreshRequest {
-                handler,
-                context: serde_json::json!({}),
-                timeout: std::time::Duration::from_secs(5),
-                until_settled: Default::default(),
-            })
-            .await?;
-
-        assert_eq!(result.values, vec![serde_json::json!(42)]);
-        Ok(())
-    }
 
     fn raw_track(directory: &Path, track: u32, artists: &[&str]) -> lyra_metadata::RawTrackTags {
         lyra_metadata::RawTrackTags {

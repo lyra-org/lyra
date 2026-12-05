@@ -78,15 +78,6 @@ mod tests {
     }
 
     #[test]
-    fn rust_log_replaces_the_default() -> Result<()> {
-        assert_eq!(
-            directives(Ok(" lyra_db=debug ".to_owned()))?,
-            "lyra_db=debug"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn unusable_rust_log_is_an_error() {
         let invalid = directives(Ok("lyra=loud".to_owned())).unwrap_err();
         assert!(

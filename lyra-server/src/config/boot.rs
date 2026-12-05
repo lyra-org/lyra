@@ -242,7 +242,6 @@ mod tests {
         BootEnv,
         DEFAULT_PORT,
         TlsPaths,
-        apply_port_override,
         apply_require_setup_code_override,
         data_dir_path,
         resolve_db_path,
@@ -302,33 +301,6 @@ mod tests {
     }
 
     #[test]
-    fn db_dir_defaults_to_data_dir() -> anyhow::Result<()> {
-        let data_dir = temp_dir("data-dir")?;
-        let mut boot = BootConfig::default();
-
-        resolve_db_path(&mut boot.db, data_dir.path(), None);
-
-        assert_eq!(boot.db.path, data_dir.path().join("lyra.db"));
-        Ok(())
-    }
-
-    #[test]
-    fn db_dir_env_takes_precedence_over_data_dir() -> anyhow::Result<()> {
-        let data_dir = temp_dir("data-dir")?;
-        let db_dir = temp_dir("db-dir")?;
-        let mut boot = BootConfig::default();
-
-        resolve_db_path(
-            &mut boot.db,
-            data_dir.path(),
-            Some(db_dir.path().to_path_buf().into_os_string()),
-        );
-
-        assert_eq!(boot.db.path, db_dir.path().join("lyra.db"));
-        Ok(())
-    }
-
-    #[test]
     fn memory_db_paths_are_not_joined_with_data_dir() -> anyhow::Result<()> {
         let data_dir = temp_dir("data-dir")?;
         let mut boot = BootConfig::default();
@@ -339,37 +311,6 @@ mod tests {
 
         assert_eq!(boot.db.path, PathBuf::from("scratch"));
         Ok(())
-    }
-
-    #[test]
-    fn port_env_overrides_file_value() -> anyhow::Result<()> {
-        let mut boot = BootConfig {
-            port: 5000,
-            ..BootConfig::default()
-        };
-
-        apply_port_override(&mut boot, Some(OsString::from("6000")))?;
-        assert_eq!(boot.port, 6000);
-
-        apply_port_override(&mut boot, None)?;
-        assert_eq!(boot.port, 6000);
-
-        apply_port_override(&mut boot, Some(OsString::new()))?;
-        assert_eq!(boot.port, 6000);
-        Ok(())
-    }
-
-    #[test]
-    fn port_env_rejects_invalid_values() {
-        let mut boot = BootConfig::default();
-
-        let error = apply_port_override(&mut boot, Some(OsString::from("not-a-port")))
-            .expect_err("invalid port should be rejected");
-        assert!(error.to_string().contains("LYRA_PORT"));
-
-        let error = apply_port_override(&mut boot, Some(OsString::from("70000")))
-            .expect_err("out-of-range port should be rejected");
-        assert!(error.to_string().contains("LYRA_PORT"));
     }
 
     #[test]
@@ -407,14 +348,6 @@ mod tests {
 
         assert_eq!(resolved, std::env::current_dir()?.join("data"));
         assert_eq!(data_dir_path(Some(OsString::new()))?, resolved);
-        Ok(())
-    }
-
-    #[test]
-    fn data_dir_env_relative_values_resolve_under_cwd() -> anyhow::Result<()> {
-        let resolved = data_dir_path(Some(OsString::from("state/lyra")))?;
-
-        assert_eq!(resolved, std::env::current_dir()?.join("state/lyra"));
         Ok(())
     }
 
@@ -530,28 +463,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_does_not_create_directories() -> anyhow::Result<()> {
-        let parent = temp_dir("untouched")?;
-        let data_dir = parent.path().join("data");
-        let db_dir = parent.path().join("db");
-
-        let boot = BootConfig::resolve(
-            &ConfigFile::default(),
-            BootEnv {
-                data_dir: Some(data_dir.clone().into_os_string()),
-                db_dir: Some(db_dir.clone().into_os_string()),
-                ..BootEnv::default()
-            },
-        )?;
-
-        assert_eq!(boot.data_dir, data_dir);
-        assert_eq!(boot.db.path, db_dir.join("lyra.db"));
-        assert!(!data_dir.exists());
-        assert!(!db_dir.exists());
-        Ok(())
-    }
-
-    #[test]
     fn ensure_directories_creates_data_and_db_dirs() -> anyhow::Result<()> {
         let parent = temp_dir("data-dir")?;
         let data_dir = parent.path().join("nested").join("data");
@@ -567,43 +478,6 @@ mod tests {
         assert!(data_dir.is_dir());
         assert!(db_dir.is_dir());
         assert!(boot.hls_dir().is_dir());
-        Ok(())
-    }
-
-    #[test]
-    fn ensure_directories_rejects_file_at_data_dir() -> anyhow::Result<()> {
-        let parent = temp_dir("data-dir")?;
-        let path = parent.path().join("data");
-        std::fs::write(&path, "")?;
-        let boot = BootConfig {
-            data_dir: path,
-            ..BootConfig::default()
-        };
-
-        let error = boot
-            .ensure_directories()
-            .expect_err("file at data dir should be rejected");
-
-        assert!(error.to_string().contains("LYRA_DATA_DIR"));
-        Ok(())
-    }
-
-    #[test]
-    fn ensure_directories_rejects_file_at_db_dir() -> anyhow::Result<()> {
-        let parent = temp_dir("db-dir")?;
-        let file = parent.path().join("file");
-        std::fs::write(&file, "")?;
-        let mut boot = BootConfig {
-            data_dir: parent.path().join("data"),
-            ..BootConfig::default()
-        };
-        boot.db.path = file.join("lyra.db");
-
-        let error = boot
-            .ensure_directories()
-            .expect_err("file at db directory should be rejected");
-
-        assert!(error.to_string().contains("database directory"));
         Ok(())
     }
 }

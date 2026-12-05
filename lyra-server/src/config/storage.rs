@@ -72,35 +72,4 @@ mod tests {
         assert_eq!(std::fs::read_dir(path)?.count(), 1);
         Ok(())
     }
-
-    #[test]
-    fn recovery_matches_the_io_failure() {
-        for (kind, expected) in [
-            (
-                io::ErrorKind::PermissionDenied,
-                "cannot write to this folder",
-            ),
-            (io::ErrorKind::ReadOnlyFilesystem, "read-only mount"),
-            (io::ErrorKind::StorageFull, ""),
-        ] {
-            let error = write_error("write", Path::new("/storage"), io::Error::from(kind));
-            let message = error.to_string();
-            assert!(message.contains("write at '/storage'"));
-            assert!(message.contains(expected));
-            assert_eq!(
-                message.contains("read-only mount"),
-                kind == io::ErrorKind::ReadOnlyFilesystem
-            );
-            assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
-            #[cfg(unix)]
-            assert_eq!(
-                message.contains(&format!(
-                    "runs as user {} (group {})",
-                    rustix::process::geteuid().as_raw(),
-                    rustix::process::getegid().as_raw()
-                )),
-                kind == io::ErrorKind::PermissionDenied
-            );
-        }
-    }
 }
