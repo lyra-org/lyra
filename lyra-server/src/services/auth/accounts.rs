@@ -611,11 +611,10 @@ mod tests {
         let caller = user_principal(caller_db_id).await?;
 
         let slots = passwords::hold_all_slots().await;
-        let change =
-            tokio::spawn(
-                async move { set_password(&caller, &target_id, "long-enough-password").await },
-            );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let change = crate::services::testing::spawn_once_waiting(async move {
+            set_password(&caller, &target_id, "long-enough-password").await
+        })
+        .await?;
         lyra_db::roles::ensure_user_has_role(
             &mut *STATE.db.write().await,
             caller_db_id,
