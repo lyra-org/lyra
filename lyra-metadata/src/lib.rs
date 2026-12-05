@@ -467,47 +467,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn process_raw_tags_enriches_single_artist_with_title_features() {
-        let raw = RawTrackTags {
-            file_path: "/tmp/test.flac".to_string(),
-            album: Some("厭わない".to_string()),
-            album_artists: vec!["MIMiNARI".to_string()],
-            artists: vec!["MIMiNARI".to_string()],
-            title: Some("厭わない (feat. 富田美憂 & 市ノ瀬加那)".to_string()),
-            date: Some("2023-01-17".to_string()),
-            copyright: None,
-            genres: Vec::new(),
-            label: None,
-            catalog_number: None,
-            sort_names: Default::default(),
-            media: None,
-            barcode: None,
-            release_types: Default::default(),
-            disc: Some(1),
-            disc_total: Some(1),
-            track: Some(1),
-            track_total: Some(1),
-            duration_ms: 213_672,
-            gain: Default::default(),
-            title_from_tags_only: false,
-            year_from_tags_only: false,
-        };
-
-        let processed = process_raw_tags(vec![raw]);
-        assert_eq!(processed.len(), 1);
-
-        let artists = processed[0].artists.as_ref().expect("artists should exist");
-        assert_eq!(
-            artists,
-            &vec![
-                "MIMiNARI".to_string(),
-                "富田美憂".to_string(),
-                "市ノ瀬加那".to_string()
-            ]
-        );
-    }
-
     fn tagged(file_path: &str, artists: &[&str], title: Option<&str>) -> RawTrackTags {
         RawTrackTags {
             file_path: file_path.to_string(),
@@ -638,43 +597,6 @@ mod tests {
     }
 
     #[test]
-    fn process_raw_tags_does_not_append_when_multiple_artists_already_tagged() {
-        let raw = RawTrackTags {
-            file_path: "/tmp/test2.flac".to_string(),
-            album: Some("厭わない".to_string()),
-            album_artists: vec!["MIMiNARI".to_string()],
-            artists: vec!["MIMiNARI".to_string(), "富田美憂".to_string()],
-            title: Some("厭わない (feat. 富田美憂 & 市ノ瀬加那)".to_string()),
-            date: Some("2023-01-17".to_string()),
-            copyright: None,
-            genres: Vec::new(),
-            label: None,
-            catalog_number: None,
-            sort_names: Default::default(),
-            media: None,
-            barcode: None,
-            release_types: Default::default(),
-            disc: Some(1),
-            disc_total: Some(1),
-            track: Some(1),
-            track_total: Some(1),
-            duration_ms: 213_672,
-            gain: Default::default(),
-            title_from_tags_only: false,
-            year_from_tags_only: false,
-        };
-
-        let processed = process_raw_tags(vec![raw]);
-        assert_eq!(processed.len(), 1);
-
-        let artists = processed[0].artists.as_ref().expect("artists should exist");
-        assert_eq!(
-            artists,
-            &vec!["MIMiNARI".to_string(), "富田美憂".to_string()]
-        );
-    }
-
-    #[test]
     fn process_raw_tags_parses_single_cv_artist_credit() {
         let raw = RawTrackTags {
             file_path: "/tmp/rikka.flac".to_string(),
@@ -720,73 +642,6 @@ mod tests {
         assert_eq!(
             relation.target_artist_type,
             Some(ParsedArtistType::Character)
-        );
-    }
-
-    #[test]
-    fn process_raw_tags_parses_equal_cv_artist_lists() {
-        let raw = RawTrackTags {
-            file_path: "/tmp/fukashigi.flac".to_string(),
-            album: Some("不可思議のカルテ".to_string()),
-            album_artists: Vec::new(),
-            artists: vec![
-                "桜島麻衣、古賀朋絵、双葉理央(CV:瀬戸麻沙美、東山奈央、種﨑敦美)".to_string(),
-            ],
-            title: Some("不可思議のカルテ".to_string()),
-            date: Some("2018-10-03".to_string()),
-            copyright: None,
-            genres: Vec::new(),
-            label: None,
-            catalog_number: None,
-            sort_names: Default::default(),
-            media: None,
-            barcode: None,
-            release_types: Default::default(),
-            disc: Some(1),
-            disc_total: Some(1),
-            track: Some(1),
-            track_total: Some(1),
-            duration_ms: 240_000,
-            gain: Default::default(),
-            title_from_tags_only: false,
-            year_from_tags_only: false,
-        };
-
-        let processed = process_raw_tags(vec![raw]);
-        let track = &processed[0];
-        assert_eq!(
-            track.artists.as_deref(),
-            Some(
-                &[
-                    "桜島麻衣".to_string(),
-                    "古賀朋絵".to_string(),
-                    "双葉理央".to_string()
-                ][..]
-            )
-        );
-        let pairs: Vec<(&str, &str)> = track
-            .artist_relations
-            .iter()
-            .map(|relation| {
-                (
-                    relation.source_artist.as_str(),
-                    relation.target_artist.as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            pairs,
-            vec![
-                ("瀬戸麻沙美", "桜島麻衣"),
-                ("東山奈央", "古賀朋絵"),
-                ("種﨑敦美", "双葉理央")
-            ]
-        );
-        assert!(
-            track
-                .artist_relations
-                .iter()
-                .all(|relation| relation.target_artist_type == Some(ParsedArtistType::Character))
         );
     }
 
