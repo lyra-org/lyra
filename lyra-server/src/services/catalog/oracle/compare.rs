@@ -426,10 +426,13 @@ const NAMES: &[&str] = &["BLUE", "blue moon", "ac dc", "beyonce", "!!!", "'"];
 /// Which queries [`check`] runs for each filter.
 #[derive(Clone, Copy)]
 enum Queries {
-    /// Each sort, then each of [`SEARCHES`] and [`NAMES`].
-    Full,
     /// Each sort alone.
     Sorts,
+    /// Each sort, a search under each sort, and each of [`SEARCHES`] and [`NAMES`] unsorted. Only
+    /// queries with neither a name nor a search are paged.
+    Targeted,
+    /// [`Queries::Targeted`] with every name under every sort, and every query paged.
+    Exhaustive,
 }
 
 fn check<C: Old>(
@@ -448,9 +451,10 @@ where
     // The catalog does not change while it is queried, so one snapshot serves every query.
     let index = Arc::new(Snapshot::build(db)?);
     let (searches, names): (&[&str], &[&str]) = match queries {
-        Queries::Full => (SEARCHES, NAMES),
         Queries::Sorts => (&[], &[]),
+        Queries::Targeted | Queries::Exhaustive => (SEARCHES, NAMES),
     };
+    let exhaustive = matches!(queries, Queries::Exhaustive);
     let mut matched = 0;
     for (who, viewer) in fixture.viewers() {
         for filter in &filters {
@@ -460,16 +464,23 @@ where
                 Vec::new(),
                 vec![(C::Key::NAME_ORDER, Direction::Descending)],
             ];
+            let searched_sorts = if searches.is_empty() { &[] } else { sorts };
+            let named_sorts = if exhaustive { sorts } else { &unsorted[..] };
             let queries = sorts
                 .iter()
                 .map(|sort| (None, None, sort, 7))
+                .chain(
+                    searched_sorts
+                        .iter()
+                        .map(|sort| (None, Some("blue"), sort, 7)),
+                )
                 .chain(searches.iter().flat_map(|search| {
                     unsorted
                         .iter()
                         .map(move |sort| (None, Some(*search), sort, 0))
                 }))
                 .chain(names.iter().flat_map(|name| {
-                    sorts
+                    named_sorts
                         .iter()
                         .map(move |sort| (Some(*name), None, sort, 7))
                         .chain(
@@ -516,7 +527,9 @@ where
                         expected.as_ref().err()
                     ),
                 }
-                if let Ok(order) = &found {
+                if let Ok(order) = &found
+                    && (exhaustive || (name.is_none() && search.is_none()))
+                {
                     for (offset, limit) in [(0, 3), (2, 5), (4, 0)] {
                         let page = catalog::pipeline::page_in(&cx, &query, offset, Some(limit))?;
                         assert_eq!(page.total, order.len() as u64);
@@ -601,7 +614,11 @@ fn credit_types(only: Option<&[CreditType]>, excluding: &[CreditType]) -> Credit
 
 #[test]
 fn tracks_match_the_scanning_pipeline() -> anyhow::Result<()> {
-    for seed in SEEDS {
+    compare_tracks(1..2, Queries::Targeted)
+}
+
+fn compare_tracks(seeds: impl Iterator<Item = u64>, queries: Queries) -> anyhow::Result<()> {
+    for seed in seeds {
         let fixture = fixture(seed)?;
         let credit = |role, excluding| ArtistCredit {
             role,
@@ -750,7 +767,7 @@ fn tracks_match_the_scanning_pipeline() -> anyhow::Result<()> {
                 RatedAt,
                 FavoritedAt,
             ],
-            Queries::Full,
+            queries,
             101,
         )?;
         // Credit filters change which items match, not how they order or match a name, so their
@@ -812,7 +829,11 @@ fn tracks_match_the_scanning_pipeline() -> anyhow::Result<()> {
 
 #[test]
 fn releases_match_the_scanning_pipeline() -> anyhow::Result<()> {
-    for seed in SEEDS {
+    compare_releases(1..2, Queries::Targeted)
+}
+
+fn compare_releases(seeds: impl Iterator<Item = u64>, queries: Queries) -> anyhow::Result<()> {
+    for seed in seeds {
         let fixture = fixture(seed)?;
         let filters = vec![
             ReleaseFilter::default(),
@@ -894,7 +915,7 @@ fn releases_match_the_scanning_pipeline() -> anyhow::Result<()> {
                 RatedAt,
                 FavoritedAt,
             ],
-            Queries::Full,
+            queries,
             101,
         )?;
         // Credit filters change which items match, not how they order or match a name, so their
@@ -1039,7 +1060,11 @@ fn releases_match_the_scanning_pipeline() -> anyhow::Result<()> {
 
 #[test]
 fn artists_match_the_scanning_pipeline() -> anyhow::Result<()> {
-    for seed in SEEDS {
+    compare_artists(1..2, Queries::Targeted)
+}
+
+fn compare_artists(seeds: impl Iterator<Item = u64>, queries: Queries) -> anyhow::Result<()> {
+    for seed in seeds {
         let fixture = fixture(seed)?;
         let filters = vec![
             ArtistFilter::default(),
@@ -1134,7 +1159,7 @@ fn artists_match_the_scanning_pipeline() -> anyhow::Result<()> {
                 RatedAt,
                 FavoritedAt,
             ],
-            Queries::Full,
+            queries,
             101,
         )?;
     }
@@ -1143,7 +1168,11 @@ fn artists_match_the_scanning_pipeline() -> anyhow::Result<()> {
 
 #[test]
 fn genres_match_the_scanning_pipeline() -> anyhow::Result<()> {
-    for seed in SEEDS {
+    compare_genres(1..2, Queries::Targeted)
+}
+
+fn compare_genres(seeds: impl Iterator<Item = u64>, queries: Queries) -> anyhow::Result<()> {
+    for seed in seeds {
         let fixture = fixture(seed)?;
         let filters = vec![
             GenreFilter::default(),
@@ -1278,11 +1307,25 @@ fn genres_match_the_scanning_pipeline() -> anyhow::Result<()> {
                 ListenCount,
                 LastPlayedAt,
             ],
-            Queries::Full,
+            queries,
             101,
         )?;
     }
     Ok(())
+}
+
+/// Every kind over more generated catalogs than the tests above, with every name under every sort
+/// and every query paged. Run it with
+/// `cargo test --release -p lyra-server --lib -- catalog::oracle --ignored`, and set
+/// `CATALOG_ORACLE_SEEDS` to the number of catalogs to sweep.
+#[test]
+#[ignore = "an exhaustive sweep for release builds"]
+fn every_query_matches_the_scanning_pipeline() -> anyhow::Result<()> {
+    let seeds = std::env::var("CATALOG_ORACLE_SEEDS").map_or(Ok(4), |seeds| seeds.parse())?;
+    compare_tracks(1..=seeds, Queries::Exhaustive)?;
+    compare_releases(1..=seeds, Queries::Exhaustive)?;
+    compare_artists(1..=seeds, Queries::Exhaustive)?;
+    compare_genres(1..=seeds, Queries::Exhaustive)
 }
 
 /// The items `matching` keeps for `viewer`, by the scanning pipeline.
