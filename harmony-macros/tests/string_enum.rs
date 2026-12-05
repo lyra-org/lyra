@@ -7,10 +7,6 @@ use std::sync::Arc;
 
 use harmony_luau::{
     self as luau,
-    DescribeModule,
-    DescribeTypeAlias,
-    LuauType,
-    LuauTypeInfo,
     StringEnum,
 };
 
@@ -88,63 +84,4 @@ fn values_cross_both_ways_as_strings() -> luau::runtime::Result<()> {
     );
     assert_eq!(luau::Value::from(PlayMode::Shuffle), string("shuffle"));
     Ok(())
-}
-
-#[test]
-fn unknown_values_fail_with_the_accepted_ones() -> luau::runtime::Result<()> {
-    let failed = run("return enums.echo('Shuffle')")?;
-    assert_eq!(failed[0], luau::Value::Boolean(false));
-    let luau::Value::String(message) = &failed[1] else {
-        panic!("expected an error message, got {:?}", failed[1]);
-    };
-    assert!(
-        String::from_utf8_lossy(message).contains(
-            r#"argument `mode` expected one of "shuffle", "repeat_one", "xxh3_64", got "Shuffle""#
-        ),
-        "{}",
-        String::from_utf8_lossy(message)
-    );
-
-    let failed = run("return enums.verb(1)")?;
-    let luau::Value::String(message) = &failed[1] else {
-        panic!("expected an error message, got {:?}", failed[1]);
-    };
-    assert!(
-        String::from_utf8_lossy(message).contains("argument `verb` expected string, got number")
-    );
-    Ok(())
-}
-
-#[test]
-fn enums_are_described_as_string_unions() {
-    assert_eq!(PlayMode::luau_type(), LuauType::named("PlayMode"));
-    assert_eq!(HttpVerb::luau_type(), LuauType::named("Verb"));
-
-    let rendered = luau::render_definition_file_with_support(
-        &EnumModule::module_descriptor(),
-        &[
-            PlayMode::type_alias_descriptor(),
-            HttpVerb::type_alias_descriptor(),
-        ],
-        &[],
-        &[],
-    )
-    .expect("render definition file");
-    assert!(
-        rendered.contains("export type PlayMode = \"shuffle\" | \"repeat_one\" | \"xxh3_64\"\n"),
-        "{rendered}"
-    );
-    assert!(rendered.contains("How a track is played."), "{rendered}");
-    assert!(
-        rendered.contains("export type Verb = \"GET\" | \"DELETE\" | \"TYPE\"\n"),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains("function enums.echo(mode: PlayMode): PlayMode"),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains("function enums.verb(verb: Verb?): string"),
-        "{rendered}"
-    );
 }

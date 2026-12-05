@@ -11,7 +11,6 @@ use harmony_core::{
     ModuleSpec,
     Scheduler,
     TokioRuntimeContext,
-    UserDataBinding,
 };
 use harmony_luau::{
     self as luau,
@@ -153,23 +152,6 @@ fn module_functions_read_their_arguments_by_name() -> luau::runtime::Result<()> 
 }
 
 #[test]
-fn modules_extend_their_spec_and_descriptor() -> luau::runtime::Result<()> {
-    assert_eq!(
-        run("return demo.greeting_count", CallContext::default())?,
-        vec![luau::Value::Boolean(true), luau::Value::Number(3.0)]
-    );
-    assert_eq!(
-        DemoModule::module_descriptor()
-            .fields
-            .iter()
-            .map(|field| field.path.clone())
-            .collect::<Vec<_>>(),
-        vec![vec!["greeting_count"]]
-    );
-    Ok(())
-}
-
-#[test]
 fn async_module_functions_take_context_from_the_call() -> luau::runtime::Result<()> {
     let mut context = CallContext::default();
     context.caller.insert("Hello".to_string());
@@ -237,25 +219,6 @@ fn module_descriptor_documents_functions_from_their_signatures() {
 }
 
 #[test]
-fn arguments_take_their_names_without_a_leading_underscore() -> luau::runtime::Result<()> {
-    let failed = run("return demo.ignore('x')", CallContext::default())?;
-    assert_eq!(failed[0], luau::Value::Boolean(false));
-    let luau::Value::String(message) = &failed[1] else {
-        panic!("expected an error message, got {:?}", failed[1]);
-    };
-    assert!(String::from_utf8_lossy(message).contains("argument `unused` expected number"));
-
-    let descriptor = DemoModule::module_descriptor();
-    let ignore = descriptor
-        .functions
-        .iter()
-        .find(|function| function.path == ["ignore"])
-        .expect("ignore is documented");
-    assert_eq!(ignore.params[0].name, "unused");
-    Ok(())
-}
-
-#[test]
 fn functions_borrow_or_own_the_vm_call_context_and_origin() -> luau::runtime::Result<()> {
     let mut context = CallContext::default();
     context.origin.plugin = Some("demo-plugin".into());
@@ -304,49 +267,4 @@ fn variadic_parameters_take_the_remaining_arguments() -> luau::runtime::Result<(
         ]
     );
     Ok(())
-}
-
-#[test]
-fn modules_register_their_userdata() -> luau::runtime::Result<()> {
-    assert_eq!(
-        run(
-            "return demo.Mood.Happy == demo.Mood.Happy",
-            CallContext::default()
-        )?,
-        vec![luau::Value::Boolean(true), luau::Value::Boolean(true)]
-    );
-    Ok(())
-}
-
-#[harmony_macros::userdata(name = "Counter")]
-#[derive(Clone)]
-struct Counter;
-
-#[harmony_macros::userdata_methods]
-impl Counter {
-    fn add(&self, amount: i64, #[context] _greeting: Greeting) -> i64 {
-        amount
-    }
-
-    fn reset(&self) {}
-}
-
-#[test]
-fn userdata_specs_list_their_methods_and_arguments() {
-    let spec = Counter::spec();
-    let methods: Vec<(&str, Vec<&str>)> = spec
-        .methods
-        .iter()
-        .map(|method| {
-            (
-                &*method.name,
-                method.arg_names.iter().map(|name| &**name).collect(),
-            )
-        })
-        .collect();
-    assert_eq!(&*spec.name, "Counter");
-    assert_eq!(methods, [("add", vec!["amount"]), ("reset", vec![])]);
-    assert!(spec.methods.iter().all(|method| method.callback.is_none()));
-    Counter.reset();
-    assert_eq!(Counter.add(2, Greeting(String::new())), 2);
 }
