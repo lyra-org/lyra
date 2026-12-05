@@ -448,11 +448,17 @@ mod tests {
         };
         // A run that never ends keeps the reingest waiting to start its own.
         let running = crate::services::libraries::begin_test_run(&library).await;
+        let mut waits = crate::services::libraries::SYNC_RUN_WAITS.subscribe();
+        let waited = *waits.borrow_and_update();
         let reingest = tokio::spawn(commit_and_reingest(
             MetadataMappingConfig { rules: Vec::new() },
             ReingestGuard::try_acquire().expect("no reingest running"),
         ));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            waits.wait_for(|waits| *waits > waited),
+        )
+        .await??;
         assert!(
             ensure_config(&mut *STATE.db.write().await)?
                 .rules

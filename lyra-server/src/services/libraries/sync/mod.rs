@@ -2541,12 +2541,18 @@ FILE "album.flac" WAVE
         let library_db_id = library.db_id.expect("library db_id");
         let locks = crate::services::providers::library_refresh_locks();
         locks.lock().await.insert(library_db_id);
+        let mut waits = crate::services::providers::LIBRARY_REFRESH_LOCK_WAITS.subscribe();
+        let waited = *waits.borrow_and_update();
         let every = tokio::spawn({
             let library = library.clone();
             let progress = progress.clone();
             async move { sync_library_pipeline(&STATE.db.get(), &library, options, progress).await }
         });
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            waits.wait_for(|waits| *waits > waited),
+        )
+        .await??;
         assert!(!every.is_finished(), "the sync waits for the other refresh");
         assert!(dispatch.calls(handler).is_empty());
         locks.lock().await.remove(&library_db_id);

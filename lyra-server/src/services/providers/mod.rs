@@ -123,6 +123,8 @@ pub(crate) use links::{
     IdLinkTemplate,
     resolve_id_links,
 };
+#[cfg(test)]
+pub(crate) use refresh::LIBRARY_REFRESH_LOCK_WAITS;
 pub(crate) use refresh::{
     LibraryRefreshOptions,
     ListedArtist,

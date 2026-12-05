@@ -105,6 +105,12 @@ pub(crate) async fn refresh_library_metadata(
 /// How often a refresh waiting for another refresh of its library checks again.
 const LIBRARY_REFRESH_LOCK_POLL: Duration = Duration::from_millis(250);
 
+/// How many times a refresh found another refresh of its library running.
+#[cfg(test)]
+pub(crate) static LIBRARY_REFRESH_LOCK_WAITS: std::sync::LazyLock<
+    tokio::sync::watch::Sender<usize>,
+> = std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
 /// [`refresh_library_metadata`], first waiting for another refresh of the library,
 /// such as a provider sync's, to end. The wait ends early when the work is cancelled.
 pub(crate) async fn refresh_library_metadata_after_others(
@@ -123,6 +129,8 @@ pub(crate) async fn refresh_library_metadata_after_others(
         if let Err(err) = progress.check_cancelled() {
             return Err(ProviderServiceError::Internal(err.into()));
         }
+        #[cfg(test)]
+        LIBRARY_REFRESH_LOCK_WAITS.send_modify(|waits| *waits += 1);
         tokio::time::sleep(LIBRARY_REFRESH_LOCK_POLL).await;
     }
 

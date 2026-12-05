@@ -48,6 +48,7 @@ pub(crate) use orchestrator::{
 };
 #[cfg(test)]
 pub(crate) use orchestrator::{
+    SYNC_RUN_WAITS,
     begin_test_run,
     end_test_run,
     get_sync_run,

@@ -1776,6 +1776,11 @@ pub(crate) async fn wait_for_running_library_syncs() {
     }
 }
 
+/// How many times [`wait_for_sync_runs`] found a run still going.
+#[cfg(test)]
+pub(crate) static SYNC_RUN_WAITS: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
 /// Waits for each of these runs to end and returns how each ended, in order.
 pub(crate) async fn wait_for_sync_runs(run_ids: &[String]) -> anyhow::Result<Vec<SyncRunSummary>> {
     loop {
@@ -1786,6 +1791,8 @@ pub(crate) async fn wait_for_sync_runs(run_ids: &[String]) -> anyhow::Result<Vec
         if !live {
             break;
         }
+        #[cfg(test)]
+        SYNC_RUN_WAITS.send_modify(|waits| *waits += 1);
         sleep(Duration::from_millis(250)).await;
     }
     let mut summaries = Vec::with_capacity(run_ids.len());

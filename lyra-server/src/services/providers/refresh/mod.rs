@@ -52,6 +52,8 @@ pub(crate) use artist_covers::{
 pub(crate) use entity::refresh_entity_metadata;
 #[cfg(test)]
 pub(in crate::services::providers) use entity::resolve_library_id_for_entity;
+#[cfg(test)]
+pub(crate) use library::LIBRARY_REFRESH_LOCK_WAITS;
 pub(crate) use library::{
     LibraryRefreshOptions,
     ScanRefreshPlan,
