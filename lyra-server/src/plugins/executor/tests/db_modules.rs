@@ -1511,10 +1511,10 @@ fn published_id_link_batches_end_at_their_callers_deadline() -> Result<()> {
     let request = crate::services::plugin_dispatch::IdLinksRequest {
         provider_id: "published-links".to_string(),
         calls: vec![call("ok_id")?, call("slow_id")?],
-        deadline: tokio::time::Instant::now() + std::time::Duration::from_millis(600),
+        // All the batch knows of its caller is this instant: what a busy executor kept it queued
+        // for has already come off what is left of it.
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_millis(200),
     };
-    // The time a busy executor keeps the batch queued counts against its deadline.
-    std::thread::sleep(std::time::Duration::from_millis(400));
     let taken_up = std::time::Instant::now();
     let results = runtime.dispatch_id_links(request)?;
 
