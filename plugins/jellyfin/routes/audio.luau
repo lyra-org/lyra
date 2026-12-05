@@ -378,7 +378,6 @@ local CONTAINER_BY_AUDIO_CODEC: { [string]: string } = {
 	aac = "aac",
 	mp3 = "mp3",
 	vorbis = "ogg",
-	wma = "wma",
 }
 
 local function parse_requested_channels(query: ApiQueryParams?): (encoder.ChannelRequest?, ApiResponse?)

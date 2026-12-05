@@ -82,12 +82,14 @@ local DELIVERY_CODECS: { [string]: api.DeliveryCodec } = {
 	pcm_s24be = "pcm_s24be",
 	pcm_s24le = "pcm_s24le",
 	vorbis = "vorbis",
-	wma = "wma",
 }
+
+-- WebM audio, which the server doesn't mux: its Opus and Vorbis are delivered in Ogg instead.
+local CONTAINER_FALLBACKS: { [string]: string } = { webm = "ogg", webma = "ogg" }
 
 -- The format the server delivers for a requested container, or nil when it delivers none.
 function module.delivery_format(container: string): api.DeliveryFormat?
-	return api.delivery_format(container)
+	return api.delivery_format(CONTAINER_FALLBACKS[string.lower(container)] or container)
 end
 
 -- The codecs the server encodes for requested ones, in order, or else nil and the first codec it
