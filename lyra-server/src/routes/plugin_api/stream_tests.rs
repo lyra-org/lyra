@@ -37,9 +37,10 @@ const INIT: &str = r#"
 local api = require("@lyra/api")
 
 local started = 0
+local queued = 0
 
 api.get("/count", function()
-	return api.response.json(200, { started = started })
+	return api.response.json(200, { started = started, queued = queued })
 end, { auth = "public" })
 
 api.get("/ping", function()
@@ -67,6 +68,7 @@ api.get("/base-url", function(ctx)
 end, { auth = "public" })
 
 api.get("/stream/ok", function()
+	queued += 1
 	return api.response.stream(200, function(writer)
 		started += 1
 		for index = 1, 3 do
@@ -268,11 +270,26 @@ impl Server {
         .await
     }
 
-    async fn started(&self) -> Result<u64> {
+    async fn count(&self, what: &str) -> Result<u64> {
         let raw = self.get("/count").await?;
         let body = raw.split("\r\n\r\n").nth(1).context("a body")?;
         let json: serde_json::Value = serde_json::from_str(body)?;
-        json["started"].as_u64().context("a count")
+        json[what].as_u64().context("a count")
+    }
+
+    /// How many producers have started.
+    async fn started(&self) -> Result<u64> {
+        self.count("started").await
+    }
+
+    /// Waits until `/stream/ok` has queued `count` streams.
+    async fn queued(&self, count: u64) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.count("queued").await? < count {}
+            anyhow::Ok(())
+        })
+        .await
+        .context("the stream was never queued")?
     }
 }
 
@@ -546,13 +563,13 @@ async fn streams_wait_for_a_place_and_free_it_when_the_client_leaves() -> Result
     let mut waiting = server
         .connect("GET /stream/ok HTTP/1.1\r\nhost: test\r\nconnection: close\r\n\r\n")
         .await?;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    server.queued(1).await?;
+    assert!(server.get("/ping").await?.ends_with("pong"));
     assert_eq!(
         server.started().await?,
         before + 16,
         "past the cap, a stream waits"
     );
-    assert!(server.get("/ping").await?.ends_with("pong"));
 
     // A client going away cancels its producer, queued chunks and all, and frees its place.
     drop(endless.pop());
@@ -593,8 +610,15 @@ async fn a_client_leaving_frees_the_place_of_a_producer_waiting_on_something_els
     let mut waiting = server
         .connect("GET /stream/ok HTTP/1.1\r\nhost: test\r\nconnection: close\r\n\r\n")
         .await?;
+    server.queued(1).await?;
     // Nothing else reaches the executor from here on: no write fails, no command arrives.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !server.handle.is_asleep() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("the executor never went to sleep")?;
 
     drop(idle.pop());
     let rest = read_until(&mut waiting, TERMINATING_CHUNK).await?;
