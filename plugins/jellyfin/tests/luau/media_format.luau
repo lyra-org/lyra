@@ -24,6 +24,8 @@ assert(media.jellyfin_container({ container = "mpc", codec = "musepack8" } :: an
 assert(media.jellyfin_container({ container = "mpc", codec = "musepack7" } :: any) == "mpc")
 assert(media.jellyfin_container({ container = "m4a", codec = "alac" } :: any) == "m4a")
 assert(media.jellyfin_container(nil) == nil)
+assert(media.jellyfin_codec({ codec = "he_aac" } :: any) == "aac", "HE-AAC is AAC")
+assert(media.jellyfin_codec({ codec = "alac" } :: any) == "alac")
 
 -- Playback sources keep the whole list FFmpeg's demuxer goes by.
 assert(media.probed_container({ container = "m4a", codec = "aac" } :: any) == "mov,mp4,m4a,3gp,3g2,mj2")

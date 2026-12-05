@@ -64,7 +64,7 @@ export type MediaSource = {
 
 local module = {}
 
--- Jellyfin names containers after FFmpeg's demuxers, and codecs as Lyra already does.
+-- Jellyfin names containers after FFmpeg's demuxers.
 function module.jellyfin_container(source: PlaybackSourceInfo?): string?
 	local container = if source then source.container else nil
 	if container == "wavpack" then
@@ -109,8 +109,10 @@ function module.is_trimmed(source: PlaybackSourceInfo?): boolean
 	return source ~= nil and (source.start_ms ~= nil or source.end_ms ~= nil)
 end
 
+-- Upstream names HE-AAC's codec AAC, as FFmpeg does.
 function module.jellyfin_codec(source: PlaybackSourceInfo?): string?
-	return if source then source.codec else nil
+	local codec = if source then source.codec else nil
+	return if codec == "he_aac" then "aac" else codec
 end
 
 -- A track's media source and streams, its lyrics among them; `container` is what the source reports.

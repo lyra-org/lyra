@@ -92,6 +92,7 @@ source_format_enum! {
         Alac => "alac",
         Ape => "ape",
         Flac => "flac",
+        HeAac => "he_aac",
         Mp1 => "mp1",
         Mp2 => "mp2",
         Mp3 => "mp3",
@@ -193,6 +194,7 @@ impl SourceFormat {
                 SourceCodec::Aac
                 | SourceCodec::Alac
                 | SourceCodec::Flac
+                | SourceCodec::HeAac
                 | SourceCodec::Mp1
                 | SourceCodec::Mp2
                 | SourceCodec::Mp3

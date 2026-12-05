@@ -96,6 +96,8 @@ local function names_codec(wanted: string, codec: string?, container: string?): 
 		return true
 	elseif is_pcm(codec) then
 		return wanted == "pcm" or (wanted == "wav" and container == "wav") or (wanted == "aiff" and container == "aiff")
+	elseif codec == "he_aac" then
+		return wanted == "aac"
 	end
 	return wanted == "mpc" and (codec == "musepack7" or codec == "musepack8")
 end
@@ -471,7 +473,8 @@ local function stream_details(container: string?, codec: string?, audio: Audio):
 	return {
 		protocol = "http",
 		container = container or "",
-		codec = codec or "",
+		-- Clients know HE-AAC as AAC.
+		codec = if codec == "he_aac" then "aac" else codec or "",
 		audioChannels = audio.channels,
 		audioBitrate = audio.bitrate_bps,
 		audioSamplerate = audio.sample_rate_hz,

@@ -5,6 +5,8 @@
 
 //! A source file's container, codec and audio properties, from what lofty read in its contents.
 
+use std::path::Path;
+
 use lofty::{
     file::FileType,
     iff::{
@@ -92,6 +94,34 @@ pub(super) fn of_mp4(properties: &Mp4Properties) -> SourceFormat {
         _ => None,
     });
     format(SourceContainer::M4a, codec)
+}
+
+/// Tells HE-AAC from AAC by decoding the start of the audio, with the rate and channels it
+/// decodes to: lofty reads neither SBR nor parametric stereo, and gives those of its AAC LC. AAC
+/// whose channels a program config element in the stream gives, which lofty doesn't read,
+/// takes them from the decoder too. Audio the transcoder can't read stays as lofty reads it,
+/// and a file it fails to read for a passing reason fails the read.
+pub(super) fn with_aac_audio(format: SourceFormat, path: &Path) -> anyhow::Result<SourceFormat> {
+    if format.codec != Some(SourceCodec::Aac) {
+        return Ok(format);
+    }
+    match lyra_transcode::aac_audio(path) {
+        Ok(Some(aac)) if aac.high_efficiency => Ok(SourceFormat {
+            codec: Some(SourceCodec::HeAac),
+            sample_rate_hz: Some(aac.sample_rate_hz),
+            channel_count: Some(aac.channels),
+            ..format
+        }),
+        Ok(Some(aac)) => Ok(SourceFormat {
+            sample_rate_hz: format.sample_rate_hz.or(Some(aac.sample_rate_hz)),
+            channel_count: format.channel_count.or(Some(aac.channels)),
+            ..format
+        }),
+        Err(lyra_transcode::Error::ReadInput(error)) if super::transient(&error) => {
+            Err(anyhow::Error::new(error).context("failed to decode the start of the AAC audio"))
+        }
+        Ok(None) | Err(_) => Ok(format),
+    }
 }
 
 pub(super) fn of_mpeg(properties: &MpegProperties) -> SourceFormat {
@@ -255,6 +285,65 @@ mod tests {
             container_and_codec(read_written("mislabeled.mp3", &bytes)?),
             expect(SourceContainer::Ogg, SourceCodec::Opus)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reads_aac_as_it_decodes() -> anyhow::Result<()> {
+        let transcoding = crate::services::transcoding::testing::assets();
+        for (name, container, codec) in [
+            ("aac.aac", SourceContainer::Aac, SourceCodec::Aac),
+            ("aac.m4a", SourceContainer::M4a, SourceCodec::Aac),
+            ("he-aac.aac", SourceContainer::Aac, SourceCodec::HeAac),
+            ("he-aac.m4a", SourceContainer::M4a, SourceCodec::HeAac),
+            ("he-aac-v2.aac", SourceContainer::Aac, SourceCodec::HeAac),
+            ("he-aac-v2.m4a", SourceContainer::M4a, SourceCodec::HeAac),
+        ] {
+            let format = read_source_format(&transcoding.join(name))?;
+            assert_eq!(
+                container_and_codec(format),
+                expect(container, codec),
+                "{name}"
+            );
+            // As it decodes, SBR doubling its rate and parametric stereo making stereo of mono.
+            assert_eq!(
+                (format.sample_rate_hz, format.channel_count),
+                (Some(44_100), Some(2)),
+                "{name}"
+            );
+        }
+        // Channels a program config element gives, which only the decoder reads.
+        for (name, rate, channels) in [("aac-pce.aac", 44_100, 2), ("aac-51-pce.aac", 48_000, 6)] {
+            let format = read_source_format(&transcoding.join(name))?;
+            assert_eq!(
+                container_and_codec(format),
+                expect(SourceContainer::Aac, SourceCodec::Aac),
+                "{name}"
+            );
+            assert_eq!(
+                (format.sample_rate_hz, format.channel_count),
+                (Some(rate), Some(channels)),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_fails_to_read_for_now_is_not_taken_for_aac() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let aac = SourceFormat {
+            codec: Some(SourceCodec::Aac),
+            ..Default::default()
+        };
+
+        let error = super::with_aac_audio(aac, &dir.path().join("gone.m4a"))
+            .expect_err("a file gone before it is decoded fails the read");
+        assert!(super::super::ReadError::from(&error).transient);
+
+        let damaged = dir.path().join("damaged.aac");
+        std::fs::write(&damaged, b"not audio")?;
+        assert_eq!(super::with_aac_audio(aac, &damaged)?, aac);
         Ok(())
     }
 

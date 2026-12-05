@@ -604,10 +604,14 @@ pub(super) async fn parse_cue_metadata_for_entry(
                 continue;
             }
             let (path, roots) = (track.audio_entry.file_path.clone(), Arc::clone(roots));
-            if let Ok(Some(format)) =
-                tokio::task::spawn_blocking(move || probe_audio_file(&roots.admits_file(&path)?))
-                    .await
-            {
+            let probed = tokio::task::spawn_blocking(move || {
+                roots
+                    .admits_file(&path)
+                    .and_then(|path| probe_audio_file(&path).transpose())
+                    .transpose()
+            })
+            .await??;
+            if let Some(format) = probed {
                 audio_format.insert(track.audio_entry.entry_id, format);
             }
         }
@@ -700,8 +704,16 @@ pub(super) async fn parse_cue_metadata_for_entry(
     })
 }
 
-fn probe_audio_file(path: &Path) -> Option<SourceFormat> {
-    Some(super::read_tagged_file(path, false).ok()?.format)
+/// The format of the audio file at `path`, `None` where it doesn't read as audio. Failing to read
+/// it for a passing reason fails, for the sheet to be read again.
+fn probe_audio_file(path: &Path) -> anyhow::Result<Option<SourceFormat>> {
+    match super::read_tagged_file(path, false) {
+        Ok(read) => Ok(Some(read.format)),
+        Err(error) if super::ReadError::from(&error).transient => {
+            Err(error.context(format!("failed to read file: {}", path.display())))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 /// The path a cue sheet's file reference names, relative to the sheet, with `..` resolved.

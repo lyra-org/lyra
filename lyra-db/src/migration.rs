@@ -34,6 +34,7 @@ use super::bootstrap::{
 };
 
 mod cue_segment_cuts;
+mod he_aac_sources;
 mod playlist_revisions;
 mod source_file_lengths;
 mod source_gains;
@@ -50,6 +51,7 @@ pub(crate) const STEPS: &[Step] = &[
     source_file_lengths::run,
     source_gains::run,
     playlist_revisions::run,
+    he_aac_sources::run,
 ];
 
 const STAMP_ALIAS: &str = "server";

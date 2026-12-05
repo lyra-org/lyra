@@ -88,6 +88,8 @@ assert(
 assert(
 	decide(ids.opus, { directPlayProfiles = { { containers = { "opus" }, audioCodecs = { "opus" } } } }).canDirectPlay
 )
+local he_aac = decide(ids.he_aac, { directPlayProfiles = { { containers = { "aac" }, audioCodecs = { "aac" } } } })
+assert(he_aac.canDirectPlay and he_aac.sourceStream.codec == "aac", "HE-AAC is AAC to a client")
 local mp4 = { directPlayProfiles = { { containers = { "mp4" }, audioCodecs = { "flac" } } } }
 assert(not decide(ids.hires, mp4).canDirectPlay, "a FLAC file isn't an MP4 one")
 

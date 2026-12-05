@@ -2750,4 +2750,23 @@ mod tests {
         assert_eq!(decision.codec, AudioCodec::Flac);
         assert!(crate::services::delivery::segmentable(&source));
     }
+
+    /// HE-AAC is never copied into segments, which wouldn't each decode on their own: its SBR
+    /// and parametric stereo headers don't fall on segment boundaries, so a player starting at
+    /// a later segment would play AAC-LC alone until the next header.
+    #[test]
+    fn he_aac_is_converted_and_its_segments_encoded() {
+        let source = m4a_source(Some(SourceCodec::HeAac));
+        let decision = stream_with(&source, Some("flac"), TranscodeKnobs::default());
+        assert_eq!(decision.codec, AudioCodec::Flac);
+        let validated = validate_request(None, Some("copy,aac".to_string()), None).expect("parses");
+        let hls = crate::services::delivery::resolve_hls_output(
+            &source,
+            &validated,
+            TranscodeKnobs::default(),
+        )
+        .expect("segments");
+        assert!(!hls.profile.is_copy);
+        assert_eq!(hls.profile.codec, AudioCodec::Aac);
+    }
 }

@@ -336,7 +336,7 @@ fn read_tagged_file(path: &std::path::Path, read_tags: bool) -> anyhow::Result<R
             by_type,
         ),
     };
-    let format = format::with_properties(format, file.properties());
+    let format = format::with_aac_audio(format::with_properties(format, file.properties()), path)?;
     Ok(ReadFile {
         file,
         fallbacks,
@@ -382,17 +382,20 @@ impl From<&anyhow::Error> for ReadError {
         let transient = err
             .chain()
             .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-            .is_some_and(|io| {
-                !matches!(
-                    io.kind(),
-                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
-                )
-            });
+            .is_some_and(transient);
         Self {
             message: format!("{err:#}"),
             transient,
         }
     }
+}
+
+/// Whether the failure to read a file passes, rather than telling of its contents.
+pub(super) fn transient(error: &std::io::Error) -> bool {
+    !matches!(
+        error.kind(),
+        std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+    )
 }
 
 impl std::fmt::Display for ReadError {
