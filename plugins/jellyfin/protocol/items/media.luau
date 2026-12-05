@@ -184,7 +184,8 @@ function module.build_media_info(
 		IgnoreDts = false,
 		IgnoreIndex = false,
 		GenPtsInput = false,
-		SupportsTranscoding = true,
+		-- Audio Lyra can't decode is only ever sent as it is.
+		SupportsTranscoding = source == nil or source.decodable,
 		SupportsDirectStream = direct_playable,
 		SupportsDirectPlay = direct_playable,
 		IsInfiniteStream = false,

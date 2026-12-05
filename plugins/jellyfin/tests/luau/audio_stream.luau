@@ -120,6 +120,11 @@ assert(
 	request(audio.handle_hls_master_route, ids.song, fixture.api_keys.desk, { audioCodec = "vorbis" }).status == 400,
 	"vorbis has no HLS segments"
 )
+-- Audio Lyra can't decode, as WavPack, is only sent as it is, never segmented.
+for _, route in { audio.handle_hls_master_route, audio.handle_hls_main_route } do
+	local wavpack = request(route, ids.wavpack, fixture.api_keys.desk, {})
+	assert(wavpack.status == 400, `WavPack playlist status {wavpack.status}`)
+end
 
 -- A container clients name another way serves as the server's format; a container or codec the
 -- server doesn't deliver is a bad request.

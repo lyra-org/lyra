@@ -26,3 +26,9 @@ key = "song"
 title = "Song"
 release = "album"
 file = "song.opus"
+
+[[tracks]]
+key = "wavpack"
+title = "Packed"
+release = "album"
+file = "song.wv"

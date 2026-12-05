@@ -776,6 +776,7 @@ local function apply_device_profile(
 	context: UrlContext
 ): (StreamInfo?, string?)
 	local request_object = context.request_object
+	local transcodable = media_source.SupportsTranscoding
 	local codec_profiles, codec_profiles_err = device_profiles.codec_profiles(device_profile)
 	if codec_profiles == nil then
 		return nil, codec_profiles_err
@@ -806,7 +807,7 @@ local function apply_device_profile(
 	-- Upstream turns direct streaming off for every request, so it follows direct play.
 	media_source.SupportsDirectPlay = stream.direct_play
 	media_source.SupportsDirectStream = stream.direct_play
-	media_source.SupportsTranscoding = has_audio_streaming_profile(device_profile)
+	media_source.SupportsTranscoding = transcodable and has_audio_streaming_profile(device_profile)
 	if stream.direct_play or not media_source.SupportsTranscoding then
 		return stream, nil
 	end

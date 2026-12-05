@@ -253,6 +253,22 @@ local universal_source = playback.build_audio_media_source(cued.id, cued, false)
 assert(not playback.audio_supports_direct_play_from_container_csv(universal_source, "ogg"), "universal transcodes too")
 assert(media_source(nil).Size ~= nil, "an uncut track has its file's size")
 
+-- Audio Lyra can't decode, as WavPack, is only sent as it is: a client that can't play it is
+-- offered no transcode, by HLS or otherwise.
+local wavpack = playback.resolve_track_for_playback(fixture.ids.wavpack)
+assert(wavpack ~= nil, "owner sees the WavPack track")
+local mp3_only = { { Type = "Audio", Container = "mp3" } }
+local hls = { { Type = "Audio", Context = "Streaming", Protocol = "hls", Container = "ts", AudioCodec = "aac" } }
+for _, request in { nil :: any, { DeviceProfile = { DirectPlayProfiles = mp3_only, TranscodingProfiles = hls } } } do
+	local whole = media_source(request, wavpack)
+	assert(not whole.SupportsTranscoding and whole.TranscodingUrl == nil, "no transcode of WavPack")
+end
+local wavpack_direct = media_source({
+	MaxStreamingBitrate = 40000000,
+	DeviceProfile = { DirectPlayProfiles = { { Type = "Audio", Container = "wv" } }, TranscodingProfiles = hls },
+}, wavpack)
+assert(wavpack_direct.SupportsDirectPlay and not wavpack_direct.SupportsTranscoding, "WavPack plays as it is")
+
 -- The TranscodingUrl carries what upstream's `StreamInfo.ToUrl` does, in its order.
 local function url_for(request: any, song: any?, device_id: string?): string
 	local played = song or known

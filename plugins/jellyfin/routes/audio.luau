@@ -656,6 +656,10 @@ local function resolve_audio_hls_playlist_request(ctx: ApiContext): (ResolvedAud
 		return nil, responses.not_found("item not found")
 	end
 	local track_id = track.id
+	local source = media.resolve_playback_source_for_track(track)
+	if source and not source.decodable then
+		return nil, responses.bad_request("the source's audio can't be decoded, so HLS can't segment it")
+	end
 
 	local query = if ctx and ctx.request then ctx.request.query else nil
 	local options, selected_codec, options_err = resolve_audio_hls_query_options(query, track)

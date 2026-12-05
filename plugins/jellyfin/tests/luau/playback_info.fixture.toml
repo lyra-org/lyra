@@ -15,3 +15,8 @@ title = "Cued"
 file = "song.opus"
 start_ms = 0
 end_ms = 500
+
+[[tracks]]
+key = "wavpack"
+title = "Packed"
+file = "song.wv"
