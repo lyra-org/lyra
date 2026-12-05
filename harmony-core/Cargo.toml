@@ -17,5 +17,8 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
+[dev-dependencies]
+stacker = { workspace = true }
+
 [lints]
 workspace = true

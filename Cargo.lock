@@ -941,6 +941,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "stacker",
  "tokio",
  "tracing",
 ]
