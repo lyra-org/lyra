@@ -494,7 +494,7 @@ mod tests {
         let first_session = lyra_db::playback_sessions::get_by_id(&db, first.playback_session_id)?
             .expect("the replaced session stays");
         assert_eq!(
-            first_session.live_until_ms, 2_000,
+            first_session.live_until_ms, 1_999,
             "it stopped being live then"
         );
         assert_eq!(
@@ -561,11 +561,11 @@ mod tests {
                 .expect("the paused session stays");
         assert_eq!(session.state, PlaybackState::Paused);
         assert_eq!(
-            session.live_until_ms, 4_000,
+            session.live_until_ms, 3_999,
             "nobody is left to resume it, so its window ends at the pause"
         );
         assert_eq!(
-            active(&db, 4_001)?,
+            active(&db, 4_000)?,
             0,
             "the closed client's play is not active"
         );

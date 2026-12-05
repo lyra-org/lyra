@@ -173,11 +173,12 @@ pub(crate) enum Reporter {
 /// position reaches its duration at its rate; a paused one until [`PAUSED_LIVE_MS`]
 /// after its last report; a buffering one until [`LIVE_GRACE_MS`] after it. A terminal
 /// play stopped being live at its last report, and so did one nobody is
-/// [left](Reporter::Left) to resume, as one paused when its connection closed. Every change to a session
-/// stores it anew, so the next report of a left play gives it a window by its state again.
+/// [left](Reporter::Left) to resume, as one paused when its connection closed: its window ends
+/// the moment before that change. Every change to a session stores it anew, so the next report of
+/// a left play gives it a window by its state again.
 pub(crate) fn live_until_ms(playback: &PlaybackSession, reporter: Reporter) -> u64 {
     if reporter == Reporter::Left {
-        return playback.updated_at_ms;
+        return playback.updated_at_ms.saturating_sub(1);
     }
     match playback.state {
         PlaybackState::Playing => {

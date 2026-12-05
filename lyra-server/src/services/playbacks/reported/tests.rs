@@ -1617,7 +1617,7 @@ async fn a_close_pauses_the_current_session_after_a_replacement_paused_the_previ
     );
     assert_eq!(paused[0].playback.latency_allowance_used_ms, 0);
     assert!(
-        !stored(&db, &started_b)?.is_live(5_001),
+        !stored(&db, &started_b)?.is_live(5_000),
         "nobody is left to resume B, so it stops being live at the close"
     );
     let root = lyra_db::playbacks::get_reported(&db, user, "demo", "device:1", 5_000)?

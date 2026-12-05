@@ -574,11 +574,10 @@ mod tests {
             state: PlaybackState::Paused,
             ..playing_session(30_000, 60_000)
         };
-        assert_eq!(live_until_ms(&playback, Reporter::Left), 60_000);
         assert!(live_until_ms(&playback, Reporter::Present) > 60_000);
         playback.live_until_ms = live_until_ms(&playback, Reporter::Left);
-        assert!(playback.is_live(60_000));
-        assert!(!playback.is_live(60_001));
+        assert!(playback.is_live(59_999));
+        assert!(!playback.is_live(60_000));
     }
 
     #[test]
