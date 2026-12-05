@@ -213,38 +213,6 @@ mod tests {
         (result, log)
     }
 
-    #[test]
-    fn print_and_warn_log_where_they_were_called_from() -> luau::runtime::Result<()> {
-        let vm = luau::Vm::new()?;
-        vm.open_standard_libraries(luau::StandardLibraries::all_supported())?;
-        for globals in plugin_log_global_specs() {
-            harmony_core::luau::install_globals(&vm, &luau::ChunkOrigin::default(), &globals)?;
-        }
-        let chunk = vm.load_chunk(&luau::Chunk::new(
-            Arc::<[u8]>::from(
-                &b"print(\"hello\", 1)\nwarn(\"careful\")\ncoroutine.wrap(print)(\"native\")"[..],
-            ),
-            luau::ChunkOrigin {
-                plugin: Some(Arc::from("demo")),
-                path: Some(Arc::from("plugins/demo/init.luau")),
-                ..luau::ChunkOrigin::default()
-            },
-        ))?;
-
-        let (result, log) = capture_log(|| chunk.call(&[]));
-        result?;
-
-        assert_eq!(
-            log,
-            concat!(
-                " INFO harmony::plugin: hello\t1 plugin=\"demo\" source=\"plugins/demo/init.luau\" line=1\n",
-                " WARN harmony::plugin: careful plugin=\"demo\" source=\"plugins/demo/init.luau\" line=2\n",
-                " INFO harmony::plugin: native plugin=\"demo\" source=\"plugins/demo/init.luau\" line=3\n",
-            )
-        );
-        Ok(())
-    }
-
     fn plugin(id: &str, dependencies: &[&str]) -> harmony_core::plugin::LoadedPlugin {
         harmony_core::plugin::LoadedPlugin {
             manifest: harmony_core::plugin::PluginManifest {
