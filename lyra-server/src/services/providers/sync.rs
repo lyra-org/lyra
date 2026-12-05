@@ -334,12 +334,7 @@ mod tests {
         }
 
         let sync = tokio::spawn(async { run_provider_sync("held").await });
-        for _ in 0..500 {
-            if !dispatch.calls(handler).is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        dispatch.wait_for_calls(handler, 1).await;
         assert_eq!(dispatch.calls(handler).len(), 1);
         crate::services::shutdown::cancel();
         gate.add_permits(16);

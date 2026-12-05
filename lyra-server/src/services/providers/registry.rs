@@ -1407,8 +1407,9 @@ pub(crate) mod tests {
             },
             |(), _| async { Ok(()) },
         );
-        let waiting = tokio::spawn(waiting);
-        sleep(Duration::from_millis(20)).await;
+        let waiting = crate::services::testing::spawn_once_waiting(waiting)
+            .await
+            .expect("the call waits for the lock");
         assert_eq!(
             looked_up.load(Ordering::SeqCst),
             1,

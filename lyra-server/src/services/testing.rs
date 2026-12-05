@@ -816,6 +816,8 @@ mod fake_dispatch {
         vm_id: u64,
         handlers: Mutex<Vec<FakeResponse>>,
         calls: Mutex<HashMap<u64, Vec<serde_json::Value>>>,
+        /// Bumped after each call is recorded.
+        recorded: tokio::sync::watch::Sender<()>,
     }
 
     /// The runtime id of a [`FakePluginDispatch`] handle unless it was installed as another.
@@ -834,6 +836,7 @@ mod fake_dispatch {
                 vm_id,
                 handlers: Mutex::default(),
                 calls: Mutex::default(),
+                recorded: tokio::sync::watch::Sender::new(()),
             });
             crate::services::testing::publish_dispatch(dispatch.clone());
             dispatch
@@ -860,13 +863,14 @@ mod fake_dispatch {
         }
 
         pub(crate) async fn wait_for_calls(&self, handler: PluginCallbackHandle, calls: usize) {
-            for _ in 0..500 {
-                if self.calls(handler).len() >= calls {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            panic!(
+            let mut recorded = self.recorded.subscribe();
+            let waited = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                recorded.wait_for(|()| self.calls(handler).len() >= calls),
+            )
+            .await;
+            assert!(
+                waited.is_ok(),
                 "handler {} was not called {calls} times",
                 handler.handler_id
             );
@@ -922,6 +926,7 @@ mod fake_dispatch {
                 .entry(handler_id)
                 .or_default()
                 .push(context);
+            self.recorded.send_replace(());
         }
 
         fn response(&self, handler_id: u64) -> Option<FakeResponse> {
