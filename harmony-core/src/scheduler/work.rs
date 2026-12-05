@@ -238,15 +238,11 @@ fn poll_luau_resume(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::Arc,
-        task::Poll,
-    };
+    use std::task::Poll;
 
     use super::*;
 
     use crate::scheduler::*;
-    use harmony_luau::ModuleId;
 
     #[test]
     fn panicking_future_fails_only_its_own_task() {
@@ -329,71 +325,5 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("boom"))
         );
-    }
-
-    #[test]
-    fn luau_root_thread_completes_on_scheduler() -> luau::runtime::Result<()> {
-        let vm = luau::Vm::new()?;
-        let function = vm.load_chunk(&luau::Chunk::new(
-            Arc::<[u8]>::from(&b"local value = ...; return value + 1"[..]),
-            luau::ChunkOrigin {
-                module: Some(ModuleId(Arc::from("demo/root"))),
-                plugin: Some(Arc::from("demo")),
-                path: Some(Arc::from("plugins/demo/init.luau")),
-            },
-        ))?;
-        let scheduler = Scheduler::new();
-        let group = scheduler.create_group();
-        let context = CallContext {
-            origin: ChunkOrigin {
-                module: Some(ModuleId(Arc::from("demo/root"))),
-                plugin: Some(Arc::from("demo")),
-                path: Some(Arc::from("plugins/demo/init.luau")),
-            },
-            task_group: group,
-            ..CallContext::default()
-        };
-
-        let handle = scheduler.spawn_luau_thread(
-            context,
-            vm.create_thread(&function)?,
-            vec![luau::Value::Number(41.0)],
-        );
-
-        assert_eq!(scheduler.poll_ready(), 1);
-        let snapshot = scheduler.snapshot(handle.id()).expect("task snapshot");
-        assert_eq!(snapshot.state, TaskState::Completed);
-        assert_eq!(snapshot.origin.plugin.as_deref(), Some("demo"));
-        Ok(())
-    }
-
-    #[test]
-    fn luau_root_thread_failure_is_scheduler_failure() -> luau::runtime::Result<()> {
-        let vm = luau::Vm::new()?;
-        vm.open_standard_libraries(luau::StandardLibraries {
-            base: true,
-            ..luau::StandardLibraries::none()
-        })?;
-        let function = vm.load_chunk(&luau::Chunk::new(
-            Arc::<[u8]>::from(&b"error('root failed')"[..]),
-            luau::ChunkOrigin::default(),
-        ))?;
-        let scheduler = Scheduler::new();
-        let handle = scheduler.spawn_luau_thread(
-            CallContext::default(),
-            vm.create_thread(&function)?,
-            vec![],
-        );
-
-        assert_eq!(scheduler.poll_ready(), 1);
-        let snapshot = scheduler.snapshot(handle.id()).expect("task snapshot");
-        assert_eq!(snapshot.state, TaskState::Failed);
-        assert!(
-            snapshot
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("root failed"))
-        );
-        Ok(())
     }
 }

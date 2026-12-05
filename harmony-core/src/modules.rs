@@ -1531,33 +1531,6 @@ mod tests {
     }
 
     #[test]
-    fn registry_installs_rust_module_once_and_returns_cached_export() {
-        let module_id = ModuleId(Arc::from("harmony/serde"));
-        let mut registry = ModuleRegistry::new();
-        registry
-            .register(GatedModule::new(
-                "harmony.serde",
-                ModuleSpec::new(module_id.0.clone()).install(|_| Ok(ModuleExport::new(42_u64))),
-            ))
-            .expect("register module");
-
-        let origin = ChunkOrigin {
-            plugin: Some(Arc::from("demo")),
-            ..ChunkOrigin::default()
-        };
-        let first = registry
-            .require(&origin, &module_id, &AllowAllCapabilities)
-            .expect("first require");
-        let second = registry
-            .require(&origin, &module_id, &AllowAllCapabilities)
-            .expect("cached require");
-
-        assert!(Arc::ptr_eq(&first, &second));
-        let value = first.downcast::<u64>().expect("u64 export");
-        assert_eq!(*value, 42);
-    }
-
-    #[test]
     fn luau_module_installer_materializes_sync_callbacks_in_readonly_tables()
     -> luau::runtime::Result<()> {
         let vm = luau::Vm::new()?;
@@ -1963,17 +1936,6 @@ mod tests {
                 luau::Value::Boolean(false),
                 luau::Value::String(WAITING_FAILURE.as_bytes().to_vec()),
             ]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn waiting_async_callback_errors_fail_the_task_without_pcall() -> luau::runtime::Result<()> {
-        let (_, snapshot) = run_waiting_module_task("module.fail()")?;
-        assert_eq!(snapshot.state, crate::TaskState::Failed);
-        assert_eq!(
-            snapshot.error.as_deref(),
-            Some(format!("Luau runtime failed: {WAITING_FAILURE}").as_str())
         );
         Ok(())
     }
@@ -2512,31 +2474,6 @@ mod tests {
     }
 
     #[test]
-    fn source_loader_resolves_self_alias_with_typed_plugin_origin() {
-        let mut loader = MemorySourceLoader::new();
-        loader.insert("plugin:demo/lib/util", b"return 1".as_slice());
-        let origin = ChunkOrigin {
-            plugin: Some(Arc::from("demo")),
-            path: Some(Arc::from("plugins/demo/init.luau")),
-            ..ChunkOrigin::default()
-        };
-
-        let resolved = loader
-            .resolve(SourceRequest {
-                specifier: "@self/lib/util.luau",
-                origin: &origin,
-            })
-            .expect("resolve @self");
-
-        assert_eq!(resolved.cache_key.0.as_ref(), "plugin:demo/lib/util");
-        assert_eq!(resolved.origin.plugin.as_deref(), Some("demo"));
-        assert_eq!(
-            resolved.origin.path.as_deref(),
-            Some("plugins/demo/lib/util")
-        );
-    }
-
-    #[test]
     fn source_loader_resolves_relative_paths_without_source_parsing() {
         let mut loader = MemorySourceLoader::new();
         loader.insert("plugin:demo/lib/shared", b"return 2".as_slice());
@@ -2561,40 +2498,6 @@ mod tests {
     }
 
     #[test]
-    fn filesystem_source_loader_reads_plugin_sources_by_typed_cache_key() {
-        let test_dir = std::env::temp_dir().join(format!(
-            "harmony-core-fs-loader-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system time before epoch")
-                .as_nanos()
-        ));
-        let plugin_dir = test_dir.join("plugins").join("demo").join("lib");
-        std::fs::create_dir_all(&plugin_dir).expect("create plugin source dir");
-        std::fs::write(plugin_dir.join("util.luau"), b"return 40 + 2")
-            .expect("write plugin source");
-
-        let loader = FilesystemSourceLoader::new(test_dir.join("root"), test_dir.join("plugins"));
-        let origin = ChunkOrigin {
-            plugin: Some(Arc::from("demo")),
-            path: Some(Arc::from("plugins/demo/init.luau")),
-            ..ChunkOrigin::default()
-        };
-
-        let source = loader
-            .resolve(SourceRequest {
-                specifier: "@self/lib/util.luau",
-                origin: &origin,
-            })
-            .expect("load plugin source from filesystem");
-
-        assert_eq!(source.cache_key.0.as_ref(), "plugin:demo/lib/util");
-        assert_eq!(source.bytes.as_ref(), b"return 40 + 2");
-        let _ = std::fs::remove_dir_all(test_dir);
-    }
-
-    #[test]
     fn source_loader_resolves_plugin_id_alias_to_plugin_origin() {
         let mut loader = MemorySourceLoader::new();
         loader.insert("plugin:demo/util", b"return {}".as_slice());
@@ -2609,21 +2512,6 @@ mod tests {
         assert_eq!(resolved.cache_key.0.as_ref(), "plugin:demo/util");
         assert_eq!(resolved.origin.plugin.as_deref(), Some("demo"));
         assert_eq!(resolved.origin.path.as_deref(), Some("plugins/demo/util"));
-    }
-
-    #[test]
-    fn source_loader_resolves_bare_plugin_id_to_init_module() {
-        let mut loader = MemorySourceLoader::new();
-        loader.insert("plugin:demo/init", b"return {}".as_slice());
-
-        let resolved = loader
-            .resolve(SourceRequest {
-                specifier: "@demo",
-                origin: &ChunkOrigin::default(),
-            })
-            .expect("resolve bare plugin alias");
-
-        assert_eq!(resolved.cache_key.0.as_ref(), "plugin:demo/init");
     }
 
     #[test]

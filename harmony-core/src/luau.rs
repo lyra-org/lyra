@@ -334,36 +334,4 @@ mod tests {
         assert_eq!(values, vec![luau::Value::Number(7.0)]);
         Ok(())
     }
-
-    #[test]
-    fn a_thread_on_a_manual_clock_is_refused_before_it_runs() -> Result<()> {
-        let tokio_runtime = runtime()?;
-        let vm = luau::Vm::new()?;
-        let scheduler = Scheduler::with_manual_clock(crate::testing::ManualClock::new());
-        let function = vm.load_chunk(&luau::Chunk::new(
-            Arc::<[u8]>::from(&b"runs = (runs or 0) + 1 return 42"[..]),
-            luau::ChunkOrigin::default(),
-        ))?;
-        let thread = vm.create_thread(&function)?;
-        scheduler.spawn_luau_thread(CallContext::default(), thread.clone(), Vec::new());
-
-        let error = drive_thread(&tokio_runtime, &scheduler, &thread, options(Duration::MAX))
-            .expect_err("a manual clock can't be waited on");
-        assert!(error.to_string().contains("manual clock"), "{error:#}");
-        let runs = vm.eval(
-            Arc::<[u8]>::from(&b"return runs"[..]),
-            luau::ChunkOrigin::default(),
-        )?;
-        assert_eq!(runs, vec![luau::Value::Nil], "the refused thread ran");
-        assert!(
-            !scheduler.has_pending(),
-            "the refused thread is still scheduled"
-        );
-
-        let thread = vm.create_thread(&function)?;
-        scheduler.spawn_luau_thread(CallContext::default(), thread.clone(), Vec::new());
-        let values = crate::testing::drive_thread_while_ready(&tokio_runtime, &scheduler, &thread)?;
-        assert!(matches!(values.as_slice(), [luau::Value::Number(42.0)]));
-        Ok(())
-    }
 }

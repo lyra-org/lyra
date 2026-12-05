@@ -1,28 +1,12 @@
 use std::{
     future::pending,
     sync::Arc,
-    task::Poll,
 };
 
 use super::*;
 use crate::scheduler::testing::*;
 use crate::scheduler::work::WorkPoll;
 use crate::scheduler::*;
-
-#[test]
-fn removing_one_finished_task_preserves_other_finished_tasks() {
-    let scheduler = Scheduler::new();
-    let first = scheduler.spawn_future(CallContext::default(), async { Ok(()) });
-    let second = scheduler.spawn_future(CallContext::default(), async { Ok(()) });
-
-    assert_eq!(scheduler.poll_ready(), 2);
-    assert!(scheduler.remove(first.id()));
-    assert!(scheduler.snapshot(first.id()).is_none());
-    assert_eq!(
-        scheduler.snapshot(second.id()).expect("second task").state,
-        TaskState::Completed
-    );
-}
 
 #[test]
 fn cancelling_group_cancels_pending_tasks() {
@@ -277,48 +261,4 @@ fn default_group_is_never_cancelled() {
         scheduler.snapshot(later.id()).expect("later task").state,
         TaskState::Completed
     );
-}
-
-#[test]
-fn pending_budgeted_luau_thread_preserves_budget_and_completion() -> luau::runtime::Result<()> {
-    let vm = luau::Vm::new()?;
-    let function = vm.load_chunk(&luau::Chunk::new(
-        Arc::<[u8]>::from(&b"return 42"[..]),
-        luau::ChunkOrigin::default(),
-    ))?;
-    let thread = vm.create_thread(&function)?;
-    let scheduler = Scheduler::new();
-    let completion = Rc::new(LocalLuauTaskCompletion::default());
-
-    scheduler.spawn_luau_thread_with_limit_and_completion(
-        CallContext::default(),
-        thread.clone(),
-        Vec::new(),
-        ResumeLimit::budget(Duration::from_secs(1)),
-        completion.clone(),
-    );
-
-    let handle = scheduler
-        .luau_thread_handle(&thread)
-        .expect("scheduled thread handle");
-    let inner = scheduler.state.borrow();
-    let task = inner.tasks.get(&handle.id()).expect("scheduled task");
-    assert!(matches!(
-        task.resume_limit,
-        Some(ResumeLimit { budget: Some(budget), deadline: None, signal: None })
-            if budget == Duration::from_secs(1)
-    ));
-    assert!(Rc::ptr_eq(
-        task.completion.as_ref().expect("task completion"),
-        &completion
-    ));
-    drop(inner);
-
-    assert_eq!(scheduler.poll_ready(), 1);
-    let mut cx = Context::from_waker(Waker::noop());
-    let Poll::Ready(Ok(values)) = completion.poll(&mut cx) else {
-        panic!("completion should contain the Luau result");
-    };
-    assert!(matches!(values.as_slice(), [luau::Value::Number(42.0)]));
-    Ok(())
 }

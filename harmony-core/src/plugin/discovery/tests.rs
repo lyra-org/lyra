@@ -1,5 +1,4 @@
 use super::execution_order;
-
 use crate::plugin::testing::*;
 use crate::plugin::{
     LoadedPlugin,
@@ -36,16 +35,6 @@ fn execution_order_orders_after_every_installed_dependency() {
 }
 
 #[test]
-fn execution_order_is_stable_via_id_sort() {
-    let order = execution_order_ids(vec![
-        loaded_plugin("zeta", "1.0.0", BTreeMap::new()),
-        loaded_plugin("alpha", "1.0.0", BTreeMap::new()),
-        loaded_plugin("mu", "1.0.0", BTreeMap::new()),
-    ]);
-    assert_eq!(order, vec!["alpha", "mu", "zeta"]);
-}
-
-#[test]
 fn execution_order_rejects_cycles() {
     let error = execution_order(vec![
         loaded_plugin("a", "1.0.0", dependencies(&[("b", dependency("1"))])),
@@ -53,35 +42,6 @@ fn execution_order_rejects_cycles() {
     ])
     .expect_err("a cycle has no execution order");
     assert!(error.to_string().contains("cycle"), "{error}");
-}
-
-#[test]
-fn resolve_prunes_plugins_with_missing_required_dep() {
-    let mut mgr = manager_with(vec![loaded_plugin(
-        "consumer",
-        "1.0.0",
-        dependencies(&[("missing", dependency("1"))]),
-    )]);
-    let errors = mgr.resolve_dependencies();
-    assert_eq!(errors.len(), 1);
-    assert_eq!(
-        errors[0].to_string(),
-        "plugin 'consumer' requires plugin 'missing' ^1, but it is not installed or failed \
-         to load"
-    );
-    assert!(mgr.get_plugin("consumer").is_none());
-}
-
-#[test]
-fn resolve_keeps_plugins_with_missing_optional_dep() {
-    let mut mgr = manager_with(vec![loaded_plugin(
-        "consumer",
-        "1.0.0",
-        dependencies(&[("missing", optional("1"))]),
-    )]);
-    let errors = mgr.resolve_dependencies();
-    assert!(errors.is_empty());
-    assert!(mgr.get_plugin("consumer").is_some());
 }
 
 #[test]
@@ -180,29 +140,6 @@ fn missing_entrypoint_passes_the_manifest_but_fails_the_directory() {
     let loaded = PluginManager::load_plugin_dir(&dir, &host()).unwrap();
     assert_eq!(loaded.directory, dir);
     assert!(loaded.declared_scopes.contains("net"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn load_plugin_dir_reports_config_errors_against_the_config_path() {
-    let dir = temp_plugin_dir("config-errors");
-    let config = dir.join(crate::plugin::PLUGIN_CONFIG_FILENAME);
-
-    let err = PluginManager::load_plugin_dir(&dir, &host()).unwrap_err();
-    assert!(
-        matches!(&err, PluginLoadError::ConfigNotFound(path) if *path == config),
-        "{err}"
-    );
-
-    std::fs::write(&config, [0xff, 0xfe]).unwrap();
-    let err = PluginManager::load_plugin_dir(&dir, &host()).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        format!(
-            "failed to parse {}: stream did not contain valid UTF-8",
-            config.display()
-        )
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

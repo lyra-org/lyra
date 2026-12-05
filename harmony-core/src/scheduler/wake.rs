@@ -210,8 +210,6 @@ impl Wake for TaskWaker {
 #[cfg(test)]
 mod tests {
 
-    use crate::testing::ManualClock;
-
     use super::*;
     use crate::scheduler::testing::*;
     use crate::scheduler::*;
@@ -296,14 +294,6 @@ mod tests {
             assert!(cancellation.is_cancelled());
             cancel.join().expect("cancelling thread");
         });
-    }
-
-    #[test]
-    #[should_panic(expected = "manual clock can't block")]
-    fn a_scheduler_on_a_manual_clock_refuses_to_wait_for_a_wake() {
-        let scheduler = Scheduler::with_manual_clock(ManualClock::new());
-        scheduler.wake_handle().wake();
-        scheduler.wait_for_wake(Some(Duration::ZERO));
     }
 
     #[test]

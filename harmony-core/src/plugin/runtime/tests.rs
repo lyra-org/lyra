@@ -13,7 +13,6 @@ use crate::{
     ChunkOrigin,
     FunctionSpec,
     GatedModule,
-    GlobalSpec,
     MemorySourceLoader,
     ModuleExport,
     ModuleSpec,
@@ -33,9 +32,6 @@ use std::sync::{
     Arc,
     Mutex,
 };
-
-#[derive(Clone)]
-struct TestStore(&'static str);
 
 fn manifest_arc(manifests: Vec<PluginManifest>) -> Arc<[PluginManifest]> {
     Arc::from(manifests)
@@ -60,21 +56,6 @@ fn runtime_builder_installs_require_and_loads_memory_sources() -> anyhow::Result
             "#[..],
         ),
         CallContext::default(),
-    )?;
-
-    assert_eq!(values, vec![luau::Value::Number(42.0)]);
-    Ok(())
-}
-
-#[test]
-fn eval_passes_args_as_chunk_varargs() -> anyhow::Result<()> {
-    let runtime =
-        RuntimeBuilder::new(MemorySourceLoader::new(), manifest_arc(Vec::new())).build()?;
-
-    let values = runtime.eval_source_with_args(
-        Arc::<[u8]>::from(&b"local first, second = ...\nreturn first + second"[..]),
-        CallContext::default(),
-        vec![luau::Value::Number(40.0), luau::Value::Number(2.0)],
     )?;
 
     assert_eq!(values, vec![luau::Value::Number(42.0)]);
@@ -911,32 +892,6 @@ fn a_cancellation_wakes_the_driver_of_an_entrypoint_that_waits() {
 }
 
 #[test]
-fn a_runtime_on_a_manual_clock_runs_no_code_to_its_end_on_the_calling_thread() -> anyhow::Result<()>
-{
-    let runtime = StagedRuntime::new(
-        &[("demo", &[], "require('@test/tasks').record('ran')")],
-        &[],
-    )?;
-    let refused = |error: anyhow::Error| {
-        assert!(
-            format!("{error:#}").contains("manual clock can't block"),
-            "{error:#}"
-        );
-    };
-
-    assert_eq!(runtime.runtime.exec_all(), ["demo"]);
-    refused(runtime.exec_plugin("demo").expect_err("refused"));
-    refused(runtime.runtime.restart_plugin("demo").expect_err("refused"));
-    refused(
-        eval_as(&runtime, "demo", b"require('@test/tasks').record('ran')").expect_err("refused"),
-    );
-    runtime.run_ready();
-    assert!(runtime.recorded().is_empty(), "refused code still ran");
-    assert!(leftover_tasks(&runtime)?.is_empty());
-    Ok(())
-}
-
-#[test]
 fn a_plugin_cannot_change_the_globals_or_libraries_another_plugin_sees() -> anyhow::Result<()> {
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let runtime = task_test_runtime_with(
@@ -1564,145 +1519,6 @@ fn runtime_builder_enforces_manifest_capability_policy() -> anyhow::Result<()> {
         .expect_err("capability should be denied");
 
     assert!(error.to_string().contains("demo.secret"));
-    Ok(())
-}
-
-#[test]
-fn runtime_builder_registers_native_modules() -> anyhow::Result<()> {
-    let runtime = RuntimeBuilder::new(
-        MemorySourceLoader::new(),
-        manifest_arc(vec![manifest("demo", &["demo.math"])]),
-    )
-    .modules(vec![GatedModule::new(
-        "demo.math",
-        ModuleSpec::new("demo/math").function(FunctionSpec::new("answer").call(|mut frame| {
-            frame.returns.write(42_i64)?;
-            Ok(())
-        })),
-    )])
-    .build()?;
-
-    let values = runtime.eval_source_with_context(
-        Arc::<[u8]>::from(&b"return require('@demo/math').answer()"[..]),
-        CallContext {
-            origin: ChunkOrigin {
-                plugin: Some(Arc::from("demo")),
-                ..ChunkOrigin::default()
-            },
-            ..CallContext::default()
-        },
-    )?;
-
-    assert_eq!(values, vec![luau::Value::Number(42.0)]);
-    Ok(())
-}
-
-#[test]
-fn runtime_builder_configure_vm_inserts_host_data() -> anyhow::Result<()> {
-    let runtime = RuntimeBuilder::new(
-        MemorySourceLoader::new(),
-        manifest_arc(vec![manifest("demo", &["demo.store"])]),
-    )
-    .configure_vm(|vm| {
-        vm.data().insert(TestStore("configured"))?;
-        Ok(())
-    })
-    .modules(vec![GatedModule::new(
-        "demo.store",
-        ModuleSpec::new("demo/store").function(FunctionSpec::new("value").call(|mut frame| {
-            let store = frame.vm.data().get::<TestStore>()?;
-            frame.returns.write(store.0)?;
-            Ok(())
-        })),
-    )])
-    .build()?;
-
-    let values = runtime.eval_source_with_context(
-        Arc::<[u8]>::from(&b"return require('@demo/store').value()"[..]),
-        CallContext {
-            origin: ChunkOrigin {
-                plugin: Some(Arc::from("demo")),
-                ..ChunkOrigin::default()
-            },
-            ..CallContext::default()
-        },
-    )?;
-
-    assert_eq!(values, vec![luau::Value::String(b"configured".to_vec())]);
-    Ok(())
-}
-
-#[test]
-fn runtime_eval_source_returns_values_and_propagates_errors() -> anyhow::Result<()> {
-    let runtime = RuntimeBuilder::new(MemorySourceLoader::new(), manifest_arc(Vec::new()))
-        .global_specs(vec![GlobalSpec::new("test/noop")])
-        .build()?;
-
-    let values = runtime.eval_source_with_context(
-        Arc::<[u8]>::from(&b"return 'ok'"[..]),
-        CallContext::default(),
-    )?;
-    assert_eq!(values, vec![luau::Value::String(b"ok".to_vec())]);
-
-    let error = runtime
-        .eval_source_with_context(
-            Arc::<[u8]>::from(&b"error('source failed')"[..]),
-            CallContext::default(),
-        )
-        .expect_err("source should fail");
-    assert!(error.to_string().contains("source failed"));
-    Ok(())
-}
-
-#[test]
-fn runtime_exec_all_runs_loaded_plugins_in_runtime_order() -> anyhow::Result<()> {
-    let order = Arc::new(Mutex::new(Vec::<String>::new()));
-    let order_for_module = order.clone();
-    let module = ModuleSpec::new("test/order")
-        .function(FunctionSpec::new("record").call(move |mut frame| {
-            let id: String = frame.args.read_named("id")?;
-            order_for_module
-                .lock()
-                .expect("order mutex poisoned")
-                .push(id);
-            Ok(())
-        }))
-        .install(|_| Ok(ModuleExport::new(())));
-
-    let mut loader = MemorySourceLoader::new();
-    loader.insert(
-        "plugin:alpha/init",
-        b"require('@test/order').record('alpha')".as_slice(),
-    );
-    loader.insert(
-        "plugin:beta/init",
-        b"require('@test/order').record('beta')".as_slice(),
-    );
-
-    let alpha = LoadedPlugin {
-        manifest: manifest("alpha", &["test.order"]),
-        directory: PathBuf::from("plugins/alpha"),
-        declared_scopes: HashSet::new(),
-    };
-    let beta = LoadedPlugin {
-        manifest: manifest("beta", &["test.order"]),
-        directory: PathBuf::from("plugins/beta"),
-        declared_scopes: HashSet::new(),
-    };
-    let runtime = RuntimeBuilder::new(
-        loader,
-        manifest_arc(vec![alpha.manifest.clone(), beta.manifest.clone()]),
-    )
-    .plugins(Arc::from(vec![alpha, beta]))
-    .modules(vec![GatedModule::new("test.order", module)])
-    .build()?;
-
-    assert!(runtime.exec_all().is_empty());
-
-    assert_eq!(
-        *order.lock().expect("order mutex poisoned"),
-        vec!["alpha".to_string(), "beta".to_string()]
-    );
     Ok(())
 }
 

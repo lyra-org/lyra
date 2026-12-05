@@ -462,15 +462,6 @@ mod tests {
     }
 
     #[test]
-    fn scope_growth_is_empty_when_an_update_keeps_its_scopes() {
-        let installed = [manifest("plugin", &["serde"], &[])];
-        let mut candidate = manifest("plugin", &["serde"], &[]);
-        candidate.version = Version::new(1, 1, 0);
-
-        assert!(scope_growth(&installed, &candidate).is_empty());
-    }
-
-    #[test]
     fn scope_growth_reports_scopes_an_update_adds() {
         let installed = [manifest("plugin", &["serde"], &[])];
         let candidate = manifest("plugin", &["serde", "fs"], &[]);

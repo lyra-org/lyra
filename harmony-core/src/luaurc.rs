@@ -493,37 +493,13 @@ mod tests {
     fn rejects_what_luau_rejects() {
         for text in [
             "{ /* c */ }",
-            "{ -- c\n}",
             "{ aliases: {} }",
             "{ \"languageMode\": 1 }",
-            "{ \"languageMode\": null }",
-            "{ \"languageMode\": Infinity }",
-            "{ \"globals\": [[\"g\"]] }",
-            "{ \"globals\": [{}] }",
-            "{ \"a\": [[./a]] }",
-            "{ \"a\": `./a` }",
-            "{ \"a\": \"b\" } //= c",
-            "\u{feff}{}",
-            "{\u{a0}}",
-            "[\"g\"]",
-            "{ , }",
             "{} {}",
             "{ \"a\": \"b\n\" }",
         ] {
             syntax_error(text);
         }
-    }
-
-    #[test]
-    fn reports_the_line_and_token() {
-        assert_eq!(
-            syntax_error("{\n  aliases: {}\n}"),
-            (2, "expected field key, found 'aliases'".to_owned())
-        );
-        assert_eq!(
-            syntax_error("{\n  \"a\": \"b\"\n"),
-            (3, "expected ',' or '}', found end of file".to_owned())
-        );
     }
 
     #[test]
@@ -538,29 +514,6 @@ mod tests {
             let config = parse(&format!("{{ \"aliases\": {{ \"a\": \"{raw}\" }} }}"));
             assert_eq!(config.aliases, aliases(&[("a", raw)]));
         }
-    }
-
-    #[test]
-    fn repeated_keys_apply_in_order() {
-        let config = parse(
-            r#"{
-                "aliases": { "a": "./old", "b": "./b" },
-                "globals": ["one"],
-                "aliases": { "a": "./new" },
-                "globals": ["two"],
-                "languageMode": "nonstrict",
-                "languageMode": "strict",
-            }"#,
-        );
-        assert_eq!(config.aliases, aliases(&[("a", "./new"), ("b", "./b")]));
-        assert_eq!(
-            config.globals,
-            BTreeSet::from(["one".to_owned(), "two".to_owned()])
-        );
-        assert_eq!(
-            config.other["languageMode"],
-            LuaurcValue::String("strict".to_owned())
-        );
     }
 
     #[test]

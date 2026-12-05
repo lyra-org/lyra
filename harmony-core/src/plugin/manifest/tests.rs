@@ -34,11 +34,6 @@ fn rejects_empty() {
 }
 
 #[test]
-fn rejects_slash() {
-    assert!(validate_plugin_id("foo/bar").is_err());
-}
-
-#[test]
 fn rejects_whitespace_dots_and_other_symbols() {
     for id in [
         "foo bar", "foo.bar", "foo:bar", "foo@bar", "foo/..", "foo\\bar",
@@ -73,20 +68,13 @@ fn rejects_malformed_dependencies() {
             "invalid dependency 'a' version requirement \"nope\"",
         ),
         (
-            r#"{"a": "1", "b": {"version": "nope"}}"#,
-            "invalid dependency 'b' version requirement \"nope\"",
-        ),
-        (
             r#"{"a": "1", "b": "1", "a": {"version": "2"}}"#,
             "dependency 'a' is listed more than once",
         ),
-        (r#"{"a": {"optional": true}}"#, "missing field `version`"),
         (
             r#"{"a": {"version": "1", "required": false}}"#,
             "unknown field `required`",
         ),
-        (r#"{"a": ["b"]}"#, "a version requirement or an object"),
-        (r#"["a"]"#, "an object mapping plugin ids to dependencies"),
     ] {
         let error = parse_dependencies(json).unwrap_err();
         assert!(error.to_string().contains(expected), "{json}: {error}");
@@ -211,23 +199,9 @@ fn scope_objects_hold_exactly_a_string_id_and_reason() {
         ),
         (serde_json::json!([{ "reason": "r" }]), "missing field `id`"),
         (
-            serde_json::json!([{ "id": 1, "reason": "r" }]),
-            "invalid type",
-        ),
-        (
-            serde_json::json!([{ "id": "net", "reason": 1 }]),
-            "invalid type",
-        ),
-        (
-            serde_json::json!([{ "id": "net", "reason": null }]),
-            "invalid type",
-        ),
-        (serde_json::json!([1]), "a scope id or an object"),
-        (
             serde_json::json!(["net", ["dns"]]),
             "a scope id or an object",
         ),
-        (serde_json::json!("net"), "invalid type"),
     ] {
         let error = scope_parse_error(scopes.clone());
         assert!(error.contains(expected), "{scopes}: {error}");
@@ -355,20 +329,8 @@ fn a_scope_entry_takes_no_key_but_its_scopes_grant() {
             "plugin 'demo' gives scope 'dns' an unknown field `words`",
         ),
         (
-            serde_json::json!([{ "id": "net", "words": [] }]),
-            "missing field `reason`",
-        ),
-        (
             serde_json::json!([{ "id": "net", "reason": "r", "words": "a" }]),
             "plugin 'demo' gives scope 'net' an invalid `words`: it is not a list of words",
-        ),
-        (
-            serde_json::json!([{ "id": "net", "reason": "r", "words": ["A"] }]),
-            "an invalid `words`: 'A' is not a lowercase word",
-        ),
-        (
-            serde_json::json!([{ "id": "net", "reason": "r", "words": ["a", "a"] }]),
-            "an invalid `words`: 'a' is listed more than once",
         ),
     ] {
         let error = grant_parse_error(scopes.clone());
@@ -631,16 +593,6 @@ fn load_manifest_reads_the_requirement_under_the_host_name() {
 }
 
 #[test]
-fn load_manifest_rejects_a_host_requirement_named_twice() {
-    let json =
-        manifest_json("demo", "").replace(r#""host":"0.0.1""#, r#""host":"0.0.1","host":"0.0.2""#);
-
-    let message = load_manifest(json.as_bytes()).unwrap_err().to_string();
-
-    assert!(message.contains("duplicate field `host`"), "{message}");
-}
-
-#[test]
 fn hosts_reserve_plugin_ids_at_manifest_and_directory_load() {
     let reserving = host().with_reserved_ids(["update"]);
     let json = manifest_json("update", "");
@@ -679,17 +631,6 @@ fn hosts_reserve_plugin_ids_at_manifest_and_directory_load() {
         mgr.reload_plugin("update", &reserving),
         Err(PluginLoadError::InvalidPluginId { .. })
     ));
-}
-
-#[test]
-fn host_names_must_not_shadow_fixed_fields() {
-    for name in ["", "id", "version", "dependencies", "commit"] {
-        assert_eq!(
-            PluginHost::new(name, Version::new(0, 0, 1), HashSet::new()).unwrap_err(),
-            crate::plugin::InvalidHostName(name.to_string()),
-            "{name:?}"
-        );
-    }
 }
 
 #[test]

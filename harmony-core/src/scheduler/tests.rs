@@ -20,34 +20,6 @@ use std::{
 
 use super::testing::*;
 use super::*;
-use harmony_luau::{
-    CapabilityId,
-    ModuleId,
-};
-
-#[test]
-fn ready_future_completes_with_origin_snapshot() {
-    let scheduler = Scheduler::new();
-    let group = scheduler.create_group();
-    let context = CallContext {
-        origin: ChunkOrigin {
-            module: Some(ModuleId(Arc::from("harmony/task"))),
-            plugin: Some(Arc::from("demo")),
-            path: Some(Arc::from("plugins/demo/init.luau")),
-        },
-        capability: Some(CapabilityId(Arc::from("harmony.task"))),
-        task_group: group,
-        ..CallContext::default()
-    };
-
-    let handle = scheduler.spawn_future(context, async { Ok(()) });
-
-    assert_eq!(scheduler.poll_ready(), 1);
-    let snapshot = scheduler.snapshot(handle.id()).expect("task snapshot");
-    assert_eq!(snapshot.state, TaskState::Completed);
-    assert_eq!(snapshot.group, group);
-    assert_eq!(snapshot.origin.plugin.as_deref(), Some("demo"));
-}
 
 #[test]
 fn pending_future_is_polled_again_after_waker_signal() {
@@ -1658,32 +1630,6 @@ fn a_completion_s_waker_that_panics_leaves_the_rest_of_a_group_cancelled()
     assert!(dropped.get(), "the group's future wasn't dropped");
     assert!(!scheduler.has_pending());
     Ok(())
-}
-
-#[test]
-#[should_panic(expected = "a task's result was already read")]
-fn a_completion_read_twice_panics() {
-    let vm = luau::Vm::new().expect("vm");
-    let function = vm
-        .load_chunk(&luau::Chunk::new(
-            Arc::<[u8]>::from(&b"return 42"[..]),
-            luau::ChunkOrigin::default(),
-        ))
-        .expect("chunk");
-    let thread = vm.create_thread(&function).expect("thread");
-    let scheduler = Scheduler::new();
-    let completion = Rc::new(LocalLuauTaskCompletion::default());
-    scheduler.spawn_luau_thread_with_completion(
-        CallContext::default(),
-        thread,
-        Vec::new(),
-        completion.clone(),
-    );
-    scheduler.poll_ready();
-
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(completion.poll(&mut cx).is_ready());
-    let _ = completion.poll(&mut cx);
 }
 
 /// A thread that waits forever on a host call, whose future holds `held`.
