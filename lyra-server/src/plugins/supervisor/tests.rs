@@ -7,7 +7,11 @@ use std::path::Path;
 
 use super::*;
 use crate::plugins::testing::{
+    TICKS,
+    TestModules,
+    counted,
     published_runtime,
+    signal_modules,
     use_plugins_dir,
     write_plugin,
 };
@@ -291,13 +295,17 @@ async fn shutdown_ends_a_restart_waiting_for_the_lock_without_publishing() -> an
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_cuts_short_the_entrypoints_of_a_restart() -> anyhow::Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
+    let _modules = TestModules::set(signal_modules);
     let plugins_dir = tempfile::tempdir()?;
     let crashed = start_plugins(plugins_dir.path()).await?;
     write_plugin(
         &plugins_dir.path().join("slow"),
         "slow",
-        &["harmony.task"],
-        r#"require("@harmony/task").wait(600)"#,
+        &["harmony.crypt", "harmony.task"],
+        r#"
+            require("@harmony/crypt").tick()
+            require("@harmony/task").wait(600)
+        "#,
     )?;
     crash(&crashed).await?;
 
@@ -305,8 +313,8 @@ async fn shutdown_cuts_short_the_entrypoints_of_a_restart() -> anyhow::Result<()
     let mut supervisor = supervisor(&shutdown);
     let id = crashed.id();
     let restart = tokio::spawn(async move { supervisor.handle_crash(id, Instant::now()).await });
-    // Long enough for the new entrypoint to be running; its scope publishes after it ends.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The new entrypoint is running; its scope publishes after it ends.
+    counted(&TICKS, 1, "the new entrypoint").await?;
     shutdown.cancel();
 
     let outcome = tokio::time::timeout(Duration::from_secs(10), restart)
