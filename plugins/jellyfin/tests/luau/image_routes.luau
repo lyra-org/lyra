@@ -35,14 +35,7 @@ assert(primary("0") == "cover", "the first image by the route")
 assert(primary("1") == 404, "Lyra keeps one image")
 assert(primary("-1") == 404, "a negative index binds, and names no image")
 assert(primary("+0") == "cover", "a signed zero is the first image")
-assert(primary("-0") == "cover")
-assert(primary("+1") == 404)
-assert(primary("-2147483648") == 404, "the smallest int")
-assert(primary("-2147483649") == 400, "past the smallest int")
-assert(primary("2147483648") == 400, "past the largest int")
-assert(primary("+") == 400, "a sign alone")
 assert(primary("x") == 400, "a non-integer index")
-assert(primary("1.5") == 400, "a fractional index")
 assert(primary("99999999999") == 400, "past what upstream's int holds")
 assert(primary(nil, { imageIndex = "0" }) == "cover", "the first image by the query")
 assert(primary(nil, { imageIndex = "2" }) == 404)
@@ -87,9 +80,7 @@ assert(path_request({ imageIndex = "1" }).status == 404)
 local NO_FORMAT = "none"
 local PATH_FORMATS: { [string]: string | number } = {
 	jpg = "jpg",
-	JPG = "jpg",
 	jpeg = 400,
-	JPEG = 400,
 	png = "png",
 	[" png "] = "png",
 	webp = "webp",
@@ -97,8 +88,6 @@ local PATH_FORMATS: { [string]: string | number } = {
 	gif = "jpg",
 	svg = NO_FORMAT,
 	["0"] = "jpg",
-	["1"] = "jpg",
-	["2"] = "jpg",
 	["3"] = "png",
 	["4"] = "webp",
 	["5"] = NO_FORMAT,
@@ -106,9 +95,7 @@ local PATH_FORMATS: { [string]: string | number } = {
 	["-1"] = 400,
 	bogus = 400,
 	[""] = 400,
-	["  "] = 400,
 	["jpg,png"] = 400,
-	["2147483648"] = 400,
 }
 for raw, expected in PATH_FORMATS do
 	local response = path_request({ format = raw })

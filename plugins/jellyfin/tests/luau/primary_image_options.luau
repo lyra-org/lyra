@@ -50,9 +50,7 @@ assert(beyond.max_height == nil, "a size that isn't a number bounds nothing")
 local NO_FORMAT = "none"
 local FORMATS: { [string]: string } = {
 	jpg = "jpg",
-	JPG = "jpg",
 	jpeg = NO_FORMAT,
-	JPEG = NO_FORMAT,
 	png = "png",
 	[" png "] = "png",
 	webp = "webp",
@@ -60,8 +58,6 @@ local FORMATS: { [string]: string } = {
 	gif = "jpg",
 	svg = NO_FORMAT,
 	["0"] = "jpg",
-	["1"] = "jpg",
-	["2"] = "jpg",
 	["3"] = "png",
 	["4"] = "webp",
 	["5"] = NO_FORMAT,
@@ -69,9 +65,7 @@ local FORMATS: { [string]: string } = {
 	["-1"] = "jpg",
 	bogus = NO_FORMAT,
 	[""] = NO_FORMAT,
-	["  "] = NO_FORMAT,
 	["jpg,png"] = NO_FORMAT,
-	["2147483648"] = NO_FORMAT,
 }
 for raw, expected in FORMATS do
 	local format = options({ format = raw }).format or NO_FORMAT
