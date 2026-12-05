@@ -72,11 +72,27 @@ impl lyra_metadata::ReleaseCoalesceTrack for TrackMetadata {
         self.disc
     }
 
+    fn set_disc(&mut self, disc: Option<u32>) {
+        self.disc = disc;
+    }
+
     fn track(&self) -> Option<u32> {
         self.track
     }
 
     fn barcode(&self) -> Option<&str> {
         self.barcode.as_deref()
+    }
+
+    fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
+    }
+
+    fn cue_segment(&self) -> bool {
+        self.source_kind.as_deref() == Some("cue")
     }
 }

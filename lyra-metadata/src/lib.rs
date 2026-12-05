@@ -12,6 +12,7 @@ pub mod locale;
 mod loudness;
 mod path;
 mod release_type;
+mod sameness;
 mod sort;
 mod year;
 
@@ -27,6 +28,7 @@ pub use artists::{
 pub use coalesce::{
     coalesce_release_groups,
     disc_number_from_folder_name,
+    fold_copies,
 };
 pub use edition::{
     MediaFormat,
@@ -52,6 +54,16 @@ pub use release_type::{
     SecondaryReleaseType,
     parse_release_types,
     release_types,
+};
+pub use sameness::{
+    CUE_DURATION_TOLERANCE_MS,
+    DURATION_TOLERANCE_MS,
+    TrackFacts,
+    artists_compatible,
+    different_tracks,
+    durations_close,
+    normalize_title,
+    same_track,
 };
 pub use sort::{
     SortName,
@@ -172,8 +184,13 @@ pub trait ReleaseCoalesceTrack: Clone {
     fn artists(&self) -> Option<&[String]>;
     fn year(&self) -> Option<u32>;
     fn disc(&self) -> Option<u32>;
+    fn set_disc(&mut self, disc: Option<u32>);
     fn track(&self) -> Option<u32>;
     fn barcode(&self) -> Option<&str>;
+    fn title(&self) -> Option<&str>;
+    fn duration_ms(&self) -> Option<u64>;
+    /// The track is a CUE sheet's segment of a larger file.
+    fn cue_segment(&self) -> bool;
 }
 
 impl ReleaseCoalesceTrack for TrackMetadata {
@@ -201,12 +218,28 @@ impl ReleaseCoalesceTrack for TrackMetadata {
         self.disc
     }
 
+    fn set_disc(&mut self, disc: Option<u32>) {
+        self.disc = disc;
+    }
+
     fn track(&self) -> Option<u32> {
         self.track
     }
 
     fn barcode(&self) -> Option<&str> {
         self.barcode.as_deref()
+    }
+
+    fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
+    }
+
+    fn cue_segment(&self) -> bool {
+        false
     }
 }
 
@@ -1346,5 +1379,325 @@ mod tests {
             bonus_only.iter().filter_map(|track| track.track).collect();
         bonus_tracks.sort_unstable();
         assert_eq!(bonus_tracks, vec![1, 2]);
+    }
+
+    /// A track as a folder of one album rips it: its title names its position, as a copy of the
+    /// same track would, and `length_s` tells it from another track at that position.
+    fn ripped(dir: &str, album: &str, disc: Option<u32>, track: u32, title: &str) -> TrackMetadata {
+        let mut ripped = coalesce_track(
+            &format!("{dir}/{track:02} {title}.flac"),
+            album,
+            "Artist",
+            Some(2024),
+            disc,
+            track,
+        );
+        ripped.title = Some(title.to_string());
+        ripped.duration_ms = Some(180_000 + u64::from(track) * 1_000);
+        ripped
+    }
+
+    fn album_folder(dir: &str, album: &str, titles: &[&str]) -> ParsedReleaseGroup<TrackMetadata> {
+        parsed_group(
+            0,
+            dir,
+            titles
+                .iter()
+                .zip(1..)
+                .map(|(title, track)| ripped(dir, album, None, track, title))
+                .collect(),
+        )
+    }
+
+    fn positions(batch: &[TrackMetadata]) -> Vec<(Option<u32>, Option<u32>, String)> {
+        let mut positions = batch
+            .iter()
+            .map(|track| {
+                (
+                    track.disc,
+                    track.track,
+                    track.title.clone().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>();
+        positions.sort();
+        positions
+    }
+
+    const ELEVEN: [&str; 11] = [
+        "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven",
+    ];
+
+    #[test]
+    fn a_nested_folder_of_other_tracks_assembles_as_the_next_disc() {
+        let coalesced = coalesce_release_groups(vec![
+            album_folder("/music/Album", "Album", &ELEVEN),
+            album_folder("/music/Album/Extras", "Album", &["Bonus A", "Bonus B"]),
+        ]);
+
+        assert_eq!(coalesced.len(), 1, "one release of two discs");
+        let positions = positions(&coalesced[0]);
+        assert_eq!(positions.len(), 13);
+        assert!(
+            positions[..11].iter().all(|(disc, _, _)| *disc == Some(1)),
+            "the parent folder stays the first disc"
+        );
+        assert_eq!(
+            positions[11..],
+            [
+                (Some(2), Some(1), "Bonus A".to_string()),
+                (Some(2), Some(2), "Bonus B".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_folders_take_the_next_discs_in_folder_order() {
+        let coalesced = coalesce_release_groups(vec![
+            album_folder("/music/Album", "Album", &["One", "Two"]),
+            album_folder("/music/Album/B Side", "Album", &["Three"]),
+            album_folder("/music/Album/A Side", "Album", &["Four"]),
+        ]);
+
+        assert_eq!(coalesced.len(), 1);
+        let positions = positions(&coalesced[0]);
+        assert_eq!(positions[2], (Some(2), Some(1), "Four".to_string()));
+        assert_eq!(positions[3], (Some(3), Some(1), "Three".to_string()));
+    }
+
+    #[test]
+    fn a_nested_copy_of_the_same_tracks_is_not_a_disc() {
+        let coalesced = coalesce_release_groups(vec![
+            album_folder("/music/Album", "Album", &ELEVEN),
+            album_folder("/music/Album/MP3", "Album", &ELEVEN),
+        ]);
+        assert_eq!(coalesced.len(), 2, "copies are left to deduplication");
+        assert!(
+            coalesced
+                .iter()
+                .all(|batch| batch.iter().all(|track| track.disc.is_none()))
+        );
+
+        let coalesced = coalesce_release_groups(vec![
+            album_folder("/music/Album", "Album", &ELEVEN),
+            album_folder("/music/Album/Mixed", "Album", &["One", "Other"]),
+        ]);
+        assert_eq!(
+            coalesced.len(),
+            2,
+            "a folder of some copies and some other tracks contradicts itself"
+        );
+    }
+
+    #[test]
+    fn sibling_folders_without_disc_names_are_never_assembled() {
+        let instrumental = ELEVEN.map(|title| format!("{title} (Instrumental)"));
+        let instrumental = instrumental.iter().map(String::as_str).collect::<Vec<_>>();
+        let coalesced = coalesce_release_groups(vec![
+            album_folder("/music/Artist/Album", "Album", &ELEVEN),
+            album_folder("/music/Artist/Album Instrumental", "Album", &instrumental),
+        ]);
+        assert_eq!(coalesced.len(), 2, "a same-titled instrumental sibling");
+
+        let mut deluxe = ELEVEN.to_vec();
+        deluxe.extend(["Twelve", "Thirteen"]);
+        let coalesced = coalesce_release_groups(vec![
+            album_folder("/music/Artist/Album", "Album", &ELEVEN),
+            album_folder("/music/Artist/Album (Deluxe)", "Album", &deluxe),
+        ]);
+        assert_eq!(coalesced.len(), 2, "a regular and a deluxe sibling");
+    }
+
+    #[test]
+    fn explicit_disc_numbers_that_conflict_keep_groups_apart() {
+        let parent = album_folder("/music/Album", "Album", &["One", "Two"]);
+        let child = parsed_group(
+            0,
+            "/music/Album/Extras",
+            vec![ripped("/music/Album/Extras", "Album", Some(1), 1, "Bonus")],
+        );
+        let coalesced = coalesce_release_groups(vec![parent, child]);
+        assert_eq!(
+            coalesced.len(),
+            2,
+            "a child naming the parent's disc can't take another"
+        );
+    }
+
+    #[test]
+    fn a_disc_less_folder_holding_one_tagged_as_a_disc_contradicts_it() {
+        let parent = album_folder("/music/Album", "Album", &["One", "Two"]);
+        let tagged =
+            |dir: &str| parsed_group(0, dir, vec![ripped(dir, "Album", Some(2), 1, "Bonus")]);
+        let coalesced =
+            coalesce_release_groups(vec![parent.clone(), tagged("/music/Album/Extras")]);
+        assert_eq!(coalesced.len(), 2, "the folders and the tags disagree");
+
+        let coalesced = coalesce_release_groups(vec![parent, tagged("/music/Album/CD2")]);
+        assert_eq!(
+            coalesced.len(),
+            1,
+            "a disc folder's name agrees with its tags"
+        );
+    }
+
+    #[test]
+    fn copies_too_bare_to_tell_apart_are_not_a_disc() {
+        let mut bare = album_folder("/music/Album/Extras", "Album", &["One", "Two"]);
+        for track in &mut bare.tracks {
+            track.title = None;
+        }
+        let coalesced = coalesce_release_groups(vec![
+            album_folder("/music/Album", "Album", &["One", "Two"]),
+            bare,
+        ]);
+        assert_eq!(coalesced.len(), 2, "untitled copies may be the same tracks");
+
+        let mut unprobed = album_folder("/music/Album/Extras", "Album", &["Three", "Four"]);
+        for track in &mut unprobed.tracks {
+            track.duration_ms = None;
+        }
+        let coalesced = coalesce_release_groups(vec![
+            album_folder("/music/Album", "Album", &["One", "Two"]),
+            unprobed,
+        ]);
+        assert_eq!(coalesced.len(), 2, "copies without lengths tell nothing");
+    }
+
+    #[test]
+    fn a_nested_folder_of_another_album_is_not_assembled() {
+        let mut other = album_folder("/music/Album/Extras", "Album", &["Bonus"]);
+        for track in &mut other.tracks {
+            track.year = Some(2001);
+        }
+        let coalesced =
+            coalesce_release_groups(vec![album_folder("/music/Album", "Album", &["One"]), other]);
+        assert_eq!(coalesced.len(), 2, "another year is another release");
+    }
+
+    #[test]
+    fn copies_at_one_position_fold_and_differing_titles_stay() {
+        let flac = ripped("/music/Album", "Album", None, 1, "One");
+        let mut mp3 = flac.clone();
+        mp3.file_path = Some("/music/Album/01 One.mp3".to_string());
+        mp3.duration_ms = flac.duration_ms.map(|ms| ms + 40);
+        let other = ripped("/music/Album", "Album", None, 1, "Not One");
+        let two = ripped("/music/Album", "Album", None, 2, "Two");
+
+        let folded = crate::fold_copies(
+            vec![flac.clone(), other.clone(), mp3.clone(), two.clone()],
+            |track| track,
+            |_, _| None,
+        );
+        let paths = folded
+            .iter()
+            .map(|copies| {
+                copies
+                    .iter()
+                    .map(|track| track.file_path.clone().unwrap_or_default())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            [
+                vec![
+                    "/music/Album/01 One.flac".to_string(),
+                    "/music/Album/01 One.mp3".to_string()
+                ],
+                vec!["/music/Album/01 Not One.flac".to_string()],
+                vec!["/music/Album/02 Two.flac".to_string()],
+            ]
+        );
+
+        let kept_apart = crate::fold_copies(
+            vec![flac.clone(), mp3.clone()],
+            |track| track,
+            |_, _| Some(false),
+        );
+        assert_eq!(kept_apart.len(), 2, "copies kept apart don't fold");
+        let renamed = TrackMetadata {
+            title: Some("Renamed".to_string()),
+            ..mp3
+        };
+        let kept_together = crate::fold_copies(
+            vec![flac.clone(), renamed],
+            |track| track,
+            |_, _| Some(true),
+        );
+        assert_eq!(
+            kept_together.len(),
+            1,
+            "known copies fold whatever their tags"
+        );
+
+        let unnumbered = |path: &str| TrackMetadata {
+            track: None,
+            file_path: Some(path.to_string()),
+            ..flac.clone()
+        };
+        let (first, second) = (unnumbered("/a.flac"), unnumbered("/b.flac"));
+        assert_eq!(
+            crate::fold_copies(
+                vec![first.clone(), second.clone()],
+                |track| track,
+                |_, _| None
+            )
+            .len(),
+            2,
+            "unnumbered tracks have no position to fold by"
+        );
+        assert_eq!(
+            crate::fold_copies(vec![first, second], |track| track, |_, _| Some(true)).len(),
+            1,
+            "unnumbered copies stay together"
+        );
+    }
+
+    #[test]
+    fn known_copies_fold_wherever_their_tags_place_them() {
+        let numbered = ripped("/music/Album", "Album", Some(1), 3, "Song");
+        let unnumbered = TrackMetadata {
+            track: None,
+            file_path: Some("/music/Bonus/Song.flac".to_string()),
+            ..numbered.clone()
+        };
+        let other_disc = ripped("/music/Bonus", "Album", Some(2), 1, "Song");
+        let stranger = ripped("/music/Album", "Album", Some(1), 4, "Song");
+        let stranger_path = stranger.file_path.clone();
+        let copies = |left: &TrackMetadata, right: &TrackMetadata| {
+            let joined = |track: &TrackMetadata| track.file_path != stranger_path;
+            (joined(left) && joined(right)).then_some(true)
+        };
+
+        for tracks in [
+            vec![numbered.clone(), unnumbered.clone(), other_disc.clone()],
+            vec![unnumbered.clone(), other_disc.clone(), numbered.clone()],
+        ] {
+            let folded = crate::fold_copies(tracks, |track| track, copies);
+            assert_eq!(folded.len(), 1, "one track's copies stay one track");
+        }
+
+        let kept_apart = crate::fold_copies(
+            vec![numbered.clone(), other_disc, unnumbered],
+            |track| track,
+            |left, right| {
+                if left.track.is_none() || right.track.is_none() {
+                    Some(false)
+                } else {
+                    Some(true)
+                }
+            },
+        );
+        assert_eq!(
+            kept_apart.len(),
+            2,
+            "a copy known apart from one stays apart"
+        );
+        assert_eq!(
+            crate::fold_copies(vec![numbered, stranger], |track| track, copies).len(),
+            2,
+            "tracks at other positions stay apart without their relation known"
+        );
     }
 }
