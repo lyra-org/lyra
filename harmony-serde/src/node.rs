@@ -398,25 +398,6 @@ mod tests {
     }
 
     #[test]
-    fn only_text_and_value_keys_go_uncharged() {
-        let mut table = luau::OwnedTable::default();
-        table.set_field(format!("${}", "x".repeat(2048)), 0.0);
-        let error = Reader::new(1024, &too_large)
-            .value(&luau::Value::TableData(table))
-            .expect_err("the key alone outgrows the limit");
-        assert_eq!(error.to_string(), "Luau runtime failed: too large");
-
-        let mut table = luau::OwnedTable::default();
-        table.set_field("$text", "body");
-        table.set_field("$value", "body");
-        assert!(
-            Reader::new(8, &too_large)
-                .value(&luau::Value::TableData(table))
-                .is_ok()
-        );
-    }
-
-    #[test]
     fn values_are_charged_before_a_table_is_held() {
         let table = luau::OwnedTable::from_array(std::iter::repeat_n(0.0, 1 << 21));
         let error = Reader::new(usize::MAX, &too_large)

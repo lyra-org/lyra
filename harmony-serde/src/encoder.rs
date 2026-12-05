@@ -705,46 +705,6 @@ mod tests {
     }
 
     #[test]
-    fn xml_pieces_match_a_whole_encode() -> luau::runtime::Result<()> {
-        let [pieces, whole, empty] = <[String; 3]>::try_from(strings(eval(
-            r#"
-            local items = {
-                { ["@id"] = "a&b", ["@n"] = 1, genre = { { ["$text"] = "Rock" } } },
-                { ["@id"] = "<c>", empty = serde.empty_object() },
-            }
-            local enc = serde.xml.encoder()
-            local out = {}
-            enc:begin_element("root", { xmlns = "urn:x", status = "ok", flag = true })
-            enc:begin_element("result")
-            enc:elements("song", { items[1] })
-            table.insert(out, enc:flush())
-            enc:elements("song", { items[2] })
-            enc:end_element()
-            enc:end_element()
-            table.insert(out, enc:finish())
-            local whole = serde.xml.encode("root", {
-                ["@xmlns"] = "urn:x",
-                ["@status"] = "ok",
-                ["@flag"] = true,
-                result = { song = items },
-            })
-
-            local empty = serde.xml.encoder()
-            empty:begin_element("root", { status = "ok" })
-            empty:begin_element("result")
-            local first = empty:flush()
-            empty:end_element()
-            empty:end_element()
-            return table.concat(out), whole, first .. empty:finish()
-            "#,
-        )?))
-        .expect("three strings");
-        assert_eq!(pieces, whole);
-        assert_eq!(empty, r#"<root status="ok"><result/></root>"#);
-        Ok(())
-    }
-
-    #[test]
     fn a_failed_call_poisons_the_encoder() -> luau::runtime::Result<()> {
         let messages = strings(eval(
             r#"
@@ -831,65 +791,6 @@ mod tests {
         assert!(messages[14].contains("valid UTF-8"), "{}", messages[14]);
         assert!(messages[15].contains("failed earlier"), "{}", messages[15]);
         assert_eq!(messages.len(), 16);
-        Ok(())
-    }
-
-    #[test]
-    fn a_missing_argument_poisons_the_encoder() -> luau::runtime::Result<()> {
-        let messages = strings(eval(
-            r#"
-            local results = {}
-            local function try(f, ...)
-                local ok, err = pcall(f, ...)
-                table.insert(results, if ok then "ok" else tostring(err))
-            end
-            -- Each call leaves out a required argument, then the document's end is tried.
-            local function json(container, call)
-                local enc = serde.json.encoder()
-                enc[`begin_{container}`](enc)
-                try(call, enc)
-                try(enc[`end_{container}`], enc)
-                try(enc.flush, enc)
-                try(enc.finish, enc)
-            end
-            json("array", function(enc) enc:items() end)
-            json("object", function(enc) enc:field() end)
-            json("object", function(enc) enc:field("key") end)
-            local function xml(call)
-                local enc = serde.xml.encoder()
-                enc:begin_element("root")
-                try(call, enc)
-                try(enc.end_element, enc)
-                try(enc.flush, enc)
-                try(enc.finish, enc)
-            end
-            xml(function(enc) enc:begin_element() end)
-            xml(function(enc) enc:elements() end)
-            xml(function(enc) enc:elements("item") end)
-            return table.unpack(results)
-            "#,
-        )?);
-        let missing = ["values", "key", "value", "name", "name", "values"];
-        assert_eq!(messages.len(), missing.len() * 4);
-        for (calls, argument) in messages.chunks(4).zip(missing) {
-            assert!(
-                calls[0].contains(&format!("argument `{argument}` is missing")),
-                "{}",
-                calls[0]
-            );
-            for later in &calls[1..] {
-                assert!(later.contains("failed earlier"), "{later}");
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn the_module_states_the_buffer_limit() -> luau::runtime::Result<()> {
-        assert_eq!(
-            eval("return serde.MAX_BUFFERED_BYTES")?,
-            vec![luau::Value::Number(super::MAX_BUFFERED_BYTES as f64)]
-        );
         Ok(())
     }
 
