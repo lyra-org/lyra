@@ -2,8 +2,8 @@
 """Writes the transcoding test inputs into this directory and records how in PROVENANCE.md.
 
 The signals are the ones `services::transcoding::testing::signal` synthesizes; keep the two in
-step. Run from anywhere: `python3 generate.py`. Needs ffmpeg, ffprobe, lame, flac, wavpack and
-speexenc on PATH.
+step. Run from anywhere: `python3 generate.py`. Needs ffmpeg, ffprobe, lame, flac, wavpack,
+speexenc and fdkaac on PATH.
 """
 
 import math
@@ -119,7 +119,8 @@ def ffmpeg_input(raw, rate, channels, sample_format):
 FFMPEG_OUTPUT = ["-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact"]
 
 
-# name: (signal, rate, channels, frames, raw format, encoder, encoder arguments)
+# name: (signal, rate, channels, frames, raw format, encoder, encoder arguments). A retimed
+# fixture's arguments name the fixture it copies, which comes before it, and the factor.
 FIXTURES = {
     "pcm-s16.wav": ("sweep", 44100, 2, 4410, "s16", "ffmpeg", ["-c:a", "pcm_s16le"]),
     "pcm-s24.wav": ("sweep", 44100, 2, 4410, "s24", "ffmpeg", ["-c:a", "pcm_s24le"]),
@@ -145,6 +146,14 @@ FIXTURES = {
     "aac.aac": ("sweep", 44100, 2, 44100, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "128k", "-f", "adts"]),
     "aac.m4a": ("sweep", 44100, 2, 44100, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "128k", "-metadata", "title=fixture", "-f", "ipod"]),
     "aac-51.m4a": ("sweep", 48000, 6, 24000, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "256k", "-f", "ipod"]),
+    "aac-51.aac": ("sweep", 48000, 6, 24000, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "256k", "-f", "adts"]),
+    "aac-pce.aac": ("sweep", 44100, 2, 4410, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "128k", "-aac_pce", "1", "-f", "adts"]),
+    "aac-51-pce.aac": ("sweep", 48000, 6, 4800, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "256k", "-aac_pce", "1", "-f", "adts"]),
+    "he-aac.m4a": ("sweep", 44100, 2, 44100, "s16", "fdkaac", ["-p", "5", "-b", "48000", "-G", "1"]),
+    "he-aac-88k.m4a": ("sweep", 44100, 2, 44100, "s16", "retime", ["he-aac.m4a", 4]),
+    "he-aac.aac": ("sweep", 44100, 2, 44100, "s16", "fdkaac", ["-p", "5", "-b", "48000", "-f", "2"]),
+    "he-aac-v2.m4a": ("melody", 44100, 2, 308700, "s16", "fdkaac", ["-p", "29", "-b", "24000", "-G", "1"]),
+    "he-aac-v2.aac": ("melody", 44100, 2, 44100, "s16", "fdkaac", ["-p", "29", "-b", "24000", "-f", "2"]),
     "vorbis-mono.ogg": ("sweep", 44100, 1, 44100, "s16", "ffmpeg", ["-c:a", "libvorbis", "-q:a", "4", "-f", "ogg"]),
     "vorbis-stereo.ogg": ("sweep", 44100, 2, 44100, "s16", "ffmpeg", ["-c:a", "libvorbis", "-q:a", "4", "-f", "ogg"]),
     "vorbis-51.ogg": ("sweep", 48000, 6, 24000, "s16", "ffmpeg", ["-c:a", "libvorbis", "-q:a", "2", "-f", "ogg"]),
@@ -171,11 +180,15 @@ def wav_header(rate, channels, data_len):
 
 def encode(name, spec, scratch):
     signal, rate, channels, frames, sample_format, encoder, args = spec
+    out = os.path.join(HERE, name)
+    commands = []
+    if encoder == "retime":
+        retime(os.path.join(HERE, args[0]), out, args[1])
+        return [f"{args[0]} with its media timescale and times multiplied by {args[1]}, by "
+                f"{os.path.basename(__file__)}"]
     raw = os.path.join(scratch, name + ".raw")
     with open(raw, "wb") as file:
         file.write(raw_pcm(signal, rate, channels, frames, sample_format))
-    out = os.path.join(HERE, name)
-    commands = []
     if encoder == "ffmpeg":
         run(ffmpeg_input(raw, rate, channels, sample_format) + FFMPEG_OUTPUT + args + [out], commands)
     elif encoder == "flac":
@@ -195,6 +208,11 @@ def encode(name, spec, scratch):
     elif encoder == "wavpack":
         run([
             "wavpack", "-q", "-y", f"--raw-pcm={rate},16s,{channels},le", raw, "-o", out,
+        ], commands)
+    elif encoder == "fdkaac":
+        run([
+            "fdkaac", "-S", "--no-timestamp", "-R", f"--raw-channels={channels}",
+            f"--raw-rate={rate}", "--raw-format=S16L", *args, "-o", out, raw,
         ], commands)
     elif encoder == "speexenc":
         wav = raw + ".wav"
@@ -260,6 +278,45 @@ def add_itunsmpb(path, frames):
         file.write(data)
 
 
+def retime(source, out, factor):
+    """Copies the MP4 at `source`, its audio track's media timescale and the times counted in it
+    multiplied by `factor`: those of the mdhd, stts and elst boxes."""
+    with open(source, "rb") as file:
+        data = bytearray(file.read())
+
+    def scale(position, fmt):
+        size = struct.calcsize(fmt)
+        value = struct.unpack(fmt, data[position:position + size])[0]
+        data[position:position + size] = struct.pack(fmt, value * factor)
+
+    def child(parent, kind):
+        position, size = parent
+        return find_box(data, position + 8, position + size, kind)
+
+    moov = find_box(data, 0, len(data), b"moov")
+    trak = child(moov, b"trak")
+    mdia = child(trak, b"mdia")
+    mdhd, _ = child(mdia, b"mdhd")
+    if data[mdhd + 8] == 0:
+        scale(mdhd + 20, ">I")
+        scale(mdhd + 24, ">I")
+    else:
+        scale(mdhd + 28, ">I")
+        scale(mdhd + 32, ">Q")
+    stts, _ = child(child(child(mdia, b"minf"), b"stbl"), b"stts")
+    for entry in range(struct.unpack(">I", data[stts + 12:stts + 16])[0]):
+        scale(stts + 16 + 8 * entry + 4, ">I")
+    elst, _ = child(child(trak, b"edts"), b"elst")
+    long = data[elst + 8] == 1
+    for entry in range(struct.unpack(">I", data[elst + 12:elst + 16])[0]):
+        if long:
+            scale(elst + 16 + 20 * entry + 8, ">q")
+        else:
+            scale(elst + 16 + 12 * entry + 4, ">i")
+    with open(out, "wb") as file:
+        file.write(data)
+
+
 def version(command):
     result = subprocess.run(command, capture_output=True, text=True)
     return (result.stdout or result.stderr).strip().splitlines()[0]
@@ -273,6 +330,7 @@ def main():
         "flac": version(["flac", "--version"]),
         "wavpack": version(["wavpack", "--version"]),
         "speexenc": version(["speexenc", "--version"]),
+        "fdkaac": version(["fdkaac"]),
     }
     lines = [
         "# Transcoding test inputs",

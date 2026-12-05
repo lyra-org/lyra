@@ -16,6 +16,7 @@ members = [
 	"lyra-metadata",
 	"lyra-docgen",
 	"lyra-server",
+	"lyra-transcode",
 	"harmony-task",
 	"harmony-net",
 ]
@@ -29,14 +30,17 @@ version = "0.0.3-dev.3"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
+aac-decoder-symphonia = "0.0.2"
 anyhow = "1"
 base64 = "0.22"
 blake3 = "1.8"
 cc = "1"
 ffmpeg-sys-next = { version = "9.0", default-features = false, features = ["avcodec", "avformat", "swresample"] }
+flac-codec = { version = "1.3.3", default-features = false }
 flate2 = "1"
 harmony-luau-sys = { git = "https://github.com/lyra-org/harmony-luau-sys" }
 harmony-luau = { path = "harmony-luau" }
+md5 = "0.8"
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "json", "rustls-no-provider", "system-proxy"] }
 rustix = { version = "1.1", default-features = false, features = ["fs", "process", "std"] }
@@ -47,6 +51,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = "2.1.1"
 stacker = "0.1"
+# Upstream main, pinned until 0.6.2 is released; the patch below replaces it with the fork's fixes.
+symphonia = { git = "https://github.com/pdeljanov/Symphonia", rev = "512451e5b6bd9ed3d558b2876bd18106c5e48ac8", default-features = false, features = ["aac", "aiff", "alac", "flac", "isomp4", "mp1", "mp2", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+symphonia-common = { git = "https://github.com/pdeljanov/Symphonia", rev = "512451e5b6bd9ed3d558b2876bd18106c5e48ac8" }
 tar = "0.4"
 tempfile = "3"
 thiserror = "2"
@@ -56,6 +63,27 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 url = "2"
 xxh3 = { git = "https://github.com/cberner/xxh3", rev = "73c81b90a5d42c6e48c1c26b75ac4bdf1fe1113f" }
+
+# Upstream main with the fork's fixes merged (branch `lyra`).
+[patch."https://github.com/pdeljanov/Symphonia"]
+symphonia = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia-bundle-flac = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia-bundle-mp3 = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia-codec-aac = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia-codec-alac = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia-codec-pcm = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia-codec-vorbis = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia-common = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia-core = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia-format-isomp4 = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia-format-ogg = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia-format-riff = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia-metadata = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+
+# aac-decoder-symphonia takes symphonia-core from crates.io; it must be the fork's for its decoder
+# to be one Symphonia's registry takes.
+[patch.crates-io]
+symphonia-core = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
 
 [profile.release]
 lto = "thin"

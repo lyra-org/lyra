@@ -11,6 +11,7 @@ Raw PCM is synthesized by the script and written to a scratch file first.
 - flac: flac 1.5.0
 - wavpack: wavpack 5.9.0
 - speexenc: speexenc (Speex encoder) version 1.2.1 (compiled Oct 18 2026)
+- fdkaac: fdkaac 1.0.9
 
 ## Files
 
@@ -158,6 +159,54 @@ sweep, 44100 Hz, 2 channels, 44100 frames, raw s16
 sweep, 48000 Hz, 6 channels, 24000 frames, raw s16
 
     ffmpeg -nostdin -y -v error -f s16le -ar 48000 -ch_layout 5.1 -i aac-51.m4a.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a aac -b:a 256k -f ipod aac-51.m4a
+
+### aac-51.aac
+
+sweep, 48000 Hz, 6 channels, 24000 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 48000 -ch_layout 5.1 -i aac-51.aac.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a aac -b:a 256k -f adts aac-51.aac
+
+### aac-pce.aac
+
+sweep, 44100 Hz, 2 channels, 4410 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 44100 -ch_layout stereo -i aac-pce.aac.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a aac -b:a 128k -aac_pce 1 -f adts aac-pce.aac
+
+### aac-51-pce.aac
+
+sweep, 48000 Hz, 6 channels, 4800 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 48000 -ch_layout 5.1 -i aac-51-pce.aac.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a aac -b:a 256k -aac_pce 1 -f adts aac-51-pce.aac
+
+### he-aac.m4a
+
+sweep, 44100 Hz, 2 channels, 44100 frames, raw s16
+
+    fdkaac -S --no-timestamp -R --raw-channels=2 --raw-rate=44100 --raw-format=S16L -p 5 -b 48000 -G 1 -o he-aac.m4a he-aac.m4a.raw
+
+### he-aac-88k.m4a
+
+sweep, 44100 Hz, 2 channels, 44100 frames, raw s16
+
+    he-aac.m4a with its media timescale and times multiplied by 4, by generate.py
+
+### he-aac.aac
+
+sweep, 44100 Hz, 2 channels, 44100 frames, raw s16
+
+    fdkaac -S --no-timestamp -R --raw-channels=2 --raw-rate=44100 --raw-format=S16L -p 5 -b 48000 -f 2 -o he-aac.aac he-aac.aac.raw
+
+### he-aac-v2.m4a
+
+melody, 44100 Hz, 2 channels, 308700 frames, raw s16
+
+    fdkaac -S --no-timestamp -R --raw-channels=2 --raw-rate=44100 --raw-format=S16L -p 29 -b 24000 -G 1 -o he-aac-v2.m4a he-aac-v2.m4a.raw
+
+### he-aac-v2.aac
+
+melody, 44100 Hz, 2 channels, 44100 frames, raw s16
+
+    fdkaac -S --no-timestamp -R --raw-channels=2 --raw-rate=44100 --raw-format=S16L -p 29 -b 24000 -f 2 -o he-aac-v2.aac he-aac-v2.aac.raw
 
 ### vorbis-mono.ogg
 
