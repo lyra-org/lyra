@@ -88,7 +88,8 @@ pub(crate) fn prune_sources(
 }
 
 /// Detaches each `(track, source)` pair, then collects the sources, their cue records, and the
-/// tracks left with no file, with their emptied releases.
+/// tracks left with no file, with their emptied releases. A track keeping other sources picks its
+/// primary among them again.
 fn detach_stale_sources(
     db: &mut DbAnyTransactionMut<'_>,
     stale: Vec<(DbId, DbId)>,
@@ -99,7 +100,10 @@ fn detach_stale_sources(
         left.tracks.push(track_db_id);
         left.track_sources.push(source_db_id);
     }
-    lyra_db::orphans::collect(db, left)
+    let tracks = left.tracks.clone();
+    lyra_db::orphans::collect(db, left)?;
+    // A track that lost its primary plays, and takes its tags, from another copy.
+    lyra_db::track_sources::primary::repick_and_reread(db, &tracks)
 }
 
 /// Whether `source_id` is a cue sheet's segment whose cue sheet is missing: the entry no longer

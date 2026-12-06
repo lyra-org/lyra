@@ -1320,7 +1320,9 @@ pub(crate) fn remove_with_local_rows(db: &mut impl DbAccess, ids: &[DbId]) -> an
         }
     }
     if !ids.is_empty() {
+        let dismissals = super::dismissals::around(db, ids)?;
         db.exec_mut(QueryBuilder::remove().ids(ids).query())?;
+        super::dismissals::collect(db, &dismissals)?;
     }
     Ok(())
 }

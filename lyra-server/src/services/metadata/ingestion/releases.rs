@@ -18,6 +18,7 @@ use agdb::{
     DbId,
     QueryBuilder,
 };
+use anyhow::Context;
 use lyra_db::nanoid;
 use lyra_metadata::SortName;
 
@@ -28,7 +29,13 @@ use super::super::{
         LocalLayer,
     },
 };
-use super::artists::resolve_artist_ids;
+use super::{
+    artists::resolve_artist_ids,
+    copies::{
+        Copies,
+        fold,
+    },
+};
 use lyra_db::roots::{
     self,
     Root,
@@ -79,11 +86,11 @@ fn select_release_id(db: &impl DbAccess, track_ids: &[DbId]) -> anyhow::Result<O
         .map(|(id, _)| id))
 }
 
-fn scanned_media_formats(release_tracks: &[TrackIngest]) -> Option<Vec<String>> {
+fn scanned_media_formats(release_tracks: &[&TrackMetadata]) -> Option<Vec<String>> {
     let formats = lyra_metadata::release_media_formats(
         release_tracks
             .iter()
-            .map(|track| track.meta.media_formats.as_slice()),
+            .map(|track| track.media_formats.as_slice()),
     );
     (!formats.is_empty()).then(|| {
         formats
@@ -100,19 +107,16 @@ fn stored_local_layer(db: &impl DbAccess, node_id: DbId) -> anyhow::Result<Optio
         .find(|layer| layer.source_id == LOCAL_SOURCE_ID))
 }
 
-/// The release's tracks this batch does not hold.
+/// The release's tracks other than `batch_track_ids`, those this batch authors.
 fn other_track_ids(
     db: &impl DbAccess,
     release_db_id: Option<DbId>,
-    release_tracks: &[TrackIngest],
+    batch_track_ids: &[DbId],
 ) -> anyhow::Result<Vec<DbId>> {
     let Some(release_db_id) = release_db_id else {
         return Ok(Vec::new());
     };
-    let batch_track_ids: HashSet<DbId> = release_tracks
-        .iter()
-        .filter_map(|track| track.track_db_id)
-        .collect();
+    let batch_track_ids: HashSet<DbId> = batch_track_ids.iter().copied().collect();
     Ok(lyra_db::tracks::get_direct(db, release_db_id)?
         .into_iter()
         .filter_map(|track| track.db_id.map(DbId::from))
@@ -127,19 +131,19 @@ fn other_track_ids(
 fn release_artist_ids(
     db: &mut DbAnyTransactionMut<'_>,
     other_track_ids: &[DbId],
-    release_tracks: &[TrackIngest],
+    release_tracks: &[&TrackMetadata],
     cache: &mut BTreeMap<String, DbId>,
 ) -> anyhow::Result<Vec<DbId>> {
     if let Some(explicit) = release_tracks
         .iter()
-        .find_map(|track| track.meta.album_artists.clone())
+        .find_map(|track| track.album_artists.clone())
     {
         return resolve_artist_ids(db, &explicit, cache);
     }
 
     let mut track_artists = Vec::with_capacity(release_tracks.len());
     for track in release_tracks {
-        let names = track.meta.artists.clone().unwrap_or_default();
+        let names = track.artists.clone().unwrap_or_default();
         track_artists.push(resolve_artist_ids(db, &names, cache)?);
     }
     for &track_id in other_track_ids {
@@ -289,10 +293,9 @@ fn scanned_artist_type(
 
 /// Selects a catalog number only from a track whose normalized label matches
 /// the chosen release label.
-fn scanned_release_labels(release_tracks: &[TrackIngest]) -> Option<Vec<LabelInput>> {
+fn scanned_release_labels(release_tracks: &[&TrackMetadata]) -> Option<Vec<LabelInput>> {
     let name = release_tracks.iter().find_map(|track| {
         track
-            .meta
             .label
             .as_deref()
             .map(str::trim)
@@ -302,12 +305,11 @@ fn scanned_release_labels(release_tracks: &[TrackIngest]) -> Option<Vec<LabelInp
 
     let picked = lyra_db::labels::normalize_label_name(&name);
     let catalog_number = release_tracks.iter().find_map(|track| {
-        let track_label = track.meta.label.as_deref()?;
+        let track_label = track.label.as_deref()?;
         if lyra_db::labels::normalize_label_name(track_label) != picked {
             return None;
         }
         track
-            .meta
             .catalog_number
             .as_deref()
             .map(str::trim)
@@ -393,43 +395,57 @@ fn release_date_from_track(track: &TrackMetadata) -> Option<String> {
         .or_else(|| track.year.map(|year| format!("{year:04}")))
 }
 
+/// Persists one release's tracks of a batch. The copies of each track fold onto one stored track,
+/// as [`fold`] tells; the copies whose primary the batch holds author the release's and their
+/// tracks' scanned metadata, and the others update only their own sources.
 pub(crate) fn persist_release(
     db: &mut DbAnyTransactionMut<'_>,
     library_db_id: DbId,
     release_title: &str,
     release_tracks: Vec<TrackIngest>,
 ) -> anyhow::Result<ReleaseIngestResult> {
+    let copies = fold(db, release_tracks)?;
+    let track_ids: Vec<DbId> = copies
+        .iter()
+        .filter_map(|copies| copies.track_db_id)
+        .collect();
+    let existing_release_id = select_release_id(db, &track_ids)?;
+    if copies.iter().all(|copies| copies.author.is_none())
+        && let Some(release_db_id) = existing_release_id
+    {
+        return persist_shared_copies(db, release_db_id, copies);
+    }
+
+    let authored: Vec<&TrackMetadata> = copies.iter().filter_map(Copies::authoring).collect();
+    let authored_track_ids: Vec<DbId> = copies
+        .iter()
+        .filter(|copies| copies.author.is_some())
+        .filter_map(|copies| copies.track_db_id)
+        .collect();
     let mut artist_cache: BTreeMap<String, DbId> = BTreeMap::new();
     let mut scanned_relations = ScannedRelations::new();
     let mut scanned_artist_types: HashMap<DbId, ArtistType> = HashMap::new();
-    let release_date = release_tracks
+    let release_date = authored
         .iter()
-        .filter_map(|track| release_date_from_track(&track.meta))
+        .filter_map(|track| release_date_from_track(track))
         .max();
     let release_sort_title = most_common(
-        release_tracks
+        authored
             .iter()
-            .filter_map(|track| track.meta.sort_names.album(release_title)),
+            .filter_map(|track| track.sort_names.album(release_title)),
     );
-    let (credited_sort_names, album_artist_sort_names): (Vec<_>, Vec<_>) = release_tracks
+    let (credited_sort_names, album_artist_sort_names): (Vec<_>, Vec<_>) = authored
         .iter()
-        .map(|track| artist_sort_names(&track.meta))
+        .map(|track| artist_sort_names(track))
         .unzip();
-    let media_formats = scanned_media_formats(&release_tracks);
-    let barcode =
-        lyra_metadata::release_barcode(release_tracks.iter().map(|t| t.meta.barcode.as_deref()));
-    let release_types =
-        lyra_metadata::release_types(release_tracks.iter().map(|t| &t.meta.release_types));
-    let track_ids_for_release: Vec<DbId> = release_tracks
-        .iter()
-        .filter_map(|track| track.track_db_id)
-        .collect();
-    let existing_release_id = select_release_id(db, &track_ids_for_release)?;
-    let other_track_ids = other_track_ids(db, existing_release_id, &release_tracks)?;
-    // A batch holding every track of the release speaks for the whole release.
-    // A partial one keeps what the release's other tracks contributed to a
+    let media_formats = scanned_media_formats(&authored);
+    let barcode = lyra_metadata::release_barcode(authored.iter().map(|t| t.barcode.as_deref()));
+    let release_types = lyra_metadata::release_types(authored.iter().map(|t| &t.release_types));
+    let other_track_ids = other_track_ids(db, existing_release_id, &authored_track_ids)?;
+    // A batch holding every track of the release, and every copy of them, speaks for the whole
+    // release. A partial one keeps what the release's other tracks and copies contributed to a
     // release field the batch does not tag, as no per-track record of it exists.
-    let partial = !other_track_ids.is_empty();
+    let partial = !other_track_ids.is_empty() || copies.iter().any(|copies| copies.shared);
 
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -439,8 +455,8 @@ pub(crate) fn persist_release(
     // Propagate lookup failures: a swallowed error is indistinguishable from
     // "no file creation time", and that time drives date-added ordering.
     let mut earliest_file_created_at_ms: Option<u64> = None;
-    for track in release_tracks.iter() {
-        if let Some(entry) = lyra_db::entries::get_by_id(db, track.meta.entry_db_id)? {
+    for track in &authored {
+        if let Some(entry) = lyra_db::entries::get_by_id(db, track.entry_db_id)? {
             earliest_file_created_at_ms = Some(
                 earliest_file_created_at_ms.map_or(entry.file_created_at_ms, |c| {
                     c.min(entry.file_created_at_ms)
@@ -571,10 +587,9 @@ pub(crate) fn persist_release(
         MetadataField::Genres,
         or_stored(
             MetadataField::Genres,
-            release_tracks[0]
-                .meta
-                .genres
-                .clone()
+            authored
+                .first()
+                .and_then(|track| track.genres.clone())
                 .filter(|genres| !genres.is_empty())
                 .map(FieldInput::Genres),
         ),
@@ -583,19 +598,18 @@ pub(crate) fn persist_release(
         MetadataField::Labels,
         or_stored(
             MetadataField::Labels,
-            scanned_release_labels(&release_tracks).map(FieldInput::Labels),
+            scanned_release_labels(&authored).map(FieldInput::Labels),
         ),
     );
-    let release_artists =
-        release_artist_ids(db, &other_track_ids, &release_tracks, &mut artist_cache)?;
+    let release_artists = release_artist_ids(db, &other_track_ids, &authored, &mut artist_cache)?;
     release_layer.supply_artists(&release_artists);
     release_layer.save(db, release_db_id)?;
 
     // Infer across the whole release, not just this batch: an incremental scan
     // of one disc directory would otherwise shrink `disc_total` to that disc.
-    let inferred_disc_total = release_tracks
+    let inferred_disc_total = authored
         .iter()
-        .filter_map(|track| track.meta.disc)
+        .filter_map(|track| track.disc)
         .chain(
             lyra_db::tracks::get_direct(db, release_db_id)?
                 .into_iter()
@@ -607,55 +621,27 @@ pub(crate) fn persist_release(
     let mut left = lyra_db::orphans::Candidates::default();
     let mut changed_track_ids = Vec::new();
     let mut changed_track_id_set = HashSet::new();
+    let mut repick = Vec::new();
 
-    for track in release_tracks {
-        let TrackMetadata {
-            entry_db_id,
-            format,
-            album: _,
-            album_artists: _,
-            date: _,
-            year,
-            title,
-            artists,
-            artist_relations,
-            disc,
-            disc_total,
-            track: track_number,
-            track_total,
-            duration_ms,
-            genres: _,
-            label: _,
-            catalog_number: _,
-            sort_names,
-            media_formats: _,
-            barcode: _,
-            release_types: _,
-            source_kind,
-            source_key,
-            segment_start_ms,
-            segment_end_ms,
-            cue_sheet_entry_id,
-            cue_sheet_hash,
-            cue_track_no,
-            cue_audio_entry_id,
-            cue_index00_frames,
-            cue_index01_frames,
-            track_gain_db,
-            album_gain_db,
-            embedded_lyrics,
-        } = track.meta;
-
-        let effective_disc_total = disc_total.or(inferred_disc_total);
-
-        let entry_file_created_at_ms =
-            lyra_db::entries::get_by_id(db, entry_db_id)?.map(|e| e.file_created_at_ms);
-
-        let track_db_id = if let Some(track_db_id) = track.track_db_id {
+    for copies in copies {
+        let Some(author) = copies.author else {
+            let track_db_id = copies
+                .track_db_id
+                .context("copies a stored primary outranks are on its track")?;
+            persist_copy_sources(db, track_db_id, &copies.members, None)?;
+            repick.push(track_db_id);
+            if !persisted_track_ids.contains(&track_db_id) {
+                persisted_track_ids.push(track_db_id);
+            }
+            continue;
+        };
+        let meta = &copies.members[author].meta;
+        let entry_file_created_at_ms = earliest_entry_created_at(db, &copies.members)?;
+        let track_db_id = if let Some(track_db_id) = copies.track_db_id {
             let mut existing = lyra_db::tracks::get_by_id(db, track_db_id)?.unwrap_or(Track {
                 db_id: Some(track_db_id.into()),
                 id: nanoid(),
-                track_title: title.clone().unwrap_or_default(),
+                track_title: meta.title.clone().unwrap_or_default(),
                 sort_title: None,
                 year: None,
                 disc: None,
@@ -670,7 +656,7 @@ pub(crate) fn persist_release(
             // Duration and audio properties are intrinsic to the file, not tags:
             // there is no "user removed it" case, so `None` only ever means the
             // probe could not determine the value. Keep what is stored.
-            if let Some(duration_ms) = duration_ms {
+            if let Some(duration_ms) = meta.duration_ms {
                 existing.set_duration_ms(duration_ms);
             }
             if entry_file_created_at_ms.is_some() {
@@ -682,14 +668,14 @@ pub(crate) fn persist_release(
             let track_db = Track {
                 db_id: None,
                 id: nanoid(),
-                track_title: title.clone().unwrap_or_default(),
+                track_title: meta.title.clone().unwrap_or_default(),
                 sort_title: None,
                 year: None,
                 disc: None,
                 disc_total: None,
                 track: None,
                 track_total: None,
-                duration_ms,
+                duration_ms: meta.duration_ms,
                 locked: None,
                 created_at_ms: now_ms,
                 file_created_at_ms: entry_file_created_at_ms,
@@ -700,94 +686,39 @@ pub(crate) fn persist_release(
             track_db_id
         };
 
-        let track_artist_names = artists.unwrap_or_default();
+        let track_artist_names = meta.artists.clone().unwrap_or_default();
         let track_artist_ids = resolve_artist_ids(db, &track_artist_names, &mut artist_cache)?;
         let mut track_layer = LocalLayer::default();
         track_layer.supply_artists(&track_artist_ids);
         track_layer.supply(
             MetadataField::SortTitle,
-            title
+            meta.title
                 .as_deref()
-                .and_then(|title| sort_names.title(title))
+                .and_then(|title| meta.sort_names.title(title))
                 .map(str::to_string),
         );
-        track_layer.supply(MetadataField::TrackTitle, title);
-        track_layer.supply(MetadataField::Year, year);
-        track_layer.supply(MetadataField::Disc, disc);
-        track_layer.supply(MetadataField::DiscTotal, effective_disc_total);
-        track_layer.supply(MetadataField::Track, track_number);
-        track_layer.supply(MetadataField::TrackTotal, track_total);
+        track_layer.supply(MetadataField::TrackTitle, meta.title.clone());
+        track_layer.supply(MetadataField::Year, meta.year);
+        track_layer.supply(MetadataField::Disc, meta.disc);
+        track_layer.supply(
+            MetadataField::DiscTotal,
+            meta.disc_total.or(inferred_disc_total),
+        );
+        track_layer.supply(MetadataField::Track, meta.track);
+        track_layer.supply(MetadataField::TrackTotal, meta.track_total);
+        // Copies the batch doesn't hold contributed what the primary's tags leave out.
+        if copies.shared
+            && let Some(stored) = stored_local_layer(db, track_db_id)?
+        {
+            track_layer.fill_fields_from(&stored);
+        }
         track_layer.save(db, track_db_id)?;
 
-        let source_kind = source_kind.unwrap_or_else(|| "embedded_tags".to_string());
-
-        let cue_track_id = if source_kind == "cue" {
-            let cue_audio_entry_id = cue_audio_entry_id.unwrap_or(entry_db_id);
-
-            match (
-                cue_sheet_entry_id,
-                cue_sheet_hash.clone(),
-                cue_track_no,
-                cue_index01_frames,
-            ) {
-                (
-                    Some(cue_sheet_entry_id),
-                    Some(cue_sheet_hash),
-                    Some(cue_track_no),
-                    Some(cue_index01_frames),
-                ) => {
-                    let cue_sheet_id =
-                        lyra_db::cue::sheets::upsert(db, cue_sheet_entry_id, &cue_sheet_hash)?;
-                    Some(lyra_db::cue::tracks::upsert(
-                        db,
-                        cue_sheet_id,
-                        cue_sheet_entry_id,
-                        cue_track_no,
-                        cue_audio_entry_id,
-                        cue_index00_frames,
-                        cue_index01_frames,
-                    )?)
-                }
-                _ => {
-                    tracing::warn!(
-                        track_db_id = track_db_id.0,
-                        "cue source metadata missing required provenance fields; cue linkage will be skipped"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        let source_id = lyra_db::track_sources::upsert(
-            db,
-            track_db_id,
-            entry_db_id,
-            lyra_db::track_sources::TrackSourceUpsert {
-                source_kind,
-                source_key,
-                is_primary: true,
-                start_ms: segment_start_ms,
-                end_ms: segment_end_ms,
-                format,
-                gain: lyra_db::track_sources::SourceGain {
-                    track_gain_db,
-                    album_gain_db,
-                },
-            },
-            cue_track_id,
-        )?;
-        crate::services::metadata::lyrics::local::apply_embedded(
-            db,
-            source_id,
-            &embedded_lyrics,
-            lyra_db::tracks::get_by_id(db, track_db_id)?.and_then(|track| track.duration_ms),
-        )?;
+        persist_copy_sources(db, track_db_id, &copies.members, Some(author))?;
 
         collect_scanned_artist_relations(
             db,
-            &artist_relations,
+            &meta.artist_relations,
             &mut artist_cache,
             &mut scanned_relations,
             &mut scanned_artist_types,
@@ -874,9 +805,148 @@ pub(crate) fn persist_release(
 
     // A release the batch took the last track of goes with this write.
     lyra_db::orphans::collect(db, left)?;
+    lyra_db::track_sources::primary::repick_and_reread(db, &repick)?;
 
     Ok(ReleaseIngestResult {
         release_db_id,
         track_db_ids: persisted_track_ids,
     })
+}
+
+/// Persists a batch of a release whose every copy a stored primary outranks: only their sources
+/// change.
+fn persist_shared_copies(
+    db: &mut DbAnyTransactionMut<'_>,
+    release_db_id: DbId,
+    copies: Vec<Copies>,
+) -> anyhow::Result<ReleaseIngestResult> {
+    let mut track_db_ids = Vec::new();
+    for copies in copies {
+        let track_db_id = copies
+            .track_db_id
+            .context("copies a stored primary outranks are on its track")?;
+        persist_copy_sources(db, track_db_id, &copies.members, None)?;
+        if !track_db_ids.contains(&track_db_id) {
+            track_db_ids.push(track_db_id);
+        }
+    }
+    lyra_db::track_sources::primary::repick_and_reread(db, &track_db_ids)?;
+    Ok(ReleaseIngestResult {
+        release_db_id,
+        track_db_ids,
+    })
+}
+
+/// The earliest creation time of the files `members` read.
+fn earliest_entry_created_at(
+    db: &impl DbAccess,
+    members: &[TrackIngest],
+) -> anyhow::Result<Option<u64>> {
+    let mut earliest: Option<u64> = None;
+    for member in members {
+        if let Some(entry) = lyra_db::entries::get_by_id(db, member.meta.entry_db_id)? {
+            earliest = Some(earliest.map_or(entry.file_created_at_ms, |created| {
+                created.min(entry.file_created_at_ms)
+            }));
+        }
+    }
+    Ok(earliest)
+}
+
+/// Writes the sources of `members` on `track_db_id`, with their cue records, gains and embedded
+/// lyrics. The `primary` member's source becomes the track's primary; without one, every member's
+/// source is a secondary copy.
+fn persist_copy_sources(
+    db: &mut DbAnyTransactionMut<'_>,
+    track_db_id: DbId,
+    members: &[TrackIngest],
+    primary: Option<usize>,
+) -> anyhow::Result<()> {
+    let duration_ms =
+        lyra_db::tracks::get_by_id(db, track_db_id)?.and_then(|track| track.duration_ms);
+    // The primary goes last: marking it clears the others' flag.
+    let order = (0..members.len())
+        .filter(|&index| Some(index) != primary)
+        .chain(primary);
+    for index in order {
+        let meta = &members[index].meta;
+        let source_id = persist_source(db, track_db_id, meta, Some(index) == primary)?;
+        crate::services::metadata::lyrics::local::apply_embedded(
+            db,
+            source_id,
+            &meta.embedded_lyrics,
+            duration_ms,
+        )?;
+    }
+    Ok(())
+}
+
+fn persist_source(
+    db: &mut DbAnyTransactionMut<'_>,
+    track_db_id: DbId,
+    meta: &TrackMetadata,
+    is_primary: bool,
+) -> anyhow::Result<DbId> {
+    let source_kind = meta
+        .source_kind
+        .clone()
+        .unwrap_or_else(|| "embedded_tags".to_string());
+
+    let cue_track_id = if source_kind == lyra_db::track_sources::CUE_SOURCE_KIND {
+        let cue_audio_entry_id = meta.cue_audio_entry_id.unwrap_or(meta.entry_db_id);
+
+        match (
+            meta.cue_sheet_entry_id,
+            meta.cue_sheet_hash.as_deref(),
+            meta.cue_track_no,
+            meta.cue_index01_frames,
+        ) {
+            (
+                Some(cue_sheet_entry_id),
+                Some(cue_sheet_hash),
+                Some(cue_track_no),
+                Some(cue_index01_frames),
+            ) => {
+                let cue_sheet_id =
+                    lyra_db::cue::sheets::upsert(db, cue_sheet_entry_id, cue_sheet_hash)?;
+                Some(lyra_db::cue::tracks::upsert(
+                    db,
+                    cue_sheet_id,
+                    cue_sheet_entry_id,
+                    cue_track_no,
+                    cue_audio_entry_id,
+                    meta.cue_index00_frames,
+                    cue_index01_frames,
+                )?)
+            }
+            _ => {
+                tracing::warn!(
+                    track_db_id = track_db_id.0,
+                    "cue source metadata missing required provenance fields; cue linkage will be skipped"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    lyra_db::track_sources::upsert(
+        db,
+        track_db_id,
+        meta.entry_db_id,
+        lyra_db::track_sources::TrackSourceUpsert {
+            source_kind,
+            source_key: meta.source_key.clone(),
+            is_primary,
+            start_ms: meta.segment_start_ms,
+            end_ms: meta.segment_end_ms,
+            format: meta.format,
+            gain: lyra_db::track_sources::SourceGain {
+                track_gain_db: meta.track_gain_db,
+                album_gain_db: meta.album_gain_db,
+            },
+        },
+        cue_track_id,
+    )
 }

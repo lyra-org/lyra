@@ -16,6 +16,7 @@ pub mod covers;
 pub mod credits;
 pub mod cue;
 pub mod datastore;
+pub mod dismissals;
 pub mod entities;
 pub mod entries;
 pub mod favorites;

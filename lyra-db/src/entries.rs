@@ -247,7 +247,11 @@ pub fn reconcile_rejected(
         .copied()
         .collect::<Vec<_>>();
     set_rejected(db, &newly_held, super::users::now_ms().unsigned_abs())?;
-    clear_rejected(db, &accepted)
+    clear_rejected(db, &accepted)?;
+    // A file that can't play no longer authors its track while another copy can, and one that
+    // plays again may take it back.
+    let changed = newly_held.into_iter().chain(accepted).collect::<Vec<_>>();
+    crate::track_sources::primary::repick_depending_on(db, &changed)
 }
 
 pub(crate) const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = lofty::file::EXTENSIONS;
@@ -853,7 +857,9 @@ pub fn remove_missing(
         dependents.dedup();
         crate::lyrics::remove_with_local_rows(t, &dependents)?;
         t.exec_mut(QueryBuilder::remove().ids(&order).query())?;
-        crate::orphans::collect(t, left)
+        let tracks = left.tracks.clone();
+        crate::orphans::collect(t, left)?;
+        crate::track_sources::primary::repick_and_reread(t, &tracks)
     })?;
     Ok(removed.len())
 }
@@ -897,7 +903,9 @@ pub fn release_rejected(
                 left.track_sources.push(source);
             }
         }
+        let tracks = left.tracks.clone();
         crate::orphans::collect(t, left)?;
+        crate::track_sources::primary::repick_and_reread(t, &tracks)?;
         clear_rejected(t, &entries)
     })?;
     Ok(entries.len())
@@ -1014,6 +1022,7 @@ pub fn mark_missing(
         unsync(t, left, &changed, &kept)?;
         set_missing(t, &missing_ids, now)?;
         clear_missing(t, &revived_ids)?;
+        crate::track_sources::primary::repick_depending_on(t, &changed)?;
         if !removed_dirs.is_empty() {
             t.exec_mut(QueryBuilder::remove().ids(&removed_dirs).query())?;
         }
@@ -1643,6 +1652,87 @@ mod tests {
         mark_missing(&mut db, &library, &seen(&all), &[], |_, _| Vec::new())?;
         assert_missing_root_matches(&db, library_db_id)?;
         assert!(missing_ids(&db)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_track_plays_a_copy_that_can_while_its_primary_is_missing_or_rejected() -> anyhow::Result<()>
+    {
+        use crate::track_sources::{
+            SourceCodec,
+            SourceFormat,
+            TrackSourceUpsert,
+            primary,
+        };
+
+        let mut db = TestDb::initialized()?.into_inner();
+        let library_db_id = crate::test_db::insert_library(&mut db, "Music", "/music")?;
+        let library = crate::libraries::get_by_id(&db, library_db_id)?.expect("library");
+        let paths = ["/music/A", "/music/A/1.flac", "/music/A/1.mp3"];
+        sync_scanned(
+            &mut db,
+            &library,
+            vec![
+                scanned(paths[0], EntryKind::Dir),
+                scanned(paths[1], EntryKind::File),
+                scanned(paths[2], EntryKind::File),
+            ],
+        )?;
+        let entry = |db: &DbAny, path: &str| -> anyhow::Result<DbId> {
+            load_existing(db, library_db_id)?
+                .into_iter()
+                .find(|entry| entry.full_path == Path::new(path))
+                .and_then(|entry| entry.db_id)
+                .ok_or_else(|| anyhow::anyhow!("entry"))
+        };
+        let (lossless, lossy) = (entry(&db, paths[1])?, entry(&db, paths[2])?);
+        let track = crate::fixtures::insert_track(&mut db, "Song")?;
+        let mut source = |entry: DbId, key: &str, codec: SourceCodec| {
+            db.transaction_mut(|t| {
+                crate::track_sources::upsert(
+                    t,
+                    track,
+                    entry,
+                    TrackSourceUpsert {
+                        source_kind: "embedded_tags".to_string(),
+                        source_key: key.to_string(),
+                        is_primary: false,
+                        start_ms: None,
+                        end_ms: None,
+                        format: SourceFormat {
+                            codec: Some(codec),
+                            ..SourceFormat::default()
+                        },
+                        gain: Default::default(),
+                    },
+                    None,
+                )
+            })
+        };
+        let flac = source(lossless, "1.flac", SourceCodec::Flac)?;
+        let mp3 = source(lossy, "1.mp3", SourceCodec::Mp3)?;
+        db.transaction_mut(|t| primary::repick(t, track))?;
+        let primary = |db: &DbAny| -> anyhow::Result<Option<DbId>> {
+            Ok(primary::get(db, track)?.and_then(|source| source.db_id))
+        };
+        assert_eq!(primary(&db)?, Some(flac));
+
+        let seen = |kept: &[&str]| kept.iter().map(PathBuf::from).collect::<HashSet<_>>();
+        mark_missing(
+            &mut db,
+            &library,
+            &seen(&[paths[0], paths[2]]),
+            &[],
+            |_, _| Vec::new(),
+        )?;
+        assert_eq!(primary(&db)?, Some(mp3), "a missing file stops authoring");
+        mark_missing(&mut db, &library, &seen(&paths), &[], |_, _| Vec::new())?;
+        assert_eq!(primary(&db)?, Some(flac), "a file back takes it again");
+
+        db.transaction_mut(|t| reconcile_rejected(t, &[lossless], &[lossless]))?;
+        assert_eq!(primary(&db)?, Some(mp3), "a rejected file stops authoring");
+        db.transaction_mut(|t| reconcile_rejected(t, &[lossless], &[]))?;
+        assert_eq!(primary(&db)?, Some(flac), "an accepted file takes it again");
         Ok(())
     }
 

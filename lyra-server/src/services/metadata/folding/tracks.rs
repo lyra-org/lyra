@@ -1,0 +1,398 @@
+// This Source Code Form is subject to the terms of the Lyra Public License,
+// v1.0. If a copy of the Lyra Public License was not distributed with this file,
+// You can obtain one here:
+// www.meshiplaw.com/lyra.
+
+//! Folding one track into another, as copies of one track.
+
+use std::collections::HashMap;
+
+use agdb::{
+    DbAnyTransactionMut,
+    DbId,
+};
+use anyhow::Context;
+use lyra_db::{
+    DbAccess,
+    MetadataField,
+    MetadataLayer,
+    graph::{
+        RetargetLookup,
+        neighbor_ids,
+        retarget_inbound,
+    },
+    metadata::layers::FieldValue,
+    track_sources::primary,
+};
+
+use crate::services::metadata::{
+    layers::{
+        LOCAL_SOURCE_ID,
+        MANUAL_SOURCE_ID,
+    },
+    merge_journal::Merge,
+    merging::{
+        LayerKeys,
+        apply_merged_metadata_to_entity_inside_tx,
+        apply_through_lock,
+    },
+};
+
+fn public_id(db: &impl DbAccess, id: DbId) -> anyhow::Result<String> {
+    lyra_db::lookup::find_id_by_db_id(db, id)?.with_context(|| format!("entity {} is gone", id.0))
+}
+
+/// Moves what users attached to the track `from` onto `to`: favorites, ratings, tags,
+/// bookmarks, listens with their totals, playlist entries, queues and playback edges, and the
+/// lyrics and covers `to` has no slot of. Where both have one, a user's own on `to` is kept.
+pub(crate) fn move_user_data(
+    t: &mut DbAnyTransactionMut<'_>,
+    from: DbId,
+    to: DbId,
+) -> anyhow::Result<()> {
+    let (from_id, to_id) = (public_id(t, from)?, public_id(t, to)?);
+    lyra_db::favorites::retarget(t, from, to, RetargetLookup::Target)?;
+    lyra_db::ratings::retarget(t, from, to, RetargetLookup::Target)?;
+    lyra_db::tags::retarget(t, from, to, RetargetLookup::Target)?;
+    lyra_db::bookmarks::retarget(t, from, to)?;
+    lyra_db::listens::retarget(t, from, to)?;
+    lyra_db::lyrics::retarget_missing(t, from, to)?;
+    for kind in ["Listen", "Playlist", "PlaybackSession"] {
+        retarget_inbound(t, kind, from, to)?;
+    }
+    lyra_db::playbacks::retarget_queue_track(t, &from_id, &to_id)?;
+    lyra_db::covers::adopt_missing(t, to, from)
+}
+
+/// Folds the track `absorbed` into `kept`, as copies of one track. `absorbed`'s sources move to
+/// `kept`, with the lyrics read for them, and so does what users attached to it, as
+/// [`move_user_data`] tells. External IDs combine, keeping the ones `kept` can't take as aliases;
+/// metadata layers combine, `kept`'s manual edits winning. A chain keeps only one of them: `kept`'s
+/// place when it has one, else `absorbed`'s. `kept`'s primary is picked again unless pinned, and
+/// the scanned metadata follows it; a numbered `kept` keeps its disc and track number all the same,
+/// holding the one the metadata would move as a manual value, while an unnumbered one takes the
+/// place the metadata gives it. A split that kept the copies apart is undone.
+/// `absorbed` is then removed.
+pub(crate) fn merge_tracks(
+    t: &mut DbAnyTransactionMut<'_>,
+    kept: DbId,
+    absorbed: DbId,
+) -> anyhow::Result<Merge> {
+    anyhow::ensure!(kept != absorbed, "a track can't be merged into itself");
+    let merge = Merge::of(t, kept, absorbed)?;
+    let place = position(t, kept)?;
+
+    let own = neighbor_ids(t, kept, "TrackSource")?;
+    let moved = neighbor_ids(t, absorbed, "TrackSource")?;
+    lyra_db::track_sources::move_to_track(t, &moved, absorbed, kept)?;
+    for &source in &moved {
+        for &other in &own {
+            lyra_db::dismissals::restore(t, &[source, other])?;
+        }
+    }
+    let primary = primary::repick(t, kept)?.map(|(primary, _)| primary);
+    let primary_moved = primary.is_some_and(|primary| moved.contains(&primary));
+
+    if lyra_db::graph::inbound_neighbor_ids(t, kept, "Chain")?.is_empty() {
+        lyra_db::chains::hand_over(t, absorbed, kept)?;
+    } else {
+        lyra_db::chains::leave(t, absorbed)?;
+    }
+
+    combine_layers(t, kept, absorbed, primary_moved)?;
+    if primary_moved {
+        take_file_fields(t, kept, absorbed)?;
+    }
+    lyra_db::external_ids::absorb_inside_tx(t, kept, absorbed)?;
+    lyra_db::metadata::custom_fields::copy_between_entities(t, absorbed, kept)?;
+    move_user_data(t, absorbed, kept)?;
+
+    lyra_db::metadata::cascade_remove_entities_in_txn(t, &[absorbed])?;
+    apply_merged_metadata_to_entity_inside_tx(t, kept)?;
+    if let Some((disc, Some(number))) = place
+        && let Some((now_disc, now_number)) = position(t, kept)?
+    {
+        let mut held = Vec::new();
+        if now_disc != disc {
+            held.push((MetadataField::Disc, disc));
+        }
+        if now_number != Some(number) {
+            held.push((MetadataField::Track, number));
+        }
+        if !held.is_empty() {
+            set_manual_numbers(t, kept, &held)?;
+        }
+    }
+    Ok(merge)
+}
+
+/// `track`'s disc and track number, if it has one.
+fn position(db: &impl DbAccess, track: DbId) -> anyhow::Result<Option<(u32, Option<u32>)>> {
+    Ok(lyra_db::tracks::get_by_id(db, track)?.map(|track| (track.disc.unwrap_or(1), track.track)))
+}
+
+/// Sets `values` as `track`'s manual values, so they hold whatever its other layers say.
+pub(super) fn set_manual_numbers(
+    t: &mut DbAnyTransactionMut<'_>,
+    track: DbId,
+    values: &[(MetadataField, u32)],
+) -> anyhow::Result<()> {
+    let mut layer = lyra_db::metadata::layers::find(t, track, MANUAL_SOURCE_ID)?
+        .unwrap_or_else(|| MetadataLayer::new(MANUAL_SOURCE_ID, Default::default(), 0));
+    layer.updated_at_ms = lyra_db::users::now_ms().unsigned_abs();
+    for &(field, value) in values {
+        layer.fields.insert(field, Some(FieldValue::Number(value)));
+    }
+    lyra_db::metadata::layers::replace_inside_tx(t, track, &layer)?;
+    apply_through_lock(
+        t,
+        track,
+        &LayerKeys {
+            fields: values.iter().map(|&(field, _)| field).collect(),
+            ..LayerKeys::default()
+        },
+    )
+}
+
+/// Combines `absorbed`'s layers into `kept`'s. Manual edits: `kept`'s win, `absorbed`'s fill.
+/// Scanned metadata: the primary's copy authors it, the other's fills what it leaves out.
+/// Providers: the newer layer wins.
+fn combine_layers(
+    t: &mut DbAnyTransactionMut<'_>,
+    kept: DbId,
+    absorbed: DbId,
+    primary_moved: bool,
+) -> anyhow::Result<()> {
+    use lyra_db::metadata::layers::{
+        copy_inside_tx,
+        fill_inside_tx,
+        get_for_entity,
+    };
+
+    let kept_layers: HashMap<String, lyra_db::MetadataLayer> = get_for_entity(t, kept)?
+        .into_iter()
+        .map(|layer| (layer.source_id.clone(), layer))
+        .collect();
+    for layer in get_for_entity(t, absorbed)? {
+        match layer.source_id.as_str() {
+            MANUAL_SOURCE_ID => fill_inside_tx(t, absorbed, kept, MANUAL_SOURCE_ID)?,
+            LOCAL_SOURCE_ID if primary_moved => {
+                fill_inside_tx(t, kept, absorbed, LOCAL_SOURCE_ID)?;
+                copy_inside_tx(t, absorbed, kept, LOCAL_SOURCE_ID)?;
+            }
+            LOCAL_SOURCE_ID => fill_inside_tx(t, absorbed, kept, LOCAL_SOURCE_ID)?,
+            source_id => {
+                if kept_layers
+                    .get(source_id)
+                    .is_none_or(|existing| layer.updated_at_ms > existing.updated_at_ms)
+                {
+                    copy_inside_tx(t, absorbed, kept, source_id)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Gives `kept` the length `absorbed`'s file has, once one of `absorbed`'s copies is the primary.
+fn take_file_fields(
+    t: &mut DbAnyTransactionMut<'_>,
+    kept: DbId,
+    absorbed: DbId,
+) -> anyhow::Result<()> {
+    let (Some(mut track), Some(from)) = (
+        lyra_db::tracks::get_by_id(t, kept)?,
+        lyra_db::tracks::get_by_id(t, absorbed)?,
+    ) else {
+        return Ok(());
+    };
+    if from.duration_ms.is_some() {
+        track.duration_ms = from.duration_ms;
+    }
+    track.file_created_at_ms = match (track.file_created_at_ms, from.file_created_at_ms) {
+        (Some(own), Some(other)) => Some(own.min(other)),
+        (own, other) => own.or(other),
+    };
+    lyra_db::tracks::update_in_transaction(t, &track)
+}
+
+#[cfg(test)]
+mod tests {
+    use agdb::DbAny;
+    use lyra_db::{
+        fixtures::{
+            insert_file_entry,
+            insert_release,
+            insert_track,
+            link_track,
+        },
+        test_db::{
+            insert_library,
+            new_test_db,
+        },
+        track_sources::{
+            SourceCodec,
+            SourceFormat,
+            TrackSourceUpsert,
+        },
+    };
+
+    use std::collections::HashSet;
+
+    use super::*;
+
+    struct Copies {
+        db: DbAny,
+        release: DbId,
+        library: DbId,
+    }
+
+    impl Copies {
+        fn new() -> anyhow::Result<Self> {
+            let mut db = new_test_db()?;
+            let library = insert_library(&mut db, "Music", "/music")?;
+            let release = insert_release(&mut db, "Album")?;
+            lyra_db::fixtures::connect(&mut db, library, release)?;
+            Ok(Self {
+                db,
+                release,
+                library,
+            })
+        }
+
+        fn track(&mut self) -> anyhow::Result<DbId> {
+            let track = insert_track(&mut self.db, "Song")?;
+            link_track(&mut self.db, self.release, track)?;
+            Ok(track)
+        }
+
+        fn source(&mut self, track: DbId, name: &str, codec: SourceCodec) -> anyhow::Result<DbId> {
+            let entry = insert_file_entry(&mut self.db, self.library, name)?;
+            self.db.transaction_mut(|t| {
+                lyra_db::track_sources::upsert(
+                    t,
+                    track,
+                    entry,
+                    TrackSourceUpsert {
+                        source_kind: "embedded_tags".to_string(),
+                        source_key: name.to_string(),
+                        is_primary: false,
+                        start_ms: None,
+                        end_ms: None,
+                        format: SourceFormat {
+                            codec: Some(codec),
+                            ..SourceFormat::default()
+                        },
+                        gain: Default::default(),
+                    },
+                    None,
+                )
+            })
+        }
+
+        fn primary(&self, track: DbId) -> anyhow::Result<Option<(DbId, bool)>> {
+            Ok(primary::get(&self.db, track)?
+                .and_then(|source| Some((source.db_id?, source.is_pinned()))))
+        }
+
+        /// Gives `track` scanned tags placing it at `disc` and `number`.
+        fn place(&mut self, track: DbId, disc: u32, number: u32) -> anyhow::Result<()> {
+            let layer = MetadataLayer::new(
+                LOCAL_SOURCE_ID,
+                [
+                    (MetadataField::Disc, Some(FieldValue::Number(disc))),
+                    (MetadataField::Track, Some(FieldValue::Number(number))),
+                ]
+                .into_iter()
+                .collect(),
+                1,
+            );
+            self.db.transaction_mut(|t| -> anyhow::Result<()> {
+                lyra_db::metadata::layers::replace_inside_tx(t, track, &layer)?;
+                apply_merged_metadata_to_entity_inside_tx(t, track)
+            })
+        }
+
+        fn sources(&self, track: DbId) -> anyhow::Result<HashSet<DbId>> {
+            Ok(neighbor_ids(&self.db, track, "TrackSource")?
+                .into_iter()
+                .collect())
+        }
+    }
+
+    #[test]
+    fn a_merged_track_plays_its_lossless_copy_first() -> anyhow::Result<()> {
+        let mut copies = Copies::new()?;
+        let kept = copies.track()?;
+        let lossy = copies.source(kept, "song.mp3", SourceCodec::Mp3)?;
+        let absorbed = copies.track()?;
+        let lossless = copies.source(absorbed, "song.flac", SourceCodec::Flac)?;
+
+        copies
+            .db
+            .transaction_mut(|t| merge_tracks(t, kept, absorbed))?;
+
+        assert_eq!(copies.sources(kept)?, HashSet::from([lossy, lossless]));
+        assert_eq!(copies.primary(kept)?, Some((lossless, false)));
+        assert!(lyra_db::tracks::get_by_id(&copies.db, absorbed)?.is_none());
+        assert_eq!(
+            lyra_db::tracks::get_direct(&copies.db, copies.release)?.len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_merged_track_keeps_its_place_when_the_copy_it_takes_authors_it() -> anyhow::Result<()> {
+        let mut copies = Copies::new()?;
+        let kept = copies.track()?;
+        copies.source(kept, "disc 2/03.mp3", SourceCodec::Mp3)?;
+        copies.place(kept, 2, 3)?;
+        let absorbed = copies.track()?;
+        let lossless = copies.source(absorbed, "bonus/03.flac", SourceCodec::Flac)?;
+        copies.place(absorbed, 1, 3)?;
+
+        copies
+            .db
+            .transaction_mut(|t| merge_tracks(t, kept, absorbed))?;
+
+        assert_eq!(copies.primary(kept)?, Some((lossless, false)));
+        let track = lyra_db::tracks::get_by_id(&copies.db, kept)?.expect("kept");
+        assert_eq!((track.disc, track.track), (Some(2), Some(3)));
+        let manual = lyra_db::metadata::layers::find(&copies.db, kept, MANUAL_SOURCE_ID)?
+            .expect("the place is held manually");
+        assert_eq!(
+            manual.fields.get(&MetadataField::Disc),
+            Some(&Some(FieldValue::Number(2)))
+        );
+        assert_eq!(
+            manual.fields.get(&MetadataField::Track),
+            None,
+            "only the number that moved is held"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_unnumbered_merged_track_takes_the_place_its_copy_authors() -> anyhow::Result<()> {
+        let mut copies = Copies::new()?;
+        let kept = copies.track()?;
+        copies.source(kept, "song.mp3", SourceCodec::Mp3)?;
+        let absorbed = copies.track()?;
+        let lossless = copies.source(absorbed, "bonus/03.flac", SourceCodec::Flac)?;
+        copies.place(absorbed, 1, 3)?;
+
+        copies
+            .db
+            .transaction_mut(|t| merge_tracks(t, kept, absorbed))?;
+
+        assert_eq!(copies.primary(kept)?, Some((lossless, false)));
+        let track = lyra_db::tracks::get_by_id(&copies.db, kept)?.expect("kept");
+        assert_eq!((track.disc, track.track), (Some(1), Some(3)));
+        assert!(
+            lyra_db::metadata::layers::find(&copies.db, kept, MANUAL_SOURCE_ID)?.is_none(),
+            "nothing holds it"
+        );
+        Ok(())
+    }
+}

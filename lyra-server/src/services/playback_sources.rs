@@ -112,12 +112,21 @@ pub(crate) struct SourceFile {
 }
 
 /// The sources of the track `track_db_id` that have a file, each with it, in the order playback
-/// tries them: its primary one first, then the rest as stored.
+/// tries them: its primary one first, then the rest as they rank for primary.
 pub(crate) fn source_files(db: &DbAny, track_db_id: DbId) -> anyhow::Result<Vec<SourceFile>> {
+    use lyra_db::track_sources::primary::{
+        PrimaryCandidate,
+        compare,
+    };
     let mut sources = lyra_db::track_sources::get_by_track(db, track_db_id)?;
-    if let Some(primary) = sources.iter().position(|source| source.is_primary) {
-        sources[..=primary].rotate_right(1);
-    }
+    sources.sort_by(|left, right| {
+        right.is_primary.cmp(&left.is_primary).then_with(|| {
+            compare(
+                &PrimaryCandidate::from(left),
+                &PrimaryCandidate::from(right),
+            )
+        })
+    });
 
     let mut files = Vec::with_capacity(sources.len());
     for source in sources {
@@ -190,6 +199,8 @@ pub(crate) struct ListedSource {
     pub(crate) entry_id: String,
     /// Whether playback can read the source, as [`SourceFile::playable`] tells.
     pub(crate) available: bool,
+    /// Whether a user chose it as the track's primary source.
+    pub(crate) pinned: bool,
     pub(crate) start_ms: Option<u64>,
     pub(crate) end_ms: Option<u64>,
     pub(crate) format: SourceDescription,
@@ -199,6 +210,7 @@ impl From<SourceFile> for ListedSource {
     fn from(file: SourceFile) -> Self {
         Self {
             format: SourceDescription::from(&file.source.format()),
+            pinned: file.source.is_pinned(),
             id: file.source.id,
             entry_id: file.entry.id,
             available: file.playable,

@@ -106,6 +106,15 @@ impl LocalLayer {
         self.relations.insert(relation_type, inputs);
     }
 
+    /// Takes the fields `stored` holds that this layer doesn't supply.
+    pub(crate) fn fill_fields_from(&mut self, stored: &MetadataLayer) {
+        for (field, value) in &stored.fields {
+            self.fields
+                .entry(*field)
+                .or_insert_with(|| value.clone().map(FieldInput::Value));
+        }
+    }
+
     pub(crate) fn save(
         self,
         db: &mut DbAnyTransactionMut<'_>,

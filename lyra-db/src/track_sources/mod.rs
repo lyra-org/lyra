@@ -17,6 +17,7 @@ use crate::nanoid;
 use super::DbAccess;
 
 mod format;
+pub mod primary;
 
 pub use format::{
     SourceCodec,
@@ -30,7 +31,12 @@ pub struct TrackSource {
     pub id: String,
     pub source_kind: String,
     pub identity: String,
+    /// The source its track plays first, and whose file's tags author the track's scanned
+    /// metadata.
     pub is_primary: bool,
+    /// Set when a user chose this source as its track's primary, which no scan or merge changes
+    /// then; absent while the primary is picked automatically.
+    pub pinned: Option<bool>,
     pub start_ms: Option<u64>,
     pub end_ms: Option<u64>,
     pub container: Option<SourceContainer>,
@@ -53,6 +59,14 @@ impl TrackSource {
         }
     }
 
+    pub fn is_pinned(&self) -> bool {
+        self.pinned == Some(true)
+    }
+
+    pub fn is_cue_segment(&self) -> bool {
+        self.source_kind == CUE_SOURCE_KIND
+    }
+
     pub fn format(&self) -> SourceFormat {
         SourceFormat {
             container: self.container,
@@ -66,6 +80,9 @@ impl TrackSource {
     }
 }
 
+/// The source kind of a CUE sheet's segment.
+pub const CUE_SOURCE_KIND: &str = "cue";
+
 /// A source file's ReplayGain 2.0 gains, in dB against the -18 LUFS reference.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SourceGain {
@@ -73,6 +90,7 @@ pub struct SourceGain {
     pub album_gain_db: Option<f64>,
 }
 
+/// A source as a scan writes it. A stored source keeps its pin.
 #[derive(Clone, Debug)]
 pub struct TrackSourceUpsert {
     pub source_kind: String,
@@ -241,6 +259,32 @@ pub fn get_track_id_by_source_key(
     Ok(tracks.into_iter().find_map(|t| t.db_id.map(DbId::from)))
 }
 
+/// Moves `sources` from the track `from` onto `to`. A pin among them holds only while `to` has
+/// none.
+pub fn move_to_track(
+    db: &mut impl DbAccess,
+    sources: &[DbId],
+    from: DbId,
+    to: DbId,
+) -> anyhow::Result<()> {
+    let to_pinned = primary::of_track(db, to)?
+        .iter()
+        .any(TrackSource::is_pinned);
+    for &source in sources {
+        super::graph::remove_edges_between(db, from, source)?;
+        db.exec_mut(QueryBuilder::insert().edges().from(to).to(source).query())?;
+    }
+    if to_pinned && !sources.is_empty() {
+        db.exec_mut(
+            QueryBuilder::remove()
+                .values(["pinned"])
+                .ids(sources)
+                .query(),
+        )?;
+    }
+    Ok(())
+}
+
 /// The public id of the stored source `existing_id`, while `source` plays the same part of the
 /// same file. Media tokens and encodes are bound to the id, so a source that plays other audio
 /// takes a new one.
@@ -271,12 +315,17 @@ pub fn upsert(
         Some(existing_id) => plays_the_same(db, existing_id, entry_db_id, &source)?,
         None => None,
     };
+    let pinned = match existing_id {
+        Some(existing_id) => get_by_id(db, existing_id)?.and_then(|existing| existing.pinned),
+        None => None,
+    };
     let source_node = TrackSource {
         db_id: existing_id,
         id: kept_id.unwrap_or_else(nanoid),
         source_kind: source.source_kind,
         identity: source.source_key,
         is_primary: source.is_primary,
+        pinned: pinned.filter(|_| source.is_primary),
         start_ms: source.start_ms,
         end_ms: source.end_ms,
         container: source.format.container,
@@ -305,6 +354,7 @@ pub fn upsert(
                     ("bit_depth", source_node.bit_depth.is_none()),
                     ("bitrate_bps", source_node.bitrate_bps.is_none()),
                     ("file_duration_ms", source_node.file_duration_ms.is_none()),
+                    ("pinned", source_node.pinned.is_none()),
                     ("track_gain_db", source_node.track_gain_db.is_none()),
                     ("album_gain_db", source_node.album_gain_db.is_none()),
                 ],
@@ -344,52 +394,7 @@ pub fn upsert(
     }
 
     if source_node.is_primary {
-        let connected_edges = db.exec(
-            QueryBuilder::search()
-                .from(track_db_id)
-                .where_()
-                .edge()
-                .and()
-                .distance(CountComparison::Equal(1))
-                .query(),
-        )?;
-        for edge in connected_edges.elements {
-            if edge.from != track_db_id {
-                continue;
-            }
-            let target_id = edge.to;
-            if target_id.0 == 0 {
-                continue;
-            }
-
-            let source_query = db.exec(
-                QueryBuilder::select()
-                    .elements::<TrackSource>()
-                    .ids(target_id)
-                    .query(),
-            )?;
-            let mut connected_sources: Vec<TrackSource> = match source_query.try_into() {
-                Ok(sources) => sources,
-                Err(_) => continue,
-            };
-            let Some(connected) = connected_sources.pop() else {
-                continue;
-            };
-            let Some(connected_id) = connected.db_id else {
-                continue;
-            };
-
-            if connected_id == source_id || !connected.is_primary {
-                continue;
-            }
-
-            db.exec_mut(
-                QueryBuilder::insert()
-                    .values_uniform([("is_primary", false).into()])
-                    .ids(connected_id)
-                    .query(),
-            )?;
-        }
+        primary::mark(db, track_db_id, source_id, source_node.is_pinned())?;
     }
 
     let outgoing_edges = db.exec(

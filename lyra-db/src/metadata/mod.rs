@@ -77,8 +77,10 @@ pub(crate) fn remove_entities(db: &mut impl DbAccess, node_ids: &[DbId]) -> anyh
         return Ok(());
     }
     let playlist_db_ids = super::covers::display::playlist_ids_for_tracks(db, node_ids)?;
+    let dismissals = super::dismissals::around(db, node_ids)?;
     cascade_remove_entities_pre_favorites(db, node_ids)?;
     cascade_remove_favorites_and_nodes(db, node_ids)?;
+    super::dismissals::collect(db, &dismissals)?;
     super::covers::display::sync_playlist_covers(db, &playlist_db_ids)
 }
 

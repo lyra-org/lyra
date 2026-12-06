@@ -340,6 +340,27 @@ pub fn hand_over(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result
     Ok(())
 }
 
+/// Takes `track` out of its chains, renumbering what remains; a chain left with fewer than two
+/// tracks goes.
+pub fn leave(db: &mut impl DbAccess, track: DbId) -> anyhow::Result<()> {
+    for chain_db_id in super::graph::inbound_neighbor_ids(db, track, "Chain")? {
+        let mut members = member_edges(db, chain_db_id)?;
+        members.sort_by_key(|(_, position)| *position);
+        let tracks = members
+            .into_iter()
+            .map(|(member, _)| member)
+            .filter(|member| *member != track)
+            .collect::<Vec<_>>();
+        super::graph::remove_edges_between(db, chain_db_id, track)?;
+        if tracks.len() < 2 {
+            remove_ids(db, &[chain_db_id])?;
+        } else {
+            renumber(db, chain_db_id, &tracks)?;
+        }
+    }
+    Ok(())
+}
+
 /// Numbers the chain's member edges in the order of `tracks`.
 fn renumber(db: &mut impl DbAccess, chain_db_id: DbId, tracks: &[DbId]) -> anyhow::Result<()> {
     for (position, &track) in (0_u64..).zip(tracks) {

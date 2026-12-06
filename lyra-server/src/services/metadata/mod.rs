@@ -7,6 +7,7 @@ pub(crate) mod changes;
 pub(crate) mod cleanup;
 mod cue;
 pub(crate) mod editing;
+pub(crate) mod folding;
 mod format;
 pub(crate) mod id_links;
 pub(crate) mod ingestion;

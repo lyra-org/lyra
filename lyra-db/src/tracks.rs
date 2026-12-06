@@ -455,6 +455,7 @@ mod tests {
             bit_depth: None,
             bitrate_bps: None,
             file_duration_ms: None,
+            pinned: None,
             track_gain_db: None,
             album_gain_db: None,
         };

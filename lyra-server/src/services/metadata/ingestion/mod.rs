@@ -4,6 +4,7 @@
 // www.meshiplaw.com/lyra.
 
 mod artists;
+mod copies;
 mod grouping;
 mod releases;
 mod tracks;
@@ -2119,9 +2120,7 @@ mod tests {
         let gain = |db: &DbAny| -> anyhow::Result<lyra_db::track_sources::SourceGain> {
             let track = &lyra_db::tracks::get(db, release_db_id)?[0];
             let source =
-                lyra_db::track_sources::get_by_track(db, track.db_id.clone().unwrap().into())?
-                    .into_iter()
-                    .find(|source| source.is_primary)
+                lyra_db::track_sources::primary::get(db, track.db_id.clone().unwrap().into())?
                     .expect("the track has a primary source");
             Ok(source.gain())
         };
@@ -2132,6 +2131,267 @@ mod tests {
         assert_eq!(gain(&db)?.track_gain_db, None);
         assert_eq!(gain(&db)?.album_gain_db, None);
 
+        Ok(())
+    }
+
+    fn copy_read(entry: DbId, codec: lyra_db::track_sources::SourceCodec) -> TrackMetadata {
+        TrackMetadata {
+            format: SourceFormat {
+                codec: Some(codec),
+                ..SourceFormat::default()
+            },
+            duration_ms: Some(200_000),
+            ..track_metadata(entry.0, "Album", "Artist", None, Some(1), 1)
+        }
+    }
+
+    /// One track's copies in a library: a FLAC and an MP3 of it in one folder.
+    fn insert_copies(db: &mut DbAny) -> anyhow::Result<(DbId, DbId, DbId)> {
+        let library =
+            test_db::insert_test_library_node(db, "Album", PathBuf::from("/music/album"))?;
+        let library_id = library.db_id.unwrap();
+        let flac = insert_entry(db, "/music/album/01.flac")?;
+        let mp3 = insert_entry(db, "/music/album/01.mp3")?;
+        connect(db, library_id, flac)?;
+        connect(db, library_id, mp3)?;
+        Ok((library_id, flac, mp3))
+    }
+
+    fn sources_of_only_track(db: &DbAny) -> anyhow::Result<(Track, Vec<lyra_db::TrackSource>)> {
+        let tracks = select_tracks(db)?;
+        assert_eq!(tracks.len(), 1, "the copies are one track");
+        let track_id: DbId = tracks[0].db_id.clone().unwrap().into();
+        let sources = lyra_db::track_sources::get_by_track(db, track_id)?;
+        Ok((tracks[0].clone(), sources))
+    }
+
+    fn primary_identity(sources: &[lyra_db::TrackSource]) -> Vec<&str> {
+        sources
+            .iter()
+            .filter(|source| source.is_primary)
+            .map(|source| source.identity.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn copies_in_one_folder_are_one_track_playing_the_lossless_one() -> anyhow::Result<()> {
+        use lyra_db::track_sources::SourceCodec;
+        let mut db = new_test_db()?;
+        let (library_id, flac, mp3) = insert_copies(&mut db)?;
+
+        apply_whole_read(
+            &mut db,
+            library_id,
+            vec![
+                copy_read(mp3, SourceCodec::Mp3),
+                copy_read(flac, SourceCodec::Flac),
+            ],
+        )?;
+
+        let (_, sources) = sources_of_only_track(&db)?;
+        assert_eq!(sources.len(), 2);
+        assert_eq!(
+            primary_identity(&sources),
+            [format!("entry:{}:embedded", flac.0)]
+        );
+
+        let mut other_title = copy_read(mp3, SourceCodec::Mp3);
+        other_title.title = Some("Another Song".to_string());
+        apply_whole_read(
+            &mut db,
+            library_id,
+            vec![other_title, copy_read(flac, SourceCodec::Flac)],
+        )?;
+        assert_eq!(
+            select_tracks(&db)?.len(),
+            1,
+            "copies a fold joined stay joined"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_read_alone_updates_only_its_own_source() -> anyhow::Result<()> {
+        use lyra_db::track_sources::SourceCodec;
+        let mut db = new_test_db()?;
+        let (library_id, flac, mp3) = insert_copies(&mut db)?;
+        apply_whole_read(
+            &mut db,
+            library_id,
+            vec![
+                copy_read(flac, SourceCodec::Flac),
+                copy_read(mp3, SourceCodec::Mp3),
+            ],
+        )?;
+
+        let retagged = TrackMetadata {
+            title: Some("Retagged".to_string()),
+            album_artists: Some(vec!["Someone Else".to_string()]),
+            track_gain_db: Some(-3.0),
+            ..copy_read(mp3, SourceCodec::Mp3)
+        };
+        apply_whole_read(&mut db, library_id, vec![retagged])?;
+
+        let (track, sources) = sources_of_only_track(&db)?;
+        assert_eq!(
+            track.track_title, "Track 1",
+            "the primary's tags author the track"
+        );
+        assert_eq!(
+            primary_identity(&sources),
+            [format!("entry:{}:embedded", flac.0)]
+        );
+        let mp3_source = sources
+            .iter()
+            .find(|source| source.identity == format!("entry:{}:embedded", mp3.0))
+            .expect("the MP3's source stays");
+        assert_eq!(mp3_source.gain().track_gain_db, Some(-3.0));
+        let releases = select_releases(&db)?;
+        assert_eq!(releases.len(), 1);
+        let release_id: DbId = releases[0].db_id.clone().unwrap().into();
+        let artists = lyra_db::artists::get(&db, release_id)?;
+        assert_eq!(
+            artists
+                .iter()
+                .map(|artist| artist.artist_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Artist"],
+            "a copy that isn't the primary writes nothing of its release"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_rescan_of_the_primary_copies_keeps_release_fields_only_other_copies_tag()
+    -> anyhow::Result<()> {
+        use lyra_db::track_sources::SourceCodec;
+        let mut db = new_test_db()?;
+        let (library_id, flac, mp3) = insert_copies(&mut db)?;
+        let barcoded = TrackMetadata {
+            barcode: Some("0123456789012".to_string()),
+            ..copy_read(mp3, SourceCodec::Mp3)
+        };
+        apply_whole_read(
+            &mut db,
+            library_id,
+            vec![copy_read(flac, SourceCodec::Flac), barcoded],
+        )?;
+        let barcode = |db: &DbAny| -> anyhow::Result<Option<String>> {
+            Ok(select_releases(db)?
+                .into_iter()
+                .next()
+                .and_then(|release| release.barcode))
+        };
+        assert_eq!(barcode(&db)?.as_deref(), Some("0123456789012"));
+
+        apply_whole_read(
+            &mut db,
+            library_id,
+            vec![copy_read(flac, SourceCodec::Flac)],
+        )?;
+
+        assert_eq!(
+            barcode(&db)?.as_deref(),
+            Some("0123456789012"),
+            "the copy the batch doesn't hold still tags it"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_track_losing_its_primary_plays_another_copy() -> anyhow::Result<()> {
+        use lyra_db::track_sources::SourceCodec;
+        let mut db = new_test_db()?;
+        let (library_id, flac, mp3) = insert_copies(&mut db)?;
+        apply_whole_read(
+            &mut db,
+            library_id,
+            vec![
+                copy_read(flac, SourceCodec::Flac),
+                copy_read(mp3, SourceCodec::Mp3),
+            ],
+        )?;
+        db.transaction_mut(|t| lyra_db::entries::mark_synced(t, &[mp3], &[]))?;
+
+        db.transaction_mut(|t| prune_sources(t, &[format!("entry:{}:embedded", flac.0)]))?;
+
+        let (_, sources) = sources_of_only_track(&db)?;
+        assert_eq!(
+            primary_identity(&sources),
+            [format!("entry:{}:embedded", mp3.0)]
+        );
+        let mp3_entry = lyra_db::entries::get_by_id(&db, mp3)?.expect("the MP3's entry");
+        assert_eq!(
+            mp3_entry.synced_at_ms, None,
+            "the next sync reads the new primary's tags"
+        );
+        Ok(())
+    }
+
+    fn track_of_entry(db: &DbAny, entry: DbId) -> anyhow::Result<DbId> {
+        lyra_db::track_sources::get_track_id_by_source_key(
+            db,
+            &format!("entry:{}:embedded", entry.0),
+        )?
+        .ok_or_else(|| anyhow!("the entry's source is on no track"))
+    }
+
+    #[test]
+    fn unnumbered_copies_a_merge_joined_stay_joined() -> anyhow::Result<()> {
+        use lyra_db::track_sources::SourceCodec;
+        let mut db = new_test_db()?;
+        let (library_id, flac, mp3) = insert_copies(&mut db)?;
+        let read = || {
+            [
+                (flac, SourceCodec::Flac, "Song"),
+                (mp3, SourceCodec::Mp3, "Song (Remaster)"),
+            ]
+            .map(|(entry, codec, title)| TrackMetadata {
+                title: Some(title.to_string()),
+                track: None,
+                ..copy_read(entry, codec)
+            })
+            .to_vec()
+        };
+        apply_whole_read(&mut db, library_id, read())?;
+        assert_eq!(select_tracks(&db)?.len(), 2);
+        let (kept, absorbed) = (track_of_entry(&db, flac)?, track_of_entry(&db, mp3)?);
+        db.transaction_mut(|t| {
+            crate::services::metadata::folding::merge_tracks(t, kept, absorbed).map(|_| ())
+        })?;
+
+        apply_whole_read(&mut db, library_id, read())?;
+
+        assert_eq!(select_tracks(&db)?.len(), 1, "the rescan keeps them one");
+        assert_eq!(track_of_entry(&db, mp3)?, kept);
+        Ok(())
+    }
+
+    #[test]
+    fn a_numbered_and_an_unnumbered_copy_a_merge_joined_stay_joined() -> anyhow::Result<()> {
+        use lyra_db::track_sources::SourceCodec;
+        let mut db = new_test_db()?;
+        let (library_id, flac, mp3) = insert_copies(&mut db)?;
+        let read = || {
+            vec![
+                copy_read(flac, SourceCodec::Flac),
+                TrackMetadata {
+                    track: None,
+                    ..copy_read(mp3, SourceCodec::Mp3)
+                },
+            ]
+        };
+        apply_whole_read(&mut db, library_id, read())?;
+        assert_eq!(select_tracks(&db)?.len(), 2);
+        let (kept, absorbed) = (track_of_entry(&db, flac)?, track_of_entry(&db, mp3)?);
+        db.transaction_mut(|t| {
+            crate::services::metadata::folding::merge_tracks(t, kept, absorbed).map(|_| ())
+        })?;
+
+        apply_whole_read(&mut db, library_id, read())?;
+
+        assert_eq!(select_tracks(&db)?.len(), 1, "the rescan keeps them one");
+        assert_eq!(track_of_entry(&db, mp3)?, kept);
         Ok(())
     }
 

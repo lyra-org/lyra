@@ -1482,6 +1482,7 @@ mod tests {
                 "id": fixture.segment,
                 "entry_id": fixture.segment_entry,
                 "available": true,
+                "pinned": false,
                 "start_ms": 1_000,
                 "end_ms": 5_000,
                 "container": "mp3",

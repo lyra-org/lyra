@@ -489,6 +489,13 @@ pub struct TrackSourceResponse {
     #[cfg_attr(
         feature = "docgen",
         schemars(
+            description = "Whether a user chose it as the track's primary source with a `set_primary_source` metadata change, so it stays first whatever copies come and go. Otherwise the first is the best copy: lossless over lossy, then the higher bit depth, sample rate and bitrate, then a file of its own over a CUE segment."
+        )
+    )]
+    pub pinned: bool,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
             description = "Where in the file the track starts, as a CUE sheet marks it; omitted when it starts with the file."
         )
     )]
@@ -512,6 +519,7 @@ impl From<ListedSource> for TrackSourceResponse {
             id,
             entry_id,
             available,
+            pinned,
             start_ms,
             end_ms,
             format,
@@ -520,6 +528,7 @@ impl From<ListedSource> for TrackSourceResponse {
             id,
             entry_id,
             available,
+            pinned,
             start_ms,
             end_ms,
             format,

@@ -127,3 +127,46 @@ pub struct SourceFormat {
     /// The length of the whole file, wherever the source starts or ends in it.
     pub file_duration_ms: Option<u64>,
 }
+
+impl SourceContainer {
+    /// Whether the container only ever holds lossless audio.
+    pub fn is_lossless(self) -> bool {
+        matches!(
+            self,
+            Self::Aiff | Self::Ape | Self::Flac | Self::Wav | Self::WavPack
+        )
+    }
+}
+
+impl SourceCodec {
+    pub fn is_lossless(self) -> bool {
+        matches!(
+            self,
+            Self::Alac
+                | Self::Ape
+                | Self::Flac
+                | Self::PcmF32Le
+                | Self::PcmF64Le
+                | Self::PcmS8
+                | Self::PcmS16Be
+                | Self::PcmS16Le
+                | Self::PcmS24Be
+                | Self::PcmS24Le
+                | Self::PcmS32Be
+                | Self::PcmS32Le
+                | Self::PcmU8
+                | Self::WavPack
+        )
+    }
+}
+
+impl SourceFormat {
+    /// Whether the audio is lossless, by its codec or, when the scan couldn't tell that, by a
+    /// container that holds nothing else.
+    pub fn is_lossless(&self) -> bool {
+        self.codec
+            .map(SourceCodec::is_lossless)
+            .or_else(|| self.container.map(SourceContainer::is_lossless))
+            .unwrap_or(false)
+    }
+}

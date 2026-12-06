@@ -24,7 +24,6 @@ use crate::services::{
         library_mutation_guard,
     },
 };
-use lyra_db::graph::RetargetLookup;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RemapError {
@@ -85,7 +84,7 @@ pub(crate) async fn remap(
                 "track {target_id} can't play"
             )));
         }
-        db.transaction_mut(|t| take_over(t, missing, target, missing_id, target_id))?;
+        db.transaction_mut(|t| take_over(t, missing, target))?;
         crate::services::covers::discard_listed_cover_files(&*db);
     }
     Ok(())
@@ -117,18 +116,11 @@ fn track_db_id(db: &DbAny, id: &str) -> Result<DbId, RemapError> {
 }
 
 /// `missing` takes `target`'s place and file, and `target` goes.
-fn take_over(
-    t: &mut DbAnyTransactionMut<'_>,
-    missing: DbId,
-    target: DbId,
-    missing_id: &str,
-    target_id: &str,
-) -> anyhow::Result<()> {
+fn take_over(t: &mut DbAnyTransactionMut<'_>, missing: DbId, target: DbId) -> anyhow::Result<()> {
     use lyra_db::graph::{
         inbound_neighbor_ids,
         neighbor_ids,
         remove_edges_between,
-        retarget_inbound,
     };
 
     // The file: the missing track leaves its sources, the target's become its own.
@@ -174,17 +166,7 @@ fn take_over(
     }
 
     // What users attached to the target.
-    lyra_db::favorites::retarget(t, target, missing, RetargetLookup::Target)?;
-    lyra_db::ratings::retarget(t, target, missing, RetargetLookup::Target)?;
-    lyra_db::tags::retarget(t, target, missing, RetargetLookup::Target)?;
-    lyra_db::bookmarks::retarget(t, target, missing)?;
-    lyra_db::listens::retarget(t, target, missing)?;
-    lyra_db::lyrics::retarget_missing(t, target, missing)?;
-    for kind in ["Listen", "Playlist", "PlaybackSession"] {
-        retarget_inbound(t, kind, target, missing)?;
-    }
-    lyra_db::playbacks::retarget_queue_track(t, target_id, missing_id)?;
-    lyra_db::covers::adopt_missing(t, missing, target)?;
+    super::folding::move_user_data(t, target, missing)?;
 
     lyra_db::metadata::cascade_remove_entities_in_txn(t, &[target])?;
     super::merging::apply_merged_metadata_to_entity_inside_tx(t, missing)?;
@@ -217,12 +199,8 @@ mod tests {
         insert_listen(&mut db, both, target, 2_000)?;
         insert_listen(&mut db, target_only, target, 0)?;
         insert_listen(&mut db, missing_only, missing, 7_000)?;
-        let id = |db: &DbAny, track| {
-            lyra_db::lookup::find_id_by_db_id(db, track).map(|id| id.expect("public id"))
-        };
-        let (missing_id, target_id) = (id(&db, missing)?, id(&db, target)?);
 
-        db.transaction_mut(|t| take_over(t, missing, target, &missing_id, &target_id))?;
+        db.transaction_mut(|t| take_over(t, missing, target))?;
 
         for (user, count, last_played_at_ms) in [
             (both, 3, 9_000),
@@ -289,12 +267,8 @@ mod tests {
         let artist = lyra_db::artists::create(&mut db, "Target Artist", None)?;
         lyra_db::test_db::connect_artist(&mut db, target, artist)?;
         drain_artists(&mut db)?;
-        let id = |db: &DbAny, track| {
-            lyra_db::lookup::find_id_by_db_id(db, track).map(|id| id.expect("public id"))
-        };
-        let (missing_id, target_id) = (id(&db, missing)?, id(&db, target)?);
 
-        db.transaction_mut(|t| take_over(t, missing, target, &missing_id, &target_id))?;
+        db.transaction_mut(|t| take_over(t, missing, target))?;
 
         assert!(lyra_db::tracks::get_by_id(&db, target)?.is_none());
         assert!(lyra_db::releases::get_by_id(&db, old_release)?.is_none());
@@ -355,12 +329,8 @@ mod tests {
         let (missing, lost_source) = placed(&mut db, "gone.flac", "Gone words")?;
         let (target, kept_source) = placed(&mut db, "here.flac", "Here words")?;
         let lost_row = lyra_db::lyrics::local_for_source(&db, lost_source)?.remove(0);
-        let id = |db: &DbAny, track| {
-            lyra_db::lookup::find_id_by_db_id(db, track).map(|id| id.expect("public id"))
-        };
-        let (missing_id, target_id) = (id(&db, missing)?, id(&db, target)?);
 
-        db.transaction_mut(|t| take_over(t, missing, target, &missing_id, &target_id))?;
+        db.transaction_mut(|t| take_over(t, missing, target))?;
 
         let rows = lyra_db::lyrics::get_visible_for_track(&db, missing, None)?;
         assert_eq!(rows.len(), 1, "only the file it plays now");
@@ -403,11 +373,7 @@ mod tests {
         };
         let recorded = db.transaction_mut(|t| record(t, user, play(target, 40_000), NOW_MS))?;
         assert!(matches!(recorded, RecordOutcome::Recorded(_)));
-        let id = |db: &DbAny, track| {
-            lyra_db::lookup::find_id_by_db_id(db, track).map(|id| id.expect("public id"))
-        };
-        let (missing_id, target_id) = (id(&db, missing)?, id(&db, target)?);
-        db.transaction_mut(|t| take_over(t, missing, target, &missing_id, &target_id))?;
+        db.transaction_mut(|t| take_over(t, missing, target))?;
 
         // The player reports the same play again, now under the track that took over.
         let again = db.transaction_mut(|t| record(t, user, play(missing, 90_000), NOW_MS))?;
