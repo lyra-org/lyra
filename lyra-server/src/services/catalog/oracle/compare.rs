@@ -282,6 +282,7 @@ fn fixture(seed: u64) -> anyhow::Result<Fixture> {
                         start_ms: None,
                         end_ms: None,
                         format: Default::default(),
+                        gain: Default::default(),
                     },
                     None,
                 )

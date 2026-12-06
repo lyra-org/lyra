@@ -450,8 +450,6 @@ mod tests {
             track: None,
             track_total: None,
             duration_ms: None,
-            track_gain_db: None,
-            album_gain_db: None,
             locked: None,
             created_at_ms: None,
             file_created_at_ms: None,
@@ -501,6 +499,8 @@ mod tests {
             bit_depth: None,
             bitrate_bps: None,
             file_duration_ms: None,
+            track_gain_db: None,
+            album_gain_db: None,
         };
         let source_id = db
             .exec_mut(QueryBuilder::insert().element(&source).query())?
@@ -537,8 +537,6 @@ mod tests {
             track: None,
             track_total: None,
             duration_ms: None,
-            track_gain_db: None,
-            album_gain_db: None,
             locked: None,
             created_at_ms: None,
             file_created_at_ms: None,

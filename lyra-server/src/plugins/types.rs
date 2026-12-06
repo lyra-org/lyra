@@ -330,8 +330,6 @@ describe_record!(
         track: Option<u32> as "track",
         track_total: Option<u32> as "track_total",
         duration_ms: Option<u64> as "duration_ms",
-        track_gain_db: Option<f64> as "track_gain_db",
-        album_gain_db: Option<f64> as "album_gain_db",
         locked: Option<bool> as "locked",
         created_at_ms: Option<u64> as "created_at_ms",
         file_created_at_ms: Option<u64> as "file_created_at_ms",

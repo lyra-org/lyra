@@ -1261,6 +1261,7 @@ mod tests {
                         start_ms: Some(0),
                         end_ms: Some(1000),
                         format: Default::default(),
+                        gain: Default::default(),
                     },
                     Some(selected),
                 )?;
@@ -1315,6 +1316,7 @@ mod tests {
                     start_ms: Some(0),
                     end_ms: Some(1000),
                     format: Default::default(),
+                    gain: Default::default(),
                 },
                 Some(cue_track),
             )?;

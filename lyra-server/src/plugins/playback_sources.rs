@@ -294,7 +294,7 @@ fn source_to_table(
         file_duration_ms,
     } = SourceDescription::from(&source.format);
 
-    let mut table = luau::OwnedTable::with_capacity(0, 10);
+    let mut table = luau::OwnedTable::with_capacity(0, 12);
     table.set_field("container", container.map(SourceContainer::as_str));
     table.set_field("codec", codec.map(SourceCodec::as_str));
     for (name, value) in [
@@ -306,6 +306,8 @@ fn source_to_table(
         table.set_field(name, optional_u64(value.map(u64::from)));
     }
     table.set_field("file_duration_ms", optional_u64(file_duration_ms));
+    table.set_field("track_gain_db", source.gain.track_gain_db);
+    table.set_field("album_gain_db", source.gain.album_gain_db);
     table.set_field("start_ms", optional_u64(source.start_ms));
     table.set_field("end_ms", optional_u64(source.end_ms));
     if include_entry {
@@ -346,13 +348,23 @@ impl PlaybackSourceInfo {
             LuauType::intersection(vec![
                 SourceDescription::luau_type(),
                 LuauType::object(vec![
+                    field(
+                        "track_gain_db",
+                        Option::<f64>::luau_type(),
+                        Some("The ReplayGain track gain the file's tags give, in decibels."),
+                    ),
+                    field(
+                        "album_gain_db",
+                        Option::<f64>::luau_type(),
+                        Some("The ReplayGain album gain the file's tags give, in decibels."),
+                    ),
                     field("start_ms", Option::<u64>::luau_type(), None),
                     field("end_ms", Option::<u64>::luau_type(), None),
                     field("entry", Option::<EntryInfo>::luau_type(), None),
                 ]),
             ]),
             Some(
-                "A track's playback source: the format of the file it plays from, as the last scan read it, and with `include_entry` the file itself. `start_ms` and `end_ms` mark the part of the file the track plays, as when a CUE sheet splits one; without them the track starts or ends with the file.",
+                "A track's playback source: the format and gains of the file it plays from, as the last scan read them, and with `include_entry` the file itself. `start_ms` and `end_ms` mark the part of the file the track plays, as when a CUE sheet splits one; without them the track starts or ends with the file.",
             ),
         )
     }

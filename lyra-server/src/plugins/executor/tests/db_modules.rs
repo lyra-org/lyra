@@ -366,6 +366,7 @@ fn playback_sources_describe_sources_without_reading_their_files() -> Result<()>
                     codec: Some(lyra_db::track_sources::SourceCodec::Alac),
                     ..Default::default()
                 },
+                gain: Default::default(),
             },
             None,
         )

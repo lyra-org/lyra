@@ -18,6 +18,8 @@ key = "song"
 title = "Song"
 release = "album"
 file = "song.opus"
+track_gain_db = -6.5
+album_gain_db = -7.25
 
 [[tracks]]
 key = "part"

@@ -1405,6 +1405,7 @@ mod tests {
                         start_ms: cue.map(|_| 1_000),
                         end_ms: cue.map(|_| 5_000),
                         format,
+                        gain: Default::default(),
                     },
                     cue_track,
                 )

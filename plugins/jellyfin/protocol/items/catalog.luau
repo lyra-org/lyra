@@ -89,8 +89,6 @@ type TrackRecord = {
 	disc: index<Track, "disc">,
 	track: index<Track, "track">,
 	duration_ms: index<Track, "duration_ms">,
-	track_gain_db: index<Track, "track_gain_db">,
-	album_gain_db: index<Track, "album_gain_db">,
 	created_at_ms: index<Track, "created_at_ms">,
 	file_created_at_ms: index<Track, "file_created_at_ms">,
 }
@@ -139,6 +137,8 @@ type ItemContext = {
 	artist_relations_by_artist_id: ArtistRelationInfoMap,
 	credited_artists_by_owner_id: CreditRelationMap,
 	release_tracks_by_release_id: TrackRelationMap,
+	-- The album gain of each release, as its first track's playback source gives it.
+	album_gain_by_release_id: { [string]: number },
 	track_releases_by_track_id: ReleaseRelationMap,
 	playback_source_by_track_id: PlaybackSourceMap,
 	lyrics_by_track_id: LyricsLookup,
@@ -656,15 +656,6 @@ function helpers.relation_map_has_entries<T>(relation_map: { [string]: { T } }):
 	end
 
 	return false
-end
-
-function helpers.album_gain_db(track_items: { Track }): number?
-	for _, track: Track in track_items do
-		if track.album_gain_db ~= nil then
-			return track.album_gain_db
-		end
-	end
-	return nil
 end
 
 function helpers.person_type_for_credit(credit_type: CreditType, source: ArtistCreditSource): PersonType
@@ -1209,7 +1200,7 @@ function helpers.to_release_item(
 		People = helpers.resolve_people_for_release(artist_items, release_tracks, context),
 		ChildCount = #release_tracks,
 		RunTimeTicks = runtime_ticks,
-		NormalizationGain = helpers.album_gain_db(release_tracks),
+		NormalizationGain = if context then context.album_gain_by_release_id[release.id] else nil,
 		Overview = if context == nil or context.include_overview == true
 			then requests.trim(release.description)
 			else nil,
@@ -1383,8 +1374,8 @@ function helpers.to_track_item(
 		ImageTags = helpers.default_image_tags(),
 		ImageBlurHashes = helpers.default_image_blur_hashes(release_cover_info),
 		HasLyrics = has_lyrics,
-		NormalizationGain = track.track_gain_db,
-		AlbumNormalizationGain = track.album_gain_db,
+		NormalizationGain = if source then source.track_gain_db else nil,
+		AlbumNormalizationGain = if source then source.album_gain_db else nil,
 		UserData = helpers.build_item_user_data(
 			track.id,
 			track_item_id,
@@ -1592,6 +1583,7 @@ function helpers.new_realization_context(options: ItemsQueryOptions): ItemContex
 		artist_relations_by_artist_id = {},
 		credited_artists_by_owner_id = {},
 		release_tracks_by_release_id = {},
+		album_gain_by_release_id = {},
 		track_releases_by_track_id = {},
 		playback_source_by_track_id = {},
 		lyrics_by_track_id = {},
@@ -1712,6 +1704,29 @@ function helpers.load_release_tracks(context: ItemContext, seed: RealizationSeed
 		release_tracks_map[release_id] = lookups.playable(release_tracks)
 	end
 	helpers.merge_relation_map(context.release_tracks_by_release_id, release_tracks_map)
+
+	local first_track_ids: { string } = {}
+	local release_ids_by_track_id: { [string]: { string } } = {}
+	for release_id, release_tracks in release_tracks_map do
+		local first = helpers.in_album_order(release_tracks)[1]
+		if first ~= nil then
+			if release_ids_by_track_id[first.id] == nil then
+				release_ids_by_track_id[first.id] = {}
+				table.insert(first_track_ids, first.id)
+			end
+			table.insert(release_ids_by_track_id[first.id], release_id)
+		end
+	end
+	if #first_track_ids == 0 then
+		return
+	end
+	for track_id, source in playback_sources.get(first_track_ids) do
+		if source.album_gain_db ~= nil then
+			for _, release_id in release_ids_by_track_id[track_id] do
+				context.album_gain_by_release_id[release_id] = source.album_gain_db
+			end
+		end
+	end
 end
 
 -- Reads the relations that lead from the stubs to other items, and closes the seed over them. The

@@ -78,11 +78,11 @@ local function suffix_of(name: string?): string?
 end
 
 -- Always present, an empty object without any gain.
-local function replay_gain(track: Track): any
-	if track.track_gain_db == nil and track.album_gain_db == nil then
+local function replay_gain(source: PlaybackSourceInfo?): any
+	if source == nil or (source.track_gain_db == nil and source.album_gain_db == nil) then
 		return response.EMPTY_OBJECT
 	end
-	return { trackGain = track.track_gain_db, albumGain = track.album_gain_db }
+	return { trackGain = source.track_gain_db, albumGain = source.album_gain_db }
 end
 
 -- The `Child` of each track, in order, with every field the caller's view of it fills.
@@ -196,7 +196,7 @@ function module.list(track_list: { Track }, saved_bookmarks: { [string]: bookmar
 			displayAlbumArtist = display_album_artist or "",
 			contributors = contributors or {},
 			displayComposer = display_composer or "",
-			replayGain = replay_gain(track),
+			replayGain = replay_gain(source),
 		}
 		table.insert(songs, item)
 	end

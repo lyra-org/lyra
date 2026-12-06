@@ -265,8 +265,6 @@ mod tests {
             track: Some(1),
             track_total: None,
             duration_ms: Some(540_000),
-            track_gain_db: None,
-            album_gain_db: None,
             locked: None,
             created_at_ms: None,
             file_created_at_ms: None,

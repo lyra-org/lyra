@@ -41,9 +41,6 @@ pub struct Track {
     pub track: Option<u32>,
     pub track_total: Option<u32>,
     pub duration_ms: Option<u64>,
-    /// ReplayGain 2.0 gains in dB (-18 LUFS reference).
-    pub track_gain_db: Option<f64>,
-    pub album_gain_db: Option<f64>,
     pub locked: Option<bool>,
     pub created_at_ms: Option<u64>,
     pub file_created_at_ms: Option<u64>,
@@ -376,8 +373,6 @@ pub fn update_in_transaction(
             ("track", track.track.is_none()),
             ("track_total", track.track_total.is_none()),
             ("duration_ms", track.duration_ms.is_none()),
-            ("track_gain_db", track.track_gain_db.is_none()),
-            ("album_gain_db", track.album_gain_db.is_none()),
             ("locked", track.locked.is_none()),
             ("created_at_ms", track.created_at_ms.is_none()),
             ("file_created_at_ms", track.file_created_at_ms.is_none()),
@@ -460,6 +455,8 @@ mod tests {
             bit_depth: None,
             bitrate_bps: None,
             file_duration_ms: None,
+            track_gain_db: None,
+            album_gain_db: None,
         };
         let source_id = db
             .exec_mut(QueryBuilder::insert().element(&source).query())?
@@ -509,8 +506,6 @@ mod tests {
                 track: Some(3),
                 track_total: Some(4),
                 duration_ms: Some(5),
-                track_gain_db: None,
-                album_gain_db: None,
                 locked: Some(true),
                 created_at_ms: Some(6),
                 file_created_at_ms: Some(7),
@@ -530,8 +525,6 @@ mod tests {
                 track: None,
                 track_total: None,
                 duration_ms: None,
-                track_gain_db: None,
-                album_gain_db: None,
                 locked: None,
                 created_at_ms: None,
                 file_created_at_ms: None,

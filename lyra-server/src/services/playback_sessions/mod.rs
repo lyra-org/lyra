@@ -324,8 +324,6 @@ mod tests {
             track: None,
             track_total: None,
             duration_ms: Some(duration_ms),
-            track_gain_db: None,
-            album_gain_db: None,
             locked: Some(false),
             created_at_ms: Some(0),
             file_created_at_ms: Some(0),

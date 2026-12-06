@@ -46,6 +46,8 @@ pub(crate) struct PlaybackSource {
     /// [`Self::input_path`] as a path.
     pub(crate) full_path: PathBuf,
     pub(crate) format: SourceFormat,
+    /// The ReplayGain adjustments the file's tags give.
+    pub(crate) gain: lyra_db::track_sources::SourceGain,
     pub(crate) start_ms: Option<u64>,
     pub(crate) end_ms: Option<u64>,
     pub(crate) entry: Option<PlacedEntry>,
@@ -85,6 +87,7 @@ pub(crate) fn candidates(
         candidates.push(PlaybackSource {
             source_db_id,
             format: source.format(),
+            gain: source.gain(),
             source_id: source.id,
             entry_db_id,
             input_path,

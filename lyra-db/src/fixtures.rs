@@ -28,8 +28,6 @@ pub fn insert_track(db: &mut DbAny, title: &str) -> anyhow::Result<DbId> {
         track: None,
         track_total: None,
         duration_ms: None,
-        track_gain_db: None,
-        album_gain_db: None,
         locked: None,
         created_at_ms: None,
         file_created_at_ms: None,
@@ -179,6 +177,7 @@ pub fn insert_track_source(
                 start_ms: None,
                 end_ms: None,
                 format: Default::default(),
+                gain: Default::default(),
             },
             None,
         )

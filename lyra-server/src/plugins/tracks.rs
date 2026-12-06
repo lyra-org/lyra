@@ -288,8 +288,6 @@ fn track_type() -> LuauType {
         field("track", Option::<u32>::luau_type()),
         field("track_total", Option::<u32>::luau_type()),
         field("duration_ms", Option::<u64>::luau_type()),
-        field("track_gain_db", Option::<f64>::luau_type()),
-        field("album_gain_db", Option::<f64>::luau_type()),
         field("locked", Option::<bool>::luau_type()),
         field("created_at_ms", Option::<u64>::luau_type()),
         field("file_created_at_ms", Option::<u64>::luau_type()),

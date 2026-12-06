@@ -277,6 +277,7 @@ mod tests {
                         start_ms: None,
                         end_ms: None,
                         format: Default::default(),
+                        gain: Default::default(),
                     },
                     None,
                 )

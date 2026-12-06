@@ -3066,6 +3066,7 @@ fn streamable_bindings_serve_anonymous_public_routes() -> Result<()> {
                 start_ms: None,
                 end_ms: None,
                 format: Default::default(),
+                gain: Default::default(),
             },
             None,
         )?;
@@ -3235,6 +3236,7 @@ fn track_source_bindings_hide_inaccessible_tracks() -> Result<()> {
                     start_ms: None,
                     end_ms: None,
                     format: Default::default(),
+                    gain: Default::default(),
                 },
                 None,
             )?;

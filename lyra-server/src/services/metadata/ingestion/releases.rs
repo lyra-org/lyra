@@ -663,8 +663,6 @@ pub(crate) fn persist_release(
                 track: None,
                 track_total: None,
                 duration_ms: None,
-                track_gain_db: None,
-                album_gain_db: None,
                 locked: None,
                 created_at_ms: now_ms,
                 file_created_at_ms: entry_file_created_at_ms,
@@ -675,8 +673,6 @@ pub(crate) fn persist_release(
             if let Some(duration_ms) = duration_ms {
                 existing.set_duration_ms(duration_ms);
             }
-            existing.track_gain_db = track_gain_db;
-            existing.album_gain_db = album_gain_db;
             if entry_file_created_at_ms.is_some() {
                 existing.file_created_at_ms = entry_file_created_at_ms;
             }
@@ -694,8 +690,6 @@ pub(crate) fn persist_release(
                 track: None,
                 track_total: None,
                 duration_ms,
-                track_gain_db,
-                album_gain_db,
                 locked: None,
                 created_at_ms: now_ms,
                 file_created_at_ms: entry_file_created_at_ms,
@@ -777,6 +771,10 @@ pub(crate) fn persist_release(
                 start_ms: segment_start_ms,
                 end_ms: segment_end_ms,
                 format,
+                gain: lyra_db::track_sources::SourceGain {
+                    track_gain_db,
+                    album_gain_db,
+                },
             },
             cue_track_id,
         )?;

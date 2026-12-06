@@ -243,6 +243,10 @@ struct Track {
     start_ms: Option<u64>,
     /// Where the track ends within `file`.
     end_ms: Option<u64>,
+    /// The ReplayGain track gain `file`'s tags give, in decibels.
+    track_gain_db: Option<f64>,
+    /// The ReplayGain album gain `file`'s tags give, in decibels.
+    album_gain_db: Option<f64>,
     /// Whether `file`'s entry is missing, as a sync that no longer found it leaves it.
     #[serde(default)]
     missing: bool,
@@ -1198,6 +1202,10 @@ impl Fixture {
                                 start_ms: track.start_ms,
                                 end_ms: track.end_ms,
                                 format,
+                                gain: lyra_db::track_sources::SourceGain {
+                                    track_gain_db: track.track_gain_db,
+                                    album_gain_db: track.album_gain_db,
+                                },
                             },
                             None,
                         )

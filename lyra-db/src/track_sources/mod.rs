@@ -40,9 +40,19 @@ pub struct TrackSource {
     pub bit_depth: Option<u32>,
     pub bitrate_bps: Option<u32>,
     pub file_duration_ms: Option<u64>,
+    /// ReplayGain 2.0 gains of the source's file, in dB against the -18 LUFS reference.
+    pub track_gain_db: Option<f64>,
+    pub album_gain_db: Option<f64>,
 }
 
 impl TrackSource {
+    pub fn gain(&self) -> SourceGain {
+        SourceGain {
+            track_gain_db: self.track_gain_db,
+            album_gain_db: self.album_gain_db,
+        }
+    }
+
     pub fn format(&self) -> SourceFormat {
         SourceFormat {
             container: self.container,
@@ -56,6 +66,13 @@ impl TrackSource {
     }
 }
 
+/// A source file's ReplayGain 2.0 gains, in dB against the -18 LUFS reference.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SourceGain {
+    pub track_gain_db: Option<f64>,
+    pub album_gain_db: Option<f64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct TrackSourceUpsert {
     pub source_kind: String,
@@ -64,6 +81,7 @@ pub struct TrackSourceUpsert {
     pub start_ms: Option<u64>,
     pub end_ms: Option<u64>,
     pub format: SourceFormat,
+    pub gain: SourceGain,
 }
 
 fn find_source_id_by_identity(db: &impl DbAccess, identity: &str) -> anyhow::Result<Option<DbId>> {
@@ -268,6 +286,8 @@ pub fn upsert(
         bit_depth: source.format.bit_depth,
         bitrate_bps: source.format.bitrate_bps,
         file_duration_ms: source.format.file_duration_ms,
+        track_gain_db: source.gain.track_gain_db,
+        album_gain_db: source.gain.album_gain_db,
     };
 
     let source_id = match existing_id {
@@ -285,6 +305,8 @@ pub fn upsert(
                     ("bit_depth", source_node.bit_depth.is_none()),
                     ("bitrate_bps", source_node.bitrate_bps.is_none()),
                     ("file_duration_ms", source_node.file_duration_ms.is_none()),
+                    ("track_gain_db", source_node.track_gain_db.is_none()),
+                    ("album_gain_db", source_node.album_gain_db.is_none()),
                 ],
                 &source_node,
             )?;
@@ -523,6 +545,7 @@ mod tests {
                     start_ms: None,
                     end_ms: None,
                     format: Default::default(),
+                    gain: Default::default(),
                 },
                 None,
             )
@@ -584,6 +607,7 @@ mod tests {
                     start_ms: None,
                     end_ms: None,
                     format: Default::default(),
+                    gain: Default::default(),
                 },
                 None,
             )
@@ -612,6 +636,7 @@ mod tests {
                     start_ms: None,
                     end_ms: None,
                     format: Default::default(),
+                    gain: Default::default(),
                 },
                 None,
             )
@@ -642,6 +667,7 @@ mod tests {
                     start_ms: Some(1_000),
                     end_ms: Some(2_000),
                     format: Default::default(),
+                    gain: Default::default(),
                 },
                 None,
             )
@@ -659,6 +685,7 @@ mod tests {
                     start_ms: None,
                     end_ms: None,
                     format: Default::default(),
+                    gain: Default::default(),
                 },
                 None,
             )
@@ -708,6 +735,7 @@ mod tests {
                         start_ms,
                         end_ms,
                         format: Default::default(),
+                        gain: Default::default(),
                     },
                     None,
                 )
@@ -755,6 +783,7 @@ mod tests {
                     start_ms: None,
                     end_ms: None,
                     format: Default::default(),
+                    gain: Default::default(),
                 },
                 None,
             )

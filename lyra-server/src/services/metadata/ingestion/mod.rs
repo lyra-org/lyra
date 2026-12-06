@@ -303,8 +303,6 @@ mod tests {
             track: None,
             track_total: None,
             duration_ms: None,
-            track_gain_db: None,
-            album_gain_db: None,
             locked: Some(false),
             created_at_ms: None,
             file_created_at_ms: None,
@@ -378,6 +376,7 @@ mod tests {
                     start_ms: None,
                     end_ms: None,
                     format: Default::default(),
+                    gain: Default::default(),
                 },
                 None,
             )
@@ -2089,7 +2088,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_metadata_replaces_gains_on_reingest() -> anyhow::Result<()> {
+    fn reingest_replaces_the_sources_gains() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let library = test_db::insert_test_library_node(
             &mut db,
@@ -2117,14 +2116,21 @@ mod tests {
         )?;
         let releases = select_releases(&db)?;
         let release_db_id: DbId = releases[0].db_id.clone().unwrap().into();
-        let tracks = lyra_db::tracks::get(&db, release_db_id)?;
-        assert_eq!(tracks[0].track_gain_db, Some(-6.5));
-        assert_eq!(tracks[0].album_gain_db, Some(-7.25));
+        let gain = |db: &DbAny| -> anyhow::Result<lyra_db::track_sources::SourceGain> {
+            let track = &lyra_db::tracks::get(db, release_db_id)?[0];
+            let source =
+                lyra_db::track_sources::get_by_track(db, track.db_id.clone().unwrap().into())?
+                    .into_iter()
+                    .find(|source| source.is_primary)
+                    .expect("the track has a primary source");
+            Ok(source.gain())
+        };
+        assert_eq!(gain(&db)?.track_gain_db, Some(-6.5));
+        assert_eq!(gain(&db)?.album_gain_db, Some(-7.25));
 
         apply_whole_read(&mut db, library_db_id, vec![with_gains(None, None)])?;
-        let tracks = lyra_db::tracks::get(&db, release_db_id)?;
-        assert_eq!(tracks[0].track_gain_db, None);
-        assert_eq!(tracks[0].album_gain_db, None);
+        assert_eq!(gain(&db)?.track_gain_db, None);
+        assert_eq!(gain(&db)?.album_gain_db, None);
 
         Ok(())
     }
