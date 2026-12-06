@@ -2367,6 +2367,75 @@ mod tests {
     }
 
     #[test]
+    fn copies_a_split_took_apart_stay_apart_when_read_beside_another_copy() -> anyhow::Result<()> {
+        use lyra_db::track_sources::SourceCodec;
+        let mut db = new_test_db()?;
+        let (library_id, flac, mp3) = insert_copies(&mut db)?;
+        let ogg = insert_entry(&mut db, "/music/album/01.ogg")?;
+        connect(&mut db, library_id, ogg)?;
+        apply_whole_read(
+            &mut db,
+            library_id,
+            vec![
+                copy_read(flac, SourceCodec::Flac),
+                copy_read(mp3, SourceCodec::Mp3),
+            ],
+        )?;
+        let track = track_of_entry(&db, flac)?;
+        let mp3_source = lyra_db::lookup::find_id_by_index(
+            &db,
+            "identity",
+            &format!("entry:{}:embedded", mp3.0),
+            "TrackSource",
+        )?
+        .expect("the MP3's source");
+        db.transaction_mut(|t| -> anyhow::Result<DbId> {
+            Ok(crate::services::metadata::folding::split_source(
+                t, track, mp3_source, 1,
+            )?)
+        })?;
+
+        apply_whole_read(
+            &mut db,
+            library_id,
+            vec![
+                copy_read(flac, SourceCodec::Flac),
+                copy_read(ogg, SourceCodec::Vorbis),
+            ],
+        )?;
+        assert_eq!(track_of_entry(&db, ogg)?, track);
+        apply_whole_read(
+            &mut db,
+            library_id,
+            vec![
+                copy_read(flac, SourceCodec::Flac),
+                copy_read(ogg, SourceCodec::Vorbis),
+            ],
+        )?;
+        assert_eq!(
+            track_of_entry(&db, ogg)?,
+            track,
+            "a rescan keeps the copies left on the track one"
+        );
+        apply_whole_read(
+            &mut db,
+            library_id,
+            vec![
+                copy_read(mp3, SourceCodec::Mp3),
+                copy_read(ogg, SourceCodec::Vorbis),
+            ],
+        )?;
+
+        assert_ne!(
+            track_of_entry(&db, mp3)?,
+            track_of_entry(&db, flac)?,
+            "a copy on the track the split left keeps the split copy off it"
+        );
+        assert_eq!(select_tracks(&db)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn unnumbered_copies_a_merge_joined_stay_joined() -> anyhow::Result<()> {
         use lyra_db::track_sources::SourceCodec;
         let mut db = new_test_db()?;

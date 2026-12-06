@@ -282,7 +282,8 @@ async fn two_renames_to_one_unused_name_are_rejected() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn releases_given_one_unique_id_in_the_set_do_not_merge() -> anyhow::Result<()> {
+async fn tracks_given_one_unique_id_in_the_set_fold_as_their_releases_merge() -> anyhow::Result<()>
+{
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let admin = admin().await?;
@@ -332,16 +333,15 @@ async fn releases_given_one_unique_id_in_the_set_do_not_merge() -> anyhow::Resul
         merge(&first_release, &[&second_release], Vec::new()),
     ];
 
-    let (index, error) = failure(apply(&admin, &set).await);
+    apply(&admin, &set).await?;
 
-    assert_eq!(index, 2);
-    assert!(matches!(error, ChangeError::Conflict(_)), "{error:?}");
-    let without_the_ids = apply(
-        &admin,
-        &[merge(&first_release, &[&second_release], Vec::new())],
-    )
-    .await;
-    assert!(without_the_ids.is_ok(), "the IDs rolled back");
+    let db = STATE.db.read().await;
+    let release = lyra_db::lookup::find_node_id_by_id(&*db, &first_release)?
+        .expect("the first release stays");
+    let tracks = lyra_db::tracks::get_direct(&*db, release)?;
+    assert_eq!(tracks.len(), 1);
+    assert!(lyra_db::lookup::find_node_id_by_id(&*db, &second_track)?.is_none());
+    let _ = first_track;
     Ok(())
 }
 
@@ -1144,5 +1144,230 @@ async fn a_rolled_back_merge_records_nothing() -> anyhow::Result<()> {
         lyra_db::lookup::find_node_id_by_id(&*db, &loser)?.is_some(),
         "the merge rolled back"
     );
+    Ok(())
+}
+
+/// A release in a library of its own holding a track per codec, each with a file source.
+async fn copies_scene(
+    codecs: &[lyra_db::track_sources::SourceCodec],
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let mut db = STATE.db.write().await;
+    let library = insert_library(&mut db, "Music", &format!("/changes-copies-{}", nanoid()))?;
+    let release = insert_release(&mut db, "Release")?;
+    lyra_db::graph::ensure_owned_edge(&mut *db, library, release)?;
+    let (mut tracks, mut sources) = (Vec::new(), Vec::new());
+    for &codec in codecs {
+        let track = insert_track(&mut db, "Track")?;
+        lyra_db::releases::link_track(&mut *db, release, track)?;
+        let name = format!("{}.{codec:?}", nanoid());
+        let entry = lyra_db::fixtures::insert_file_entry(&mut db, library, &name)?;
+        let source = db.transaction_mut(|t| {
+            lyra_db::track_sources::upsert(
+                t,
+                track,
+                entry,
+                lyra_db::track_sources::TrackSourceUpsert {
+                    source_kind: "embedded_tags".to_string(),
+                    source_key: name.clone(),
+                    is_primary: true,
+                    start_ms: None,
+                    end_ms: None,
+                    format: lyra_db::track_sources::SourceFormat {
+                        codec: Some(codec),
+                        ..Default::default()
+                    },
+                    gain: Default::default(),
+                },
+                None,
+            )
+        })?;
+        tracks.push(public_id(&db, track));
+        sources.push(public_id(&db, source));
+    }
+    Ok((tracks, sources))
+}
+
+#[tokio::test]
+async fn copies_of_a_track_merge_change_primary_and_split_through_a_set() -> anyhow::Result<()> {
+    use lyra_db::track_sources::SourceCodec;
+
+    let _guard = runtime_test_lock().await;
+    init_default_test_state()?;
+    let admin = admin().await?;
+    let (tracks, sources) = copies_scene(&[SourceCodec::Mp3, SourceCodec::Flac]).await?;
+
+    let results = apply(
+        &admin,
+        &[
+            merge(&tracks[0], &[&tracks[1]], Vec::new()),
+            MetadataChange::SetPrimarySource {
+                track_id: tracks[0].clone(),
+                source_id: Some(sources[0].clone()),
+            },
+        ],
+    )
+    .await?;
+    let ChangeResult::SetPrimarySource {
+        source_id, pinned, ..
+    } = &results[1]
+    else {
+        panic!("{results:?}");
+    };
+    assert_eq!(source_id.as_deref(), Some(sources[0].as_str()));
+    assert!(pinned);
+
+    let unpinned = apply(
+        &admin,
+        &[MetadataChange::SetPrimarySource {
+            track_id: tracks[0].clone(),
+            source_id: None,
+        }],
+    )
+    .await?;
+    let ChangeResult::SetPrimarySource {
+        source_id, pinned, ..
+    } = &unpinned[0]
+    else {
+        panic!("{unpinned:?}");
+    };
+    assert_eq!(
+        source_id.as_deref(),
+        Some(sources[1].as_str()),
+        "lossless first"
+    );
+    assert!(!pinned);
+
+    let split = apply(
+        &admin,
+        &[MetadataChange::SplitSource {
+            track_id: tracks[0].clone(),
+            source_id: sources[1].clone(),
+        }],
+    )
+    .await?;
+    let ChangeResult::SplitSource { new_track_id, .. } = &split[0] else {
+        panic!("{split:?}");
+    };
+    {
+        let db = STATE.db.read().await;
+        let new_track = lyra_db::lookup::find_node_id_by_id(&*db, new_track_id)?.expect("split");
+        let primary = lyra_db::track_sources::primary::get(&*db, new_track)?.expect("primary");
+        assert_eq!(primary.id, sources[1]);
+    }
+
+    let (index, error) = failure(
+        apply(
+            &admin,
+            &[MetadataChange::SplitSource {
+                track_id: tracks[0].clone(),
+                source_id: sources[0].clone(),
+            }],
+        )
+        .await,
+    );
+    assert_eq!(index, 0);
+    assert!(matches!(error, ChangeError::Conflict(_)), "{error:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_track_merge_reports_the_release_its_loser_leaves_empty() -> anyhow::Result<()> {
+    let _guard = runtime_test_lock().await;
+    init_default_test_state()?;
+    let admin = admin().await?;
+    let (tracks, emptied) = {
+        let mut db = STATE.db.write().await;
+        let library = insert_library(&mut db, "Music", &format!("/changes-emptied-{}", nanoid()))?;
+        let (mut tracks, mut releases) = (Vec::new(), Vec::new());
+        for title in ["Album", "Single"] {
+            let release = insert_release(&mut db, title)?;
+            lyra_db::graph::ensure_owned_edge(&mut *db, library, release)?;
+            let track = insert_track(&mut db, "Song")?;
+            lyra_db::releases::link_track(&mut *db, release, track)?;
+            tracks.push(public_id(&db, track));
+            releases.push(release);
+        }
+        (tracks, releases[1])
+    };
+    let change = merge(&tracks[0], &[&tracks[1]], Vec::new());
+
+    let previewed = preview(&admin, std::slice::from_ref(&change)).await?;
+    let [ChangePreview::Merge(report)] = previewed.as_slice() else {
+        panic!("not a merge's preview: {previewed:?}");
+    };
+    let emptied_id = public_id(&*STATE.db.read().await, emptied);
+    assert_eq!(report.removed_release_ids, [emptied_id]);
+
+    apply(&admin, &[change]).await?;
+    assert!(lyra_db::releases::get_by_id(&*STATE.db.read().await, emptied)?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dismissed_suggestion_holds_until_restored() -> anyhow::Result<()> {
+    let _guard = runtime_test_lock().await;
+    init_default_test_state()?;
+    let admin = admin().await?;
+    let (releases, db_ids) = {
+        let mut db = STATE.db.write().await;
+        let library = insert_library(&mut db, "Music", &format!("/changes-dismiss-{}", nanoid()))?;
+        let mut releases = Vec::new();
+        let mut db_ids = Vec::new();
+        for _ in 0..2 {
+            let release = insert_release(&mut db, "Release")?;
+            lyra_db::graph::ensure_owned_edge(&mut *db, library, release)?;
+            releases.push(public_id(&db, release));
+            db_ids.push(release);
+        }
+        (releases, db_ids)
+    };
+    let dismiss = MetadataChange::DismissMergeSuggestion {
+        release_ids: releases.clone(),
+    };
+    let restore = MetadataChange::RestoreMergeSuggestion {
+        release_ids: releases.iter().rev().cloned().collect(),
+    };
+
+    apply(&admin, std::slice::from_ref(&dismiss)).await?;
+    assert!(lyra_db::dismissals::dismissed(
+        &*STATE.db.read().await,
+        &db_ids
+    )?);
+    let previewed = preview(&admin, std::slice::from_ref(&restore)).await?;
+    assert!(
+        matches!(
+            previewed[0],
+            ChangePreview::RestoreMergeSuggestion {
+                dismissed: true,
+                ..
+            }
+        ),
+        "{previewed:?}"
+    );
+
+    let restored = apply(&admin, std::slice::from_ref(&restore)).await?;
+    assert!(
+        matches!(
+            restored[0],
+            ChangeResult::RestoreMergeSuggestion { restored: true, .. }
+        ),
+        "{restored:?}"
+    );
+    assert!(!lyra_db::dismissals::dismissed(
+        &*STATE.db.read().await,
+        &db_ids
+    )?);
+
+    let (index, error) = failure(
+        apply(
+            &admin,
+            &[MetadataChange::DismissMergeSuggestion {
+                release_ids: vec![releases[0].clone()],
+            }],
+        )
+        .await,
+    );
+    assert_eq!(index, 0);
+    assert!(matches!(error, ChangeError::Invalid(_)), "{error:?}");
     Ok(())
 }

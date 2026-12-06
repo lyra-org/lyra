@@ -3,13 +3,18 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-//! Folding one track into another, as copies of one track.
+//! Folding one track into another, and the operations on a track's copies: choosing its primary
+//! and splitting a copy off.
 
-use std::collections::HashMap;
+use std::collections::{
+    HashMap,
+    HashSet,
+};
 
 use agdb::{
     DbAnyTransactionMut,
     DbId,
+    QueryBuilder,
 };
 use anyhow::Context;
 use lyra_db::{
@@ -62,6 +67,22 @@ pub(crate) fn move_user_data(
     }
     lyra_db::playbacks::retarget_queue_track(t, &from_id, &to_id)?;
     lyra_db::covers::adopt_missing(t, to, from)
+}
+
+/// Marks the files `sources` play for the next sync to read again, so the tags of a track's new
+/// primary author its scanned metadata.
+fn reread_sources(t: &mut DbAnyTransactionMut<'_>, sources: &[DbId]) -> anyhow::Result<()> {
+    let mut entries = Vec::new();
+    for &source in sources {
+        entries.extend(lyra_db::track_sources::depended_entries(t, source)?);
+    }
+    lyra_db::entries::mark_unsynced(t, &entries)
+}
+
+/// Picks `track`'s primary again, unless one is pinned, and marks its file for the next sync to
+/// read when the pick changed.
+fn repick_primary(t: &mut DbAnyTransactionMut<'_>, track: DbId) -> anyhow::Result<()> {
+    primary::repick_and_reread(t, &[track])
 }
 
 /// Folds the track `absorbed` into `kept`, as copies of one track. `absorbed`'s sources move to
@@ -216,6 +237,106 @@ fn take_file_fields(
     lyra_db::tracks::update_in_transaction(t, &track)
 }
 
+/// Why a change to a track's copies can't apply.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CopyError {
+    #[error("the source is not one of the track's")]
+    NotTheTracks,
+    #[error("a track's only source can't be split off")]
+    OnlySource,
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+fn sources_of(t: &DbAnyTransactionMut<'_>, track: DbId) -> anyhow::Result<HashSet<DbId>> {
+    Ok(neighbor_ids(t, track, "TrackSource")?.into_iter().collect())
+}
+
+/// Makes `source` the primary of `track` and pins it there, or, without one, unpins the track's
+/// primary and picks it automatically again. A changed primary's file is read again by the next
+/// sync, whose tags then author the track's scanned metadata.
+pub(crate) fn pin_primary(
+    t: &mut DbAnyTransactionMut<'_>,
+    track: DbId,
+    source: Option<DbId>,
+) -> Result<(), CopyError> {
+    match source {
+        Some(source) => {
+            if !sources_of(t, track)?.contains(&source) {
+                return Err(CopyError::NotTheTracks);
+            }
+            let was_primary = primary::get(t, track)?.and_then(|primary| primary.db_id);
+            primary::mark(t, track, source, true)?;
+            if was_primary != Some(source) {
+                reread_sources(t, &[source])?;
+            }
+        }
+        None => {
+            if let Some(pinned) = primary::get(t, track)?.filter(lyra_db::TrackSource::is_pinned)
+                && let Some(pinned_id) = pinned.db_id
+            {
+                primary::mark(t, track, pinned_id, false)?;
+            }
+            repick_primary(t, track)?;
+        }
+    }
+    Ok(())
+}
+
+/// Detaches `source` from `track` into a new track of its own, on `track`'s releases: the inverse
+/// of folding. The new track starts with `track`'s scanned metadata and the next sync reads its
+/// file again to derive its own; what users attached earlier stays on `track`. A dismissal keeps
+/// the copies apart, so no scan or merge folds them together again. A release the new track
+/// changes the shape of forgets what providers resolved it to. Returns the new track.
+pub(crate) fn split_source(
+    t: &mut DbAnyTransactionMut<'_>,
+    track: DbId,
+    source: DbId,
+    now_ms: u64,
+) -> Result<DbId, CopyError> {
+    let sources = sources_of(t, track)?;
+    if !sources.contains(&source) {
+        return Err(CopyError::NotTheTracks);
+    }
+    if sources.len() < 2 {
+        return Err(CopyError::OnlySource);
+    }
+    let existing = lyra_db::tracks::get_by_id(t, track)?
+        .with_context(|| format!("track {} is gone", track.0))?;
+    let shapes = lyra_db::releases::Shapes::of_releases_holding(t, [track])?;
+    let split = lyra_db::Track {
+        db_id: None,
+        id: lyra_db::nanoid(),
+        created_at_ms: Some(now_ms),
+        locked: None,
+        ..existing
+    };
+    let split_id = t
+        .exec_mut(QueryBuilder::insert().element(&split).query())
+        .map_err(anyhow::Error::from)?
+        .ids()[0];
+    lyra_db::roots::link(t, lyra_db::roots::Root::Tracks, split_id)?;
+    for release in lyra_db::graph::inbound_neighbor_ids(t, track, "Release")? {
+        lyra_db::releases::link_track(t, release, split_id)?;
+    }
+    if lyra_db::metadata::layers::find(t, track, LOCAL_SOURCE_ID)?.is_some() {
+        lyra_db::metadata::layers::copy_inside_tx(t, track, split_id, LOCAL_SOURCE_ID)?;
+    }
+
+    lyra_db::track_sources::move_to_track(t, &[source], track, split_id)?;
+    primary::mark(t, split_id, source, false)?;
+    reread_sources(t, &[source])?;
+    repick_primary(t, track)?;
+
+    for other in sources.into_iter().filter(|&other| other != source) {
+        lyra_db::dismissals::dismiss(t, &[source, other], now_ms)?;
+    }
+
+    apply_merged_metadata_to_entity_inside_tx(t, split_id)?;
+    crate::services::metadata::ingestion::forget_reshaped(t, shapes)?;
+    Ok(split_id)
+}
+
 #[cfg(test)]
 mod tests {
     use agdb::DbAny;
@@ -236,8 +357,6 @@ mod tests {
             TrackSourceUpsert,
         },
     };
-
-    use std::collections::HashSet;
 
     use super::*;
 
@@ -288,6 +407,16 @@ mod tests {
                     None,
                 )
             })
+        }
+
+        /// Runs a change to copies, committing whatever it wrote before an error too.
+        fn change<T>(
+            &mut self,
+            change: impl FnOnce(&mut DbAnyTransactionMut<'_>) -> Result<T, CopyError>,
+        ) -> anyhow::Result<Result<T, CopyError>> {
+            Ok(self
+                .db
+                .transaction_mut(|t| -> Result<_, agdb::DbError> { Ok(change(t)) })?)
         }
 
         fn primary(&self, track: DbId) -> anyhow::Result<Option<(DbId, bool)>> {
@@ -393,6 +522,116 @@ mod tests {
             lyra_db::metadata::layers::find(&copies.db, kept, MANUAL_SOURCE_ID)?.is_none(),
             "nothing holds it"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pinned_primary_holds_through_a_merge_until_unpinned() -> anyhow::Result<()> {
+        let mut copies = Copies::new()?;
+        let kept = copies.track()?;
+        let lossy = copies.source(kept, "song.mp3", SourceCodec::Mp3)?;
+        copies.change(|t| pin_primary(t, kept, Some(lossy)))??;
+        let absorbed = copies.track()?;
+        let lossless = copies.source(absorbed, "song.flac", SourceCodec::Flac)?;
+
+        copies
+            .db
+            .transaction_mut(|t| merge_tracks(t, kept, absorbed))?;
+        assert_eq!(copies.primary(kept)?, Some((lossy, true)));
+
+        copies.change(|t| pin_primary(t, kept, None))??;
+        assert_eq!(copies.primary(kept)?, Some((lossless, false)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_source_of_another_track_is_not_pinned() -> anyhow::Result<()> {
+        let mut copies = Copies::new()?;
+        let track = copies.track()?;
+        copies.source(track, "song.flac", SourceCodec::Flac)?;
+        let other = copies.track()?;
+        let foreign = copies.source(other, "other.flac", SourceCodec::Flac)?;
+
+        let result = copies.change(|t| pin_primary(t, track, Some(foreign)))?;
+
+        assert!(matches!(result, Err(CopyError::NotTheTracks)), "{result:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_split_copy_becomes_a_track_of_its_own_kept_apart() -> anyhow::Result<()> {
+        let mut copies = Copies::new()?;
+        let track = copies.track()?;
+        let lossless = copies.source(track, "song.flac", SourceCodec::Flac)?;
+        let lossy = copies.source(track, "song.mp3", SourceCodec::Mp3)?;
+
+        let split = copies.change(|t| split_source(t, track, lossy, 1))??;
+
+        assert_eq!(copies.sources(track)?, HashSet::from([lossless]));
+        assert_eq!(copies.sources(split)?, HashSet::from([lossy]));
+        assert_eq!(copies.primary(split)?, Some((lossy, false)));
+        assert_eq!(
+            lyra_db::tracks::get_direct(&copies.db, copies.release)?.len(),
+            2
+        );
+        assert!(lyra_db::dismissals::dismissed(
+            &copies.db,
+            &[lossless, lossy]
+        )?);
+
+        let only = copies.change(|t| split_source(t, track, lossless, 2))?;
+        assert!(matches!(only, Err(CopyError::OnlySource)), "{only:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_split_forgets_what_providers_resolved_its_release_to() -> anyhow::Result<()> {
+        let mut copies = Copies::new()?;
+        let track = copies.track()?;
+        copies.source(track, "song.flac", SourceCodec::Flac)?;
+        let lossy = copies.source(track, "song.mp3", SourceCodec::Mp3)?;
+        copies.place(track, 1, 3)?;
+        for (id_type, source) in [
+            ("release_id", lyra_db::IdSource::Resolved),
+            ("pinned", lyra_db::IdSource::Manual),
+        ] {
+            lyra_db::external_ids::upsert(
+                &mut copies.db,
+                copies.release,
+                "provider",
+                id_type,
+                "value",
+                source,
+            )?;
+        }
+
+        copies.change(|t| split_source(t, track, lossy, 1))??;
+
+        let ids: Vec<String> = lyra_db::external_ids::get_for_entity(&copies.db, copies.release)?
+            .into_iter()
+            .map(|id| id.id_type)
+            .collect();
+        assert_eq!(ids, ["pinned"], "a user's own ID stays");
+        Ok(())
+    }
+
+    #[test]
+    fn merging_split_copies_again_forgets_the_split() -> anyhow::Result<()> {
+        let mut copies = Copies::new()?;
+        let track = copies.track()?;
+        let lossless = copies.source(track, "song.flac", SourceCodec::Flac)?;
+        let lossy = copies.source(track, "song.mp3", SourceCodec::Mp3)?;
+        let split = copies.change(|t| split_source(t, track, lossy, 1))??;
+
+        copies
+            .db
+            .transaction_mut(|t| merge_tracks(t, track, split))?;
+
+        assert_eq!(copies.sources(track)?, HashSet::from([lossless, lossy]));
+        assert!(!lyra_db::dismissals::dismissed(
+            &copies.db,
+            &[lossless, lossy]
+        )?);
         Ok(())
     }
 }

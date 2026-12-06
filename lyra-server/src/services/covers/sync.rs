@@ -2452,7 +2452,11 @@ mod tests {
 
         async fn merge(&self) -> anyhow::Result<()> {
             self.db.write().await.transaction_mut(|t| {
-                crate::services::providers::merge_release_into_inside_tx(t, self.winner, self.loser)
+                crate::services::metadata::folding::merge_release_into_inside_tx(
+                    t,
+                    self.winner,
+                    self.loser,
+                )
             })?;
             Ok(())
         }

@@ -23,8 +23,8 @@ use lyra_db::external_ids::{
 /// One external ID value, as a provider names it.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct IdKey {
-    provider_id: String,
-    id_type: String,
+    pub(crate) provider_id: String,
+    pub(crate) id_type: String,
     value: String,
 }
 
@@ -55,20 +55,21 @@ impl IdValues {
         self.manual.extend(other.manual);
     }
 
-    /// Whether these values and `other` name different entities, so the
-    /// entities holding them cannot be one: they share no value, or a manual
-    /// value on one side is none of the other side's values.
-    fn conflicts_with(&self, other: &IdValues) -> bool {
-        let overrules = |own: &IdValues, other: &IdValues| {
-            !own.manual.is_empty() && own.manual.is_disjoint(&other.values)
+    /// Whether these values and the ones `others` hold together name different entities, so the
+    /// entities holding them cannot be one: they share no value, or a manual value on one side is
+    /// none of the other side's values.
+    fn conflicts_with(&self, others: &[&IdValues]) -> bool {
+        let none_shares = |own: &BTreeSet<String>, theirs: fn(&IdValues) -> &BTreeSet<String>| {
+            others.iter().all(|other| own.is_disjoint(theirs(other)))
         };
-        let manual_differs = !self.manual.is_empty()
-            && !other.manual.is_empty()
-            && self.manual.is_disjoint(&other.manual);
+        let others_manual = others.iter().any(|other| !other.manual.is_empty());
+        let manual_differs = others_manual
+            && !self.manual.is_empty()
+            && none_shares(&self.manual, |other| &other.manual);
         manual_differs
-            || overrules(self, other)
-            || overrules(other, self)
-            || self.values.is_disjoint(&other.values)
+            || (others_manual && none_shares(&self.values, |other| &other.manual))
+            || (!self.manual.is_empty() && none_shares(&self.manual, |other| &other.values))
+            || none_shares(&self.values, |other| &other.values)
     }
 }
 
@@ -222,13 +223,69 @@ impl LinkedIds {
     /// merge cannot be undone, while a missed one leaves a visible duplicate,
     /// which a merge suggestion offers. Single-member components are left out.
     pub(crate) fn components(&self) -> Vec<LinkedComponent<'_>> {
-        fn root(parents: &HashMap<DbId, DbId>, mut id: DbId) -> DbId {
-            while let Some(&parent) = parents.get(&id) {
-                id = parent;
-            }
-            id
-        }
+        self.components_of(&self.join(true).0)
+    }
 
+    /// Joins the entities that share an ID into components whatever their other IDs say, for a
+    /// caller that keeps the ones that conflict apart as it pairs them, by [`Self::conflict`].
+    pub(crate) fn linked_components(&self) -> Vec<LinkedComponent<'_>> {
+        self.components_of(&self.join(false).0)
+    }
+
+    /// Whether `entity` holds values naming another entity than the ones `group`, entities that
+    /// are one, hold together, as [`Self::components`] tells for a join.
+    pub(crate) fn conflict(&self, group: &[DbId], entity: DbId) -> bool {
+        let Some(own) = self.identities.get(&entity) else {
+            return false;
+        };
+        own.iter().any(|(id_type, values)| {
+            let held: Vec<&IdValues> = group
+                .iter()
+                .filter_map(|member| self.identities.get(member)?.get(id_type))
+                .collect();
+            !held.is_empty() && values.conflicts_with(&held)
+        })
+    }
+
+    /// The IDs among `keys` that link `entity` directly to any of `group`.
+    pub(crate) fn shared<'a>(
+        &'a self,
+        keys: &'a [&'a IdKey],
+        group: &'a [DbId],
+        entity: DbId,
+    ) -> impl Iterator<Item = &'a IdKey> + 'a {
+        keys.iter().copied().filter(move |&key| {
+            self.groups.get(key).is_some_and(|ids| {
+                ids.contains(&entity) && group.iter().any(|member| ids.contains(member))
+            })
+        })
+    }
+
+    fn components_of(&self, parents: &HashMap<DbId, DbId>) -> Vec<LinkedComponent<'_>> {
+        let mut components: BTreeMap<DbId, LinkedComponent<'_>> = BTreeMap::new();
+        for (key, ids) in &self.groups {
+            for &id in ids {
+                let component = components.entry(root(parents, id)).or_default();
+                if component.keys.last() != Some(&key) {
+                    component.keys.push(key);
+                }
+                component.ids.push(id);
+            }
+        }
+        components
+            .into_values()
+            .filter_map(|mut component| {
+                component.ids.sort();
+                component.ids.dedup();
+                (component.ids.len() > 1).then_some(component)
+            })
+            .collect()
+    }
+
+    /// The union-find of [`Self::components`], and the pairs it refused to join, or, without
+    /// `apart`, of [`Self::linked_components`].
+    fn join(&self, apart: bool) -> (HashMap<DbId, DbId>, BTreeSet<(DbId, DbId)>) {
+        let mut conflicts = BTreeSet::new();
         let mut parents: HashMap<DbId, DbId> = HashMap::new();
         let mut root_identities = self.identities.clone();
         for (key, ids) in &self.groups {
@@ -249,13 +306,16 @@ impl LinkedIds {
                         .iter()
                         .find_map(|(id_type, values)| {
                             let first_values = first_ids.get(id_type)?;
-                            first_values
-                                .conflicts_with(values)
-                                .then_some((id_type, first_values, values))
+                            values.conflicts_with(&[first_values]).then_some((
+                                id_type,
+                                first_values,
+                                values,
+                            ))
                         })
                 });
-                if let Some(((provider_id, id_type), first_values, values)) = conflict {
-                    tracing::warn!(
+                if apart && let Some(((provider_id, id_type), first_values, values)) = conflict {
+                    conflicts.insert((first.min(id), first.max(id)));
+                    tracing::debug!(
                         external_id = ?key,
                         first = first.0,
                         other = id.0,
@@ -277,26 +337,15 @@ impl LinkedIds {
                 parents.insert(joined, kept);
             }
         }
-
-        let mut components: BTreeMap<DbId, LinkedComponent<'_>> = BTreeMap::new();
-        for (key, ids) in &self.groups {
-            for &id in ids {
-                let component = components.entry(root(&parents, id)).or_default();
-                if component.keys.last() != Some(&key) {
-                    component.keys.push(key);
-                }
-                component.ids.push(id);
-            }
-        }
-        components
-            .into_values()
-            .filter_map(|mut component| {
-                component.ids.sort();
-                component.ids.dedup();
-                (component.ids.len() > 1).then_some(component)
-            })
-            .collect()
+        (parents, conflicts)
     }
+}
+
+fn root(parents: &HashMap<DbId, DbId>, mut id: DbId) -> DbId {
+    while let Some(&parent) = parents.get(&id) {
+        id = parent;
+    }
+    id
 }
 
 #[cfg(test)]
@@ -318,7 +367,10 @@ mod tests {
             links
         };
 
-        assert!(!joined(&pair("first", "second")), "a conflict blocks the link");
+        assert!(
+            !joined(&pair("first", "second")),
+            "a conflict blocks the link"
+        );
         assert!(
             !joined(&pair("second", "first")),
             "whichever of the two links"
@@ -348,14 +400,7 @@ mod tests {
         let mut links = LinkedIds::default();
         for (entity, value) in [(DbId(1), "one"), (DbId(2), "two"), (DbId(3), "two")] {
             links.add(entity, "provider", "id", "shared", IdSource::Resolved, true);
-            links.add(
-                entity,
-                "other",
-                "id",
-                value,
-                IdSource::Resolved,
-                false,
-            );
+            links.add(entity, "other", "id", value, IdSource::Resolved, false);
         }
 
         let components = links.components();

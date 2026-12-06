@@ -10,6 +10,7 @@
 //! runs the operations in order, each resolving and checking what it names against what the ones
 //! before it staged, and any failure rolls the whole set back.
 
+mod copies;
 mod external_ids;
 mod merge;
 #[cfg(any(test, feature = "testing"))]
@@ -358,6 +359,41 @@ fn preview_change(
             loser_ids,
             ..
         } => ChangePreview::Merge(merge::preview(db, context, winner_id, loser_ids)?),
+        MetadataChange::SetPrimarySource {
+            track_id,
+            source_id,
+        } => {
+            let (current_source_id, pinned) =
+                copies::preview_set_primary(db, context, track_id, source_id.as_deref())?;
+            ChangePreview::SetPrimarySource {
+                track_id: track_id.clone(),
+                source_id: source_id.clone(),
+                current_source_id,
+                pinned,
+            }
+        }
+        MetadataChange::SplitSource {
+            track_id,
+            source_id,
+        } => {
+            copies::preview_split(db, context, track_id, source_id)?;
+            ChangePreview::SplitSource {
+                track_id: track_id.clone(),
+                source_id: source_id.clone(),
+            }
+        }
+        MetadataChange::DismissMergeSuggestion { release_ids } => {
+            copies::preview_dismiss(db, context, release_ids)?;
+            ChangePreview::DismissMergeSuggestion {
+                release_ids: release_ids.clone(),
+            }
+        }
+        MetadataChange::RestoreMergeSuggestion { release_ids } => {
+            ChangePreview::RestoreMergeSuggestion {
+                release_ids: release_ids.clone(),
+                dismissed: copies::preview_restore(db, context, release_ids)?,
+            }
+        }
         MetadataChange::RenameGenre { genre_id, name, .. } => ChangePreview::RenameGenre {
             genre_id: genre_id.clone(),
             name: name.trim().to_string(),
@@ -453,6 +489,38 @@ fn apply_change(
             ChangeResult::Merge(merge::apply(
                 t, context, winner_id, loser_ids, expected, merges,
             )?)
+        }
+        MetadataChange::SetPrimarySource {
+            track_id,
+            source_id,
+        } => {
+            let (source_id, pinned) =
+                copies::apply_set_primary(t, context, track_id, source_id.as_deref())?;
+            ChangeResult::SetPrimarySource {
+                track_id: track_id.clone(),
+                source_id,
+                pinned,
+            }
+        }
+        MetadataChange::SplitSource {
+            track_id,
+            source_id,
+        } => ChangeResult::SplitSource {
+            track_id: track_id.clone(),
+            source_id: source_id.clone(),
+            new_track_id: copies::apply_split(t, context, track_id, source_id)?,
+        },
+        MetadataChange::DismissMergeSuggestion { release_ids } => {
+            copies::apply_dismiss(t, context, release_ids)?;
+            ChangeResult::DismissMergeSuggestion {
+                release_ids: release_ids.clone(),
+            }
+        }
+        MetadataChange::RestoreMergeSuggestion { release_ids } => {
+            ChangeResult::RestoreMergeSuggestion {
+                release_ids: release_ids.clone(),
+                restored: copies::apply_restore(t, context, release_ids)?,
+            }
         }
         MetadataChange::RenameGenre {
             genre_id,

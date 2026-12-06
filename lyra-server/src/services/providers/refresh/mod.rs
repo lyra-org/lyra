@@ -180,13 +180,13 @@ fn context_with_options(
 
 /// What release deduplication reads of the providers' declarations, taken before the database
 /// write lock.
-struct ReleaseDedupDeclarations {
-    release_ids: DeclaredIds,
-    unique_track_id_pairs: HashSet<(String, String)>,
+pub(crate) struct ReleaseDedupDeclarations {
+    pub(crate) release_ids: DeclaredIds,
+    pub(crate) unique_track_id_pairs: HashSet<(String, String)>,
 }
 
 impl ReleaseDedupDeclarations {
-    fn of(registry: &ProviderRegistry) -> Self {
+    pub(crate) fn of(registry: &ProviderRegistry) -> Self {
         Self {
             release_ids: registry.declared_ids(EntityType::Release),
             unique_track_id_pairs: registry.unique_track_id_pairs(),
@@ -212,9 +212,6 @@ fn deduplicate_release_scope_locked(
     provider_scope: &HashSet<String>,
     declarations: &ReleaseDedupDeclarations,
 ) -> bool {
-    if !declarations.release_ids.has_unique() {
-        return false;
-    }
     match deduplicate_releases_by_external_id(
         db_write,
         library_db_id,

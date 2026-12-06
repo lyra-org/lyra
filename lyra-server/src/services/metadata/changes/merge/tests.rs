@@ -54,6 +54,10 @@ use crate::services::{
             },
         },
         cleanup::deduplicate_artists_by_external_id,
+        folding::{
+            FoldedTrack,
+            MovedDisc,
+        },
         id_links::DeclaredIds,
         layers::{
             ProviderArtist,
@@ -946,8 +950,18 @@ async fn releases_merge_in_one_library_and_preview_reports_shared_numbers() -> a
 
     let preview = preview(&admin, &winner_id, std::slice::from_ref(&loser_id)).await?;
     assert_eq!(
-        preview.track_collisions,
-        [TrackCollision { disc: 1, track: 1 }]
+        preview.release_plans,
+        [ReleaseMergePlan {
+            loser_id: loser_id.clone(),
+            folded_tracks: Vec::new(),
+            moved_discs: vec![MovedDisc {
+                from: 1,
+                to: 2,
+                new: true
+            }],
+            kept_apart: Vec::new(),
+        }],
+        "the loser's disc holds other tracks, so it becomes a disc of its own"
     );
     assert_eq!(preview.outcome.counts.tracks, 2);
     assert_eq!(preview.kept_external_ids.len(), 1);
@@ -986,11 +1000,12 @@ async fn releases_merge_in_one_library_and_preview_reports_shared_numbers() -> a
 }
 
 #[tokio::test]
-async fn releases_in_different_libraries_or_with_the_same_track_stay_apart() -> anyhow::Result<()> {
+async fn releases_in_different_libraries_stay_apart_and_the_same_track_folds() -> anyhow::Result<()>
+{
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let admin = admin().await?;
-    let (winner, elsewhere, both, same_track) = {
+    let (winner, elsewhere, both, same_track, tracks) = {
         let mut db = STATE.db.write().await;
         let a = insert_library(&mut db, "A", "/a")?;
         let b = insert_library(&mut db, "B", "/b")?;
@@ -1005,8 +1020,10 @@ async fn releases_in_different_libraries_or_with_the_same_track_stay_apart() -> 
         let elsewhere = release(&mut db, &[b])?;
         let both = release(&mut db, &[a, b])?;
         let same_track = release(&mut db, &[a])?;
-        for owner in [winner, same_track] {
-            let track = insert_track(&mut db, "Track")?;
+        let mut tracks = Vec::new();
+        for (owner, title) in [(winner, "Track"), (same_track, "Track (Remaster)")] {
+            let track = insert_track(&mut db, title)?;
+            save_layer(&mut db, track, "local", json!({"track": 1}))?;
             lyra_db::releases::link_track(&mut *db, owner, track)?;
             lyra_db::external_ids::upsert(
                 &mut db,
@@ -1016,8 +1033,9 @@ async fn releases_in_different_libraries_or_with_the_same_track_stay_apart() -> 
                 "shared",
                 IdSource::Resolved,
             )?;
+            tracks.push(track);
         }
-        (winner, elsewhere, both, same_track)
+        (winner, elsewhere, both, same_track, tracks)
     };
 
     for loser in [elsewhere, both] {
@@ -1028,12 +1046,27 @@ async fn releases_in_different_libraries_or_with_the_same_track_stay_apart() -> 
     }
 
     let db = STATE.db.read().await;
-    let pairs = HashSet::from([("provider".to_string(), "recording_id".to_string())]);
-    assert!(matches!(
-        check_releases(&db, winner, &[same_track], &pairs),
-        Err(ChangeError::Conflict(_))
-    ));
-    check_releases(&db, winner, &[same_track], &HashSet::new())?;
+    let context = ChangeContext {
+        principal: admin.clone(),
+        unique_track_ids: HashSet::from([("provider".to_string(), "recording_id".to_string())]),
+        runs: None,
+    };
+    let targets = Targets {
+        kind: MergeKind::Release,
+        winner,
+        losers: vec![same_track],
+    };
+    let plans = release_plans(&*db, &context, &targets)?;
+    assert_eq!(
+        plans[0].folded_tracks,
+        [FoldedTrack {
+            track_id: public_id(&db, tracks[0]),
+            folded_track_id: public_id(&db, tracks[1]),
+            disc: 1,
+            track: 1,
+        }],
+        "a shared unique track ID folds the tracks into one"
+    );
     Ok(())
 }
 
@@ -1181,6 +1214,34 @@ async fn a_failing_loser_rolls_back_every_loser() -> anyhow::Result<()> {
     assert!(failed.is_err());
     assert_eq!(genre_count(&db)?, 3);
     assert_eq!(nodes_of_kind(&db, "GenreAlias")?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_track_merge_forgets_what_providers_resolved_a_release_it_reshapes() -> anyhow::Result<()> {
+    let mut db = lyra_db::test_db::new_test_db()?;
+    let release = insert_release(&mut db, "Album")?;
+    let mut tracks = Vec::new();
+    for _ in 0..2 {
+        let track = insert_track(&mut db, "Song")?;
+        let mut stored = lyra_db::tracks::get_by_id(&db, track)?.expect("track");
+        stored.track = Some(1);
+        lyra_db::tracks::update(&mut db, &stored)?;
+        lyra_db::fixtures::link_track(&mut db, release, track)?;
+        tracks.push(track);
+    }
+    lyra_db::external_ids::upsert(
+        &mut db,
+        release,
+        "provider",
+        "release_id",
+        "edition",
+        IdSource::Resolved,
+    )?;
+
+    db.transaction_mut(|t| merge_into(t, MergeKind::Track, tracks[0], tracks[1]))?;
+
+    assert!(lyra_db::external_ids::get_for_entity(&db, release)?.is_empty());
     Ok(())
 }
 

@@ -102,11 +102,6 @@ pub(crate) use admin::{
     update_provider,
 };
 pub(crate) use capture::run_capture;
-pub(crate) use dedup::{
-    collect_track_unique_ids,
-    merge_release_into_inside_tx,
-    release_library_ids,
-};
 #[cfg(test)]
 pub(crate) use links::IdLinkGenerator;
 pub(crate) use links::{
@@ -260,11 +255,9 @@ pub(crate) struct EntityRefreshOptions {
 
 #[cfg(test)]
 mod tests {
-    use super::dedup::{
-        deduplicate_releases_by_external_id,
-        merge_release_into_inside_tx,
-    };
+    use super::dedup::deduplicate_releases_by_external_id;
     use super::refresh::resolve_library_id_for_entity;
+    use crate::services::metadata::folding::merge_release_into_inside_tx;
     use crate::services::metadata::id_links::DeclaredIds;
     use crate::services::metadata::merge_journal::MergeJournal;
     use agdb::{
@@ -774,7 +767,10 @@ mod tests {
         }
         let unique = DeclaredIds::unique([("provider", "release_id")]);
         assert_eq!(
-            super::dedup::select_release_merge_winner(&db, &[in_both, first, second])?,
+            crate::services::metadata::folding::select_release_merge_winner(
+                &db,
+                &[in_both, first, second]
+            )?,
             in_both
         );
 
@@ -843,8 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn deduplicate_releases_skips_merge_when_tracks_have_overlapping_unique_ids()
-    -> anyhow::Result<()> {
+    fn deduplicate_releases_folds_tracks_sharing_a_unique_id() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let library_db_id = insert_library(&mut db, "Music", "/music")?;
         let release_a = insert_release(&mut db, "Full Release")?;
@@ -905,8 +900,13 @@ mod tests {
             None,
             &MergeJournal::default(),
         )?;
-        assert_eq!(merged, 0);
-        assert_eq!(release_ids_for_library(&db, library_db_id)?.len(), 2);
+        assert_eq!(merged, 1);
+        assert_eq!(release_ids_for_library(&db, library_db_id)?, [release_a]);
+        let tracks: HashSet<DbId> = lyra_db::tracks::get_direct(&db, release_a)?
+            .into_iter()
+            .filter_map(|track| track.db_id.map(DbId::from))
+            .collect();
+        assert_eq!(tracks, HashSet::from([track_a1, track_a2]));
 
         Ok(())
     }
@@ -1074,14 +1074,13 @@ mod tests {
     }
 
     #[test]
-    fn deduplicate_releases_checks_overlap_against_the_tracks_a_winner_absorbed()
-    -> anyhow::Result<()> {
+    fn deduplicate_releases_folds_a_track_a_winner_absorbed_into_its_return() -> anyhow::Result<()>
+    {
         for order in LINK_ORDERS {
             let mut db = new_test_db()?;
             let library_db_id = insert_library(&mut db, "Music", "/music")?;
-            // The left release wins ties and absorbs the bridge first, whose
-            // recording returns on the right one.
-            insert_bridged_releases(
+            // The left release wins ties; the bridge's recording returns on the right one.
+            let releases = insert_bridged_releases(
                 &mut db,
                 library_db_id,
                 order,
@@ -1090,8 +1089,9 @@ mod tests {
             )?;
 
             let merged = deduplicate_bridged_releases(&mut db, library_db_id)?;
-            assert_eq!(merged, 1, "{order:?}");
-            assert_eq!(release_ids_for_library(&db, library_db_id)?.len(), 2);
+            assert_eq!(merged, 2, "{order:?}");
+            assert_eq!(release_ids_for_library(&db, library_db_id)?, [releases[0]]);
+            assert_eq!(lyra_db::tracks::get_direct(&db, releases[0])?.len(), 2);
         }
         Ok(())
     }
@@ -1189,7 +1189,10 @@ mod tests {
         assert_eq!(deduplicate_bridged_releases(&mut db, library_db_id)?, 1);
         let remaining = release_ids_for_library(&db, library_db_id)?;
         assert_eq!(remaining.len(), 2);
-        assert!(remaining.contains(&releases[0]), "the left release stays apart");
+        assert!(
+            remaining.contains(&releases[0]),
+            "the left release stays apart"
+        );
         Ok(())
     }
 
@@ -1250,6 +1253,316 @@ mod tests {
             assert_eq!(remaining.len(), 2, "{odd}");
             assert!(remaining.contains(&releases[odd]), "{odd}");
         }
+        Ok(())
+    }
+
+    /// A release of `library` holding, on each disc `discs` names, tracks titled as it says, each
+    /// with a file source of its own. Returns the release and its tracks, in order.
+    fn numbered_release(
+        db: &mut DbAny,
+        library: DbId,
+        title: &str,
+        discs: &[(u32, &[&str])],
+    ) -> anyhow::Result<(DbId, Vec<DbId>)> {
+        let release = insert_release(db, title)?;
+        connect(db, library, release)?;
+        let mut held = Vec::new();
+        for &(disc, titles) in discs {
+            for (number, track_title) in (1..).zip(titles) {
+                let track = insert_track(db, track_title)?;
+                let mut stored = tracks::get_by_id(&*db, track)?.expect("track");
+                stored.disc = Some(disc);
+                stored.track = Some(number);
+                stored.duration_ms = Some(180_000 + track_title.len() as u64 * 7_000);
+                tracks::update(db, &stored)?;
+                lyra_db::fixtures::link_track(db, release, track)?;
+                let name = format!("{title}-{}/{disc}-{number}.flac", release.0);
+                let entry = lyra_db::fixtures::insert_file_entry(db, library, &name)?;
+                lyra_db::fixtures::insert_track_source(db, track, entry, &name)?;
+                held.push(track);
+            }
+        }
+        Ok((release, held))
+    }
+
+    fn set_release_id(db: &mut DbAny, release: DbId, value: &str) -> anyhow::Result<()> {
+        external_ids::upsert(
+            db,
+            release,
+            "provider",
+            "release_id",
+            value,
+            IdSource::Resolved,
+        )?;
+        Ok(())
+    }
+
+    fn set_barcode(db: &mut DbAny, release: DbId, barcode: &str) -> anyhow::Result<()> {
+        let mut stored = releases::get_by_id(&*db, release)?.expect("release");
+        stored.barcode = Some(barcode.to_string());
+        releases::update(db, &stored)
+    }
+
+    fn dedup(db: &mut DbAny, library: DbId) -> anyhow::Result<u32> {
+        deduplicate_releases_by_external_id(
+            db,
+            library,
+            &DeclaredIds::unique([("provider", "release_id")]),
+            &HashSet::new(),
+            None,
+            &MergeJournal::default(),
+        )
+    }
+
+    fn source_count(db: &DbAny, track: DbId) -> anyhow::Result<usize> {
+        Ok(lyra_db::graph::neighbor_ids(db, track, "TrackSource")?.len())
+    }
+
+    const REGULAR: [&str; 11] = [
+        "Opening", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth", "Ninth",
+        "Tenth", "Closing",
+    ];
+    const BONUS: [&str; 2] = ["Bonus Song", "Hidden Song"];
+
+    #[test]
+    fn a_separately_ripped_bonus_disc_folds_into_the_disc_it_repeats() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = insert_library(&mut db, "Music", "/music")?;
+        let (album, album_tracks) =
+            numbered_release(&mut db, library, "Album", &[(1, &REGULAR), (2, &BONUS)])?;
+        let (bonus, _) = numbered_release(&mut db, library, "Album Bonus", &[(1, &BONUS)])?;
+        set_release_id(&mut db, album, "same-release")?;
+        set_release_id(&mut db, bonus, "same-release")?;
+
+        assert_eq!(dedup(&mut db, library)?, 1);
+
+        assert_eq!(release_ids_for_library(&db, library)?, [album]);
+        assert_eq!(tracks::get_direct(&db, album)?.len(), 13);
+        for &track in &album_tracks[..11] {
+            assert_eq!(source_count(&db, track)?, 1);
+        }
+        for &track in &album_tracks[11..] {
+            assert_eq!(source_count(&db, track)?, 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn releases_sharing_an_id_stay_apart_when_a_track_differs() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = insert_library(&mut db, "Music", "/music")?;
+        let (album, _) = numbered_release(&mut db, library, "Album", &[(1, &["Song", "Other"])])?;
+        let (instrumental, _) = numbered_release(
+            &mut db,
+            library,
+            "Album",
+            &[(1, &["Song (Instrumental)", "Other (Instrumental)"])],
+        )?;
+        set_release_id(&mut db, album, "same-release")?;
+        set_release_id(&mut db, instrumental, "same-release")?;
+
+        assert_eq!(dedup(&mut db, library)?, 0);
+        assert_eq!(release_ids_for_library(&db, library)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn copies_sharing_a_barcode_fold_only_with_one_tracklist() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = insert_library(&mut db, "Music", "/music")?;
+        let (flac, flac_tracks) =
+            numbered_release(&mut db, library, "Album", &[(1, &["One", "Two"])])?;
+        let (copy, _) = numbered_release(&mut db, library, "Album", &[(1, &["One", "Two"])])?;
+        let (longer, _) =
+            numbered_release(&mut db, library, "Album", &[(1, &["One", "Two", "Three"])])?;
+        for release in [flac, copy] {
+            set_barcode(&mut db, release, "0 12345 67890 5")?;
+        }
+        set_barcode(&mut db, longer, "012345678905")?;
+
+        assert_eq!(dedup(&mut db, library)?, 1);
+
+        let remaining = release_ids_for_library(&db, library)?;
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&longer));
+        let kept = remaining
+            .into_iter()
+            .find(|&id| id != longer)
+            .expect("kept");
+        assert_eq!(tracks::get_direct(&db, kept)?.len(), 2);
+        let kept_tracks: Vec<DbId> = tracks::get_direct(&db, kept)?
+            .into_iter()
+            .filter_map(|track| track.db_id.map(Into::into))
+            .collect();
+        for track in kept_tracks {
+            assert_eq!(source_count(&db, track)?, 2);
+        }
+        let _ = flac_tracks;
+        Ok(())
+    }
+
+    #[test]
+    fn differing_barcodes_keep_releases_sharing_an_id_apart() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = insert_library(&mut db, "Music", "/music")?;
+        let (first, _) = numbered_release(&mut db, library, "Album", &[(1, &["One"])])?;
+        let (second, _) = numbered_release(&mut db, library, "Album", &[(1, &["One"])])?;
+        set_release_id(&mut db, first, "same-release")?;
+        set_release_id(&mut db, second, "same-release")?;
+        set_barcode(&mut db, first, "012345678905")?;
+        set_barcode(&mut db, second, "098765432109")?;
+
+        assert_eq!(dedup(&mut db, library)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_release_another_barcode_keeps_from_the_winner_still_pairs_with_the_rest()
+    -> anyhow::Result<()> {
+        // Each order, so the album is first in its group in one of them.
+        for album_first in [true, false] {
+            let mut db = new_test_db()?;
+            let library = insert_library(&mut db, "Music", "/music")?;
+            let album_tracks: &[&str] = &["One", "Two", "Three"];
+            let mut insert = |tracks: &[&str]| -> anyhow::Result<DbId> {
+                Ok(numbered_release(&mut db, library, "Album", &[(1, tracks)])?.0)
+            };
+            let (album, copy, barcoded) = if album_first {
+                let album = insert(album_tracks)?;
+                (
+                    album,
+                    insert(&["One", "Other"])?,
+                    insert(&["One", "Other"])?,
+                )
+            } else {
+                let barcoded = insert(&["One", "Other"])?;
+                let copy = insert(&["One", "Other"])?;
+                (insert(album_tracks)?, copy, barcoded)
+            };
+            for release in [album, copy, barcoded] {
+                set_release_id(&mut db, release, "same-release")?;
+            }
+            set_barcode(&mut db, album, "012345678905")?;
+            set_barcode(&mut db, barcoded, "098765432109")?;
+
+            assert_eq!(dedup(&mut db, library)?, 1, "{album_first}");
+            let remaining = release_ids_for_library(&db, library)?;
+            assert_eq!(remaining.len(), 2, "{album_first}");
+            assert!(remaining.contains(&album), "{album_first}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_dismissed_pair_stays_apart() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = insert_library(&mut db, "Music", "/music")?;
+        let (first, _) = numbered_release(&mut db, library, "Album", &[(1, &["One"])])?;
+        let (second, _) = numbered_release(&mut db, library, "Album", &[(1, &["One"])])?;
+        set_release_id(&mut db, first, "same-release")?;
+        set_release_id(&mut db, second, "same-release")?;
+        lyra_db::dismissals::dismiss(&mut db, &[first, second], 1)?;
+
+        assert_eq!(dedup(&mut db, library)?, 0);
+
+        lyra_db::dismissals::restore(&mut db, &[first, second])?;
+        assert_eq!(dedup(&mut db, library)?, 1);
+        Ok(())
+    }
+
+    fn set_id(db: &mut DbAny, release: DbId, id_type: &str, value: &str) -> anyhow::Result<()> {
+        external_ids::upsert(db, release, "provider", id_type, value, IdSource::Resolved)?;
+        Ok(())
+    }
+
+    fn dedup_both_types(db: &mut DbAny, library: DbId) -> anyhow::Result<u32> {
+        deduplicate_releases_by_external_id(
+            db,
+            library,
+            &DeclaredIds::unique([("provider", "release_id"), ("provider", "catalog_id")]),
+            &HashSet::new(),
+            None,
+            &MergeJournal::default(),
+        )
+    }
+
+    #[test]
+    fn a_blank_id_links_nothing() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = insert_library(&mut db, "Music", "/music")?;
+        let (album, _) = numbered_release(&mut db, library, "Album", &[(1, &["One", "Two"])])?;
+        let (longer, _) =
+            numbered_release(&mut db, library, "Album", &[(1, &["One", "Two", "Three"])])?;
+        for release in [album, longer] {
+            set_release_id(&mut db, release, " ")?;
+            set_barcode(&mut db, release, "012345678905")?;
+        }
+
+        assert_eq!(
+            dedup(&mut db, library)?,
+            0,
+            "only the barcode links them, and their tracklists differ"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_release_links_the_winner_only_by_what_they_share() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = insert_library(&mut db, "Music", "/music")?;
+        let (album, _) =
+            numbered_release(&mut db, library, "Album", &[(1, &["One", "Two", "Three"])])?;
+        let (live, _) = numbered_release(&mut db, library, "Live", &[(1, &["Live 1", "Live 2"])])?;
+        let (shorter, _) = numbered_release(&mut db, library, "Album", &[(1, &["One", "Two"])])?;
+        set_id(&mut db, album, "release_id", "album")?;
+        set_id(&mut db, live, "release_id", "album")?;
+        set_id(&mut db, live, "catalog_id", "live")?;
+        set_id(&mut db, shorter, "catalog_id", "live")?;
+        for release in [album, shorter] {
+            set_barcode(&mut db, release, "012345678905")?;
+        }
+
+        assert_eq!(
+            dedup_both_types(&mut db, library)?,
+            0,
+            "the album and the shorter copy share only a barcode, whatever links them through the \
+             live release"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_release_bringing_an_id_links_the_ones_waiting_on_it() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = insert_library(&mut db, "Music", "/music")?;
+        let tracks: &[&str] = &["One", "Two"];
+        let (first, _) = numbered_release(&mut db, library, "Album", &[(1, tracks)])?;
+        let (second, _) = numbered_release(&mut db, library, "Album", &[(1, tracks)])?;
+        let (third, _) = numbered_release(&mut db, library, "Album", &[(1, tracks)])?;
+        set_id(&mut db, first, "release_id", "one")?;
+        set_id(&mut db, second, "release_id", "one")?;
+        set_id(&mut db, second, "catalog_id", "two")?;
+        set_id(&mut db, third, "catalog_id", "two")?;
+
+        assert_eq!(dedup_both_types(&mut db, library)?, 2);
+        assert_eq!(release_ids_for_library(&db, library)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dismissal_holds_against_what_its_release_merges_into() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library = insert_library(&mut db, "Music", "/music")?;
+        let mut releases = Vec::new();
+        for _ in 0..3 {
+            let (release, _) = numbered_release(&mut db, library, "Album", &[(1, &["One"])])?;
+            set_release_id(&mut db, release, "same-release")?;
+            releases.push(release);
+        }
+        lyra_db::dismissals::dismiss(&mut db, &releases[1..], 1)?;
+
+        assert_eq!(dedup(&mut db, library)?, 1);
+        assert_eq!(release_ids_for_library(&db, library)?.len(), 2);
         Ok(())
     }
 }

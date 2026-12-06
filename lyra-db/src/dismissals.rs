@@ -95,6 +95,45 @@ pub fn restore(db: &mut impl DbAccess, members: &[DbId]) -> anyhow::Result<bool>
     Ok(true)
 }
 
+/// Hands the dismissals naming `from` to `to`, as `from` merges into it: each names `to` in its
+/// place, but one naming both, which the merge overrides, only loses `from`, and one naming what
+/// another already names goes.
+pub fn hand_over(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<()> {
+    let mut dismissals = of_member(db, from)?;
+    let mut repeated = Vec::new();
+    for &dismissal in &dismissals {
+        let mut named = members(db, dismissal)?;
+        named.remove(&from);
+        let named_to = !named.insert(to);
+        let mut alike = false;
+        for other in of_member(db, to)? {
+            if other != dismissal && members(db, other)? == named {
+                alike = true;
+                break;
+            }
+        }
+        if alike {
+            repeated.push(dismissal);
+            continue;
+        }
+        super::graph::remove_edges_between(db, dismissal, from)?;
+        if !named_to {
+            db.exec_mut(
+                QueryBuilder::insert()
+                    .edges()
+                    .from(dismissal)
+                    .to(to)
+                    .query(),
+            )?;
+        }
+    }
+    if !repeated.is_empty() {
+        dismissals.retain(|dismissal| !repeated.contains(dismissal));
+        db.exec_mut(QueryBuilder::remove().ids(repeated).query())?;
+    }
+    collect(db, &dismissals)
+}
+
 /// The dismissals naming any of `ids`, for [`collect`] once they are removed.
 pub(crate) fn around(db: &impl DbAccess, ids: &[DbId]) -> anyhow::Result<Vec<DbId>> {
     let mut dismissals = Vec::new();
@@ -154,6 +193,47 @@ mod tests {
         db.transaction_mut(|t| dismiss(t, &[first, third], 3))?;
         assert!(db.transaction_mut(|t| restore(t, &[third, first]))?);
         assert!(!dismissed(&db, &[first, third])?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_merged_members_dismissals_pass_to_what_it_merged_into() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let [kept, merged, other] = [
+            insert_release(&mut db, "Kept")?,
+            insert_release(&mut db, "Merged")?,
+            insert_release(&mut db, "Other")?,
+        ];
+        db.transaction_mut(|t| dismiss(t, &[merged, other], 1))?;
+        db.transaction_mut(|t| dismiss(t, &[merged, kept], 2))?;
+
+        db.transaction_mut(|t| hand_over(t, merged, kept))?;
+
+        assert!(dismissed(&db, &[kept, other])?);
+        assert!(of_member(&db, merged)?.is_empty());
+        assert_eq!(
+            of_member(&db, kept)?.len(),
+            1,
+            "the dismissal the merge overrode went"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dismissals_a_merge_makes_alike_become_one() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let [kept, merged, other] = [
+            insert_release(&mut db, "Kept")?,
+            insert_release(&mut db, "Merged")?,
+            insert_release(&mut db, "Other")?,
+        ];
+        db.transaction_mut(|t| dismiss(t, &[kept, other], 1))?;
+        db.transaction_mut(|t| dismiss(t, &[merged, other], 2))?;
+
+        db.transaction_mut(|t| hand_over(t, merged, kept))?;
+
+        assert!(dismissed(&db, &[kept, other])?);
+        assert_eq!(of_member(&db, other)?.len(), 1);
         Ok(())
     }
 }

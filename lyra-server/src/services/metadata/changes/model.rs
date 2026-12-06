@@ -14,10 +14,13 @@ use serde::{
 };
 use serde_json::Value;
 
-use crate::services::metadata::editing::model::{
-    MetadataChangeRequest,
-    MetadataFieldDiff,
-    MetadataSnapshot,
+use crate::services::metadata::{
+    editing::model::{
+        MetadataChangeRequest,
+        MetadataFieldDiff,
+        MetadataSnapshot,
+    },
+    folding,
 };
 
 /// One curation change. The `expected` of an operation is what preview reported for it: applying
@@ -68,6 +71,27 @@ pub(crate) enum MetadataChange {
         /// The `manual_fills` preview reported.
         expected: Option<Vec<ManualFill>>,
     },
+    /// Makes `source_id` the primary of the track's copies: the one it plays first and whose tags
+    /// author its scanned metadata, by the next sync. The choice holds through later scans; a
+    /// `null` `source_id` lets the track pick its best copy again: lossless over lossy, then the
+    /// higher bit depth, sample rate and bitrate, then a file of its own over a CUE segment.
+    SetPrimarySource {
+        track_id: String,
+        source_id: Option<String>,
+    },
+    /// Splits the source `source_id` off its track into a track of its own on the same releases,
+    /// which the next sync derives from the file. What users attached stays on the track. The two
+    /// stay apart through later scans and merges.
+    SplitSource { track_id: String, source_id: String },
+    /// Records that the releases a merge suggestion names are distinct: it is no longer
+    /// suggested, and no automatic merge joins them.
+    DismissMergeSuggestion {
+        /// Two or more releases.
+        release_ids: Vec<String>,
+    },
+    /// Withdraws the dismissal naming every one of the releases, so they are suggested and merged
+    /// automatically again where the evidence holds.
+    RestoreMergeSuggestion { release_ids: Vec<String> },
     /// Renames a genre, trimming the name. A change beyond letter case keeps the old name as an
     /// alias, so tags and providers using it still land on this genre, and drops an alias of this
     /// genre holding the new name.
@@ -95,7 +119,13 @@ impl MetadataChange {
 
     /// Whether the change stays off libraries a sync, refresh or purge is running on.
     pub(super) fn needs_run_check(&self) -> bool {
-        matches!(self, Self::Merge { .. } | Self::RenameGenre { .. })
+        matches!(
+            self,
+            Self::Merge { .. }
+                | Self::RenameGenre { .. }
+                | Self::SetPrimarySource { .. }
+                | Self::SplitSource { .. }
+        )
     }
 
     /// The public IDs of the entities the change works on.
@@ -113,6 +143,13 @@ impl MetadataChange {
                 .chain(loser_ids)
                 .map(String::as_str)
                 .collect(),
+            Self::SetPrimarySource { track_id, .. } | Self::SplitSource { track_id, .. } => {
+                vec![track_id]
+            }
+            Self::DismissMergeSuggestion { release_ids }
+            | Self::RestoreMergeSuggestion { release_ids } => {
+                release_ids.iter().map(String::as_str).collect()
+            }
             Self::RenameGenre { genre_id, .. } => vec![genre_id],
         }
     }
@@ -157,6 +194,7 @@ pub(crate) struct ManualFill {
 pub(crate) enum MergeKind {
     Artist,
     Release,
+    Track,
     Genre,
     Label,
 }
@@ -166,6 +204,7 @@ impl MergeKind {
         match self {
             Self::Artist => "artist",
             Self::Release => "release",
+            Self::Track => "track",
             Self::Genre => "genre",
             Self::Label => "label",
         }
@@ -181,6 +220,8 @@ pub(crate) struct MergeCounts {
     pub(crate) releases: usize,
     /// Tracks credited to the losers, or on the losing releases.
     pub(crate) tracks: usize,
+    /// The losing tracks' sources, which the winner holds as further copies of itself.
+    pub(crate) sources: usize,
     /// Parent and child genres of the losers.
     pub(crate) relatives: usize,
 }
@@ -202,22 +243,20 @@ pub(crate) struct KeptExternalId {
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct TrackCollision {
-    pub(crate) disc: u32,
-    pub(crate) track: u32,
-}
-
-#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct MergePreview {
     #[serde(flatten)]
     pub(crate) outcome: MergeOutcome,
     /// The differing external IDs the winner would keep as aliases.
     pub(crate) kept_external_ids: Vec<KeptExternalId>,
-    /// Disc and track numbers more than one of the releases hold. They don't block the merge, as
-    /// split discs share them.
-    pub(crate) track_collisions: Vec<TrackCollision>,
+    /// For a release merge, how each loser's tracks combine with the winner's. Tracks at one
+    /// position that are the same track, by a unique ID or by their tags and lengths, fold into
+    /// one. A disc of other tracks becomes a disc of its own, unless it repeats another of the
+    /// winner's; a disc holding some same and some other tracks keeps the others beside the
+    /// winner's.
+    pub(crate) release_plans: Vec<folding::ReleaseMergePlan>,
+    /// For a track merge, the releases holding no track but losers, which go with them.
+    pub(crate) removed_release_ids: Vec<String>,
     /// The locked entities among the winner and losers. A merge overrides a loser's lock.
     pub(crate) locked_ids: Vec<String>,
     /// The manual values the winner would take from a loser, ordered by key.
@@ -255,6 +294,26 @@ pub(crate) enum ChangePreview {
         id_value: String,
     },
     Merge(MergePreview),
+    SetPrimarySource {
+        track_id: String,
+        source_id: Option<String>,
+        /// The track's primary source now.
+        current_source_id: Option<String>,
+        /// Whether a user chose the current one.
+        pinned: bool,
+    },
+    SplitSource {
+        track_id: String,
+        source_id: String,
+    },
+    DismissMergeSuggestion {
+        release_ids: Vec<String>,
+    },
+    RestoreMergeSuggestion {
+        release_ids: Vec<String>,
+        /// Whether a dismissal names them all, which restoring withdraws.
+        dismissed: bool,
+    },
     RenameGenre {
         genre_id: String,
         name: String,
@@ -286,6 +345,26 @@ pub(crate) enum ChangeResult {
         id_value: String,
     },
     Merge(MergeOutcome),
+    SetPrimarySource {
+        track_id: String,
+        /// The track's primary source after the change.
+        source_id: Option<String>,
+        pinned: bool,
+    },
+    SplitSource {
+        track_id: String,
+        source_id: String,
+        /// The track the source plays from now.
+        new_track_id: String,
+    },
+    DismissMergeSuggestion {
+        release_ids: Vec<String>,
+    },
+    RestoreMergeSuggestion {
+        release_ids: Vec<String>,
+        /// Whether there was a dismissal to withdraw.
+        restored: bool,
+    },
     RenameGenre {
         genre_id: String,
         name: String,

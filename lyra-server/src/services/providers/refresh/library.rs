@@ -493,16 +493,23 @@ async fn refresh_locked_library(
     Ok(refreshed_releases.len())
 }
 
-/// Merges what the providers' refreshes made duplicates of, unless none of them refreshed
-/// anything. Returns whether anything may have been merged away, which a failure partway also
-/// leaves open.
+/// Merges what the providers' refreshes made duplicates of, with the releases a shared barcode
+/// links. Without providers, only releases merge, and only by their barcodes. Returns whether
+/// anything may have been merged away, which a failure partway also leaves open.
 pub(crate) async fn deduplicate_after_providers(
     registry: &RwLock<ProviderRegistry>,
     provider_ids: &HashSet<String>,
     library_db_id: DbId,
 ) -> bool {
     if provider_ids.is_empty() {
-        return false;
+        let declarations = ReleaseDedupDeclarations::of(&*registry.read().await);
+        let mut db_write = STATE.db.write().await;
+        return deduplicate_release_scope_locked(
+            &mut db_write,
+            library_db_id,
+            provider_ids,
+            &declarations,
+        );
     }
     let (declared_artist_ids, declarations) = {
         let registry = registry.read().await;

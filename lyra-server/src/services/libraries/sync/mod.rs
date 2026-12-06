@@ -585,16 +585,22 @@ pub(crate) async fn sync_library_pipeline(
             break;
         }
         follow_merged_releases(db, chunk).await?;
-        if let Some(refresh_plan) = &refresh_plan {
-            let refreshed_by = refresh_changed_releases(
-                db,
-                library_db_id,
-                &library.path,
-                chunk,
-                refresh_plan,
-                &progress,
-            )
-            .await;
+        let refreshed_by = match &refresh_plan {
+            Some(refresh_plan) => {
+                refresh_changed_releases(
+                    db,
+                    library_db_id,
+                    &library.path,
+                    chunk,
+                    refresh_plan,
+                    &progress,
+                )
+                .await
+            }
+            None => HashSet::new(),
+        };
+        // A barcode links copies of a release without any provider.
+        if !refreshed_by.is_empty() || chunk_holds_barcode(db, chunk).await? {
             deduplicate_after_providers(&provider_registry(), &refreshed_by, library_db_id).await;
             follow_merged_releases(db, chunk).await?;
         }
@@ -1049,6 +1055,19 @@ fn current_release_ids(
         }
     }
     Ok(release_ids.into_iter().collect())
+}
+
+/// Whether a release of `plans` holds a barcode.
+async fn chunk_holds_barcode(db: &DbAsync, plans: &[ReleaseArtifactPlan]) -> anyhow::Result<bool> {
+    let db_read = db.read().await;
+    for plan in plans.iter().filter(|plan| !plan.gone) {
+        if lyra_db::releases::get_by_id(&*db_read, plan.release_id)?
+            .is_some_and(|release| release.barcode.is_some())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Points the plans at the releases merges left them in, marking those with none as gone.
@@ -3358,7 +3377,7 @@ FILE "album.flac" WAVE
             sole_release_of(&second, &other).await?,
         );
         STATE.db.write().await.transaction_mut(|t| {
-            crate::services::providers::merge_release_into_inside_tx(t, winner, loser)
+            crate::services::metadata::folding::merge_release_into_inside_tx(t, winner, loser)
         })?;
         assert_eq!(sole_release_of(&second, &other).await?, winner);
         let expected = Some(cover_path(&first_root.join("Album")));
@@ -7629,7 +7648,7 @@ FILE "two.flac" WAVE
         {
             let mut db = STATE.db.write().await;
             let merge = db.transaction_mut(|t| {
-                crate::services::providers::merge_release_into_inside_tx(t, winner, loser)
+                crate::services::metadata::folding::merge_release_into_inside_tx(t, winner, loser)
             })?;
             STATE.generation().merge_journal.record(merge);
         }
@@ -7692,7 +7711,7 @@ FILE "two.flac" WAVE
         {
             let mut db = STATE.db.write().await;
             let merge = db.transaction_mut(|t| {
-                crate::services::providers::merge_release_into_inside_tx(t, winner, loser)
+                crate::services::metadata::folding::merge_release_into_inside_tx(t, winner, loser)
             })?;
             STATE.generation().merge_journal.record(merge);
         }
