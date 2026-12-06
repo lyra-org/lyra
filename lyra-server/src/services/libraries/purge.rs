@@ -28,8 +28,10 @@ const BATCH: usize = 256;
 
 /// Removes what `plan` names: its tracks a batch at a time, each batch under a write of its own,
 /// with everything attached to them and the releases they empty, then its missing entries, then
-/// releases its rejected ones. The artists that leaves unreferenced wait for the caller's
-/// collection. Returns how many tracks it removed.
+/// releases its rejected ones. A release left with other tracks forgets what providers resolved it
+/// to, as [`forget_reshaped`](crate::services::metadata::ingestion::forget_reshaped) tells. The
+/// artists that leaves unreferenced wait for the caller's collection. Returns how many tracks it
+/// removed.
 pub(crate) async fn apply(
     db: &DbAsync,
     library: &Library,
@@ -54,7 +56,12 @@ pub(crate) async fn apply(
                     lyra_db::tracks::get_by_id(&*db_write, *track).is_ok_and(|t| t.is_some())
                 })
                 .collect::<Vec<_>>();
-            lyra_db::metadata::cascade_remove_entities(&mut db_write, &present)?;
+            db_write.transaction_mut(|t| -> anyhow::Result<()> {
+                let shapes =
+                    lyra_db::releases::Shapes::of_releases_holding(t, present.iter().copied())?;
+                lyra_db::metadata::cascade_remove_entities_in_txn(t, &present)?;
+                crate::services::metadata::ingestion::forget_reshaped(t, shapes)
+            })?;
             crate::services::covers::discard_listed_cover_files(&*db_write);
         }
         for _ in batch {

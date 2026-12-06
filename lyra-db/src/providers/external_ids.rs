@@ -769,6 +769,42 @@ pub fn remove_manual_inside_tx(
     Ok(true)
 }
 
+/// Forgets what providers resolved `node_id` to: its resolved values, its unmatched markers and
+/// the values merges kept as its aliases, so the next refresh matches it afresh. The values a user
+/// set stay. Returns whether anything went.
+pub fn forget_resolved_inside_tx(db: &mut impl DbAccess, node_id: DbId) -> anyhow::Result<bool> {
+    let mut removed = Vec::new();
+    let mut overridden = Vec::new();
+    for external_id in get_for_entity_inside_tx(db, node_id)? {
+        let Some(db_id) = external_id.db_id.clone().map(DbId::from) else {
+            continue;
+        };
+        match external_id.source {
+            IdSource::Resolved => removed.push(db_id),
+            IdSource::Manual if external_id.resolved_value.is_some() => overridden.push(db_id),
+            IdSource::Manual => {}
+        }
+    }
+    removed.extend(
+        get_aliases_for_entity(db, node_id)?
+            .into_iter()
+            .filter_map(|alias| alias.db_id.map(DbId::from)),
+    );
+    let changed = !removed.is_empty() || !overridden.is_empty();
+    if !removed.is_empty() {
+        db.exec_mut(QueryBuilder::remove().ids(removed).query())?;
+    }
+    if !overridden.is_empty() {
+        db.exec_mut(
+            QueryBuilder::remove()
+                .values([DbValue::from("resolved_value")])
+                .ids(overridden)
+                .query(),
+        )?;
+    }
+    Ok(changed)
+}
+
 /// Remove every `ExternalId` and `ExternalIdAlias` attached to an owner. Call before deleting the
 /// owner so the `external_ids` root edge doesn't keep orphaned rows alive.
 pub(crate) fn remove_all_for_owner(db: &mut impl DbAccess, owner_id: DbId) -> anyhow::Result<()> {

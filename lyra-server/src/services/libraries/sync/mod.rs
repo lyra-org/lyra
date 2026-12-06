@@ -6436,6 +6436,55 @@ FILE "a.flac" WAVE
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn purging_a_releases_track_forgets_what_providers_resolved_it_to() -> anyhow::Result<()>
+    {
+        use lofty::prelude::*;
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("purge-shape").await?;
+        let first = album_track(&root.join("Album"), "Album")?;
+        let second = root.join("Album/second.flac");
+        std::fs::copy(&first, &second)?;
+        retag(&first, |tag| tag.set_track(1))?;
+        retag(&second, |tag| {
+            tag.set_track(2);
+            tag.set_title("Second".to_string());
+        })?;
+        sync(&library).await?;
+        let release = release_of(entry_for(&library, &first).await?.db_id.expect("entry")).await?;
+        assert_eq!(
+            release_of(entry_for(&library, &second).await?.db_id.expect("entry")).await?,
+            release
+        );
+        lyra_db::external_ids::upsert(
+            &mut *STATE.db.write().await,
+            release,
+            "provider",
+            "release_id",
+            "edition",
+            lyra_db::IdSource::Resolved,
+        )?;
+        std::fs::remove_file(&second)?;
+        sync(&library).await?;
+
+        super::super::purge::purge(
+            &STATE.db.get(),
+            &library,
+            &lyra_db::entries::PurgeScope::All,
+            &SyncRunProgress::unreported_for_test(),
+        )
+        .await?;
+
+        let db = STATE.db.read().await;
+        assert_eq!(lyra_db::tracks::get_direct(&*db, release)?.len(), 1);
+        assert!(lyra_db::external_ids::get_for_entity_inside_tx(&*db, release)?.is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_purge_of_chosen_tracks_takes_only_unavailable_ones() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;

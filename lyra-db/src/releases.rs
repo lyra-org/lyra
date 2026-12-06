@@ -24,6 +24,10 @@ use serde::{
     Serialize,
 };
 
+mod shapes;
+
+pub use shapes::Shapes;
+
 use super::DbAccess;
 use super::NodeId;
 use super::roots::{

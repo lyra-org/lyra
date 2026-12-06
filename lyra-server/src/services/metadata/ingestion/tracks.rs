@@ -68,7 +68,8 @@ fn prune_stale_track_sources(
 }
 
 /// Detaches the sources keyed `source_keys` from their tracks and collects what that leaves, as
-/// [`prune_stale_track_sources`] does. Keys no source holds are skipped.
+/// [`prune_stale_track_sources`] does, and a release whose tracks that changes forgets what
+/// providers resolved it to. Keys no source holds are skipped.
 pub(crate) fn prune_sources(
     db: &mut DbAnyTransactionMut<'_>,
     source_keys: &[String],
@@ -84,7 +85,12 @@ pub(crate) fn prune_sources(
             stale.push((track_db_id, source_db_id));
         }
     }
-    detach_stale_sources(db, stale)
+    let shapes = lyra_db::releases::Shapes::of_releases_holding(
+        db,
+        stale.iter().map(|&(track_db_id, _)| track_db_id),
+    )?;
+    detach_stale_sources(db, stale)?;
+    super::forget_reshaped(db, shapes)
 }
 
 /// Detaches each `(track, source)` pair, then collects the sources, their cue records, and the

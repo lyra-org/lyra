@@ -24,6 +24,7 @@ use agdb::{
     DbAnyTransactionMut,
     DbId,
 };
+use lyra_db::releases::Shapes;
 
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use self::grouping::album_groups;
@@ -141,7 +142,8 @@ pub(crate) fn apply_whole_read(
 
 /// Applies `metadata`, one batch of a read that yielded `yields`, in the caller's write: each file
 /// of the batch loses the sources the read didn't yield, wherever its batches put the ones it did.
-/// The caller discards the cover files the write listed once it commits.
+/// A release whose track positions the batch changes forgets what providers resolved it to, as
+/// [`forget_reshaped`] tells. The caller discards the cover files the write listed once it commits.
 pub(crate) fn apply_read_batch(
     db: &mut DbAnyTransactionMut<'_>,
     library_db_id: DbId,
@@ -152,7 +154,16 @@ pub(crate) fn apply_read_batch(
         return Ok(MetadataApplyResult::default());
     }
 
+    // Before the batch prunes the sources its files no longer yield, which can empty a track.
+    let mut playing = Vec::new();
+    for meta in &metadata {
+        for source in lyra_db::track_sources::depending_on(db, meta.entry_db_id)? {
+            playing.extend(lyra_db::graph::inbound_neighbor_ids(db, source, "Track")?);
+        }
+    }
+    let mut shapes = Shapes::of_releases_holding(db, playing)?;
     let existing_tracks = build_existing_track_map(db, &metadata, yields)?;
+    shapes.add_releases_holding(db, existing_tracks.values().copied())?;
 
     let mut current_release = None;
     let mut release_tracks: Vec<TrackIngest> = Vec::new();
@@ -192,7 +203,26 @@ pub(crate) fn apply_read_batch(
         result.extend_release(release_result);
     }
 
+    forget_reshaped(db, shapes)?;
     Ok(result)
+}
+
+/// Forgets what providers resolved each release whose shape changed since `shapes` were taken to,
+/// keeping the IDs a user set: a write that changes which tracks take a release's positions has
+/// changed which release it is, so the refresh after it matches the release afresh.
+pub(crate) fn forget_reshaped(
+    db: &mut impl lyra_db::DbAccess,
+    shapes: Shapes,
+) -> anyhow::Result<()> {
+    for release in shapes.changed(db)? {
+        if lyra_db::external_ids::forget_resolved_inside_tx(db, release)? {
+            tracing::info!(
+                release = release.0,
+                "a release's tracks changed; its provider IDs are matched afresh"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2392,6 +2422,98 @@ mod tests {
 
         assert_eq!(select_tracks(&db)?.len(), 1, "the rescan keeps them one");
         assert_eq!(track_of_entry(&db, mp3)?, kept);
+        Ok(())
+    }
+
+    #[test]
+    fn a_scan_changing_a_releases_tracks_forgets_what_providers_resolved_it_to()
+    -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let library =
+            test_db::insert_test_library_node(&mut db, "Album", PathBuf::from("/music/album"))?;
+        let library_id = library.db_id.unwrap();
+        let mut entries = Vec::new();
+        for number in 1..=3 {
+            let entry = insert_entry(&mut db, &format!("/music/album/{number:02}.flac"))?;
+            connect(&mut db, library_id, entry)?;
+            entries.push(entry);
+        }
+        let read = |count: usize| -> Vec<TrackMetadata> {
+            entries[..count]
+                .iter()
+                .zip(1..)
+                .map(|(entry, number)| {
+                    track_metadata(entry.0, "Album", "Artist", None, Some(1), number)
+                })
+                .collect()
+        };
+        apply_whole_read(&mut db, library_id, read(2))?;
+        let release: DbId = select_releases(&db)?[0].db_id.clone().unwrap().into();
+        for (id_type, value, source) in [
+            ("release_id", "edition", IdSource::Resolved),
+            ("group_id", "pinned", IdSource::Manual),
+        ] {
+            lyra_db::external_ids::upsert(&mut db, release, "provider", id_type, value, source)?;
+        }
+        let ids = |db: &DbAny| -> anyhow::Result<Vec<String>> {
+            let mut ids: Vec<String> = lyra_db::external_ids::get_for_entity(db, release)?
+                .into_iter()
+                .map(|id| id.id_type)
+                .collect();
+            ids.sort();
+            Ok(ids)
+        };
+
+        apply_whole_read(&mut db, library_id, read(2))?;
+        assert_eq!(
+            ids(&db)?,
+            ["group_id", "release_id"],
+            "the same tracks keep their match"
+        );
+
+        apply_whole_read(&mut db, library_id, read(3))?;
+        assert_eq!(
+            ids(&db)?,
+            ["group_id"],
+            "another track makes it another release; the user's own ID stays"
+        );
+
+        lyra_db::external_ids::upsert(
+            &mut db,
+            release,
+            "provider",
+            "release_id",
+            "edition",
+            IdSource::Resolved,
+        )?;
+        // The third file now yields another source, on another album: the batch prunes the one
+        // the release held before writing anything.
+        let moved = TrackMetadata {
+            source_key: format!("entry:{}:moved", entries[2].0),
+            ..track_metadata(entries[2].0, "Elsewhere", "Artist", None, Some(1), 1)
+        };
+        apply_whole_read(&mut db, library_id, vec![moved])?;
+        assert_eq!(
+            lyra_db::tracks::get_direct(&db, release)?.len(),
+            2,
+            "the release lost the third file's track"
+        );
+        assert_eq!(ids(&db)?, ["group_id"], "and its match with it");
+
+        lyra_db::external_ids::upsert(
+            &mut db,
+            release,
+            "provider",
+            "release_id",
+            "edition",
+            IdSource::Resolved,
+        )?;
+        db.transaction_mut(|t| prune_sources(t, &[format!("entry:{}:embedded", entries[1].0)]))?;
+        assert_eq!(
+            ids(&db)?,
+            ["group_id"],
+            "a source dropped outside a batch takes it too"
+        );
         Ok(())
     }
 
