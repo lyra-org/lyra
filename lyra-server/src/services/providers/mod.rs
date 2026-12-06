@@ -123,6 +123,7 @@ pub(crate) use refresh::LIBRARY_REFRESH_LOCK_WAITS;
 pub(crate) use refresh::{
     LibraryRefreshOptions,
     ListedArtist,
+    ReleaseDedupDeclarations,
     ScanRefreshPlan,
     deduplicate_after_providers,
     refresh_entity_metadata,

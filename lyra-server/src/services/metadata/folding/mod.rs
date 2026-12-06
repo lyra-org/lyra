@@ -11,6 +11,7 @@ mod links;
 mod plan;
 mod preview;
 mod releases;
+pub(crate) mod suggestions;
 mod tracks;
 
 pub(crate) use links::{
@@ -19,6 +20,7 @@ pub(crate) use links::{
     release_links,
 };
 pub(crate) use plan::{
+    Declined,
     Mode,
     Tracklist,
     Tracklists,

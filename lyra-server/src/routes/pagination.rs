@@ -63,6 +63,16 @@ impl PageRequest {
         Ok(self)
     }
 
+    /// Where the page starts in its list.
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// The most items the page holds.
+    pub(crate) fn limit(&self) -> u64 {
+        self.limit
+    }
+
     /// The page's items of `items`, the whole list in order.
     pub(crate) fn slice<T>(&self, items: Vec<T>) -> PageResponse<T> {
         let total = items.len() as u64;

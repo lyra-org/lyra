@@ -282,6 +282,12 @@ impl LinkedIds {
             .collect()
     }
 
+    /// The pairs of entities that share an ID but that [`Self::components`] keeps apart, as other
+    /// IDs of theirs conflict. Each pair comes once, its lower ID first.
+    pub(crate) fn conflicting_pairs(&self) -> BTreeSet<(DbId, DbId)> {
+        self.join(true).1
+    }
+
     /// The union-find of [`Self::components`], and the pairs it refused to join, or, without
     /// `apart`, of [`Self::linked_components`].
     fn join(&self, apart: bool) -> (HashMap<DbId, DbId>, BTreeSet<(DbId, DbId)>) {

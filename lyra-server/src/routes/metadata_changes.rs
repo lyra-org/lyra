@@ -8,11 +8,15 @@ use aide::transform::TransformOperation;
 use axum::{
     Json,
     Router,
+    extract::Query,
     http::{
         HeaderMap,
         StatusCode,
     },
-    routing::post,
+    routing::{
+        get,
+        post,
+    },
 };
 use serde::{
     Deserialize,
@@ -25,19 +29,37 @@ use serde_json::{
 
 use crate::routes::AppError;
 use crate::routes::request::bearer_credential;
+use crate::routes::responses::PageResponse;
 use crate::services::{
     auth::require_manage_metadata,
-    metadata::changes::{
-        self,
-        ChangeError,
-        ChangeSetError,
-        model::{
-            ChangePreview,
-            ChangeResult,
-            MetadataChange,
+    metadata::{
+        changes::{
+            self,
+            ChangeError,
+            ChangeSetError,
+            model::{
+                ChangePreview,
+                ChangeResult,
+                MetadataChange,
+            },
+        },
+        folding::suggestions::{
+            self,
+            MergeSuggestion,
+            SuggestionError,
         },
     },
 };
+
+impl From<SuggestionError> for AppError {
+    fn from(error: SuggestionError) -> Self {
+        match error {
+            SuggestionError::Access(error) => Self::from(error),
+            SuggestionError::Forbidden(message) => Self::forbidden(message),
+            SuggestionError::Internal(error) => Self::from(error),
+        }
+    }
+}
 
 impl From<ChangeSetError> for AppError {
     fn from(error: ChangeSetError) -> Self {
@@ -169,10 +191,58 @@ fn apply_metadata_changes_docs(op: TransformOperation) -> TransformOperation {
     .response::<409, Json<ChangeFailureResponse>>()
 }
 
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Deserialize)]
+struct MergeSuggestionsQuery {
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(description = "The library whose releases the suggestions are among.")
+    )]
+    library_id: String,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(description = "Optional: `true` lists the dismissed suggestions too.")
+    )]
+    #[serde(default, deserialize_with = "super::deserialize_optional_scalar")]
+    include_dismissed: Option<bool>,
+    #[serde(flatten)]
+    page: super::PageQuery,
+}
+
+async fn list_merge_suggestions(
+    headers: HeaderMap,
+    Query(query): Query<MergeSuggestionsQuery>,
+) -> Result<Json<PageResponse<MergeSuggestion>>, AppError> {
+    let principal = require_manage_metadata(bearer_credential(&headers)).await?;
+    let page = query.page.resolve();
+    let suggestions = suggestions::list(
+        &principal,
+        &query.library_id,
+        query.include_dismissed.unwrap_or(false),
+        page.offset(),
+        page.limit(),
+    )
+    .await?;
+    Ok(Json(PageResponse {
+        items: suggestions.items,
+        total: suggestions.total,
+        offset: suggestions.offset,
+        seed: None,
+    }))
+}
+
+#[cfg(feature = "docgen")]
+fn list_merge_suggestions_docs(op: TransformOperation) -> TransformOperation {
+    op.summary("List merge suggestions").description(
+        "Returns, as `{ items, total, offset }`, groups of the library's releases that may be one release but that automatic merging left apart, each with the `reason`: `linked` when their IDs link them and their tracks agree, so only a dismissal keeps them apart, which `include_dismissed=true` alone lists; `conflicting_ids` when they share an ID naming one release while other such IDs of theirs differ; `different_track`, `ambiguous_track_id` or `tracklist_differs` when their IDs link them but their tracks contradict it, as a disc holding other tracks than the other release at its positions and repeating none of its discs, a unique track ID on two tracks of one of them, or a barcode alone linking releases whose tracklists differ; `same_title` when they share a title and album artists with nothing linking them; and `disc_set` when their titles differ only by a disc number. Only releases held by the same set of libraries are suggested together. Each suggestion names the `winner_id` a merge would keep and the `loser_ids`, with the `release_plans` a `merge` change's preview reports for them, so a client can show the tracks that fold, the discs that move and the positions kept apart. Apply one as a `merge` change set operation, or dismiss it with `dismiss_merge_suggestion`, which also keeps automatic merging from joining the releases; `restore_merge_suggestion` withdraws that. Suggestions are read from the library as it is at each request, ordered by reason, then by IDs; `include_dismissed=true` lists the dismissed ones too, with `dismissed` true. `limit` defaults to 100 and is capped at 500. Requires ManageMetadata and access to the library; a library the caller can't see reads 404.",
+    )
+}
+
 pub(crate) fn metadata_change_routes() -> Router {
     Router::new()
         .route("/changes", post(apply_metadata_changes))
         .route("/changes/preview", post(preview_metadata_changes))
+        .route("/merge-suggestions", get(list_merge_suggestions))
 }
 
 #[cfg(feature = "docgen")]
@@ -187,6 +257,10 @@ pub(crate) fn metadata_change_openapi_routes() -> aide::axum::ApiRouter {
         .api_route(
             "/changes/preview",
             post_with(preview_metadata_changes, preview_metadata_changes_docs),
+        )
+        .api_route(
+            "/merge-suggestions",
+            aide::axum::routing::get_with(list_merge_suggestions, list_merge_suggestions_docs),
         )
 }
 
@@ -699,6 +773,57 @@ mod tests {
             StatusCode::OK,
             "another library's run stops nothing: {body}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn merge_suggestions_list_until_dismissed() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        init_library_test_state(std::path::PathBuf::from(".")).await?;
+        let (admin, library, releases) = {
+            let mut db = STATE.db.write().await;
+            let admin = admin_user(&mut db)?;
+            let library = insert_library(&mut db, "Suggested", "/merge-suggested")?;
+            let mut releases = Vec::new();
+            for _ in 0..2 {
+                let release = release_in(&mut db, library, json!({"release_title": "Album"}))?;
+                releases.push(public_id(&db, release));
+            }
+            (admin, public_id(&db, library), releases)
+        };
+        let admin = bearer(admin).await?;
+        let list = |include_dismissed: bool| {
+            let uri = format!(
+                "/metadata/merge-suggestions?library_id={library}&include_dismissed={include_dismissed}"
+            );
+            let admin = admin.clone();
+            async move {
+                let (status, body) = send(&admin, "GET", uri, None).await?;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                anyhow::Ok(serde_json::from_str::<Value>(&body)?)
+            }
+        };
+
+        let listed = list(false).await?;
+        assert_eq!(listed["total"], 1, "{listed}");
+        let suggestion = &listed["items"][0];
+        assert_eq!(suggestion["reason"], "same_title");
+        assert_eq!(suggestion["dismissed"], false);
+        assert_eq!(
+            suggestion["release_plans"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        let (status, body) = post_changes(
+            &admin,
+            "/metadata/changes",
+            vec![json!({"action": "dismiss_merge_suggestion", "release_ids": releases})],
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(list(false).await?["total"], 0);
+        let dismissed = list(true).await?;
+        assert_eq!(dismissed["items"][0]["dismissed"], true, "{dismissed}");
         Ok(())
     }
 
