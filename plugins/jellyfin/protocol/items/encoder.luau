@@ -92,18 +92,9 @@ function module.delivery_format(container: string): api.DeliveryFormat?
 	return api.delivery_format(CONTAINER_FALLBACKS[string.lower(container)] or container)
 end
 
--- The codecs the server encodes for requested ones, in order, or else nil and the first codec it
--- does not encode.
-function module.delivery_codecs(codecs: { string }): ({ api.DeliveryCodec }?, string?)
-	local delivered: { api.DeliveryCodec } = {}
-	for _, codec in codecs do
-		local known: api.DeliveryCodec? = DELIVERY_CODECS[string.lower(codec)]
-		if known == nil then
-			return nil, codec
-		end
-		table.insert(delivered, known)
-	end
-	return delivered, nil
+-- The codec the server encodes for a requested one, or nil when it encodes none.
+function module.delivery_codec(codec: string): api.DeliveryCodec?
+	return DELIVERY_CODECS[string.lower(codec)]
 end
 
 -- A stream option, which upstream reads by its exact name.

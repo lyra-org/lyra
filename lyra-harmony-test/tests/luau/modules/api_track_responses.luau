@@ -25,6 +25,9 @@ assert(download.kind == "download_track" and download.options.format == "flac")
 local hls = api.response.hls_playlist("track", { preferred_codecs = { "opus" }, channels = 2 })
 assert(hls.kind == "hls_playlist" and hls.options.preferred_codecs[1] == "opus")
 
+local in_format = api.response.stream_track("track", { preferred_codecs = { "copy", "m4a/opus" } })
+assert(in_format.options.preferred_codecs[2] == "m4a/opus", "a codec in a format")
+
 refuses(
 	"an unknown option",
 	"stream_track options: unknown field 'container'; expected format, preferred_codecs, bitrate_bps, sample_rate_hz, channels, bit_depth, prefer_vbr, start_offset_ms, wait_for_transcode, public",
@@ -37,6 +40,12 @@ refuses("a format delivery has no name for", `stream_track options.format must b
 end)
 refuses("a codec delivery has no name for", `got "ac3"`, function()
 	return api.response.stream_track("track", { preferred_codecs = { "ac3" } } :: any)
+end)
+refuses("a format that doesn't hold its codec", `got "ogg/aac"`, function()
+	return api.response.download_track("track", { preferred_codecs = { "ogg/aac" } } :: any)
+end)
+refuses("a codec in a format for a playlist", `got "m4a/opus"`, function()
+	return api.response.hls_playlist("track", { preferred_codecs = { "m4a/opus" } } :: any)
 end)
 refuses("a download waiting for its transcode", "download_track options: unknown field 'wait_for_transcode'", function()
 	return api.response.download_track("track", { wait_for_transcode = true } :: any)

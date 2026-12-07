@@ -69,6 +69,27 @@ pub(crate) enum DeliveryCodec {
     PcmS24Be,
 }
 
+/// Each format with each codec it holds, as a `preferred_codecs` entry names a codec in a format.
+const CODECS_IN_FORMATS: &[&str] = &[
+    "mp3/mp3",
+    "flac/flac",
+    "wav/pcm_s16le",
+    "wav/pcm_s24le",
+    "ogg/vorbis",
+    "ogg/opus",
+    "ogg/flac",
+    "aac/aac",
+    "aac/he_aac",
+    "m4a/aac",
+    "m4a/alac",
+    "m4a/he_aac",
+    "m4a/opus",
+    "opus/opus",
+    "aiff/pcm_s16be",
+    "aiff/pcm_s24be",
+    "alac/alac",
+];
+
 #[harmony_macros::string_enum(description = "An image format Lyra serves covers in.")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CoverFormat {
@@ -189,7 +210,7 @@ pub(crate) fn hls_options(
     };
     args::reject_unknown_fields(&table, owner, HLS_FIELDS)?;
     Ok(HlsPlaylistOptions {
-        codec: codecs(&table, owner)?,
+        codec: codecs(&table, owner, true)?,
         bitrate_bps: optional_u32(&table, "bitrate_bps", owner)?,
         sample_rate_hz: optional_u32(&table, "sample_rate_hz", owner)?,
         channels: optional_u32(&table, "channels", owner)?,
@@ -248,7 +269,7 @@ fn serve_options(table: &luau::Table, owner: &str) -> luau::runtime::Result<Serv
     Ok(ServeTrackOptions {
         format: args::optional_string_enum::<DeliveryFormat>(table, "format", owner)?
             .map(|format| format.as_str().to_string()),
-        codec: codecs(table, owner)?,
+        codec: codecs(table, owner, false)?,
         copy_profiles: None,
         bitrate_bps: optional_u32(table, "bitrate_bps", owner)?,
         sample_rate_hz: optional_u32(table, "sample_rate_hz", owner)?,
@@ -288,8 +309,14 @@ fn optional_u32(table: &luau::Table, key: &str, owner: &str) -> luau::runtime::R
     })
 }
 
-/// `preferred_codecs` in order, joined as delivery reads them; none for an empty list.
-fn codecs(table: &luau::Table, owner: &str) -> luau::runtime::Result<Option<String>> {
+/// `preferred_codecs` in order, joined as delivery reads them; none for an empty list. An entry
+/// may name a codec in a format, as `"m4a/opus"`, unless the options are `for_hls`, whose
+/// segments' container HLS picks.
+fn codecs(
+    table: &luau::Table,
+    owner: &str,
+    for_hls: bool,
+) -> luau::runtime::Result<Option<String>> {
     let codecs = match table.get("preferred_codecs")? {
         luau::Value::Nil => return Ok(None),
         luau::Value::Table(codecs) => codecs,
@@ -310,10 +337,11 @@ fn codecs(table: &luau::Table, owner: &str) -> luau::runtime::Result<Option<Stri
         .map(|(index, codec)| {
             let name = format!("{owner}.preferred_codecs[{index}]");
             match codec {
-                luau::Value::String(codec) => {
+                luau::Value::String(codec) if for_hls => {
                     args::string_enum_value::<DeliveryCodec>(&codec, &name)
                         .map(|codec| codec.as_str())
                 }
+                luau::Value::String(codec) => codec_preference(&codec, &name),
                 other => Err(crate::plugins::runtime_error(format!(
                     "{name} must be a string, got {}",
                     other.type_name()
@@ -322,6 +350,29 @@ fn codecs(table: &luau::Table, owner: &str) -> luau::runtime::Result<Option<Stri
         })
         .collect::<luau::runtime::Result<Vec<_>>>()?;
     Ok((!codecs.is_empty()).then(|| codecs.join(",")))
+}
+
+/// A `DeliveryCodecPreference`: a `DeliveryCodec`, or a codec in a format.
+fn codec_preference(value: &[u8], name: &str) -> luau::runtime::Result<&'static str> {
+    let value = String::from_utf8_lossy(value);
+    if let Some(codec) = DeliveryCodec::from_str(&value) {
+        return Ok(codec.as_str());
+    }
+    CODECS_IN_FORMATS
+        .iter()
+        .copied()
+        .find(|entry| *entry == value)
+        .ok_or_else(|| {
+            let expected = DeliveryCodec::VALUES
+                .iter()
+                .chain(CODECS_IN_FORMATS)
+                .map(|value| format!("{value:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            crate::plugins::runtime_error(format!(
+                "{name} must be one of {expected}, got {value:?}"
+            ))
+        })
 }
 
 /// `TrackServeOptions`, the options of `download_track`, with the unions its fields name.
@@ -350,13 +401,17 @@ pub(crate) fn track_stream_options_interface() -> InterfaceDescriptor {
 
 #[cfg(feature = "docgen")]
 fn serve_interface(name: &'static str) -> InterfaceDescriptor {
-    let mut descriptor = options_interface(name);
+    let mut descriptor = options_interface(
+        name,
+        CODEC_PREFERENCE,
+        "Codecs to encode with, in order of preference, each in `format`, or else in its own format, unless it names one. Defaults to the format's codec.",
+    );
     descriptor.fields.insert(
         0,
         option_field(
             "format",
             Option::<DeliveryFormat>::luau_type(),
-            "The format to deliver. Defaults to the first preferred codec's format, or else the source's.",
+            "The format to deliver. Defaults to the first preferred codec's format, or else the source's. Not given with a preferred codec that names its format.",
         ),
     );
     let after_channels = descriptor
@@ -378,7 +433,11 @@ fn serve_interface(name: &'static str) -> InterfaceDescriptor {
 /// `HlsServeOptions`, the options of `hls_playlist`.
 #[cfg(feature = "docgen")]
 pub(crate) fn hls_serve_options_interface() -> InterfaceDescriptor {
-    options_interface("HlsServeOptions")
+    options_interface(
+        "HlsServeOptions",
+        DeliveryCodec::NAME,
+        "Codecs to encode with, in order of preference. Defaults to AAC.",
+    )
 }
 
 /// `CoverServeOptions`, the options of `cover`.
@@ -410,23 +469,45 @@ pub(crate) fn cover_serve_options_interface() -> InterfaceDescriptor {
     descriptor
 }
 
+#[cfg(feature = "docgen")]
+const CODEC_PREFERENCE: &str = "DeliveryCodecPreference";
+
 /// The unions the track option interfaces name.
 #[cfg(feature = "docgen")]
 pub(crate) fn delivery_aliases() -> Vec<TypeAliasDescriptor> {
+    let codec_preference = std::iter::once(LuauType::named(DeliveryCodec::NAME))
+        .chain(
+            CODECS_IN_FORMATS
+                .iter()
+                .copied()
+                .map(LuauType::string_literal),
+        )
+        .collect();
     vec![
         DeliveryFormat::type_alias_descriptor(),
         DeliveryCodec::type_alias_descriptor(),
+        TypeAliasDescriptor::new(
+            CODEC_PREFERENCE,
+            LuauType::union(codec_preference),
+            Some(
+                "A codec Lyra delivers, or a format and a codec it holds, as \"m4a/opus\", to deliver the codec in that format.",
+            ),
+        ),
     ]
 }
 
 #[cfg(feature = "docgen")]
-fn options_interface(name: &'static str) -> InterfaceDescriptor {
+fn options_interface(
+    name: &'static str,
+    codec: &'static str,
+    codecs_description: &'static str,
+) -> InterfaceDescriptor {
     let mut descriptor = InterfaceDescriptor::new(name, None);
     descriptor.fields.extend([
         option_field(
             "preferred_codecs",
-            Option::<Vec<DeliveryCodec>>::luau_type(),
-            "Codecs to encode with, in order of preference. Defaults to the format's codec.",
+            LuauType::optional(LuauType::array(LuauType::named(codec))),
+            codecs_description,
         ),
         plain_field("bitrate_bps", Option::<u32>::luau_type()),
         plain_field("sample_rate_hz", Option::<u32>::luau_type()),
@@ -463,5 +544,16 @@ mod tests {
     fn delivery_unions_name_what_delivery_supports() {
         assert_eq!(DeliveryFormat::VALUES, lyra_transcode::SUPPORTED_FORMATS);
         assert_eq!(DeliveryCodec::VALUES, lyra_transcode::SUPPORTED_CODECS);
+        let codecs_in_formats: Vec<String> = lyra_transcode::SUPPORTED_FORMATS
+            .iter()
+            .filter_map(|name| lyra_transcode::AudioFormat::parse(name))
+            .flat_map(|format| {
+                format
+                    .compatible_codecs()
+                    .iter()
+                    .map(move |codec| format!("{}/{}", format.as_str(), codec.as_str()))
+            })
+            .collect();
+        assert_eq!(CODECS_IN_FORMATS, codecs_in_formats);
     }
 }

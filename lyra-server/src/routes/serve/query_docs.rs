@@ -37,8 +37,18 @@ pub(crate) fn format_codecs() -> String {
 pub(crate) const HE_AAC: &str = "`he_aac` is HE-AAC, or HE-AAC v2 for stereo at 32 kbit/s or less, \
      and targets 64 kbit/s unless a bitrate is set.";
 
-pub(crate) fn codec_names() -> String {
-    ticked(lyra_transcode::SUPPORTED_CODECS.iter().copied())
+/// What a `codec` preference list takes, after its own opening.
+pub(crate) fn codec_preferences() -> String {
+    format!(
+        "from: {}. {} An entry may name the format to encode its codec in as `format/codec`, one of \
+         the pairs `format` lists: `copy,m4a/opus,m4a/aac` sends the source as it is, or else Opus \
+         in MP4. A bare codec is encoded in `format`, or else in its own format, as `opus` is in \
+         Ogg; a request whose entries name a format passes no `format`. An unrecognised name \
+         fails with 400, as do a pair `format` doesn't list, `copy` with a format, and a list \
+         naming no codec the output format takes.",
+        ticked(lyra_transcode::SUPPORTED_CODECS.iter().copied()),
+        HE_AAC,
+    )
 }
 
 /// The codecs HLS encodes, then `copy`.

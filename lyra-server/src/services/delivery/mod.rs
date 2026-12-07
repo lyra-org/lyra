@@ -25,9 +25,9 @@ pub(crate) use decision::{
     DeliveryDescription,
     DeliveryTarget,
     TranscodeKnobs,
-    ValidatedRequest,
     apply_transcode_policy,
     resolve_delivery,
+    validate_hls_codecs,
     validate_request,
 };
 pub(crate) use hls::{

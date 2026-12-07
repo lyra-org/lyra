@@ -78,7 +78,7 @@ struct HlsQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(description = format!(
-            "Optional ordered HLS audio codec preferences, comma-separated (for example: copy,aac or aac,flac), from: {}. {} Other codec names `/api/stream/{{track_id}}` takes are skipped; an unrecognised name fails with 400, as does a list naming no codec HLS can use for the source.",
+            "Optional ordered HLS audio codec preferences, comma-separated (for example: copy,aac or aac,flac), from: {}. {} Other codecs `/api/stream/{{track_id}}` takes are skipped; an unrecognised name or an entry naming a format, as `m4a/opus` does, fails with 400, as does a list naming no codec HLS can use for the source.",
             super::query_docs::hls_codec_names(),
             super::query_docs::HE_AAC
         ))

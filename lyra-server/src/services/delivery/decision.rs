@@ -36,7 +36,7 @@ pub(crate) fn default_lossy_bitrate_kbps(codec: AudioCodec) -> u32 {
 #[derive(Default)]
 pub(crate) struct ValidatedRequest {
     pub(crate) format: Option<AudioFormat>,
-    pub(crate) preferred_codecs: Vec<AudioCodec>,
+    pub(crate) codecs: Vec<CodecPreference>,
     /// The sources `copy` may send as they are; `None` lets it send any.
     pub(crate) copy_profiles: Option<Vec<CopyProfile>>,
 }
@@ -50,6 +50,89 @@ impl ValidatedRequest {
             return false;
         };
         profiles.contains(&CopyProfile { container, codec })
+    }
+
+    /// Whether the preferences name nothing but `copy`.
+    fn copy_only(&self) -> bool {
+        !self.codecs.is_empty()
+            && self
+                .codecs
+                .iter()
+                .all(|preference| matches!(preference, CodecPreference::Copy))
+    }
+}
+
+/// An entry of a request's codec preferences: `copy`, or a codec to encode, in the format the
+/// entry names, as `m4a/opus` does, or else in the request's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodecPreference {
+    Copy,
+    Encode {
+        format: Option<AudioFormat>,
+        codec: AudioCodec,
+    },
+}
+
+impl CodecPreference {
+    fn parse(entry: &str) -> Result<Self, DeliveryError> {
+        let (format, name) = match entry.split_once('/') {
+            Some((format, name)) => {
+                let format = AudioFormat::parse(format.trim()).ok_or_else(|| {
+                    DeliveryError::bad_request(format!(
+                        "Unsupported codec format: {entry}. Supported formats: {:?}",
+                        lyra_transcode::SUPPORTED_FORMATS
+                    ))
+                })?;
+                (Some(format), name.trim())
+            }
+            None => (None, entry),
+        };
+        let codec = AudioCodec::parse(name).ok_or_else(|| {
+            DeliveryError::bad_request(format!(
+                "Unsupported codec: {entry}. Supported codecs: {:?}",
+                lyra_transcode::SUPPORTED_CODECS
+            ))
+        })?;
+        match (format, codec) {
+            (None, AudioCodec::Copy) => Ok(Self::Copy),
+            (Some(_), AudioCodec::Copy) => Err(DeliveryError::bad_request(format!(
+                "Invalid codec: {entry}. copy keeps the source's format, so it names none"
+            ))),
+            (Some(format), codec) if !format.supports_codec(codec) => {
+                Err(DeliveryError::bad_request(format!(
+                    "Invalid codec: {entry}. Format '{}' takes [{}]",
+                    format.as_str(),
+                    codec_names(format.compatible_codecs())
+                )))
+            }
+            (format, codec) => Ok(Self::Encode { format, codec }),
+        }
+    }
+
+    fn names_format(&self) -> bool {
+        matches!(
+            self,
+            Self::Encode {
+                format: Some(_),
+                ..
+            }
+        )
+    }
+}
+
+impl std::fmt::Display for CodecPreference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Copy => f.write_str(AudioCodec::Copy.as_str()),
+            Self::Encode {
+                format: Some(format),
+                codec,
+            } => write!(f, "{}/{}", format.as_str(), codec.as_str()),
+            Self::Encode {
+                format: None,
+                codec,
+            } => f.write_str(codec.as_str()),
+        }
     }
 }
 
@@ -96,28 +179,36 @@ fn parse_copy_profiles(
         .map(Some)
 }
 
-fn parse_preferred_codecs(codec: Option<String>) -> Result<Vec<AudioCodec>, DeliveryError> {
-    let Some(codec) = codec else {
-        return Ok(Vec::new());
-    };
+fn parse_codec_preferences(codec: Option<String>) -> Result<Vec<CodecPreference>, DeliveryError> {
+    codec
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(CodecPreference::parse)
+        .collect()
+}
 
-    let mut preferred_codecs = Vec::new();
-    for raw_codec in codec.split(',') {
-        let trimmed = raw_codec.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed = AudioCodec::parse(trimmed).ok_or_else(|| {
-            DeliveryError::bad_request(format!(
-                "Unsupported codec: {}. Supported codecs: {:?}",
-                trimmed,
-                lyra_transcode::SUPPORTED_CODECS
-            ))
-        })?;
-        preferred_codecs.push(parsed);
-    }
-
-    Ok(preferred_codecs)
+/// The codecs of an HLS request's `codec` preferences. HLS picks its segments' container, so an
+/// entry naming a format is refused.
+pub(crate) fn validate_hls_codecs(codec: Option<String>) -> Result<Vec<AudioCodec>, DeliveryError> {
+    parse_codec_preferences(codec)?
+        .into_iter()
+        .map(|preference| match preference {
+            CodecPreference::Copy => Ok(AudioCodec::Copy),
+            CodecPreference::Encode {
+                format: None,
+                codec,
+            } => Ok(codec),
+            CodecPreference::Encode {
+                format: Some(_), ..
+            } => Err(DeliveryError::bad_request(format!(
+                "Invalid HLS codec: {preference}. HLS picks its segments' container, so a codec \
+                 names no format"
+            ))),
+        })
+        .collect()
 }
 
 fn codec_names(codecs: &[AudioCodec]) -> String {
@@ -130,11 +221,15 @@ fn codec_names(codecs: &[AudioCodec]) -> String {
 
 fn incompatible_codecs_error(
     output_format: AudioFormat,
-    preferred_codecs: &[AudioCodec],
+    preferences: &[CodecPreference],
 ) -> DeliveryError {
+    let requested = preferences
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     DeliveryError::bad_request(format!(
-        "Requested codecs [{}] are not compatible with format '{}'. Supported codecs: [{}]",
-        codec_names(preferred_codecs),
+        "Requested codecs [{requested}] are not compatible with format '{}'. Supported codecs: [{}]",
         output_format.extension(),
         codec_names(output_format.compatible_codecs())
     ))
@@ -158,77 +253,68 @@ pub(crate) fn validate_request(
         }
         None => None,
     };
-    let preferred_codecs = parse_preferred_codecs(codec)?;
+    let codecs = parse_codec_preferences(codec)?;
+    if format.is_some() && codecs.iter().any(CodecPreference::names_format) {
+        return Err(DeliveryError::bad_request(
+            "format can't be given with codec entries that name their own format, such as m4a/opus",
+        ));
+    }
     let copy_profiles = parse_copy_profiles(copy_profiles)?;
     Ok(ValidatedRequest {
         format,
-        preferred_codecs,
+        codecs,
         copy_profiles,
     })
 }
 
-fn resolve_output_format(
-    requested_format: Option<AudioFormat>,
-    preferred_codecs: &[AudioCodec],
+/// The format and codec of the first of a request's preferences the source can take: `copy` when
+/// `allow_copy` and the source is in the requested format, if there is one; a codec in the format
+/// its entry names, or else the requested one, or else the codec's own. Without preferences, the
+/// requested format, or else the source's, copied where allowed and in its default codec otherwise.
+fn resolve_output(
+    validated: &ValidatedRequest,
     entry_format: Option<AudioFormat>,
     entry_path: &FsPath,
     allow_copy: bool,
-) -> Result<AudioFormat, DeliveryError> {
-    if let Some(fmt) = requested_format {
-        return Ok(fmt);
-    }
-
-    if allow_copy
-        && matches!(preferred_codecs.first(), Some(AudioCodec::Copy))
-        && let Some(entry_format) = entry_format
-    {
-        return Ok(entry_format);
-    }
-
-    for codec in preferred_codecs {
-        if matches!(codec, AudioCodec::Copy) {
-            continue;
-        }
-        if let Some(fmt) = codec.preferred_format() {
-            return Ok(fmt);
-        }
-    }
-
-    entry_format.ok_or_else(|| {
+) -> Result<(AudioFormat, AudioCodec), DeliveryError> {
+    let requested = validated.format;
+    let copied = entry_format
+        .filter(|&entry| allow_copy && requested.is_none_or(|format| format == entry))
+        .map(|entry| (entry, AudioCodec::Copy));
+    let unsupported_source = || {
         DeliveryError::bad_request(format!(
             "Track source has unsupported format: {}",
             entry_path.to_string_lossy()
         ))
-    })
-}
+    };
+    if validated.codecs.is_empty() {
+        if let Some(copied) = copied {
+            return Ok(copied);
+        }
+        let format = requested.or(entry_format).ok_or_else(unsupported_source)?;
+        return Ok((format, format.default_codec()));
+    }
 
-fn resolve_codec(
-    preferred_codecs: &[AudioCodec],
-    output_format: AudioFormat,
-    entry_format: Option<AudioFormat>,
-    allow_copy: bool,
-) -> Result<AudioCodec, DeliveryError> {
-    if !preferred_codecs.is_empty() {
-        for codec in preferred_codecs {
-            if matches!(codec, AudioCodec::Copy) {
-                if allow_copy && Some(output_format) == entry_format {
-                    return Ok(AudioCodec::Copy);
+    for preference in &validated.codecs {
+        match *preference {
+            CodecPreference::Copy => {
+                if let Some(copied) = copied {
+                    return Ok(copied);
                 }
-                continue;
             }
-            if output_format.supports_codec(*codec) {
-                return Ok(*codec);
+            CodecPreference::Encode { format, codec } => {
+                if let Some(format) = format.or(requested).or_else(|| codec.preferred_format())
+                    && format.supports_codec(codec)
+                {
+                    return Ok((format, codec));
+                }
             }
         }
-
-        return Err(incompatible_codecs_error(output_format, preferred_codecs));
     }
-
-    if allow_copy && Some(output_format) == entry_format {
-        return Ok(AudioCodec::Copy);
-    }
-
-    Ok(output_format.default_codec())
+    Err(match requested {
+        Some(format) => incompatible_codecs_error(format, &validated.codecs),
+        None => unsupported_source(),
+    })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1005,47 +1091,21 @@ pub(crate) fn resolve_delivery(
         (&as_is, TranscodeKnobs::default())
     };
     let allow_copy = validated.allows_copy_of(source);
-    let copy_only = !validated.preferred_codecs.is_empty()
-        && validated
-            .preferred_codecs
-            .iter()
-            .all(|codec| matches!(codec, AudioCodec::Copy));
+    let copy_only = validated.copy_only();
     if !allow_copy && copy_only {
         return Err(DeliveryError::bad_request(
             "The source is not in copy_profiles, and codec names no codec to convert it to",
         ));
     }
 
-    let copy_output_format = resolve_output_format(
-        validated.format,
-        &validated.preferred_codecs,
+    let (copy_output_format, copy_codec) = resolve_output(
+        validated,
         source.entry_format,
         &source.full_path,
         allow_copy,
     )?;
-    let copy_codec = resolve_codec(
-        &validated.preferred_codecs,
-        copy_output_format,
-        source.entry_format,
-        allow_copy,
-    )?;
     let (output_format, codec, policy) = if matches!(copy_codec, AudioCodec::Copy) {
-        let fallback = resolve_output_format(
-            validated.format,
-            &validated.preferred_codecs,
-            source.entry_format,
-            &source.full_path,
-            false,
-        )
-        .and_then(|format| {
-            let codec = resolve_codec(
-                &validated.preferred_codecs,
-                format,
-                source.entry_format,
-                false,
-            )?;
-            Ok((format, codec))
-        });
+        let fallback = resolve_output(validated, source.entry_format, &source.full_path, false);
         let own = source_encoding(source);
         let choice = choose_source_audio(
             knobs,
@@ -1141,6 +1201,7 @@ pub(crate) fn resolve_delivery(
 #[cfg(test)]
 mod tests {
     use super::{
+        CodecPreference,
         DeliveryDecision,
         DeliveryTarget,
         EncoderSettings,
@@ -1151,9 +1212,8 @@ mod tests {
         apply_transcode_policy,
         default_lossy_bitrate_kbps,
         encoder_bitrate_kbps,
-        resolve_codec,
         resolve_delivery,
-        resolve_output_format,
+        resolve_output,
         source_codec_policy,
         validate_request,
     };
@@ -1699,98 +1759,222 @@ mod tests {
         .expect("ordered codec preferences should parse");
         assert_eq!(validated.format, Some(AudioFormat::Ogg));
         assert_eq!(
-            validated.preferred_codecs,
-            vec![AudioCodec::Copy, AudioCodec::Opus, AudioCodec::Vorbis]
+            validated.codecs,
+            vec![
+                CodecPreference::Copy,
+                encode(None, AudioCodec::Opus),
+                encode(None, AudioCodec::Vorbis),
+            ]
         );
     }
 
+    fn encode(format: Option<AudioFormat>, codec: AudioCodec) -> CodecPreference {
+        CodecPreference::Encode { format, codec }
+    }
+
     #[test]
-    fn resolve_output_format_uses_next_preference_when_copy_is_disallowed() {
-        let entry_path = Path::new("track.flac");
-        let preferred_codecs = vec![AudioCodec::Copy, AudioCodec::Opus];
+    fn validate_request_parses_codecs_in_formats() {
+        let validated =
+            validate_request(None, Some("copy,m4a/opus, MP4/aac,flac".to_string()), None)
+                .expect("codecs in formats should parse");
         assert_eq!(
-            resolve_output_format(
-                None,
-                &preferred_codecs,
-                Some(AudioFormat::Flac),
-                entry_path,
-                true
-            )
-            .expect("copy-allowed output format"),
-            AudioFormat::Flac
+            validated.codecs,
+            vec![
+                CodecPreference::Copy,
+                encode(Some(AudioFormat::M4a), AudioCodec::Opus),
+                encode(Some(AudioFormat::M4a), AudioCodec::Aac),
+                encode(None, AudioCodec::Flac),
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_request_trims_a_codec_in_a_format() {
+        let validated = validate_request(None, Some(" m4a / opus , ogg/ vorbis".to_string()), None)
+            .expect("spaces around the slash parse");
+        assert_eq!(
+            validated.codecs,
+            vec![
+                encode(Some(AudioFormat::M4a), AudioCodec::Opus),
+                encode(Some(AudioFormat::Ogg), AudioCodec::Vorbis),
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_request_refuses_a_codec_its_format_cannot_hold() {
+        for codec in [
+            "m4a/copy",
+            "ogg/aac",
+            "webm/opus",
+            "m4a/wma",
+            "/opus",
+            "m4a/",
+            "m4a//opus",
+            "m4a/opus/aac",
+            "mp4/m4a/opus",
+        ] {
+            let err = validate_request(None, Some(codec.to_string()), None)
+                .err()
+                .unwrap_or_else(|| panic!("{codec} parses"));
+            assert!(
+                matches!(err, DeliveryError::BadRequest(_)),
+                "{codec}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_request_refuses_a_format_beside_codecs_in_formats() {
+        let err = validate_request(
+            Some("m4a".to_string()),
+            Some("copy,m4a/opus".to_string()),
+            None,
+        )
+        .err()
+        .expect("format and codecs in formats can't be mixed");
+        assert_eq!(
+            bad_request_message(err),
+            "format can't be given with codec entries that name their own format, such as m4a/opus"
+        );
+    }
+
+    fn output(
+        format: Option<&str>,
+        codec: &str,
+        entry_format: Option<AudioFormat>,
+        allow_copy: bool,
+    ) -> Result<(AudioFormat, AudioCodec), DeliveryError> {
+        let validated = validate_request(format.map(str::to_string), Some(codec.to_string()), None)
+            .expect("parses");
+        resolve_output(
+            &validated,
+            entry_format,
+            Path::new("track.flac"),
+            allow_copy,
+        )
+    }
+
+    #[test]
+    fn resolve_output_uses_next_preference_when_copy_is_disallowed() {
+        let flac = Some(AudioFormat::Flac);
+        assert_eq!(
+            output(None, "copy,opus", flac, true).expect("copy allowed"),
+            (AudioFormat::Flac, AudioCodec::Copy)
         );
         assert_eq!(
-            resolve_output_format(
-                None,
-                &preferred_codecs,
-                Some(AudioFormat::Flac),
-                entry_path,
-                false
-            )
-            .expect("copy-disallowed output format"),
-            AudioFormat::Opus
+            output(None, "copy,opus", flac, false).expect("copy disallowed"),
+            (AudioFormat::Opus, AudioCodec::Opus)
         );
     }
 
     #[test]
-    fn resolve_codec_matches_first_compatible_codec_for_requested_format() {
-        let preferred_codecs = vec![AudioCodec::Opus, AudioCodec::Flac];
-        let codec = resolve_codec(
-            &preferred_codecs,
-            AudioFormat::Ogg,
-            Some(AudioFormat::Flac),
-            true,
-        )
-        .expect("first compatible codec should be selected");
-        assert_eq!(codec, AudioCodec::Opus);
+    fn resolve_output_encodes_a_codec_in_the_format_its_entry_names() {
+        let flac = Some(AudioFormat::Flac);
+        assert_eq!(
+            output(None, "copy,m4a/opus,m4a/aac", flac, true).expect("copy allowed"),
+            (AudioFormat::Flac, AudioCodec::Copy)
+        );
+        assert_eq!(
+            output(None, "copy,m4a/opus,m4a/aac", flac, false).expect("copy disallowed"),
+            (AudioFormat::M4a, AudioCodec::Opus)
+        );
+        assert_eq!(
+            output(None, "ogg/flac", flac, true).expect("flac in ogg"),
+            (AudioFormat::Ogg, AudioCodec::Flac)
+        );
     }
 
     #[test]
-    fn resolve_codec_accepts_opus_for_m4a() {
-        let codec = resolve_codec(
-            &[AudioCodec::Opus],
-            AudioFormat::M4a,
-            Some(AudioFormat::Flac),
-            true,
-        )
-        .expect("Opus should be valid for m4a");
-        assert_eq!(codec, AudioCodec::Opus);
+    fn resolve_output_matches_first_compatible_codec_for_requested_format() {
+        assert_eq!(
+            output(Some("ogg"), "opus,flac", Some(AudioFormat::Flac), true)
+                .expect("first compatible codec should be selected"),
+            (AudioFormat::Ogg, AudioCodec::Opus)
+        );
     }
 
     #[test]
-    fn resolve_codec_rejects_incompatible_requested_codec_list() {
-        let err = resolve_codec(
-            &[AudioCodec::Copy],
-            AudioFormat::Mp3,
-            Some(AudioFormat::Flac),
-            false,
-        )
-        .expect_err("copy cannot satisfy an explicit mp3 transcode request");
+    fn resolve_output_accepts_opus_for_m4a() {
+        assert_eq!(
+            output(Some("m4a"), "opus", Some(AudioFormat::Flac), true)
+                .expect("Opus should be valid for m4a"),
+            (AudioFormat::M4a, AudioCodec::Opus)
+        );
+    }
+
+    #[test]
+    fn resolve_output_rejects_incompatible_requested_codec_list() {
+        let err = output(Some("mp3"), "copy", Some(AudioFormat::Flac), false)
+            .expect_err("copy cannot satisfy an explicit mp3 transcode request");
         assert!(matches!(err, DeliveryError::BadRequest(_)), "{err:?}");
     }
 
     #[test]
-    fn resolve_codec_prefers_copy_for_matching_mp3_source_before_transcoding() {
-        let codec = resolve_codec(
-            &[AudioCodec::Copy, AudioCodec::Mp3],
-            AudioFormat::Mp3,
-            Some(AudioFormat::Mp3),
-            true,
-        )
-        .expect("mp3 source should preserve copy before mp3 transcode");
-        assert_eq!(codec, AudioCodec::Copy);
+    fn resolve_output_prefers_copy_for_matching_mp3_source_before_transcoding() {
+        assert_eq!(
+            output(Some("mp3"), "copy,mp3", Some(AudioFormat::Mp3), true)
+                .expect("mp3 source should preserve copy before mp3 transcode"),
+            (AudioFormat::Mp3, AudioCodec::Copy)
+        );
     }
 
     #[test]
-    fn resolve_codec_falls_back_to_mp3_transcode_when_source_is_not_mp3() {
-        let codec = resolve_codec(
-            &[AudioCodec::Copy, AudioCodec::Mp3],
-            AudioFormat::Mp3,
-            Some(AudioFormat::Flac),
-            true,
-        )
-        .expect("non-mp3 source should fall back to mp3 transcode");
-        assert_eq!(codec, AudioCodec::Mp3);
+    fn resolve_output_falls_back_to_mp3_transcode_when_source_is_not_mp3() {
+        assert_eq!(
+            output(Some("mp3"), "copy,mp3", Some(AudioFormat::Flac), true)
+                .expect("non-mp3 source should fall back to mp3 transcode"),
+            (AudioFormat::Mp3, AudioCodec::Mp3)
+        );
+    }
+
+    #[test]
+    fn resolve_delivery_frames_aac_by_the_format_its_entry_names() {
+        let flac = flac_source(None, None);
+        for (codec, target, content_type) in [
+            ("aac/aac", DeliveryTarget::Stream, "audio/aac"),
+            ("aac/aac", DeliveryTarget::Download, "audio/mp4"),
+            ("m4a/aac", DeliveryTarget::Stream, "audio/mp4"),
+            ("m4a/aac", DeliveryTarget::Download, "audio/mp4"),
+        ] {
+            let validated = validate_request(None, Some(codec.to_string()), None).expect("parses");
+            let decision = resolve_delivery(&validated, &flac, TranscodeKnobs::default(), target)
+                .expect("resolves");
+            assert_eq!(decision.codec, AudioCodec::Aac, "{codec}");
+            assert_eq!(decision.content_type, content_type, "{codec} {target:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_delivery_copies_a_listed_source_and_converts_others_into_a_named_format() {
+        let mut flac = flac_source(None, None);
+        flac.format.container = Some(SourceContainer::Flac);
+        flac.format.codec = Some(SourceCodec::Flac);
+
+        let listed = stream_with_copy_profiles(&flac, Some("copy,m4a/opus"), "flac/flac")
+            .expect("a listed flac resolves");
+        assert!(listed.direct_passthrough);
+
+        let unlisted = stream_with_copy_profiles(&flac, Some("copy,m4a/opus"), "m4a/aac")
+            .expect("an unlisted flac resolves");
+        assert_eq!(unlisted.output_format, AudioFormat::M4a);
+        assert_eq!(unlisted.codec, AudioCodec::Opus);
+        assert_eq!(unlisted.content_type, "audio/mp4");
+    }
+
+    #[test]
+    fn he_aac_is_encoded_in_the_format_its_entry_names() {
+        let source = flac_source(None, None);
+        for (codec, format, content_type) in [
+            ("aac/he_aac", AudioFormat::Aac, "audio/aac"),
+            ("m4a/he_aac", AudioFormat::M4a, "audio/mp4"),
+        ] {
+            let decision = stream(&source, None, Some(codec), TranscodeKnobs::default())
+                .expect("the request resolves");
+            assert_eq!(decision.output_format, format, "{codec}");
+            assert_eq!(decision.codec, AudioCodec::HeAac, "{codec}");
+            assert_eq!(decision.content_type, content_type, "{codec}");
+        }
     }
 
     #[test]
@@ -2805,10 +2989,9 @@ mod tests {
         let source = he_aac_source(SourceContainer::M4a, None);
         let decision = stream_with(&source, Some("flac"), TranscodeKnobs::default());
         assert_eq!(decision.codec, AudioCodec::Flac);
-        let validated = validate_request(None, Some("copy,aac".to_string()), None).expect("parses");
         let hls = crate::services::delivery::resolve_hls_output(
             &source,
-            &validated,
+            &[AudioCodec::Copy, AudioCodec::Aac],
             TranscodeKnobs::default(),
         )
         .await

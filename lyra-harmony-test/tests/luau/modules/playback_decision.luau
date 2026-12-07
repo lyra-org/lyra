@@ -30,6 +30,18 @@ assert(flac.codec == "flac", `codec {flac.codec}`)
 assert(flac.bit_depth == 16, `bit depth {flac.bit_depth}`)
 assert(#flac.reasons == 1 and flac.reasons[1] == "container", `reasons {#flac.reasons}`)
 
+-- A codec named in a format is encoded in it, and copy still takes the source as it is.
+local copied = playback_sources.decide(fixture.ids.song, { preferred_codecs = { "copy", "m4a/opus" } })
+assert(copied.transcode == false and copied.container == "opus", `container {copied.container}`)
+local in_m4a = playback_sources.decide(fixture.ids.song, { preferred_codecs = { "m4a/opus" } })
+assert(in_m4a.transcode == true, "opus in m4a is a transcode")
+assert(in_m4a.container == "m4a" and in_m4a.codec == "opus", `{in_m4a.container}/{in_m4a.codec}`)
+assert(in_m4a.content_type == "audio/mp4", `content type {in_m4a.content_type}`)
+local mixed_ok, mixed_err =
+	pcall(playback_sources.decide, fixture.ids.song, { format = "m4a", preferred_codecs = { "m4a/opus" } })
+assert(not mixed_ok, "a format beside a codec in a format")
+assert(errors.kind(mixed_err) == "invalid", `kind {errors.kind(mixed_err)}`)
+
 local bad_depth_ok, bad_depth_err = pcall(playback_sources.decide, fixture.ids.song, { bit_depth = 20 })
 assert(not bad_depth_ok, "20 bits is not a deliverable depth")
 assert(string.find(tostring(bad_depth_err), "bit_depth must be 16 or 24", 1, true), `error {bad_depth_err}`)

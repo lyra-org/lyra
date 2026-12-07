@@ -185,7 +185,7 @@ end
 local function delivery_request(
 	container: string?,
 	codecs: { string }?
-): (api.DeliveryFormat?, { api.DeliveryCodec }?, ApiResponse?)
+): (api.DeliveryFormat?, { api.DeliveryCodecPreference }?, ApiResponse?)
 	local format: api.DeliveryFormat? = nil
 	if container ~= nil then
 		format = encoder.delivery_format(container)
@@ -196,11 +196,29 @@ local function delivery_request(
 	if codecs == nil then
 		return format, nil, nil
 	end
-	local delivered, unsupported = encoder.delivery_codecs(codecs)
-	if delivered == nil then
-		return nil, nil, responses.bad_request(`unsupported audio codec: {unsupported}`)
+	local delivered: { api.DeliveryCodecPreference } = {}
+	for _, codec in codecs do
+		local known = encoder.delivery_codec(codec)
+		if known == nil then
+			return nil, nil, responses.bad_request(`unsupported audio codec: {codec}`)
+		end
+		table.insert(delivered, known)
 	end
 	return format, delivered, nil
+end
+
+-- The codecs the server segments HLS in for requested ones, or else a bad request naming the one
+-- it does not encode.
+local function hls_codecs_request(codecs: { string }): ({ api.DeliveryCodec }?, ApiResponse?)
+	local delivered: { api.DeliveryCodec } = {}
+	for _, codec in codecs do
+		local known = encoder.delivery_codec(codec)
+		if known == nil then
+			return nil, responses.bad_request(`unsupported audio codec: {codec}`)
+		end
+		table.insert(delivered, known)
+	end
+	return delivered, nil
 end
 
 -- `/universal` takes the client's direct-play containers and falls back to its transcoding settings.
@@ -326,7 +344,7 @@ function module.handle_universal_route(ctx: ApiContext): ApiResponse
 			source_channels,
 			true
 		)
-		local _, hls_codecs, refused = delivery_request(nil, preferred_codecs or { "aac" })
+		local hls_codecs, refused = hls_codecs_request(preferred_codecs or { "aac" })
 		if refused then
 			return refused
 		end
@@ -569,7 +587,7 @@ local function resolve_audio_hls_query_options(
 		true
 	)
 
-	local _, hls_codecs, refused = delivery_request(nil, preferred_codecs or { "aac" })
+	local hls_codecs, refused = hls_codecs_request(preferred_codecs or { "aac" })
 	if refused then
 		return nil, nil, refused
 	end

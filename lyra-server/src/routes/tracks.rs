@@ -631,9 +631,9 @@ async fn resolve_playback_transports(
     // Parsed last so an unusable hls_codec never outranks a stream-request error, then
     // resolved as the playlist handler resolves it, so an hls_url is only minted when that
     // handler would answer the same way, and is described by the output it would segment.
-    let hls_request = delivery::validate_request(None, query.hls_codec.clone(), None)?;
+    let hls_codecs = delivery::validate_hls_codecs(query.hls_codec.clone())?;
     let hls = if delivery::segmentable(&source) {
-        Some(delivery::resolve_hls_output(&source, &hls_request, knobs).await?)
+        Some(delivery::resolve_hls_output(&source, &hls_codecs, knobs).await?)
     } else {
         None
     };
@@ -799,9 +799,8 @@ struct PlaybackUrlQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(description = format!(
-            "Optional ordered audio codec preferences of `stream_url` and `download_url`, comma-separated (e.g. opus,aac or pcm_s24le,pcm_s16le), from: {}. {} An unrecognised name fails with 400, as does a list naming no codec the output format takes.",
-            super::serve::query_docs::codec_names(),
-            super::serve::query_docs::HE_AAC
+            "Optional ordered audio codec preferences of `stream_url` and `download_url`, comma-separated (e.g. opus,aac or pcm_s24le,pcm_s16le), {}",
+            super::serve::query_docs::codec_preferences()
         ))
     )]
     codec: Option<String>,
@@ -815,7 +814,7 @@ struct PlaybackUrlQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(description = format!(
-            "Optional ordered HLS codec preferences for `hls_url`, comma-separated (for example: copy,aac or aac,flac), from: {}. {} Other names `codec` takes are skipped; an unrecognised name fails with 400, as does a list naming no codec HLS can use for the source.",
+            "Optional ordered HLS codec preferences for `hls_url`, comma-separated (for example: copy,aac or aac,flac), from: {}. {} Other codecs `codec` takes are skipped; an unrecognised name or an entry naming a format, as `m4a/opus` does, fails with 400, as does a list naming no codec HLS can use for the source.",
             super::serve::query_docs::hls_codec_names(),
             super::serve::query_docs::HE_AAC
         ))

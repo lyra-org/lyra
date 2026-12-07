@@ -1266,6 +1266,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn media_token_delivers_a_codec_in_the_format_it_names() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        let test_dir = initialize_test_runtime().await?;
+        let track_id = prepare_streamable_track(&test_dir).await?;
+        let headers = create_user_with_permissions("opus-in-mp4-listener", vec![]).await?;
+        let options = "codec=copy,m4a/opus&copy_profiles=mp3/mp3";
+
+        let urls = playback_urls(&track_id, &headers, options).await?;
+        assert_eq!(urls["stream_delivery"]["container"], "m4a");
+        assert_eq!(urls["stream_delivery"]["codec"], "opus");
+        let query = playback_url_query(&track_id, &headers, "stream_url", options).await?;
+        let (status, response_headers, body) =
+            send(Method::GET, format!("/{track_id}?{query}")).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            response_headers[axum::http::header::CONTENT_TYPE],
+            "audio/mp4"
+        );
+        assert_eq!(&body[4..8], b"ftyp");
+        assert!(
+            body.windows(4).any(|window| window == b"dOps"),
+            "an Opus sample entry"
+        );
+
+        let _ = std::fs::remove_dir_all(test_dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn media_token_stops_working_once_its_user_is_deleted() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         let test_dir = initialize_test_runtime().await?;

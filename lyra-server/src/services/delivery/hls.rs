@@ -12,7 +12,6 @@ use super::{
     DeliveryError,
     TrackAccess,
     TranscodeKnobs,
-    ValidatedRequest,
     ValidatedTrackSource,
     apply_request_start_offset,
     apply_transcode_policy,
@@ -27,7 +26,7 @@ use super::{
     reject_unbound_options,
     source::hls_copy_fits,
     validate_and_get_track_source,
-    validate_request,
+    validate_hls_codecs,
 };
 use crate::services::{
     auth::media_tokens::DeliveryOptions,
@@ -107,7 +106,7 @@ pub(crate) async fn resolve_hls(
     let duration_ms = source.duration_ms().ok_or_else(|| {
         DeliveryError::service_unavailable("HLS requires a known positive source duration")
     })?;
-    let validated = validate_request(None, codec, None)?;
+    let preferred_codecs = validate_hls_codecs(codec)?;
     let knobs = TranscodeKnobs {
         bitrate_bps,
         sample_rate_hz,
@@ -115,7 +114,7 @@ pub(crate) async fn resolve_hls(
         bit_depth: None,
         prefer_vbr,
     };
-    let output = resolve_hls_output(&source, &validated, knobs).await?;
+    let output = resolve_hls_output(&source, &preferred_codecs, knobs).await?;
     Ok(HlsRendition {
         source,
         duration_ms,
@@ -164,22 +163,22 @@ pub(crate) fn segmentable(source: &ValidatedTrackSource) -> bool {
 /// is only handed out when the same question answers the same way at GET time.
 pub(crate) async fn resolve_hls_output(
     source: &ValidatedTrackSource,
-    validated: &ValidatedRequest,
+    preferred_codecs: &[AudioCodec],
     knobs: TranscodeKnobs,
 ) -> Result<HlsOutputConfig, DeliveryError> {
-    let output = hls_output(source, validated, knobs, true)?;
+    let output = hls_output(source, preferred_codecs, knobs, true)?;
     let declares_packets = matches!(output.profile.codec, AudioCodec::Flac | AudioCodec::Alac);
     if !output.profile.is_copy || !declares_packets || hls_copy_fits(source).await? {
         return Ok(output);
     }
-    hls_output(source, validated, knobs, false)
+    hls_output(source, preferred_codecs, knobs, false)
 }
 
 /// The HLS output [`resolve_hls_output`] picks, where the source's packets are `short_packets`
 /// enough to copy.
 fn hls_output(
     source: &ValidatedTrackSource,
-    validated: &ValidatedRequest,
+    preferred_codecs: &[AudioCodec],
     knobs: TranscodeKnobs,
     short_packets: bool,
 ) -> Result<HlsOutputConfig, DeliveryError> {
@@ -192,7 +191,6 @@ fn hls_output(
         bit_depth: None,
         ..knobs
     };
-    let preferred_codecs = &validated.preferred_codecs;
     let bad_request = |err: HlsError| DeliveryError::bad_request(err.to_string());
     let converted = |profile: HlsCodecProfile| {
         let policy = apply_transcode_policy(knobs, profile.codec, source.into())?;
@@ -415,8 +413,8 @@ mod tests {
         codec: &str,
         knobs: TranscodeKnobs,
     ) -> HlsOutputConfig {
-        let validated = validate_request(None, Some(codec.to_string()), None).expect("parses");
-        hls_output(source, &validated, knobs, true).expect("resolves")
+        let codecs = validate_hls_codecs(Some(codec.to_string())).expect("parses");
+        hls_output(source, &codecs, knobs, true).expect("resolves")
     }
 
     /// The bitrate `output` targets, when it targets one.
@@ -429,16 +427,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hls_refuses_a_codec_in_a_format() {
+        let err = validate_hls_codecs(Some("copy,m4a/opus".to_string()))
+            .expect_err("HLS picks its own container");
+        assert!(matches!(err, DeliveryError::BadRequest(_)), "{err:?}");
+    }
+
     /// FLAC and ALAC whose packets may last too long to copy are encoded in their own codec
     /// again, where they would be copied.
     #[test]
     fn hls_reencodes_flac_and_alac_of_packets_too_long_to_copy() {
         for codec in [AudioCodec::Flac, AudioCodec::Alac] {
-            let validated = validate_request(None, Some("copy".to_string()), None).expect("parses");
             let (source, knobs) = (source(codec, None), TranscodeKnobs::default());
-            let copied = hls_output(&source, &validated, knobs, true).expect("resolves");
+            let copied = hls_output(&source, &[AudioCodec::Copy], knobs, true).expect("resolves");
             assert!(copied.profile.is_copy, "{codec:?}");
-            let reencoded = hls_output(&source, &validated, knobs, false).expect("resolves");
+            let reencoded =
+                hls_output(&source, &[AudioCodec::Copy], knobs, false).expect("resolves");
             assert!(!reencoded.profile.is_copy, "{codec:?}");
             assert_eq!(reencoded.profile.codec, codec);
         }
@@ -510,10 +515,9 @@ mod tests {
         assert_eq!(named.profile.codec, AudioCodec::Mp3);
         assert_eq!(named.channels, Some(1));
 
-        let validated = validate_request(None, Some("copy".to_string()), None).expect("parses");
         let err = hls_output(
             &source(AudioCodec::Mp3, Some(1_000)),
-            &validated,
+            &[AudioCodec::Copy],
             downmix,
             true,
         )
@@ -639,9 +643,7 @@ mod tests {
     #[test]
     fn hls_encodes_aac_lc_for_he_aac_without_a_codec_or_where_another_comes_first() {
         let source = he_aac_source(None, 48_000);
-        let validated = validate_request(None, None, None).expect("parses");
-        let unnamed =
-            hls_output(&source, &validated, TranscodeKnobs::default(), true).expect("resolves");
+        let unnamed = hls_output(&source, &[], TranscodeKnobs::default(), true).expect("resolves");
         for (label, output) in [
             ("no codec", unnamed),
             ("aac", output(&source, "aac")),
