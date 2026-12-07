@@ -136,7 +136,12 @@ impl AudioFormat {
             Self::Wav => &[AudioCodec::PcmS16Le, AudioCodec::PcmS24Le],
             Self::Ogg => &[AudioCodec::Vorbis, AudioCodec::Opus, AudioCodec::Flac],
             Self::Aac => &[AudioCodec::Aac, AudioCodec::HeAac],
-            Self::M4a => &[AudioCodec::Aac, AudioCodec::Alac, AudioCodec::HeAac],
+            Self::M4a => &[
+                AudioCodec::Aac,
+                AudioCodec::Alac,
+                AudioCodec::HeAac,
+                AudioCodec::Opus,
+            ],
             Self::Opus => &[AudioCodec::Opus],
             Self::Aiff => &[AudioCodec::PcmS16Be, AudioCodec::PcmS24Be],
             Self::Alac => &[AudioCodec::Alac],

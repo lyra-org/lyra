@@ -1746,6 +1746,18 @@ mod tests {
     }
 
     #[test]
+    fn resolve_codec_accepts_opus_for_m4a() {
+        let codec = resolve_codec(
+            &[AudioCodec::Opus],
+            AudioFormat::M4a,
+            Some(AudioFormat::Flac),
+            true,
+        )
+        .expect("Opus should be valid for m4a");
+        assert_eq!(codec, AudioCodec::Opus);
+    }
+
+    #[test]
     fn resolve_codec_rejects_incompatible_requested_codec_list() {
         let err = resolve_codec(
             &[AudioCodec::Copy],
@@ -2148,6 +2160,25 @@ mod tests {
             Some(RateControl::TargetBitrate {
                 bitrate_kbps: default_lossy_bitrate_kbps(AudioCodec::Aac)
             })
+        );
+    }
+
+    #[test]
+    fn resolve_delivery_reencodes_a_trimmed_m4a_opus_source_in_m4a() {
+        let mut opus_in_m4a = mp3_source(Some(1_000), Some(128_000));
+        opus_in_m4a.entry_format = Some(AudioFormat::M4a);
+        opus_in_m4a.source_codec = Some(AudioCodec::Opus);
+        opus_in_m4a.format.container = Some(SourceContainer::M4a);
+        opus_in_m4a.format.codec = Some(SourceCodec::Opus);
+        opus_in_m4a.format.sample_rate_hz = Some(48_000);
+
+        let decision = stream_with(&opus_in_m4a, Some("copy,aac"), TranscodeKnobs::default());
+        assert_eq!(decision.output_format, AudioFormat::M4a);
+        assert_eq!(decision.codec, AudioCodec::Opus);
+        assert_eq!(decision.reasons.names(), vec!["range"]);
+        assert_eq!(
+            decision.encoder.rate_control,
+            Some(RateControl::TargetBitrate { bitrate_kbps: 128 })
         );
     }
 

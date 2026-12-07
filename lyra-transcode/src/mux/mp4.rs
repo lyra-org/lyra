@@ -77,9 +77,9 @@ impl PacketEncoder for Mp4Encoder {
     }
 }
 
-/// A whole MP4 file of AAC or ALAC, its media written as it is encoded and its index last. An
-/// output that can seek holds the media in one box, whose size is written once the stream ends;
-/// one that can't, in a box of each second.
+/// A whole MP4 file of AAC, ALAC or Opus, its media written as it is encoded and its index
+/// last. An output that can seek holds the media in one box, whose size is written once the
+/// stream ends; one that can't, in a box of each second.
 pub(crate) struct Mp4Writer {
     encoder: Mp4Encoder,
     writer: StreamingWriter<ByteSink>,
@@ -124,8 +124,13 @@ impl AudioWriter for Mp4Writer {
     fn finish(mut self: Box<Self>) -> Result<()> {
         self.encoder.finish(&mut self.packets)?;
         self.push()?;
-        // AAC's delay is left out by the edit list, which presents the input's frames.
-        let length = matches!(self.encoder, Mp4Encoder::Aac(_)).then_some(self.frames_in);
+        // AAC's delay and Opus's pre-skip are left out by the edit list, which presents the
+        // input's frames, in the track's timescale: Opus's 48 kHz, whatever it encodes at.
+        let length = match &self.encoder {
+            Mp4Encoder::Aac(_) => Some(self.frames_in),
+            Mp4Encoder::Opus(encoder) => Some(encoder.length()),
+            Mp4Encoder::Alac(_) | Mp4Encoder::Flac(_) => None,
+        };
         let mut sink = self
             .writer
             .finish(length)

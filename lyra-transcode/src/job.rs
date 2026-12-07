@@ -793,12 +793,15 @@ fn writer(
                 AudioCodec::Alac => Mp4Encoder::Alac(Box::new(Alac::new(settings)?)),
                 _ => Mp4Encoder::Aac(Box::new(Aac::new(settings, Framing::Raw, None)?)),
             };
-            if output.streaming {
-                Box::new(FragmentedMp4Writer::new(encoder, expected, sink)?)
-            } else {
-                Box::new(Mp4Writer::new(encoder, settings.channels, sink)?)
-            }
+            mp4_writer(encoder, expected, output.streaming, settings, sink)?
         }
+        (AudioFormat::M4a, AudioCodec::Opus) => mp4_writer(
+            Mp4Encoder::Opus(Box::new(Opus::new(settings, source_rate)?)),
+            expected.map(|frames| frames * u64::from(opus::TIMESCALE / settings.sample_rate)),
+            output.streaming,
+            settings,
+            sink,
+        )?,
         (AudioFormat::Wav, AudioCodec::PcmS16Le | AudioCodec::PcmS24Le) => {
             pcm(sink, Container::Wave)?
         }
@@ -826,8 +829,24 @@ fn fragmented_mp4_stream(output: &Output) -> bool {
         )
         && matches!(
             codec,
-            AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::Alac
+            AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::Alac | AudioCodec::Opus
         )
+}
+
+/// The writer of an MP4 file of `encoder`'s packets, as a stream of fragments where `streaming`,
+/// which declares its length of `length` frames, in the track's timescale, where known.
+fn mp4_writer(
+    encoder: Mp4Encoder,
+    length: Option<u64>,
+    streaming: bool,
+    settings: &Settings,
+    sink: ByteSink,
+) -> Result<Box<dyn AudioWriter>> {
+    Ok(if streaming {
+        Box::new(FragmentedMp4Writer::new(encoder, length, sink)?)
+    } else {
+        Box::new(Mp4Writer::new(encoder, settings.channels, sink)?)
+    })
 }
 
 /// The writer of an HLS rendition of audio as `settings` give it, from a source at
@@ -1296,6 +1315,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_m4a_opus_file_below_48_khz_presents_its_input_at_the_opus_timescale() {
+        let dir = scratch("m4a-opus-24k");
+        let rate = 24_000;
+        let original = tone(rate, rate as usize + 137);
+        wav(&dir.join("tone.wav"), rate, &original);
+        let path = dir.join("tone.m4a");
+        let output = Output::seekable(File::create(&path).expect("M4A file"))
+            .audio_format(AudioFormat::M4a)
+            .codec(AudioCodec::Opus)
+            .sample_rate_hz(rate);
+        Transcode::new(dir.join("tone.wav"), output)
+            .start()
+            .expect("valid output")
+            .wait()
+            .expect("Opus encode");
+
+        let decoded = decode_pcm_s16(&path, None, rate, 1, None).expect("decodes");
+        assert_eq!(decoded.len(), original.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_tail_of_half_a_second_or_less_joins_the_last_segment() {
         let dir = scratch("tail");
         let rate = 48_000;
@@ -1426,13 +1467,17 @@ pub(crate) mod tests {
     fn a_streamed_mp4_file_declares_its_length() {
         let dir = scratch("streamed-length");
         let rate = 44_100;
-        let stream = |source: &str, output: AudioFormat, codec: AudioCodec, end_ms| {
+        let stream = |source: &str, output: AudioFormat, codec: AudioCodec, rate, end_ms| {
             let path = dir.join(format!("stream.{}", output.extension()));
             let file = std::fs::File::create(&path).expect("stream file");
             let output = Output::stream(file)
                 .streaming()
                 .audio_format(output)
                 .codec(codec);
+            let output = match rate {
+                Some(rate) => output.sample_rate_hz(rate),
+                None => output,
+            };
             Transcode::new(dir.join(source), output)
                 .end_ms(end_ms)
                 .start()
@@ -1452,7 +1497,7 @@ pub(crate) mod tests {
             })
         };
         wav(&dir.join("tone.wav"), rate, &tone(rate, rate as usize));
-        let adts = stream("tone.wav", AudioFormat::Aac, AudioCodec::Aac, None);
+        let adts = stream("tone.wav", AudioFormat::Aac, AudioCodec::Aac, None, None);
         std::fs::write(dir.join("tone.aac"), adts).expect("ADTS file");
         let cases = [
             ("tone.wav", None, Some(44_100)),
@@ -1466,11 +1511,34 @@ pub(crate) mod tests {
         ];
         for codec in [AudioCodec::Aac, AudioCodec::HeAac, AudioCodec::Alac] {
             for (source, end_ms, length) in cases {
-                let bytes = stream(source, AudioFormat::M4a, codec, end_ms);
+                let bytes = stream(source, AudioFormat::M4a, codec, None, end_ms);
                 assert_eq!(
                     declared(&bytes),
                     length,
                     "{source} to {codec:?} to {end_ms:?}"
+                );
+            }
+        }
+        // Opus declares it at its 48 kHz timescale, whatever it encodes at.
+        let opus_cases = [
+            ("tone.wav", None, Some(48_000)),
+            ("tone.wav", Some(1_500), Some(48_000)),
+            ("tone.aac", None, None),
+            ("tone.aac", Some(500), Some(24_000)),
+        ];
+        for rate in [48_000, 24_000] {
+            for (source, end_ms, length) in opus_cases {
+                let bytes = stream(
+                    source,
+                    AudioFormat::M4a,
+                    AudioCodec::Opus,
+                    Some(rate),
+                    end_ms,
+                );
+                assert_eq!(
+                    declared(&bytes),
+                    length,
+                    "{source} to Opus at {rate} Hz to {end_ms:?}"
                 );
             }
         }

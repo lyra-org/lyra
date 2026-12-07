@@ -19,6 +19,7 @@ struct Profile(&'static str, &'static str, u32);
 
 const FLAC_44K: Profile = Profile("flac", "flac", 44_100);
 const MP3_44K: Profile = Profile("mp3", "mp3", 44_100);
+const M4A: &str = "mov,mp4,m4a,3gp,3g2,mj2";
 
 async fn check(
     track: Track,
@@ -47,6 +48,17 @@ fn copy() -> ServeTrackOptions {
 #[tokio::test(flavor = "multi_thread")]
 async fn copying_the_start_of_an_mp3_reencodes_it_as_mp3() -> anyhow::Result<()> {
     check(part("mp3-cbr.mp3", 0, 500), copy(), MP3_44K, &[Lossy(18.0)]).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copying_part_of_an_m4a_opus_reencodes_it_as_opus_in_m4a() -> anyhow::Result<()> {
+    check(
+        part("opus.m4a", 200, 700),
+        copy(),
+        Profile(M4A, "opus", 48_000),
+        &[Lossy(20.0)],
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]

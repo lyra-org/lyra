@@ -148,6 +148,14 @@ const HE_AAC_V2: Output = Output {
     ..HE_AAC
 };
 
+const OPUS_IN_MP4: Output = Output {
+    format: "m4a",
+    codec: Some("opus"),
+    content_type: "audio/mp4",
+    container: "mov,mp4,m4a,3gp,3g2,mj2",
+    ..OPUS
+};
+
 const ALAC: Output = Output {
     format: "m4a",
     codec: Some("alac"),
@@ -226,6 +234,30 @@ async fn m4a_aac_stream_trims_its_priming() -> anyhow::Result<()> {
         format: "m4a",
         length: Length::Padded(0),
         ..streamed(AAC_IN_MP4)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m4a_opus_download() -> anyhow::Result<()> {
+    check(OPUS_IN_MP4).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m4a_opus_stream_trims_its_pre_skip() -> anyhow::Result<()> {
+    check(Output {
+        length: Length::Padded(0),
+        ..streamed(OPUS_IN_MP4)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m4a_opus_5_1_download() -> anyhow::Result<()> {
+    check(Output {
+        source: whole("flac-51.flac"),
+        fidelity: Lossy(15.0),
+        ..OPUS_IN_MP4
     })
     .await
 }
