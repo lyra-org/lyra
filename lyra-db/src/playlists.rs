@@ -102,29 +102,38 @@ pub fn get(db: &DbAny) -> anyhow::Result<Vec<Playlist>> {
 }
 
 pub fn get_by_user(db: &DbAny, user_db_id: DbId) -> anyhow::Result<Vec<Playlist>> {
-    let result = db.exec(
-        QueryBuilder::select()
-            .search()
-            .to(user_db_id)
-            .where_()
-            .edge()
-            .and()
-            .distance(CountComparison::Equal(1))
-            .and()
-            .key("owner")
-            .value(agdb::DbValue::I64(1))
-            .end_where()
-            .query(),
-    )?;
-
     let mut playlists = Vec::new();
-    for element in &result.elements {
-        if let Some(playlist) = get_by_id(db, element.from)? {
+    for playlist_db_id in owned_ids(db, user_db_id)? {
+        if let Some(playlist) = get_by_id(db, playlist_db_id)? {
             playlists.push(playlist);
         }
     }
-
     Ok(playlists)
+}
+
+/// The playlists the user owns, read from the owner edges reaching the user without hydrating
+/// the playlists. Other kinds own their nodes through the same edge key, so only the playlists
+/// among the owned nodes count.
+pub fn owned_ids(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
+    let owned = db
+        .exec(
+            QueryBuilder::select()
+                .search()
+                .to(user_db_id)
+                .where_()
+                .edge()
+                .and()
+                .distance(CountComparison::Equal(1))
+                .and()
+                .keys("owner")
+                .end_where()
+                .query(),
+        )?
+        .elements
+        .iter()
+        .map(|element| element.from)
+        .collect::<Vec<_>>();
+    super::graph::existing_ids(db, &owned, "Playlist")
 }
 
 pub fn get_by_id(
@@ -509,7 +518,7 @@ pub fn resolve_edge_targets(db: &impl DbAccess, edge_ids: &[DbId]) -> anyhow::Re
 /// Return the playlists holding at least one entry for `track_db_id`.
 ///
 /// Uses one inbound search from the track and needs no root lookup.
-pub(crate) fn get_by_track(db: &impl DbAccess, track_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
+pub fn get_by_track(db: &impl DbAccess, track_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
     let result = db.exec(
         QueryBuilder::select()
             .search()
@@ -633,6 +642,26 @@ mod tests {
             super::super::favorites::FavoriteKind::Playlist,
             1,
         )?;
+        // Other kinds own their nodes through the same edge key, whatever its value's type.
+        for owner in [agdb::DbValue::U64(1), agdb::DbValue::I64(1)] {
+            let owned = db
+                .exec_mut(
+                    QueryBuilder::insert()
+                        .nodes()
+                        .values([[("db_element_id", "Playback").into()]])
+                        .query(),
+                )?
+                .ids()[0];
+            db.exec_mut(
+                QueryBuilder::insert()
+                    .edges()
+                    .from(owned)
+                    .to(alice)
+                    .values_uniform([("owner", owner).into()])
+                    .query(),
+            )?;
+        }
+        assert_eq!(owned_ids(&db, alice)?, [alices]);
 
         let names: Vec<String> = get_by_user(&db, alice)?
             .into_iter()

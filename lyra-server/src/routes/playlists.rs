@@ -114,6 +114,30 @@ struct MovePlaylistTrackRequest {
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Deserialize)]
+struct CheckPlaylistsRequest {
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Track IDs to check. At most 500 submitted entries, counted before duplicate IDs are collapsed."
+        )
+    )]
+    track_ids: Vec<String>,
+}
+
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+struct CheckPlaylistsResponse {
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Dense `{ [submitted_id]: [playlist_id] }` map of the authenticated user's own playlists holding each track, sorted. Duplicate IDs collapse to one key."
+        )
+    )]
+    held: HashMap<String, Vec<String>>,
+}
+
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Serialize)]
 struct PlaylistResponse {
     id: String,
@@ -520,6 +544,23 @@ async fn create_playlist(
     ))
 }
 
+async fn check_playlists(
+    headers: HeaderMap,
+    Json(request): Json<CheckPlaylistsRequest>,
+) -> Result<Json<CheckPlaylistsResponse>, AppError> {
+    let held = super::targets::dense_lookup(
+        &headers,
+        request.track_ids,
+        "playlist check",
+        playlists::holding_playlists,
+    )
+    .await?
+    .into_iter()
+    .map(|(track_id, held)| (track_id, held.unwrap_or_default()))
+    .collect();
+    Ok(Json(CheckPlaylistsResponse { held }))
+}
+
 async fn get_playlists(
     headers: HeaderMap,
     Query(query): Query<PlaylistListQuery>,
@@ -865,6 +906,19 @@ fn create_playlist_docs(op: TransformOperation) -> TransformOperation {
 }
 
 #[cfg(feature = "docgen")]
+fn check_playlists_docs(op: TransformOperation) -> TransformOperation {
+    op.summary("Check which playlists hold tracks").description(
+        "Checks up to 500 submitted track IDs, counted before duplicate IDs are collapsed, and \
+         returns a dense `{ held: { [submitted_id]: [playlist_id] } }` map naming, for each \
+         track, the authenticated user's own playlists that hold it at least once, sorted by ID. \
+         Only playlists the user owns, the ones they can add tracks to, count; other users' \
+         public playlists do not. Missing, malformed, non-track, and non-visible IDs map to \
+         `[]`; an empty input returns an empty map. Requests containing more than 500 \
+         submitted IDs return 400.",
+    )
+}
+
+#[cfg(feature = "docgen")]
 fn list_playlists_docs(op: TransformOperation) -> TransformOperation {
     op.summary("List playlists")
         .description("Returns the playlists the authenticated user can see, their own and every public playlist, as `{ items, total, offset }`. `offset` and `limit` page through the list as it is at each request; `limit` defaults to 100 and is capped at 500. `owner_id` keeps one user's playlists; pass the authenticated user's ID for their own. `favorite=true` keeps only playlists the user has favorited and `favorite=false` the rest. `sort_by` supports `name`, `created_at`, `updated_at`, `track_count`, `total_duration`, `favorited_at` (when the user first favorited the playlist; unfavorited playlists sort last in both directions), `relevance` (how well the name matches `query`, which it needs), and `id`. Without `sort_by`, a `query` ranks by relevance and anything else is by name. Track counts and durations are always included. Use `inc` to include tracks, artists, releases, covers; `artists` or `releases` without `tracks` fails with 400.")
@@ -917,6 +971,7 @@ pub fn playlist_routes() -> Router {
     Router::new()
         .route("/", post(create_playlist))
         .route("/", get(get_playlists))
+        .route("/check", post(check_playlists))
         .route("/{id}", get(get_playlist))
         .route("/{id}", patch(update_playlist))
         .route("/{id}", delete(delete_playlist))
@@ -941,6 +996,7 @@ pub(crate) fn playlist_openapi_routes() -> aide::axum::ApiRouter {
     aide::axum::ApiRouter::new()
         .api_route("/", post_with(create_playlist, create_playlist_docs))
         .api_route("/", get_with(get_playlists, list_playlists_docs))
+        .api_route("/check", post_with(check_playlists, check_playlists_docs))
         .api_route("/{id}", get_with(get_playlist, get_playlist_docs))
         .api_route("/{id}", patch_with(update_playlist, update_playlist_docs))
         .api_route("/{id}", delete_with(delete_playlist, delete_playlist_docs))
@@ -1480,6 +1536,191 @@ mod tests {
         assert_eq!(artists.len(), 1);
         assert_eq!(artists[0].name, "Fallback Artist");
 
+        Ok(())
+    }
+
+    /// A non-admin viewer who sees `visible`'s tracks and not `hidden`'s, beside another user.
+    struct RequestWorld {
+        viewer: DbId,
+        other: DbId,
+        visible: [DbId; 3],
+        hidden: DbId,
+        release: DbId,
+        authorization: String,
+    }
+
+    impl RequestWorld {
+        async fn new() -> anyhow::Result<Self> {
+            crate::plugins::testing::init_library_test_state(std::path::PathBuf::from(".")).await?;
+            let world = {
+                let mut db = STATE.db.write().await;
+                lyra_db::roles::ensure_builtin_roles(&mut db)?;
+                let viewer = lyra_db::users::create(
+                    &mut db,
+                    &lyra_db::fixtures::test_user("playlist-requests-viewer")?,
+                )?;
+                let other = lyra_db::users::create(
+                    &mut db,
+                    &lyra_db::fixtures::test_user("playlist-requests-other")?,
+                )?;
+                let visible_library = lyra_db::test_db::insert_library(
+                    &mut db,
+                    "Visible",
+                    "/tmp/lyra-playlist-requests-visible",
+                )?;
+                let hidden_library = lyra_db::test_db::insert_library(
+                    &mut db,
+                    "Hidden",
+                    "/tmp/lyra-playlist-requests-hidden",
+                )?;
+                for user in [viewer, other] {
+                    lyra_db::libraries::grant_access(
+                        &mut *db,
+                        user,
+                        visible_library,
+                        lyra_db::libraries::AccessKind::ReadWrite,
+                    )?;
+                }
+                let mut visible = [DbId(0); 3];
+                for (index, track) in visible.iter_mut().enumerate() {
+                    *track = insert_track(&mut db, &format!("Visible {index}"))?;
+                    connect(&mut db, visible_library, *track)?;
+                }
+                let hidden = insert_track(&mut db, "Hidden")?;
+                connect(&mut db, hidden_library, hidden)?;
+                let release = insert_release(&mut db, "Release")?;
+                connect(&mut db, visible_library, release)?;
+                Self {
+                    viewer,
+                    other,
+                    visible,
+                    hidden,
+                    release,
+                    authorization: String::new(),
+                }
+            };
+            let session =
+                crate::services::testing::create_session(world.viewer, Default::default()).await?;
+            Ok(Self {
+                authorization: format!("Bearer {}", session.token),
+                ..world
+            })
+        }
+
+        async fn public_id(&self, db_id: DbId) -> anyhow::Result<String> {
+            lyra_db::lookup::find_id_by_db_id(&*STATE.db.read().await, db_id)?
+                .ok_or_else(|| anyhow!("public id missing for {db_id:?}"))
+        }
+
+        async fn send(
+            &self,
+            method: &str,
+            uri: &str,
+            body: serde_json::Value,
+        ) -> anyhow::Result<(StatusCode, serde_json::Value)> {
+            use tower::ServiceExt;
+
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(axum::http::header::AUTHORIZATION, &self.authorization)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&body)?))?;
+            let response = playlist_routes().oneshot(request).await?;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+            Ok((
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn check_lists_the_callers_own_playlists_holding_each_track() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let world = RequestWorld::new().await?;
+        let [a, b, unheld] = world.visible;
+        let (first, second, theirs) = {
+            let mut db = STATE.db.write().await;
+            let first = seed_playlist(&mut db, world.viewer, "First")?;
+            let second = seed_playlist(&mut db, world.viewer, "Second")?;
+            let theirs = seed_playlist(&mut db, world.other, "Theirs")?;
+            let mut public = lyra_db::playlists::get_by_id(&*db, theirs)?.expect("playlist");
+            public.is_public = Some(true);
+            lyra_db::playlists::update(&mut db, &public)?;
+            for (playlist, tracks) in [
+                (first, vec![a, b, a, world.hidden]),
+                (second, vec![a]),
+                (theirs, vec![a, b, unheld]),
+            ] {
+                lyra_db::playlists::add_tracks(&mut *db, playlist, &tracks)?;
+            }
+            (first, second, theirs)
+        };
+        let [first, second, _theirs] = [
+            world.public_id(first).await?,
+            world.public_id(second).await?,
+            world.public_id(theirs).await?,
+        ];
+        let mut both = vec![first.clone(), second.clone()];
+        both.sort();
+        let [a, b, unheld, hidden, release] = [
+            world.public_id(a).await?,
+            world.public_id(b).await?,
+            world.public_id(unheld).await?,
+            world.public_id(world.hidden).await?,
+            world.public_id(world.release).await?,
+        ];
+
+        let (status, body) = world
+            .send(
+                "POST",
+                "/check",
+                serde_json::json!({
+                    "track_ids": [a, a, b, unheld, hidden, release, first, "missing-track", "bad/id"],
+                }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "held": {
+                    a.clone(): both,
+                    b.clone(): [first],
+                    unheld.clone(): [],
+                    hidden.clone(): [],
+                    release.clone(): [],
+                    first.clone(): [],
+                    "missing-track": [],
+                    "bad/id": [],
+                },
+            }),
+        );
+
+        let (status, body) = world
+            .send("POST", "/check", serde_json::json!({ "track_ids": [] }))
+            .await?;
+        assert_eq!(
+            (status, body),
+            (StatusCode::OK, serde_json::json!({ "held": {} }))
+        );
+        let at_cap = vec![a.clone(); super::super::targets::CHECK_TARGET_CAP];
+        let (status, body) = world
+            .send("POST", "/check", serde_json::json!({ "track_ids": at_cap }))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["held"].as_object().map(|held| held.len()), Some(1));
+        let past_cap = vec![a; super::super::targets::CHECK_TARGET_CAP + 1];
+        let (status, _) = world
+            .send(
+                "POST",
+                "/check",
+                serde_json::json!({ "track_ids": past_cap }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         Ok(())
     }
 }

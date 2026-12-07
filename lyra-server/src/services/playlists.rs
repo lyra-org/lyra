@@ -220,6 +220,55 @@ pub(crate) fn get_tracks_many(
     Ok(result)
 }
 
+/// The public ids of the principal's own playlists holding each track, sorted, by track. Tracks
+/// the principal can't see, and ids naming no track, are absent, as are tracks none holds.
+pub(crate) fn holding_playlists(
+    db: &DbAny,
+    principal: &Principal,
+    track_db_ids: &[DbId],
+) -> anyhow::Result<HashMap<DbId, Vec<String>>> {
+    let tracks = lyra_db::graph::existing_ids(db, track_db_ids, "Track")?;
+    let accessible = access::accessible_entities(db, principal, &tracks)?;
+    if accessible.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let owned = lyra_db::playlists::owned_ids(db, principal.require(db)?)?
+        .into_iter()
+        .collect::<HashSet<_>>();
+    if owned.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut holders = HashMap::new();
+    for track_db_id in accessible {
+        let held = lyra_db::playlists::get_by_track(db, track_db_id)?
+            .into_iter()
+            .filter(|playlist_db_id| owned.contains(playlist_db_id))
+            .collect::<Vec<_>>();
+        if !held.is_empty() {
+            holders.insert(track_db_id, held);
+        }
+    }
+    let playlist_db_ids = holders
+        .values()
+        .flatten()
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let public_ids = lyra_db::lookup::find_ids_by_db_ids(db, &playlist_db_ids)?;
+    Ok(holders
+        .into_iter()
+        .map(|(track_db_id, held)| {
+            let mut ids = held
+                .iter()
+                .filter_map(|playlist_db_id| public_ids.get(playlist_db_id).cloned())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            (track_db_id, ids)
+        })
+        .collect())
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PlaylistSummary {
     pub(crate) track_count: u64,
