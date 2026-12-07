@@ -724,6 +724,7 @@ mod tests {
                 is_public: Some(false),
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
             owner_db_id,
         )?;
@@ -748,7 +749,23 @@ mod tests {
             .await
             .expect_err("another user's private playlist is hidden");
         assert!(matches!(error, CoverSelectionError::NotFound(_)), "{error}");
+        let revision = async || -> anyhow::Result<u64> {
+            lyra_db::playlists::revision(&*STATE.db.read().await, playlist_db_id)
+        };
+        assert_eq!(revision().await?, 1, "refused changes change nothing");
 
+        // Setting and removing the cover each change the playlist.
+        set_manual(
+            &STATE.db.get(),
+            &owner,
+            CoverOwnerKind::Playlist,
+            &id,
+            png(),
+        )
+        .await?;
+        assert_eq!(revision().await?, 2);
+        remove_manual(&STATE.db.get(), &owner, CoverOwnerKind::Playlist, &id).await?;
+        assert_eq!(revision().await?, 3);
         let found = set_manual(
             &STATE.db.get(),
             &owner,
@@ -757,6 +774,7 @@ mod tests {
             png(),
         )
         .await?;
+        assert_eq!(revision().await?, 4);
         assert_eq!(found.selection, None, "playlists have no pin");
         assert_eq!(active(&found), Some(Some(CoverSource::Manual)));
         let path = stored(&found, CoverSource::Manual)
@@ -778,6 +796,7 @@ mod tests {
         crate::services::playlists::delete(
             &mut *STATE.db.write().await,
             agdb::QueryId::Id(playlist_db_id),
+            None,
         )?;
         super::super::discards_settled().await;
         assert!(

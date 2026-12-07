@@ -129,6 +129,7 @@ mod tests {
                 is_public: Some(false),
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
             owner,
         )?;

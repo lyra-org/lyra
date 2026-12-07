@@ -81,6 +81,7 @@ pub(crate) fn remove_entities(db: &mut impl DbAccess, node_ids: &[DbId]) -> anyh
     cascade_remove_entities_pre_favorites(db, node_ids)?;
     cascade_remove_favorites_and_nodes(db, node_ids)?;
     super::dismissals::collect(db, &dismissals)?;
+    super::playlists::bump_revisions(db, &playlist_db_ids)?;
     super::covers::display::sync_playlist_covers(db, &playlist_db_ids)
 }
 

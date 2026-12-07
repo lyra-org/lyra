@@ -624,7 +624,8 @@ impl PlaylistsModule {
         {
             return Ok(false);
         }
-        let deleted = playlist_service::delete(&mut db, QueryId::Id(playlist_db_id))?;
+        let deleted = playlist_service::delete(&mut db, QueryId::Id(playlist_db_id), None)
+            .map_err(crate::plugins::runtime_error)?;
         Ok(deleted.is_some())
     }
 }

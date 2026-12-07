@@ -544,6 +544,7 @@ mod tests {
             is_public: None,
             created_at_ms: None,
             updated_at_ms: None,
+            revision: 1,
         };
         let playlist_db_id = lyra_db::playlists::create(db, &playlist, user_db_id)?;
         db.transaction_mut(|t| -> anyhow::Result<()> {

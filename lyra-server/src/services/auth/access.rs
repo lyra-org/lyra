@@ -707,6 +707,7 @@ mod tests {
                 is_public: Some(false),
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
             owner_db_id,
         )?;
@@ -720,6 +721,7 @@ mod tests {
                 is_public: Some(true),
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
             owner_db_id,
         )?;
@@ -750,6 +752,7 @@ mod tests {
                 is_public: Some(false),
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
             owner_db_id,
         )?;

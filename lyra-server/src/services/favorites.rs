@@ -323,6 +323,7 @@ mod tests {
             is_public: Some(is_public),
             created_at_ms: None,
             updated_at_ms: None,
+            revision: 1,
         };
         lyra_db::playlists::create(db, &playlist, owner_db_id)
     }
@@ -351,6 +352,7 @@ mod tests {
                 is_public: Some(is_public),
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
         )?;
         Ok(())

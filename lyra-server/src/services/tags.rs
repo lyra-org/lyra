@@ -505,6 +505,7 @@ mod tests {
             is_public: Some(is_public),
             created_at_ms: None,
             updated_at_ms: None,
+            revision: 1,
         };
         let db_id = lyra_db::playlists::create(db, &playlist, owner)?;
         Ok((db_id, public_id))
@@ -580,6 +581,7 @@ mod tests {
                 is_public: Some(false),
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
         )?;
 
@@ -612,6 +614,7 @@ mod tests {
                 is_public: Some(false),
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
         )?;
 
@@ -631,6 +634,7 @@ mod tests {
                 is_public: Some(true),
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
         )?;
         let (targets, _) = get_tagged(&db, bob, "Ref")?;

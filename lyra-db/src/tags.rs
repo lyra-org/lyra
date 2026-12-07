@@ -1012,6 +1012,7 @@ mod tests {
             is_public: Some(false),
             created_at_ms: None,
             updated_at_ms: None,
+            revision: 1,
         };
         let playlist_db_id = crate::playlists::create(&mut db, &playlist, user)?;
         let (tag_id, _) = create(&mut db, user, playlist_db_id, "Playlist", "blue", 1)?;
@@ -1043,6 +1044,7 @@ mod tests {
             is_public: Some(true),
             created_at_ms: None,
             updated_at_ms: None,
+            revision: 1,
         };
         let playlist_db_id = crate::playlists::create(&mut db, &playlist, user)?;
         create(&mut db, user, track, "Workout", "blue", 1)?;

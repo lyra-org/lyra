@@ -62,9 +62,10 @@ pub(crate) fn move_user_data(
     lyra_db::bookmarks::retarget(t, from, to)?;
     lyra_db::listens::retarget(t, from, to)?;
     lyra_db::lyrics::retarget_missing(t, from, to)?;
-    for kind in ["Listen", "Playlist", "PlaybackSession"] {
+    for kind in ["Listen", "PlaybackSession"] {
         retarget_inbound(t, kind, from, to)?;
     }
+    lyra_db::playlists::retarget_track(t, from, to)?;
     lyra_db::playbacks::retarget_queue_track(t, &from_id, &to_id)?;
     lyra_db::covers::adopt_missing(t, to, from)
 }
@@ -467,6 +468,46 @@ mod tests {
         assert_eq!(
             lyra_db::tracks::get_direct(&copies.db, copies.release)?.len(),
             1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_merge_moves_playlist_entries_as_one_change() -> anyhow::Result<()> {
+        let mut copies = Copies::new()?;
+        let kept = copies.track()?;
+        copies.source(kept, "song.mp3", SourceCodec::Mp3)?;
+        let absorbed = copies.track()?;
+        copies.source(absorbed, "song.flac", SourceCodec::Flac)?;
+        let user = lyra_db::test_db::insert_user(&mut copies.db, "merge-listener")?;
+        let playlist = lyra_db::playlists::create(
+            &mut copies.db,
+            &lyra_db::Playlist {
+                db_id: None,
+                id: lyra_db::nanoid(),
+                name: "Copies".to_string(),
+                description: None,
+                is_public: None,
+                created_at_ms: None,
+                updated_at_ms: None,
+                revision: 1,
+            },
+            user,
+        )?;
+        lyra_db::playlists::add_tracks(&mut copies.db, playlist, &[absorbed, kept])?;
+
+        copies
+            .db
+            .transaction_mut(|t| merge_tracks(t, kept, absorbed))?;
+
+        assert_eq!(lyra_db::playlists::revision(&copies.db, playlist)?, 3);
+        let edges = lyra_db::playlists::get_tracks(&copies.db, playlist)?
+            .iter()
+            .map(|entry| entry.edge_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lyra_db::playlists::resolve_edge_targets(&copies.db, &edges)?,
+            [kept, kept]
         );
         Ok(())
     }

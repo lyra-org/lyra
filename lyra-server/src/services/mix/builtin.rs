@@ -1170,6 +1170,7 @@ mod tests {
             is_public: Some(true),
             created_at_ms: Some(0),
             updated_at_ms: Some(0),
+            revision: 1,
         };
         let playlist_db_id = playlists::create(&mut db, &playlist, user_id)?;
         playlists::add_track(&mut db, playlist_db_id, track_p1)?;

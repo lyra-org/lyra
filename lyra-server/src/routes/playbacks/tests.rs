@@ -595,6 +595,7 @@ async fn a_queue_keeps_the_source_it_plays_from() -> anyhow::Result<()> {
                 is_public: None,
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
             fixture.user_db_id,
         )?;

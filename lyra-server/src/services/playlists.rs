@@ -55,6 +55,19 @@ pub(crate) fn check_id_count(what: &'static str, count: usize) -> anyhow::Result
     Ok(())
 }
 
+/// Why a playlist write applied nothing.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PlaylistError {
+    /// The playlist is at `current_revision`, not the `expected_revision` the write named.
+    #[error("playlist revision conflict: expected {expected_revision}, current {current_revision}")]
+    RevisionConflict {
+        expected_revision: u64,
+        current_revision: u64,
+    },
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PlaylistTrackLink {
     pub(crate) entry_db_id: DbId,
@@ -547,14 +560,18 @@ pub(crate) fn create(
         is_public: request.is_public,
         created_at_ms: request.created_at_ms,
         updated_at_ms: request.updated_at_ms,
+        revision: lyra_db::playlists::FIRST_REVISION,
     };
     require_tracks(db, &request.track_db_ids)?;
 
     let playlist_db_id = db.transaction_mut(|t| -> anyhow::Result<DbId> {
-        let playlist_db_id =
-            lyra_db::playlists::create_in_transaction(t, &playlist, request.user_db_id)?;
+        let playlist_db_id = lyra_db::playlists::create_in_transaction(
+            t,
+            &playlist,
+            request.user_db_id,
+            &request.track_db_ids,
+        )?;
         if !request.track_db_ids.is_empty() {
-            lyra_db::playlists::add_tracks(t, playlist_db_id, &request.track_db_ids)?;
             lyra_db::covers::display::sync_playlist_cover(t, playlist_db_id)?;
         }
         Ok(playlist_db_id)
@@ -572,13 +589,26 @@ fn require_tracks(db: &DbAny, track_db_ids: &[DbId]) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn delete(db: &mut DbAny, playlist_id: QueryId) -> anyhow::Result<Option<Playlist>> {
+/// Deletes the playlist, if it is at `expected_revision` when one is given, and returns it.
+pub(crate) fn delete(
+    db: &mut DbAny,
+    playlist_id: QueryId,
+    expected_revision: Option<u64>,
+) -> Result<Option<Playlist>, PlaylistError> {
     let Some(playlist_db_id) = resolve_optional_id(db, playlist_id)? else {
         return Ok(None);
     };
     let Some(playlist) = lyra_db::playlists::get_by_id(db, playlist_db_id)? else {
         return Ok(None);
     };
+    if let Some(expected_revision) = expected_revision
+        && expected_revision != playlist.revision
+    {
+        return Err(PlaylistError::RevisionConflict {
+            expected_revision,
+            current_revision: playlist.revision,
+        });
+    }
 
     lyra_db::playlists::delete(db, playlist_db_id)?;
     crate::services::covers::discard_listed_cover_files(db);
@@ -597,7 +627,7 @@ pub(crate) fn update(
     };
     apply_update(&mut playlist, request)?;
 
-    lyra_db::playlists::update(db, &playlist)?;
+    playlist.revision = lyra_db::playlists::update(db, &playlist)?;
     Ok(Some(playlist))
 }
 
@@ -618,7 +648,7 @@ fn apply_update(playlist: &mut Playlist, request: &UpdatePlaylistRequest) -> any
 }
 
 /// Applies `request` and makes `track_db_ids` the playlist's entries, in order and with
-/// repeats, as one transaction.
+/// repeats, as one transaction and one revision.
 pub(crate) fn replace(
     db: &mut DbAny,
     request: &UpdatePlaylistRequest,
@@ -633,17 +663,11 @@ pub(crate) fn replace(
     };
     apply_update(&mut playlist, request)?;
     require_tracks(db, track_db_ids)?;
-    let entries = lyra_db::playlists::get_tracks(db, playlist_db_id)?;
 
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        lyra_db::playlists::update_in_transaction(t, &playlist)?;
-        let edge_ids = entries
-            .iter()
-            .map(|entry| entry.edge_id)
-            .collect::<Vec<_>>();
-        lyra_db::playlists::remove_tracks(t, playlist_db_id, &edge_ids)?;
-        lyra_db::playlists::add_tracks(t, playlist_db_id, track_db_ids)?;
-        lyra_db::covers::display::sync_playlist_cover(t, playlist_db_id)
+    playlist.revision = db.transaction_mut(|t| -> anyhow::Result<u64> {
+        let revision = lyra_db::playlists::replace_in_transaction(t, &playlist, track_db_ids)?;
+        lyra_db::covers::display::sync_playlist_cover(t, playlist_db_id)?;
+        Ok(revision)
     })?;
     Ok(Some(playlist))
 }
@@ -1110,7 +1134,7 @@ mod tests {
             )?
             .is_some()
         );
-        assert!(delete(&mut db, QueryId::Id(playlist_id))?.is_some());
+        assert!(delete(&mut db, QueryId::Id(playlist_id), None)?.is_some());
         assert!(get(&db, QueryId::Id(playlist_id))?.is_none());
         assert!(
             db.exec(agdb::QueryBuilder::select().ids(entry.edge_id).query())
@@ -1222,6 +1246,11 @@ mod tests {
 
         assert_eq!(replaced.name, "After");
         assert_eq!(
+            replaced.revision, 3,
+            "the replace is one change after the add"
+        );
+        assert_eq!(lyra_db::playlists::revision(&db, playlist_db_id)?, 3);
+        assert_eq!(
             entry_tracks(&db, playlist_db_id)?,
             vec![second, first, second]
         );
@@ -1260,6 +1289,7 @@ mod tests {
         let stored = lyra_db::playlists::get_by_id(&db, playlist_db_id)?
             .ok_or_else(|| anyhow::anyhow!("playlist missing"))?;
         assert_eq!(stored.name, "Unchanged");
+        assert_eq!(stored.revision, 2);
         assert_eq!(entry_tracks(&db, playlist_db_id)?, vec![kept]);
         Ok(())
     }

@@ -169,6 +169,13 @@ struct PlaylistResponse {
     cover: Option<Option<CoverResponse>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     owner_id: Option<String>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Raised by every change to the playlist: its fields, its entries, its manual cover, or the merge or removal of a track it holds. A conditional delete names it as `expected_revision`."
+        )
+    )]
+    revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(
         feature = "docgen",
@@ -193,6 +200,54 @@ struct PlaylistTrackResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     release: Option<ReleaseResponse>,
     position: u64,
+}
+
+/// The entries an entry write returns, with the playlist's revision after it.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+struct PlaylistEntriesResponse {
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(description = "The playlist's revision after the write.")
+    )]
+    revision: u64,
+    items: Vec<PlaylistTrackResponse>,
+}
+
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Deserialize)]
+struct DeletePlaylistQuery {
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Optional revision the playlist must be at; deleting one at another revision is a `playlist_revision_conflict` 409. A blank or non-integer value is a 400 rather than no condition."
+        )
+    )]
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+/// The 409 of a delete, told apart by `code`.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+enum DeleteConflict {
+    PlaylistRevisionConflict(PlaylistRevisionConflict),
+}
+
+/// The playlist is at `current_revision`, not the `expected_revision` the request named.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+struct PlaylistRevisionConflict {
+    expected_revision: u64,
+    current_revision: u64,
+}
+
+fn json_conflict(conflict: impl Serialize) -> AppError {
+    match serde_json::to_value(conflict) {
+        Ok(body) => AppError::json_conflict(body),
+        Err(err) => anyhow::Error::from(err).into(),
+    }
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
@@ -331,6 +386,22 @@ fn resolve_owner_filter(db: &agdb::DbAny, owner_id: &str) -> Result<DbId, AppErr
         .ok_or_else(|| AppError::not_found(format!("User not found: {owner_id}")))
 }
 
+/// The response to a playlist write that applied nothing.
+fn playlist_error(error: playlists::PlaylistError) -> AppError {
+    match error {
+        playlists::PlaylistError::RevisionConflict {
+            expected_revision,
+            current_revision,
+        } => json_conflict(DeleteConflict::PlaylistRevisionConflict(
+            PlaylistRevisionConflict {
+                expected_revision,
+                current_revision,
+            },
+        )),
+        playlists::PlaylistError::Internal(err) => err.into(),
+    }
+}
+
 /// A 400 for an [`playlists::InvalidPlaylistRequest`], and `err` as it maps otherwise.
 fn invalid_request(err: anyhow::Error) -> AppError {
     if err.is::<playlists::InvalidPlaylistRequest>() {
@@ -364,6 +435,7 @@ fn playlist_to_response(
         tracks,
         cover,
         owner_id,
+        revision: playlist.revision,
         created_at: playlist
             .created_at_ms
             .map(crate::services::timestamps::unix_ms_to_rfc3339_u64),
@@ -385,28 +457,44 @@ fn playlist_summary(
         .unwrap_or_default())
 }
 
-/// Resolves `id` to a playlist the principal owns, under the guard that acts on it.
+/// Resolves `id` to a playlist the principal can see, failing with a 404 otherwise, so a write
+/// refused for another user's playlist doesn't tell a private one exists.
+fn require_visible_playlist(
+    db: &impl lyra_db::DbAccess,
+    principal: &Principal,
+    id: &str,
+) -> Result<DbId, AppError> {
+    if let Some(playlist_db_id) = lyra_db::lookup::find_node_id_by_id(db, id)?
+        && lyra_db::graph::is_kind(db, playlist_db_id, "Playlist")?
+        && crate::services::auth::access::playlist_accessible(db, principal, playlist_db_id)?
+    {
+        return Ok(playlist_db_id);
+    }
+    Err(AppError::not_found(format!("not found: {id}")))
+}
+
+/// Resolves `id` to a playlist the principal owns, under the guard that acts on it: 404 when
+/// they can't see it, 403 when it is another user's they can.
 fn require_owned_playlist(
     db: &impl lyra_db::DbAccess,
     principal: &Principal,
     id: &str,
 ) -> Result<DbId, AppError> {
-    let playlist_db_id = lyra_db::lookup::find_node_id_by_id(db, id)?
-        .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
+    let playlist_db_id = require_visible_playlist(db, principal, id)?;
     if !crate::services::auth::access::playlist_owned(db, principal, playlist_db_id)? {
         return Err(AppError::forbidden("you do not own this playlist"));
     }
     Ok(playlist_db_id)
 }
 
-/// Resolves `id` to a playlist the principal may delete, under the guard that deletes it.
+/// Resolves `id` to a playlist the principal may delete, under the guard that deletes it: 404
+/// when they can't see it, 403 when it is another user's they can.
 fn require_deletable_playlist(
     db: &impl lyra_db::DbAccess,
     principal: &Principal,
     id: &str,
 ) -> Result<DbId, AppError> {
-    let playlist_db_id = lyra_db::lookup::find_node_id_by_id(db, id)?
-        .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
+    let playlist_db_id = require_visible_playlist(db, principal, id)?;
     if !crate::services::auth::access::playlist_deletable(db, principal, playlist_db_id)? {
         return Err(AppError::forbidden("you may not delete this playlist"));
     }
@@ -729,13 +817,19 @@ async fn update_playlist(
 async fn delete_playlist(
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<DeletePlaylistQuery>,
 ) -> Result<StatusCode, AppError> {
     let principal = require_principal(bearer_credential(&headers)).await?;
 
     let mut db = STATE.db.write().await;
     let playlist_db_id = require_deletable_playlist(&db, &principal, &id)?;
-    playlists::delete(&mut db, QueryId::Id(playlist_db_id))?
-        .ok_or_else(|| AppError::not_found(format!("Playlist not found: {}", id)))?;
+    playlists::delete(
+        &mut db,
+        QueryId::Id(playlist_db_id),
+        query.expected_revision,
+    )
+    .map_err(playlist_error)?
+    .ok_or_else(|| AppError::not_found(format!("Playlist not found: {}", id)))?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -744,7 +838,7 @@ async fn add_playlist_tracks(
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(request): Json<AddPlaylistTracksRequest>,
-) -> Result<Json<Vec<PlaylistTrackResponse>>, AppError> {
+) -> Result<Json<PlaylistEntriesResponse>, AppError> {
     let principal = require_principal(bearer_credential(&headers)).await?;
 
     if request.track_ids.is_empty() {
@@ -804,14 +898,17 @@ async fn add_playlist_tracks(
         )?);
     }
 
-    Ok(Json(added))
+    Ok(Json(PlaylistEntriesResponse {
+        revision: lyra_db::playlists::revision(&*db, playlist_db_id)?,
+        items: added,
+    }))
 }
 
 async fn remove_playlist_entries(
     headers: HeaderMap,
     id: String,
     entry_ids: Vec<String>,
-) -> Result<Json<Vec<PlaylistTrackResponse>>, AppError> {
+) -> Result<Json<PlaylistEntriesResponse>, AppError> {
     let principal = require_principal(bearer_credential(&headers)).await?;
 
     if entry_ids.is_empty() {
@@ -858,21 +955,24 @@ async fn remove_playlist_entries(
         )?);
     }
 
-    Ok(Json(removed))
+    Ok(Json(PlaylistEntriesResponse {
+        revision: lyra_db::playlists::revision(&*db, playlist_db_id)?,
+        items: removed,
+    }))
 }
 
 async fn remove_playlist_tracks(
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(request): Json<RemovePlaylistTracksRequest>,
-) -> Result<Json<Vec<PlaylistTrackResponse>>, AppError> {
+) -> Result<Json<PlaylistEntriesResponse>, AppError> {
     remove_playlist_entries(headers, id, request.entry_ids).await
 }
 
 async fn delete_playlist_track(
     headers: HeaderMap,
     Path((id, entry_id)): Path<(String, String)>,
-) -> Result<Json<Vec<PlaylistTrackResponse>>, AppError> {
+) -> Result<Json<PlaylistEntriesResponse>, AppError> {
     remove_playlist_entries(headers, id, vec![entry_id]).await
 }
 
@@ -880,7 +980,7 @@ async fn move_playlist_track(
     headers: HeaderMap,
     Path((id, entry_id)): Path<(String, String)>,
     Json(request): Json<MovePlaylistTrackRequest>,
-) -> Result<Json<Vec<PlaylistTrackResponse>>, AppError> {
+) -> Result<Json<PlaylistEntriesResponse>, AppError> {
     let principal = require_principal(bearer_credential(&headers)).await?;
 
     let mut db = STATE.db.write().await;
@@ -895,7 +995,10 @@ async fn move_playlist_track(
     })?;
 
     let items = build_tracks(&db, &principal, playlist_db_id, PlaylistInc::TRACKS_ONLY)?;
-    Ok(Json(items))
+    Ok(Json(PlaylistEntriesResponse {
+        revision: lyra_db::playlists::revision(&*db, playlist_db_id)?,
+        items,
+    }))
 }
 
 #[cfg(feature = "docgen")]
@@ -932,39 +1035,41 @@ fn get_playlist_docs(op: TransformOperation) -> TransformOperation {
 
 #[cfg(feature = "docgen")]
 fn update_playlist_docs(op: TransformOperation) -> TransformOperation {
-    op.summary("Update playlist")
-        .description("Updates playlist metadata. Only the playlist owner can update.")
+    op.summary("Update playlist").description(
+        "Updates playlist metadata, raising its `revision`. Only the playlist owner can update: 404 when the playlist is missing or hidden from the user, 403 when it is another user's they can see.",
+    )
 }
 
 #[cfg(feature = "docgen")]
 fn delete_playlist_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Delete playlist")
-        .description("Deletes a playlist. Its owner and admins can delete it.")
+        .description("Deletes a playlist. Its owner and admins can delete it. With `expected_revision`, it deletes the playlist only at that revision, so a delete undoing a create doesn't discard changes made since, such as on another device; at another revision it deletes nothing and returns a `playlist_revision_conflict` 409 naming the `current_revision`. 404 when the playlist is missing or hidden from the user, and 403 when they can see it but may not delete it, before the revision is compared.")
         .response::<204, ()>()
+        .response::<409, Json<DeleteConflict>>()
 }
 
 #[cfg(feature = "docgen")]
 fn add_tracks_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Add tracks to playlist")
-        .description("Adds one or more tracks to the playlist, in order, at `position` or at the end. Returns the added items without artists or release details.")
+        .description("Adds one or more tracks to the playlist, in order, at `position` or at the end. Only the playlist's owner can add: 404 when the playlist is missing or hidden from the user, 403 when it is another user's they can see. Returns `{ revision, items }`: the playlist's revision after the add and the added items without artists or release details.")
 }
 
 #[cfg(feature = "docgen")]
 fn remove_tracks_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Remove tracks from playlist")
-        .description("Removes one or more tracks by their entry IDs. Returns the removed items.")
+        .description("Removes one or more tracks by their entry IDs. Only the playlist's owner can remove: 404 when the playlist is missing or hidden from the user, 403 when it is another user's they can see. Returns `{ revision, items }`: the playlist's revision after the removal and the removed items.")
 }
 
 #[cfg(feature = "docgen")]
 fn delete_track_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Remove track from playlist")
-        .description("Removes one playlist track entry by ID. Returns the removed item.")
+        .description("Removes one playlist track entry by ID. Only the playlist's owner can remove: 404 when the playlist is missing or hidden from the user, 403 when it is another user's they can see. Returns `{ revision, items }`: the playlist's revision after the removal and the removed item.")
 }
 
 #[cfg(feature = "docgen")]
 fn move_track_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Move track within playlist")
-        .description("Moves a playlist track entry to a new position. `position` is a 0-based index into the list after the moved entry is removed. Returns the full updated item list without artists or release details.")
+        .description("Moves a playlist track entry to a new position. `position` is a 0-based index into the list after the moved entry is removed. Only the playlist's owner can move: 404 when the playlist is missing or hidden from the user, 403 when it is another user's they can see. Returns `{ revision, items }`: the playlist's revision after the move, which a move to the entry's own position leaves as it was, and the full updated item list without artists or release details.")
 }
 
 pub fn playlist_routes() -> Router {
@@ -1176,7 +1281,7 @@ mod tests {
                 entry_id: entry_ids[0].clone(),
             }),
             |db| {
-                playlists::delete(db, QueryId::Id(playlist_db_id))
+                playlists::delete(db, QueryId::Id(playlist_db_id), None)
                     .expect("delete attacker playlist")
                     .expect("attacker playlist exists");
                 let recycled = seed_playlist(db, victim, "Victim's").expect("seed victim playlist");
@@ -1224,7 +1329,16 @@ mod tests {
     }
 
     async fn delete(request: AttackerRequest) -> Result<(), StatusCode> {
-        status_of(delete_playlist(request.headers, Path(request.playlist_id)).await)
+        status_of(
+            delete_playlist(
+                request.headers,
+                Path(request.playlist_id),
+                Query(DeletePlaylistQuery {
+                    expected_revision: None,
+                }),
+            )
+            .await,
+        )
     }
 
     async fn add_track(request: AttackerRequest) -> Result<(), StatusCode> {
@@ -1510,6 +1624,7 @@ mod tests {
             is_public: Some(false),
             created_at_ms: Some(1),
             updated_at_ms: Some(1),
+            revision: 1,
         };
         let playlist_db_id = lyra_db::playlists::create(&mut db, &playlist, user_db_id)?;
         let pt =
@@ -1634,6 +1749,30 @@ mod tests {
                 serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
             ))
         }
+
+        /// Creates a playlist through the API, returning its public and database ids.
+        async fn create(&self) -> anyhow::Result<(String, DbId)> {
+            let (status, body) = self
+                .send("POST", "/", serde_json::json!({ "name": "Mix" }))
+                .await?;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let id = body["id"]
+                .as_str()
+                .ok_or_else(|| anyhow!("created playlist has no id: {body}"))?
+                .to_string();
+            let db_id = lyra_db::lookup::find_node_id_by_id(&*STATE.db.read().await, &id)?
+                .ok_or_else(|| anyhow!("created playlist missing"))?;
+            Ok((id, db_id))
+        }
+    }
+
+    fn entry_ids_of(items: &serde_json::Value) -> Vec<String> {
+        items
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| item["entry_id"].as_str().unwrap_or_default().to_string())
+            .collect()
     }
 
     #[tokio::test]
@@ -1721,6 +1860,254 @@ mod tests {
             )
             .await?;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_playlist_write_answers_with_the_revision_it_leaves() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let world = RequestWorld::new().await?;
+        let tracks = [
+            world.public_id(world.visible[0]).await?,
+            world.public_id(world.visible[1]).await?,
+            world.public_id(world.visible[2]).await?,
+        ];
+        let (status, created) = world
+            .send("POST", "/", serde_json::json!({ "name": "Revised" }))
+            .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["revision"], 1);
+        let playlist = created["id"].as_str().unwrap_or_default().to_string();
+        let tracks_uri = format!("/{playlist}/tracks");
+
+        let (status, added) = world
+            .send(
+                "POST",
+                &tracks_uri,
+                serde_json::json!({ "track_ids": tracks }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(added["revision"], 2);
+        let entries = entry_ids_of(&added["items"]);
+        assert_eq!(entries.len(), 3);
+
+        let (status, moved) = world
+            .send(
+                "PATCH",
+                &format!("{tracks_uri}/{}", entries[0]),
+                serde_json::json!({ "position": 2 }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(moved["revision"], 3);
+        assert_eq!(entry_ids_of(&moved["items"])[2], entries[0]);
+        let (status, unmoved) = world
+            .send(
+                "PATCH",
+                &format!("{tracks_uri}/{}", entries[0]),
+                serde_json::json!({ "position": 2 }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            unmoved["revision"], 3,
+            "a move to where it is changes nothing"
+        );
+
+        let (status, deleted) = world
+            .send(
+                "DELETE",
+                &format!("{tracks_uri}/{}", entries[1]),
+                serde_json::Value::Null,
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(deleted["revision"], 4);
+        assert_eq!(entry_ids_of(&deleted["items"]), [entries[1].clone()]);
+        let (status, removed) = world
+            .send(
+                "POST",
+                &format!("{tracks_uri}/remove"),
+                serde_json::json!({ "entry_ids": [entries[2]] }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(removed["revision"], 5);
+        assert_eq!(entry_ids_of(&removed["items"]), [entries[2].clone()]);
+
+        let (status, updated) = world
+            .send(
+                "PATCH",
+                &format!("/{playlist}"),
+                serde_json::json!({ "name": "Renamed" }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(updated["revision"], 6);
+        let (status, read) = world
+            .send("GET", &format!("/{playlist}"), serde_json::Value::Null)
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read["revision"], 6);
+        let (status, listed) = world.send("GET", "/", serde_json::Value::Null).await?;
+        assert_eq!(status, StatusCode::OK);
+        let listed = listed["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|item| item["id"] == playlist.as_str())
+            .cloned()
+            .ok_or_else(|| anyhow!("playlist not listed: {listed}"))?;
+        assert_eq!(listed["revision"], 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_conditional_delete_deletes_only_the_revision_it_names() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let world = RequestWorld::new().await?;
+        let track = world.public_id(world.visible[0]).await?;
+        let (playlist, playlist_db_id) = world.create().await?;
+        let (status, _) = world
+            .send(
+                "POST",
+                &format!("/{playlist}/tracks"),
+                serde_json::json!({ "track_ids": [track] }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = world
+            .send(
+                "DELETE",
+                &format!("/{playlist}?expected_revision=1"),
+                serde_json::Value::Null,
+            )
+            .await?;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "code": "playlist_revision_conflict",
+                    "expected_revision": 1,
+                    "current_revision": 2,
+                }),
+            )
+        );
+        assert!(lyra_db::playlists::get_by_id(&*STATE.db.read().await, playlist_db_id)?.is_some());
+
+        let (status, _) = world
+            .send(
+                "DELETE",
+                &format!("/{playlist}?expected_revision=2"),
+                serde_json::Value::Null,
+            )
+            .await?;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(lyra_db::playlists::get_by_id(&*STATE.db.read().await, playlist_db_id)?.is_none());
+
+        let (guarded, guarded_db_id) = world.create().await?;
+        for revision in ["", "%20", "abc", "-1", "1.0"] {
+            let (status, body) = world
+                .send(
+                    "DELETE",
+                    &format!("/{guarded}?expected_revision={revision}"),
+                    serde_json::Value::Null,
+                )
+                .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{revision:?}: {body}");
+        }
+        assert!(
+            lyra_db::playlists::get_by_id(&*STATE.db.read().await, guarded_db_id)?.is_some(),
+            "a malformed condition deletes nothing"
+        );
+
+        let (unconditional, _) = world.create().await?;
+        let (status, _) = world
+            .send(
+                "DELETE",
+                &format!("/{unconditional}"),
+                serde_json::Value::Null,
+            )
+            .await?;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "no expected revision deletes any"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn playlist_writes_hide_private_playlists_and_refuse_visible_ones() -> anyhow::Result<()>
+    {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let world = RequestWorld::new().await?;
+        let (public, private) = {
+            let mut db = STATE.db.write().await;
+            let public = seed_playlist(&mut db, world.other, "Public")?;
+            let mut stored = lyra_db::playlists::get_by_id(&*db, public)?.expect("playlist");
+            stored.is_public = Some(true);
+            lyra_db::playlists::update(&mut db, &stored)?;
+            let private = seed_playlist(&mut db, world.other, "Private")?;
+            (public, private)
+        };
+        let [public, private, track] = [
+            world.public_id(public).await?,
+            world.public_id(private).await?,
+            world.public_id(world.visible[0]).await?,
+        ];
+        for (playlist, expected) in [
+            ("missing-playlist", StatusCode::NOT_FOUND),
+            (track.as_str(), StatusCode::NOT_FOUND),
+            (private.as_str(), StatusCode::NOT_FOUND),
+            (public.as_str(), StatusCode::FORBIDDEN),
+        ] {
+            for revision in ["0", "2", "99"] {
+                let (status, body) = world
+                    .send(
+                        "DELETE",
+                        &format!("/{playlist}?expected_revision={revision}"),
+                        serde_json::Value::Null,
+                    )
+                    .await?;
+                assert_eq!(status, expected, "{playlist} at {revision}: {body}");
+            }
+            for (method, uri, body) in [
+                (
+                    "PATCH",
+                    String::new(),
+                    serde_json::json!({ "name": "Renamed" }),
+                ),
+                (
+                    "POST",
+                    "/tracks".to_string(),
+                    serde_json::json!({ "track_ids": [track] }),
+                ),
+                (
+                    "POST",
+                    "/tracks/remove".to_string(),
+                    serde_json::json!({ "entry_ids": ["entry"] }),
+                ),
+                (
+                    "DELETE",
+                    "/tracks/entry".to_string(),
+                    serde_json::Value::Null,
+                ),
+                (
+                    "PATCH",
+                    "/tracks/entry".to_string(),
+                    serde_json::json!({ "position": 0 }),
+                ),
+            ] {
+                let (status, body) = world
+                    .send(method, &format!("/{playlist}{uri}"), body)
+                    .await?;
+                assert_eq!(status, expected, "{method} {playlist}{uri}: {body}");
+            }
+        }
         Ok(())
     }
 }

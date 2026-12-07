@@ -2351,6 +2351,7 @@ mod tests {
                 is_public: None,
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
             user_id,
         )?;

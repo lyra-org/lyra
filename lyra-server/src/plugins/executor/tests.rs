@@ -2954,6 +2954,7 @@ fn cover_artwork_bindings_serve_anonymous_public_routes() -> Result<()> {
             is_public: Some(false),
             created_at_ms: None,
             updated_at_ms: None,
+            revision: 1,
         },
         owner,
     )?;

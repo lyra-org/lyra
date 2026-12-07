@@ -33,7 +33,14 @@ pub struct Playlist {
     pub is_public: Option<bool>,
     pub created_at_ms: Option<u64>,
     pub updated_at_ms: Option<u64>,
+    /// Raised by every change to the playlist or its entries, from [`FIRST_REVISION`].
+    pub revision: u64,
 }
+
+/// The revision a playlist is created at.
+pub const FIRST_REVISION: u64 = 1;
+
+const REVISION_KEY: &str = "revision";
 
 #[derive(Debug, Clone)]
 pub struct PlaylistTrack {
@@ -44,16 +51,24 @@ pub struct PlaylistTrack {
 
 #[cfg(any(test, feature = "testing"))]
 pub fn create(db: &mut DbAny, playlist: &Playlist, owner_db_id: DbId) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| create_in_transaction(t, playlist, owner_db_id))
+    db.transaction_mut(|t| create_in_transaction(t, playlist, owner_db_id, &[]))
 }
 
+/// Creates the playlist at [`FIRST_REVISION`], whatever `playlist` holds, with `track_db_ids` as
+/// its entries.
 pub fn create_in_transaction(
     t: &mut DbAnyTransactionMut<'_>,
     playlist: &Playlist,
     owner_db_id: DbId,
+    track_db_ids: &[DbId],
 ) -> anyhow::Result<DbId> {
+    let playlist = Playlist {
+        db_id: None,
+        revision: FIRST_REVISION,
+        ..playlist.clone()
+    };
     let playlist_db_id = t
-        .exec_mut(QueryBuilder::insert().element(playlist).query())?
+        .exec_mut(QueryBuilder::insert().element(&playlist).query())?
         .ids()[0];
 
     // Edge from "playlists" collection to this playlist node
@@ -81,6 +96,7 @@ pub fn create_in_transaction(
             .ids(owner_edge)
             .query(),
     )?;
+    insert_entries(t, playlist_db_id, track_db_ids, 0)?;
 
     Ok(playlist_db_id)
 }
@@ -143,20 +159,108 @@ pub fn get_by_id(
     super::graph::fetch_typed_by_id(db, playlist_db_id, "Playlist")
 }
 
-/// Atomically aligns the stored row to `playlist`.
-pub fn update(db: &mut DbAny, playlist: &Playlist) -> anyhow::Result<()> {
+/// Atomically aligns the stored row to `playlist`, raising the stored revision, and returns the
+/// new revision.
+pub fn update(db: &mut DbAny, playlist: &Playlist) -> anyhow::Result<u64> {
     db.transaction_mut(|t| update_in_transaction(t, playlist))
 }
 
+/// [`update`] inside the caller's transaction. `playlist.revision` is ignored.
 pub fn update_in_transaction(
     db: &mut DbAnyTransactionMut<'_>,
     playlist: &Playlist,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let playlist_db_id = playlist
         .db_id
         .clone()
         .map(DbId::from)
         .ok_or_else(|| anyhow::anyhow!("playlist update missing db_id"))?;
+    let playlist = Playlist {
+        revision: next_revision(db, playlist_db_id)?,
+        ..playlist.clone()
+    };
+    write_fields(db, playlist_db_id, &playlist)?;
+    Ok(playlist.revision)
+}
+
+/// Makes `playlist` the stored row, its fields as given and `track_db_ids` its entries, in order
+/// and with repeats, as one change, and returns the new revision. `playlist.revision` is ignored.
+pub fn replace_in_transaction(
+    db: &mut DbAnyTransactionMut<'_>,
+    playlist: &Playlist,
+    track_db_ids: &[DbId],
+) -> anyhow::Result<u64> {
+    let playlist_db_id = playlist
+        .db_id
+        .clone()
+        .map(DbId::from)
+        .ok_or_else(|| anyhow::anyhow!("playlist replace missing db_id"))?;
+    let playlist = Playlist {
+        revision: next_revision(db, playlist_db_id)?,
+        ..playlist.clone()
+    };
+    write_fields(db, playlist_db_id, &playlist)?;
+    let edge_ids = stored_entries(db, playlist_db_id)?
+        .into_iter()
+        .map(|entry| entry.edge_id)
+        .collect::<Vec<_>>();
+    remove_entries(db, playlist_db_id, &edge_ids)?;
+    insert_entries(db, playlist_db_id, track_db_ids, 0)?;
+    Ok(playlist.revision)
+}
+
+/// The playlist's stored revision.
+pub fn revision(db: &impl DbAccess, playlist_db_id: DbId) -> anyhow::Result<u64> {
+    let element = db
+        .exec(
+            QueryBuilder::select()
+                .values([REVISION_KEY])
+                .ids(playlist_db_id)
+                .query(),
+        )?
+        .elements
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("playlist {} is missing", playlist_db_id.0))?;
+    element
+        .values
+        .first()
+        .map(|kv| kv.value.to_u64())
+        .transpose()?
+        .ok_or_else(|| anyhow::anyhow!("playlist {} has no revision", playlist_db_id.0))
+}
+
+fn next_revision(db: &impl DbAccess, playlist_db_id: DbId) -> anyhow::Result<u64> {
+    Ok(revision(db, playlist_db_id)?.saturating_add(1))
+}
+
+/// Raises the playlist's revision by one, saturating, and returns the new revision.
+pub(crate) fn bump_revision(db: &mut impl DbAccess, playlist_db_id: DbId) -> anyhow::Result<u64> {
+    let revision = next_revision(db, playlist_db_id)?;
+    db.exec_mut(
+        QueryBuilder::insert()
+            .values_uniform([(REVISION_KEY, revision).into()])
+            .ids(playlist_db_id)
+            .query(),
+    )?;
+    Ok(revision)
+}
+
+/// Raises by one the revision of each of these that is a playlist, however often it is listed.
+pub(crate) fn bump_revisions(db: &mut impl DbAccess, ids: &[DbId]) -> anyhow::Result<()> {
+    for playlist_db_id in
+        super::graph::existing_ids(db, &super::dedup_positive_ids(ids), "Playlist")?
+    {
+        bump_revision(db, playlist_db_id)?;
+    }
+    Ok(())
+}
+
+fn write_fields(
+    db: &mut DbAnyTransactionMut<'_>,
+    playlist_db_id: DbId,
+    playlist: &Playlist,
+) -> anyhow::Result<()> {
     super::replace_element_in_transaction(
         db,
         playlist_db_id,
@@ -221,12 +325,17 @@ pub fn add_track(
         .ok_or_else(|| anyhow::anyhow!("adding a playlist entry inserted none"))
 }
 
-/// Add multiple tracks, returning a `PlaylistTrack` per track.
+/// Add multiple tracks, returning a `PlaylistTrack` per track, and raises the revision unless
+/// there are none.
 pub fn add_tracks(
     db: &mut impl DbAccess,
     playlist_db_id: DbId,
     track_db_ids: &[DbId],
 ) -> anyhow::Result<Vec<PlaylistTrack>> {
+    if track_db_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    bump_revision(db, playlist_db_id)?;
     let stored = stored_entries(db, playlist_db_id)?;
     let next_stored = stored
         .iter()
@@ -242,13 +351,18 @@ pub fn add_tracks(
 }
 
 /// Inserts `track_db_ids` in order at the 0-based `position`, clamped to the playlist's length,
-/// renumbering every entry as [`move_track`] does. Returns a `PlaylistTrack` per track.
+/// renumbering every entry as [`move_track`] does. Returns a `PlaylistTrack` per track, and
+/// raises the revision unless there are none.
 pub fn insert_tracks(
     db: &mut impl DbAccess,
     playlist_db_id: DbId,
     track_db_ids: &[DbId],
     position: u64,
 ) -> anyhow::Result<Vec<PlaylistTrack>> {
+    if track_db_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    bump_revision(db, playlist_db_id)?;
     let tracks = stored_entries(db, playlist_db_id)?;
     let insert_at = usize::try_from(position)
         .unwrap_or(usize::MAX)
@@ -320,12 +434,27 @@ pub fn remove_track(db: &mut impl DbAccess, edge_id: DbId) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Removes these entry edges of the playlist in one query, raising the revision unless there
+/// are none.
+pub fn remove_tracks(
+    db: &mut impl DbAccess,
+    playlist_db_id: DbId,
+    edge_ids: &[DbId],
+) -> anyhow::Result<()> {
+    if edge_ids.is_empty() {
+        return Ok(());
+    }
+    remove_entries(db, playlist_db_id, edge_ids)?;
+    bump_revision(db, playlist_db_id)?;
+    Ok(())
+}
+
 /// Removes these entry edges of the playlist in one query.
 ///
 /// agdb keeps a node's outgoing edges in a singly linked list and unlinks an edge by walking
 /// from the head to its predecessor, so the edges go in list order: removing a whole playlist
 /// is then linear rather than quadratic.
-pub fn remove_tracks(
+fn remove_entries(
     db: &mut impl DbAccess,
     playlist_db_id: DbId,
     edge_ids: &[DbId],
@@ -461,6 +590,8 @@ pub fn get_tracks_many(
     Ok(result)
 }
 
+/// Moves the entry to the 0-based `new_position`, clamped to the playlist's length, raising the
+/// revision unless the entry is already there.
 pub fn move_track(
     db: &mut impl DbAccess,
     playlist_db_id: DbId,
@@ -480,9 +611,28 @@ pub fn move_track(
     let insert_at = usize::try_from(new_position)
         .unwrap_or(usize::MAX)
         .min(tracks.len());
+    if insert_at == current_idx {
+        return Ok(());
+    }
     tracks.insert(insert_at, track);
 
-    set_positions(db, tracks.iter().map(|t| t.edge_id), 0)
+    set_positions(db, tracks.iter().map(|t| t.edge_id), 0)?;
+    bump_revision(db, playlist_db_id)?;
+    Ok(())
+}
+
+/// Moves the playlist entries of the track `from` onto `to`, with their values, raising the
+/// revision of each playlist holding one.
+pub fn retarget_track(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    let holders = get_by_track(db, from)?;
+    super::graph::retarget_inbound(db, "Playlist", from, to)?;
+    for playlist_db_id in holders {
+        bump_revision(db, playlist_db_id)?;
+    }
+    Ok(())
 }
 
 /// Numbers `edge_ids` in order from `first`, in one query.
@@ -603,6 +753,7 @@ mod tests {
             is_public: None,
             created_at_ms: None,
             updated_at_ms: None,
+            revision: 1,
         };
         let member = create(&mut db, &playlist("Member"), user_db_id)?;
         let stray = db
@@ -632,6 +783,7 @@ mod tests {
             is_public: Some(true),
             created_at_ms: None,
             updated_at_ms: None,
+            revision: 1,
         };
         let alices = create(&mut db, &playlist("Alice's"), alice)?;
         create(&mut db, &playlist("Bob's"), bob)?;
@@ -688,6 +840,7 @@ mod tests {
             is_public: None,
             created_at_ms: None,
             updated_at_ms: None,
+            revision: 1,
         };
         let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
 
@@ -716,6 +869,7 @@ mod tests {
             is_public: None,
             created_at_ms: None,
             updated_at_ms: None,
+            revision: 1,
         };
         let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
 
@@ -748,6 +902,7 @@ mod tests {
                 is_public: None,
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
             user_db_id,
         )?;
@@ -775,6 +930,7 @@ mod tests {
                 is_public: None,
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
             user_db_id,
         )?;
@@ -819,6 +975,7 @@ mod tests {
                 is_public: None,
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
             user_db_id,
         )?;
@@ -834,6 +991,7 @@ mod tests {
                 is_public: Some(true),
                 created_at_ms: Some(1),
                 updated_at_ms: Some(2),
+                revision: 1,
             },
         )?;
 
@@ -847,13 +1005,14 @@ mod tests {
                 is_public: None,
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
         )?;
 
         let keys = crate::test_db::stored_keys(&db, playlist_db_id)?;
         assert_eq!(
             keys,
-            ["db_element_id", "id", "name"]
+            ["db_element_id", "id", "name", "revision"]
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
@@ -876,6 +1035,7 @@ mod tests {
                 is_public: None,
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             },
             user_db_id,
         )?;
@@ -891,6 +1051,7 @@ mod tests {
                     is_public: None,
                     created_at_ms: None,
                     updated_at_ms: None,
+                    revision: 1,
                 },
             )?;
             anyhow::bail!("force rollback")
@@ -917,6 +1078,7 @@ mod tests {
             is_public: None,
             created_at_ms: None,
             updated_at_ms: None,
+            revision: 1,
         };
         let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
         add_track(&mut db, playlist_db_id, track)?;
@@ -951,6 +1113,7 @@ mod tests {
             is_public: None,
             created_at_ms: None,
             updated_at_ms: None,
+            revision: 1,
         };
         let playlist_db_id = create(db, &playlist, user_db_id)?;
         let tracks = titles
@@ -1090,6 +1253,7 @@ mod tests {
                 is_public: None,
                 created_at_ms: None,
                 updated_at_ms: None,
+                revision: 1,
             };
             let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
             // Twice, to prove duplicate entries do not duplicate the playlist.
@@ -1104,6 +1268,144 @@ mod tests {
         assert_eq!(holders, playlist_db_ids);
         assert!(get_by_track(&db, untracked)?.is_empty());
 
+        Ok(())
+    }
+
+    #[test]
+    fn every_change_raises_the_revision_once_and_no_op_writes_none() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let user_db_id = create_test_user(&mut db)?;
+        let a = create_test_track(&mut db, "A")?;
+        let b = create_test_track(&mut db, "B")?;
+        let playlist = Playlist {
+            db_id: None,
+            id: nanoid(),
+            name: "Revised".to_string(),
+            description: None,
+            is_public: None,
+            created_at_ms: None,
+            updated_at_ms: None,
+            revision: 40,
+        };
+        let playlist_db_id =
+            db.transaction_mut(|t| create_in_transaction(t, &playlist, user_db_id, &[a, b]))?;
+        let current = |db: &DbAny| revision(db, playlist_db_id);
+        assert_eq!(
+            current(&db)?,
+            FIRST_REVISION,
+            "a create with entries is one change"
+        );
+        assert_eq!(get_tracks(&db, playlist_db_id)?.len(), 2);
+
+        add_tracks(&mut db, playlist_db_id, &[])?;
+        insert_tracks(&mut db, playlist_db_id, &[], 0)?;
+        remove_tracks(&mut db, playlist_db_id, &[])?;
+        let first = get_tracks(&db, playlist_db_id)?[0].edge_id;
+        move_track(&mut db, playlist_db_id, first, 0)?;
+        assert_eq!(current(&db)?, 1, "writes changing nothing");
+
+        add_tracks(&mut db, playlist_db_id, &[a])?;
+        assert_eq!(current(&db)?, 2);
+        insert_tracks(&mut db, playlist_db_id, &[b, a], 0)?;
+        assert_eq!(current(&db)?, 3);
+        move_track(&mut db, playlist_db_id, first, 0)?;
+        assert_eq!(current(&db)?, 4);
+        remove_tracks(&mut db, playlist_db_id, &[first])?;
+        assert_eq!(current(&db)?, 5);
+        let mut stored = get_by_id(&db, playlist_db_id)?.expect("playlist");
+        stored.name = "Renamed".to_string();
+        stored.revision = 1;
+        assert_eq!(
+            update(&mut db, &stored)?,
+            6,
+            "a stale revision is not written back"
+        );
+        assert_eq!(current(&db)?, 6);
+        assert_eq!(
+            db.transaction_mut(|t| replace_in_transaction(t, &stored, &[b, b, a]))?,
+            7,
+            "a replace is one change"
+        );
+        assert_eq!(
+            resolve_edge_targets(
+                &db,
+                &get_tracks(&db, playlist_db_id)?
+                    .iter()
+                    .map(|entry| entry.edge_id)
+                    .collect::<Vec<_>>()
+            )?,
+            [b, b, a]
+        );
+        retarget_track(&mut db, a, b)?;
+        assert_eq!(current(&db)?, 8, "a merge of a held track");
+        retarget_track(&mut db, a, b)?;
+        assert_eq!(current(&db)?, 8, "a merge of a track it doesn't hold");
+        retarget_track(&mut db, b, b)?;
+        assert_eq!(current(&db)?, 8, "a merge of a track into itself");
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_held_track_raises_the_revision() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let (playlist_db_id, _) = playlist_of(&mut db, &[])?;
+        let tracks = [
+            crate::fixtures::insert_track(&mut db, "A")?,
+            crate::fixtures::insert_track(&mut db, "B")?,
+        ];
+        add_tracks(&mut db, playlist_db_id, &tracks)?;
+        let before = revision(&db, playlist_db_id)?;
+        crate::metadata::cascade_remove_entities(&mut db, &[tracks[0]])?;
+        assert_eq!(revision(&db, playlist_db_id)?, before + 1);
+        assert_eq!(get_tracks(&db, playlist_db_id)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn stored_covers_raise_the_revision_and_display_cover_syncs_do_not() -> anyhow::Result<()> {
+        use crate::covers::{
+            self,
+            CoverSource,
+        };
+
+        let mut db = new_test_db()?;
+        let (playlist_db_id, _) = playlist_of(&mut db, &["A"])?;
+        let before = revision(&db, playlist_db_id)?;
+        crate::covers::display::sync_playlist_cover(&mut db, playlist_db_id)?;
+        assert_eq!(revision(&db, playlist_db_id)?, before);
+
+        let cover = covers::Cover {
+            db_id: None,
+            id: nanoid(),
+            path: "/tmp/lyra-playlist-revision-cover.png".to_string(),
+            mime_type: "image/png".to_string(),
+            hash: "a".repeat(64),
+            blurhash: None,
+            provider_id: None,
+        };
+        db.transaction_mut(|t| {
+            covers::upsert(t, playlist_db_id, CoverSource::Manual, cover.clone())
+        })?;
+        assert_eq!(revision(&db, playlist_db_id)?, before + 1);
+        db.transaction_mut(|t| covers::remove(t, playlist_db_id, CoverSource::Manual))?;
+        assert_eq!(revision(&db, playlist_db_id)?, before + 2);
+        db.transaction_mut(|t| covers::remove(t, playlist_db_id, CoverSource::Manual))?;
+        assert_eq!(
+            revision(&db, playlist_db_id)?,
+            before + 2,
+            "removing no cover changes nothing"
+        );
+        let cover = covers::Cover {
+            id: nanoid(),
+            ..cover
+        };
+        db.transaction_mut(|t| covers::upsert(t, playlist_db_id, CoverSource::Manual, cover))?;
+        db.transaction_mut(|t| covers::remove_all(t, playlist_db_id))?;
+        assert_eq!(
+            revision(&db, playlist_db_id)?,
+            before + 3,
+            "detaching the covers of a playlist going needs no revision"
+        );
         Ok(())
     }
 }

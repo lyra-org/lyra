@@ -382,32 +382,73 @@ pub fn adopt_missing(db: &mut impl DbAccess, winner: DbId, loser: DbId) -> anyho
         adopted = true;
     }
     if adopted && !had_cover {
-        cover_gained(db, winner, true)?;
+        cover_gained(db, winner, OwnerKind::of(db, winner)?, true)?;
     }
     Ok(())
 }
 
-fn is_release(db: &impl DbAccess, owner_db_id: DbId) -> anyhow::Result<bool> {
-    super::graph::is_kind(db, owner_db_id, "Release")
+/// The owners whose cover writes reach past their covers: a release's covers show in display
+/// covers, and a playlist's, its user's to change, are part of its revision.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerKind {
+    Release,
+    Playlist,
+    Other,
 }
 
-/// Offers a release with a cover to the display covers it can show in. `first` is whether it had
-/// no cover before, so the genre wins its listens earned while it had one are reconsidered.
-fn cover_gained(db: &mut impl DbAccess, owner_db_id: DbId, first: bool) -> anyhow::Result<()> {
-    if is_release(db, owner_db_id)? {
-        display::sync_release_random_candidates(db, owner_db_id)?;
-        display::offer_release_to_playlist_covers(db, owner_db_id)?;
-        if first {
-            display::reclaim_genre_wins_for_release(db, owner_db_id)?;
+impl OwnerKind {
+    fn of(db: &impl DbAccess, owner_db_id: DbId) -> anyhow::Result<Self> {
+        Ok(
+            match super::graph::element_kind(db, owner_db_id)?.as_deref() {
+                Some("Release") => Self::Release,
+                Some("Playlist") => Self::Playlist,
+                _ => Self::Other,
+            },
+        )
+    }
+}
+
+/// The owner gained or replaced a cover. A release is offered to the display covers it can show
+/// in; `first` is whether it had no cover before, so the genre wins its listens earned while it
+/// had one are reconsidered.
+fn cover_gained(
+    db: &mut impl DbAccess,
+    owner_db_id: DbId,
+    kind: OwnerKind,
+    first: bool,
+) -> anyhow::Result<()> {
+    match kind {
+        OwnerKind::Release => {
+            display::sync_release_random_candidates(db, owner_db_id)?;
+            display::offer_release_to_playlist_covers(db, owner_db_id)?;
+            if first {
+                display::reclaim_genre_wins_for_release(db, owner_db_id)?;
+            }
         }
+        OwnerKind::Playlist => {
+            super::playlists::bump_revision(db, owner_db_id)?;
+        }
+        OwnerKind::Other => {}
     }
     Ok(())
 }
 
-fn cover_lost(db: &mut impl DbAccess, owner_db_id: DbId) -> anyhow::Result<()> {
-    if is_release(db, owner_db_id)? {
-        display::repair_genre_covers_for_release(db, owner_db_id)?;
-        display::resync_playlist_covers_for_release(db, owner_db_id)?;
+/// The owner lost a cover; `last` is whether it has none left.
+fn cover_lost(
+    db: &mut impl DbAccess,
+    owner_db_id: DbId,
+    kind: OwnerKind,
+    last: bool,
+) -> anyhow::Result<()> {
+    match kind {
+        OwnerKind::Release if last => {
+            display::repair_genre_covers_for_release(db, owner_db_id)?;
+            display::resync_playlist_covers_for_release(db, owner_db_id)?;
+        }
+        OwnerKind::Playlist => {
+            super::playlists::bump_revision(db, owner_db_id)?;
+        }
+        OwnerKind::Release | OwnerKind::Other => {}
     }
     Ok(())
 }
@@ -428,6 +469,16 @@ pub fn remove(
     owner_db_id: DbId,
     source: CoverSource,
 ) -> anyhow::Result<Option<DetachedCover>> {
+    let kind = OwnerKind::of(db, owner_db_id)?;
+    detach(db, owner_db_id, kind, source)
+}
+
+fn detach(
+    db: &mut impl DbAccess,
+    owner_db_id: DbId,
+    kind: OwnerKind,
+    source: CoverSource,
+) -> anyhow::Result<Option<DetachedCover>> {
     let edges = source_edges(db, owner_db_id)?;
     let Some(edge) = edges.iter().find(|edge| edge.source == source) else {
         return Ok(None);
@@ -441,16 +492,19 @@ pub fn remove(
         db.exec_mut(QueryBuilder::remove().ids(edge.cover_db_id).query())?;
         discards::enlist(db, &cover)?;
     }
-    if edges.len() == 1 {
-        cover_lost(db, owner_db_id)?;
-    }
+    cover_lost(db, owner_db_id, kind, edges.len() == 1)?;
     Ok(Some(DetachedCover { cover, orphaned }))
 }
 
 /// Detaches every cover of the owner, as when the owner is deleted.
 pub fn remove_all(db: &mut impl DbAccess, owner_db_id: DbId) -> anyhow::Result<()> {
+    let kind = match OwnerKind::of(db, owner_db_id)? {
+        // A playlist going with its covers needs no new revision.
+        OwnerKind::Playlist => OwnerKind::Other,
+        kind => kind,
+    };
     for edge in source_edges(db, owner_db_id)? {
-        remove(db, owner_db_id, edge.source)?;
+        detach(db, owner_db_id, kind, edge.source)?;
     }
     Ok(())
 }
@@ -473,6 +527,7 @@ pub fn upsert(
     source: CoverSource,
     mut cover: Cover,
 ) -> anyhow::Result<UpsertedCover> {
+    let kind = OwnerKind::of(db, owner_db_id)?;
     let edges = source_edges(db, owner_db_id)?;
     let existing = edges.iter().find(|edge| edge.source == source);
     let mut replaced = None;
@@ -530,7 +585,7 @@ pub fn upsert(
         }
     }
 
-    cover_gained(db, owner_db_id, edges.is_empty())?;
+    cover_gained(db, owner_db_id, kind, edges.is_empty())?;
     Ok(UpsertedCover { cover, replaced })
 }
 

@@ -3971,6 +3971,7 @@ FILE "../Two/two.flac" WAVE
                     is_public: Some(false),
                     created_at_ms: None,
                     updated_at_ms: None,
+                    revision: 1,
                 },
                 user,
             )?;
@@ -6859,6 +6860,7 @@ FILE "two.flac" WAVE
                     is_public: None,
                     created_at_ms: None,
                     updated_at_ms: None,
+                    revision: 1,
                 },
                 admin,
             )?;
@@ -6919,6 +6921,11 @@ FILE "two.flac" WAVE
             lyra_db::graph::direct_edge_ids(&*db, playlist, missing)?.len(),
             2,
             "a playlist holding both holds the remapped track twice"
+        );
+        assert_eq!(
+            lyra_db::playlists::revision(&*db, playlist)?,
+            3,
+            "the remap is one change of the playlist"
         );
         drop(db);
         let _ = std::fs::remove_dir_all(root);
