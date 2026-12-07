@@ -291,6 +291,12 @@ impl From<CatalogError> for AppError {
     }
 }
 
+impl From<crate::services::playlists::InvalidPlaylistRequest> for AppError {
+    fn from(err: crate::services::playlists::InvalidPlaylistRequest) -> Self {
+        Self::bad_request(err.to_string())
+    }
+}
+
 /// Catalog sort keys from `sort_by` tokens, all in the `sort_order` direction.
 pub(crate) fn parse_catalog_sort<K: SortKey>(
     sort_by: Option<Vec<String>>,

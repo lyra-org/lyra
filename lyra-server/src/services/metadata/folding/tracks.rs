@@ -473,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_moves_playlist_entries_as_one_change() -> anyhow::Result<()> {
+    fn a_merge_moves_playlist_entries_as_one_change_keeping_their_request() -> anyhow::Result<()> {
         let mut copies = Copies::new()?;
         let kept = copies.track()?;
         copies.source(kept, "song.mp3", SourceCodec::Mp3)?;
@@ -491,17 +491,28 @@ mod tests {
                 created_at_ms: None,
                 updated_at_ms: None,
                 revision: 1,
+                created_request_id: None,
             },
             user,
         )?;
-        lyra_db::playlists::add_tracks(&mut copies.db, playlist, &[absorbed, kept])?;
+        lyra_db::playlists::add_tracks(
+            &mut copies.db,
+            playlist,
+            &[absorbed, kept],
+            Some("merge-request-0001"),
+        )?;
 
         copies
             .db
             .transaction_mut(|t| merge_tracks(t, kept, absorbed))?;
 
         assert_eq!(lyra_db::playlists::revision(&copies.db, playlist)?, 3);
-        let edges = lyra_db::playlists::get_tracks(&copies.db, playlist)?
+        let added =
+            lyra_db::playlists::added_by_request(&copies.db, playlist, "merge-request-0001")?
+                .expect("the request's entries");
+        assert_eq!(added.revision, 2);
+        let edges = added
+            .entries
             .iter()
             .map(|entry| entry.edge_id)
             .collect::<Vec<_>>();

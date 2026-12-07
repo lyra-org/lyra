@@ -905,6 +905,7 @@ fn playlists_of_a_deleted_user_are_hidden_from_every_read() -> Result<()> {
                 created_at_ms: None,
                 updated_at_ms: None,
                 track_db_ids: vec![track_db_id],
+                request_id: None,
             },
         )
         .map(|(_, playlist)| playlist.id)
@@ -983,6 +984,7 @@ fn stale_principal_cannot_use_playlists_of_a_user_with_its_recycled_db_id() -> R
             created_at_ms: Some(1),
             updated_at_ms: Some(1),
             track_db_ids: Vec::new(),
+            request_id: None,
         },
     )?;
     let playlist_id = public_id(&db, playlist_db_id)?;

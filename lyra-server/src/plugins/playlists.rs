@@ -470,6 +470,7 @@ impl PlaylistsModule {
                 created_at_ms: request.created_at_ms,
                 updated_at_ms: request.updated_at_ms,
                 track_db_ids,
+                request_id: None,
             },
         )
         .map_err(crate::plugins::runtime_error)?;

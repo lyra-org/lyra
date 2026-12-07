@@ -1235,6 +1235,7 @@ impl Fixture {
                     created_at_ms: None,
                     updated_at_ms: None,
                     track_db_ids,
+                    request_id: None,
                 },
             )?;
             let entries = services::playlists::get_tracks(db, QueryId::Id(playlist_db_id))?

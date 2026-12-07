@@ -3972,6 +3972,7 @@ FILE "../Two/two.flac" WAVE
                     created_at_ms: None,
                     updated_at_ms: None,
                     revision: 1,
+                    created_request_id: None,
                 },
                 user,
             )?;
@@ -6861,10 +6862,11 @@ FILE "two.flac" WAVE
                     created_at_ms: None,
                     updated_at_ms: None,
                     revision: 1,
+                    created_request_id: None,
                 },
                 admin,
             )?;
-            lyra_db::playlists::add_tracks(&mut *db, playlist, &[missing, target])?;
+            lyra_db::playlists::add_tracks(&mut *db, playlist, &[missing, target], None)?;
             let principal = crate::services::auth::Principal::for_user(
                 &*db,
                 admin,

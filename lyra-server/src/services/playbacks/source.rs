@@ -223,6 +223,7 @@ mod tests {
                     created_at_ms: None,
                     updated_at_ms: None,
                     revision: 1,
+                    created_request_id: None,
                 },
                 owner,
             )?;
@@ -380,6 +381,7 @@ mod tests {
                     created_at_ms: None,
                     updated_at_ms: None,
                     revision: 1,
+                    created_request_id: None,
                 },
                 owner,
             )?;

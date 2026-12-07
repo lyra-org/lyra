@@ -76,6 +76,14 @@ struct CreatePlaylistRequest {
     name: String,
     description: Option<String>,
     is_public: Option<bool>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Optional client-generated id of this create, 16-64 characters of `[A-Za-z0-9_-]`. A retry of the create repeats it, which makes the retry safe; every other create gets a new one."
+        )
+    )]
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
@@ -99,6 +107,14 @@ struct AddPlaylistTracksRequest {
     )]
     #[serde(default)]
     position: Option<u64>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Optional client-generated id of this add, 16-64 characters of `[A-Za-z0-9_-]`. A retry of the add repeats it, which makes the retry safe; every other add gets a new one."
+        )
+    )]
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
@@ -225,6 +241,54 @@ struct DeletePlaylistQuery {
     )]
     #[serde(default)]
     expected_revision: Option<u64>,
+}
+
+/// The 409 of a create, told apart by `code`.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+enum CreateConflict {
+    PlaylistAlreadyCreated(PlaylistAlreadyCreated),
+}
+
+/// The create's `request_id` already created the user's playlist `playlist_id`.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+struct PlaylistAlreadyCreated {
+    playlist_id: String,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(description = "The playlist's revision after that create.")
+    )]
+    revision: u64,
+}
+
+/// The 409 of an add, told apart by `code`.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+enum AddConflict {
+    TracksAlreadyAdded(TracksAlreadyAdded),
+}
+
+/// The add's `request_id` already added tracks to the playlist.
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+struct TracksAlreadyAdded {
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "The playlist's revision after that add, not its current one, which later writes may have raised."
+        )
+    )]
+    revision: u64,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "The entries of that add the playlist still holds, in playlist order, without artists or release details."
+        )
+    )]
+    entries: Vec<PlaylistTrackResponse>,
 }
 
 /// The 409 of a delete, told apart by `code`.
@@ -387,8 +451,31 @@ fn resolve_owner_filter(db: &agdb::DbAny, owner_id: &str) -> Result<DbId, AppErr
 }
 
 /// The response to a playlist write that applied nothing.
-fn playlist_error(error: playlists::PlaylistError) -> AppError {
+fn playlist_error(
+    db: &agdb::DbAny,
+    principal: &Principal,
+    error: playlists::PlaylistError,
+) -> AppError {
     match error {
+        playlists::PlaylistError::Invalid(err) => err.into(),
+        playlists::PlaylistError::AlreadyCreated {
+            playlist_id,
+            revision,
+        } => json_conflict(CreateConflict::PlaylistAlreadyCreated(
+            PlaylistAlreadyCreated {
+                playlist_id,
+                revision,
+            },
+        )),
+        playlists::PlaylistError::AlreadyAdded { revision, entries } => {
+            match entry_responses(db, principal, entries, PlaylistInc::TRACKS_ONLY) {
+                Ok(entries) => json_conflict(AddConflict::TracksAlreadyAdded(TracksAlreadyAdded {
+                    revision,
+                    entries,
+                })),
+                Err(err) => err.into(),
+            }
+        }
         playlists::PlaylistError::RevisionConflict {
             expected_revision,
             current_revision,
@@ -398,6 +485,9 @@ fn playlist_error(error: playlists::PlaylistError) -> AppError {
                 current_revision,
             },
         )),
+        playlists::PlaylistError::TrackNotFound(track_id) => {
+            AppError::not_found(format!("track not found: {track_id}"))
+        }
         playlists::PlaylistError::Internal(err) => err.into(),
     }
 }
@@ -568,9 +658,38 @@ fn build_tracks(
     playlist_db_id: DbId,
     inc: PlaylistInc,
 ) -> anyhow::Result<Vec<PlaylistTrackResponse>> {
+    entry_responses(
+        db,
+        principal,
+        playlists::get_tracks(db, QueryId::Id(playlist_db_id))?,
+        inc,
+    )
+}
+
+/// The entries a write left, with the playlist's revision after it.
+fn entries_response(
+    db: &agdb::DbAny,
+    principal: &Principal,
+    playlist_db_id: DbId,
+    entries: Vec<playlists::PlaylistTrackLink>,
+) -> Result<Json<PlaylistEntriesResponse>, AppError> {
+    Ok(Json(PlaylistEntriesResponse {
+        revision: lyra_db::playlists::revision(db, playlist_db_id)?,
+        items: entry_responses(db, principal, entries, PlaylistInc::TRACKS_ONLY)?,
+    }))
+}
+
+/// The entries as items, leaving out those whose track is gone; the items of tracks hidden from
+/// the principal are unavailable.
+fn entry_responses(
+    db: &agdb::DbAny,
+    principal: &Principal,
+    entries: Vec<playlists::PlaylistTrackLink>,
+    inc: PlaylistInc,
+) -> anyhow::Result<Vec<PlaylistTrackResponse>> {
     let mut playlist_tracks = Vec::new();
     let mut tracks = Vec::new();
-    for playlist_track in playlists::get_tracks(db, QueryId::Id(playlist_db_id))? {
+    for playlist_track in entries {
         if let Some(track) = lyra_db::tracks::get_by_id(db, playlist_track.track_db_id)? {
             playlist_tracks.push(playlist_track);
             tracks.push(track);
@@ -598,10 +717,13 @@ async fn create_playlist(
 ) -> Result<(StatusCode, Json<PlaylistResponse>), AppError> {
     let principal = require_principal(bearer_credential(&headers)).await?;
 
-    let name = request.name.trim().to_string();
-    if name.is_empty() {
-        return Err(AppError::bad_request("playlist name cannot be empty"));
+    if request.name.trim().is_empty() {
+        return Err(playlists::InvalidPlaylistRequest::EmptyName.into());
     }
+    let request_id = request
+        .request_id
+        .map(playlists::RequestId::parse)
+        .transpose()?;
 
     let now = now_ms();
     let mut db = STATE.db.write().await;
@@ -610,15 +732,16 @@ async fn create_playlist(
         &mut db,
         &playlists::CreatePlaylistRequest {
             user_db_id,
-            name,
+            name: request.name,
             description: request.description,
             is_public: request.is_public,
             created_at_ms: Some(now),
             updated_at_ms: Some(now),
             track_db_ids: Vec::new(),
+            request_id,
         },
     )
-    .map_err(|err| AppError::bad_request(err.to_string()))?;
+    .map_err(|err| playlist_error(&db, &principal, err))?;
 
     Ok((
         StatusCode::CREATED,
@@ -828,7 +951,7 @@ async fn delete_playlist(
         QueryId::Id(playlist_db_id),
         query.expected_revision,
     )
-    .map_err(playlist_error)?
+    .map_err(|err| playlist_error(&db, &principal, err))?
     .ok_or_else(|| AppError::not_found(format!("Playlist not found: {}", id)))?;
 
     Ok(StatusCode::NO_CONTENT)
@@ -841,67 +964,25 @@ async fn add_playlist_tracks(
 ) -> Result<Json<PlaylistEntriesResponse>, AppError> {
     let principal = require_principal(bearer_credential(&headers)).await?;
 
-    if request.track_ids.is_empty() {
-        return Err(AppError::bad_request("track_ids cannot be empty"));
-    }
-    playlists::check_id_count("track ids", request.track_ids.len()).map_err(invalid_request)?;
+    let request_id = request
+        .request_id
+        .map(playlists::RequestId::parse)
+        .transpose()?;
+    playlists::check_added_track_count(request.track_ids.len())?;
 
     let mut db = STATE.db.write().await;
     let playlist_db_id = require_owned_playlist(&db, &principal, &id)?;
-
-    let mut track_query_ids = Vec::with_capacity(request.track_ids.len());
-    for track_id in request.track_ids {
-        let track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &track_id)?
-            .ok_or_else(|| AppError::not_found(format!("track not found: {track_id}")))?;
-        crate::services::auth::access::require_entity_accessible(
-            &*db,
-            &principal,
-            track_db_id,
-            || AppError::not_found(format!("track not found: {track_id}")),
-        )?;
-        track_query_ids.push(QueryId::Id(track_db_id));
-    }
-
-    let results = playlists::add_tracks(
+    let added = playlists::add_tracks_for_principal(
         &mut db,
-        QueryId::Id(playlist_db_id),
-        &track_query_ids,
+        &principal,
+        playlist_db_id,
+        &request.track_ids,
         request.position,
+        request_id.as_ref(),
     )
-    .map_err(|err| {
-        let message = err.to_string();
-        if message.starts_with("track not found") {
-            AppError::not_found(message)
-        } else {
-            invalid_request(err)
-        }
-    })?;
+    .map_err(|err| playlist_error(&db, &principal, err))?;
 
-    let mut tracks = Vec::with_capacity(results.len());
-    for playlist_track in &results {
-        tracks.push(
-            lyra_db::tracks::get_by_id(&db, playlist_track.track_db_id)?
-                .ok_or_else(|| AppError::not_found("playlist track target missing"))?,
-        );
-    }
-    let responses = TrackChains::responses(&db, tracks)?;
-    let mut added = Vec::with_capacity(responses.len());
-    for (playlist_track, track) in results.into_iter().zip(responses) {
-        added.push(build_track_response(
-            &db,
-            &principal,
-            track,
-            playlist_track.track_db_id,
-            playlist_track.entry_id,
-            playlist_track.position,
-            PlaylistInc::TRACKS_ONLY,
-        )?);
-    }
-
-    Ok(Json(PlaylistEntriesResponse {
-        revision: lyra_db::playlists::revision(&*db, playlist_db_id)?,
-        items: added,
-    }))
+    entries_response(&db, &principal, playlist_db_id, added)
 }
 
 async fn remove_playlist_entries(
@@ -914,7 +995,7 @@ async fn remove_playlist_entries(
     if entry_ids.is_empty() {
         return Err(AppError::bad_request("entry_ids cannot be empty"));
     }
-    playlists::check_id_count("entry ids", entry_ids.len()).map_err(invalid_request)?;
+    playlists::check_id_count("entry ids", entry_ids.len())?;
 
     let mut db = STATE.db.write().await;
     let playlist_db_id = require_owned_playlist(&db, &principal, &id)?;
@@ -994,18 +1075,16 @@ async fn move_playlist_track(
         }
     })?;
 
-    let items = build_tracks(&db, &principal, playlist_db_id, PlaylistInc::TRACKS_ONLY)?;
-    Ok(Json(PlaylistEntriesResponse {
-        revision: lyra_db::playlists::revision(&*db, playlist_db_id)?,
-        items,
-    }))
+    let entries = playlists::get_tracks(&db, QueryId::Id(playlist_db_id))?;
+    entries_response(&db, &principal, playlist_db_id, entries)
 }
 
 #[cfg(feature = "docgen")]
 fn create_playlist_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Create playlist")
-        .description("Creates a new playlist owned by the authenticated user.")
+        .description("Creates a new playlist owned by the authenticated user. An optional `request_id` makes the create safe to retry: a create repeating the `request_id` of one of the user's playlists, such as a retry after a lost response, creates nothing and gets a `playlist_already_created` 409 whose `playlist_id` names that playlist and whose `revision` is the one that create left it at. The playlist keeps its `request_id` until it is deleted, which frees it. An empty name or a malformed `request_id` returns 400.")
         .response::<201, Json<PlaylistResponse>>()
+        .response::<409, Json<CreateConflict>>()
 }
 
 #[cfg(feature = "docgen")]
@@ -1051,7 +1130,8 @@ fn delete_playlist_docs(op: TransformOperation) -> TransformOperation {
 #[cfg(feature = "docgen")]
 fn add_tracks_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Add tracks to playlist")
-        .description("Adds one or more tracks to the playlist, in order, at `position` or at the end. Only the playlist's owner can add: 404 when the playlist is missing or hidden from the user, 403 when it is another user's they can see. Returns `{ revision, items }`: the playlist's revision after the add and the added items without artists or release details.")
+        .description("Adds one or more tracks to the playlist, in order, at `position` or at the end. Only the playlist's owner can add: 404 when the playlist is missing or hidden from the user, 403 when it is another user's they can see. Returns `{ revision, items }`: the playlist's revision after the add and the added items without artists or release details. An optional `request_id` makes the add safe to retry: an add repeating the `request_id` of an earlier add to the same playlist, such as a retry after a lost response, adds nothing and gets a `tracks_already_added` 409 whose `entries` are the items of that add the playlist still holds, in playlist order, a track since hidden from the user showing as unavailable, and whose `revision` is the playlist's after that add, not its current one. A retry's `track_ids` and `position` are not compared with the earlier add's, and it gets the 409 before its tracks are looked up. Once every entry of that add has been removed, its `request_id` adds the tracks again. An empty `track_ids`, more than 10000 track IDs, or a malformed `request_id` returns 400, and a missing or hidden track 404.")
+        .response::<409, Json<AddConflict>>()
 }
 
 #[cfg(feature = "docgen")]
@@ -1184,9 +1264,11 @@ mod tests {
                 created_at_ms: None,
                 updated_at_ms: None,
                 track_db_ids: Vec::new(),
+                request_id: None,
             },
         )
         .map(|(playlist_db_id, _)| playlist_db_id)
+        .map_err(anyhow::Error::from)
     }
 
     async fn session_headers(user_db_id: DbId) -> anyhow::Result<HeaderMap> {
@@ -1349,6 +1431,7 @@ mod tests {
                 Json(AddPlaylistTracksRequest {
                     track_ids: vec![request.track_id],
                     position: None,
+                    request_id: None,
                 }),
             )
             .await,
@@ -1625,6 +1708,7 @@ mod tests {
             created_at_ms: Some(1),
             updated_at_ms: Some(1),
             revision: 1,
+            created_request_id: None,
         };
         let playlist_db_id = lyra_db::playlists::create(&mut db, &playlist, user_db_id)?;
         let pt =
@@ -1658,6 +1742,7 @@ mod tests {
     struct RequestWorld {
         viewer: DbId,
         other: DbId,
+        visible_library: DbId,
         visible: [DbId; 3],
         hidden: DbId,
         release: DbId,
@@ -1708,6 +1793,7 @@ mod tests {
                 Self {
                     viewer,
                     other,
+                    visible_library,
                     visible,
                     hidden,
                     release,
@@ -1751,9 +1837,13 @@ mod tests {
         }
 
         /// Creates a playlist through the API, returning its public and database ids.
-        async fn create(&self) -> anyhow::Result<(String, DbId)> {
+        async fn create(&self, request_id: Option<&str>) -> anyhow::Result<(String, DbId)> {
             let (status, body) = self
-                .send("POST", "/", serde_json::json!({ "name": "Mix" }))
+                .send(
+                    "POST",
+                    "/",
+                    serde_json::json!({ "name": "Requested", "request_id": request_id }),
+                )
                 .await?;
             assert_eq!(status, StatusCode::CREATED, "{body}");
             let id = body["id"]
@@ -1793,7 +1883,7 @@ mod tests {
                 (second, vec![a]),
                 (theirs, vec![a, b, unheld]),
             ] {
-                lyra_db::playlists::add_tracks(&mut *db, playlist, &tracks)?;
+                lyra_db::playlists::add_tracks(&mut *db, playlist, &tracks, None)?;
             }
             (first, second, theirs)
         };
@@ -1860,6 +1950,274 @@ mod tests {
             )
             .await?;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_repeated_create_request_names_the_playlist_it_created() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let world = RequestWorld::new().await?;
+        let request_id = "create-request-0001";
+        let (created, _) = world.create(Some(request_id)).await?;
+        world.create(None).await?;
+        world.create(None).await?;
+
+        let retry = serde_json::json!({ "name": "Something else", "request_id": request_id });
+        let already_created = (
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "code": "playlist_already_created",
+                "playlist_id": created,
+                "revision": 1,
+            }),
+        );
+        assert_eq!(
+            world.send("POST", "/", retry.clone()).await?,
+            already_created
+        );
+        assert_eq!(
+            lyra_db::playlists::owned_ids(&*STATE.db.read().await, world.viewer)?.len(),
+            3,
+            "the retry created nothing"
+        );
+
+        // Another user's request id is theirs alone.
+        {
+            let mut db = STATE.db.write().await;
+            playlists::create(
+                &mut db,
+                &playlists::CreatePlaylistRequest {
+                    user_db_id: world.other,
+                    name: "Theirs".to_string(),
+                    description: None,
+                    is_public: Some(true),
+                    created_at_ms: None,
+                    updated_at_ms: None,
+                    track_db_ids: Vec::new(),
+                    request_id: Some(playlists::RequestId::parse(
+                        "theirs-request-01".to_string(),
+                    )?),
+                },
+            )?;
+        }
+        world.create(Some("theirs-request-01")).await?;
+
+        // An update keeps the request, still answered with the revision the create left; a
+        // delete frees it.
+        let (status, renamed) = world
+            .send(
+                "PATCH",
+                &format!("/{created}"),
+                serde_json::json!({ "name": "Renamed", "description": "d" }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(renamed["revision"], 2);
+        assert_eq!(
+            world.send("POST", "/", retry.clone()).await?,
+            already_created
+        );
+        let (status, _) = world
+            .send("DELETE", &format!("/{created}"), serde_json::Value::Null)
+            .await?;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (recreated, _) = world.create(Some(request_id)).await?;
+        assert_ne!(recreated, created);
+
+        for request_id in ["short", "has a space in it!", &"x".repeat(65)] {
+            let (status, _) = world
+                .send(
+                    "POST",
+                    "/",
+                    serde_json::json!({ "name": "Bad", "request_id": request_id }),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{request_id}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_repeated_add_request_returns_the_entries_it_still_holds() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let world = RequestWorld::new().await?;
+        let [a, b, c] = world.visible;
+        let fading = {
+            let mut db = STATE.db.write().await;
+            let fading = insert_track(&mut db, "Fading")?;
+            connect(&mut db, world.visible_library, fading)?;
+            fading
+        };
+        let (playlist, playlist_db_id) = world.create(None).await?;
+        let (elsewhere, _) = world.create(None).await?;
+        let [a, b, c, fading_id, hidden] = [
+            world.public_id(a).await?,
+            world.public_id(b).await?,
+            world.public_id(c).await?,
+            world.public_id(fading).await?,
+            world.public_id(world.hidden).await?,
+        ];
+        let tracks_uri = format!("/{playlist}/tracks");
+        let add = |track_ids: &[&String], request_id: &str| serde_json::json!({ "track_ids": track_ids, "request_id": request_id });
+        let (status, _) = world
+            .send("POST", &tracks_uri, add(&[&b], "earlier-request-01"))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+
+        let request_id = "add-request-000001";
+        let (status, added) = world
+            .send(
+                "POST",
+                &tracks_uri,
+                add(&[&a, &c, &a, &fading_id], request_id),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(added["revision"], 3);
+        let added = &added["items"];
+        let added_entries = entry_ids_of(added);
+        assert_eq!(added_entries.len(), 4);
+
+        // The retry's payload is not compared, and the same request on another playlist adds.
+        let (status, body) = world
+            .send("POST", &tracks_uri, add(&[&hidden], request_id))
+            .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body,
+            serde_json::json!({ "code": "tracks_already_added", "revision": 3, "entries": added })
+        );
+        let (status, _) = world
+            .send(
+                "POST",
+                &format!("/{elsewhere}/tracks"),
+                add(&[&a], request_id),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+
+        // A removed entry, a deleted track and one made hidden leave the rest, renumbered, and
+        // the retry still answers with the revision the add left.
+        let (status, removed) = world
+            .send(
+                "POST",
+                &format!("{tracks_uri}/remove"),
+                serde_json::json!({ "entry_ids": [added_entries[0]] }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(removed["revision"], 4);
+        {
+            let mut db = STATE.db.write().await;
+            lyra_db::metadata::cascade_remove_entities(&mut db, &[world.visible[2]])?;
+            assert_eq!(
+                lyra_db::playlists::revision(&*db, playlist_db_id)?,
+                5,
+                "deleting a held track changes the playlist"
+            );
+            let path = db
+                .exec(
+                    agdb::QueryBuilder::search()
+                        .from(world.visible_library)
+                        .to(fading)
+                        .query(),
+                )?
+                .ids();
+            let library_edge = path.into_iter().filter(|id| id.0 < 0).collect::<Vec<_>>();
+            assert_eq!(library_edge.len(), 1);
+            db.exec_mut(agdb::QueryBuilder::remove().ids(library_edge).query())?;
+        }
+        let (status, body) = world
+            .send("POST", &tracks_uri, add(&[&a, &c, &a], request_id))
+            .await?;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "a deleted track still gets the 409"
+        );
+        assert_eq!(
+            body["revision"], 3,
+            "the revision the add left, not the current one"
+        );
+        assert_eq!(
+            lyra_db::playlists::revision(&*STATE.db.read().await, playlist_db_id)?,
+            5,
+            "the retry changes nothing"
+        );
+        let entries = &body["entries"];
+        assert_eq!(entry_ids_of(entries)[0], added_entries[2]);
+        let mut renumbered = added[2].clone();
+        renumbered["position"] = 1.into();
+        assert_eq!(entries[0], renumbered);
+        assert_eq!(entries[1]["position"], 2);
+        assert_eq!(entries[1]["track"]["id"], fading_id);
+        assert_eq!(entries[1]["track"]["title"], "unavailable");
+        assert_eq!(entries.as_array().map(Vec::len), Some(2));
+
+        // Once every entry is gone the request adds again.
+        let (status, _) = world
+            .send(
+                "POST",
+                &format!("{tracks_uri}/remove"),
+                serde_json::json!({ "entry_ids": entry_ids_of(entries) }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, readded) = world
+            .send("POST", &tracks_uri, add(&[&b], request_id))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(readded["revision"], 7);
+        assert_eq!(entry_ids_of(&readded["items"]).len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn add_requests_fail_format_checks_before_the_playlist_is_found() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let world = RequestWorld::new().await?;
+        let (playlist, _) = world.create(None).await?;
+        let track = world.public_id(world.visible[0]).await?;
+        for (uri, body, expected) in [
+            (
+                "/missing-playlist/tracks".to_string(),
+                serde_json::json!({ "track_ids": [track], "request_id": "bad" }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/missing-playlist/tracks".to_string(),
+                serde_json::json!({ "track_ids": [] }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/missing-playlist/tracks".to_string(),
+                serde_json::json!({ "track_ids": [track] }),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                format!("/{playlist}/tracks"),
+                serde_json::json!({ "track_ids": ["missing-track"], "request_id": "add-request-000002" }),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            assert_eq!(
+                world.send("POST", &uri, body.clone()).await?.0,
+                expected,
+                "{body}"
+            );
+        }
+        assert_eq!(
+            world
+                .send(
+                    "POST",
+                    &format!("/{playlist}/tracks"),
+                    serde_json::json!({ "track_ids": [track], "request_id": "add-request-000002" }),
+                )
+                .await?
+                .0,
+            StatusCode::OK,
+            "a refused add leaves its request unused"
+        );
         Ok(())
     }
 
@@ -1968,7 +2326,7 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         let world = RequestWorld::new().await?;
         let track = world.public_id(world.visible[0]).await?;
-        let (playlist, playlist_db_id) = world.create().await?;
+        let (playlist, playlist_db_id) = world.create(None).await?;
         let (status, _) = world
             .send(
                 "POST",
@@ -2008,7 +2366,7 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert!(lyra_db::playlists::get_by_id(&*STATE.db.read().await, playlist_db_id)?.is_none());
 
-        let (guarded, guarded_db_id) = world.create().await?;
+        let (guarded, guarded_db_id) = world.create(None).await?;
         for revision in ["", "%20", "abc", "-1", "1.0"] {
             let (status, body) = world
                 .send(
@@ -2024,7 +2382,7 @@ mod tests {
             "a malformed condition deletes nothing"
         );
 
-        let (unconditional, _) = world.create().await?;
+        let (unconditional, _) = world.create(None).await?;
         let (status, _) = world
             .send(
                 "DELETE",

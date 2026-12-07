@@ -35,18 +35,41 @@ pub struct Playlist {
     pub updated_at_ms: Option<u64>,
     /// Raised by every change to the playlist or its entries, from [`FIRST_REVISION`].
     pub revision: u64,
+    /// The client's `request_id` of the create that made the playlist.
+    #[serde(skip)]
+    pub created_request_id: Option<String>,
 }
 
 /// The revision a playlist is created at.
 pub const FIRST_REVISION: u64 = 1;
 
 const REVISION_KEY: &str = "revision";
+const CREATED_REQUEST_ID_KEY: &str = "created_request_id";
+/// The entry edge key holding the client's `request_id` of the add that made the entry.
+const REQUEST_ID_KEY: &str = "request_id";
+/// The entry edge key holding the playlist's revision after the add that made the entry.
+const REQUEST_REVISION_KEY: &str = "request_revision";
 
 #[derive(Debug, Clone)]
 pub struct PlaylistTrack {
     pub edge_id: DbId,
     pub entry_id: String,
     pub position: u64,
+}
+
+/// The entries an add with a `request_id` made that the playlist still holds.
+#[derive(Debug, Clone)]
+pub struct AddedByRequest {
+    /// The playlist's revision after that add.
+    pub revision: u64,
+    pub entries: Vec<PlaylistTrack>,
+}
+
+/// The `request_id` of an add, kept on each entry it makes with the revision it produced.
+#[derive(Clone, Copy)]
+struct EntryRequest<'a> {
+    request_id: &'a str,
+    revision: u64,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -96,7 +119,7 @@ pub fn create_in_transaction(
             .ids(owner_edge)
             .query(),
     )?;
-    insert_entries(t, playlist_db_id, track_db_ids, 0)?;
+    insert_entries(t, playlist_db_id, track_db_ids, 0, None)?;
 
     Ok(playlist_db_id)
 }
@@ -152,6 +175,22 @@ pub fn owned_ids(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Vec<DbI
     super::graph::existing_ids(db, &owned, "Playlist")
 }
 
+/// The user's playlist a create with `request_id` made.
+pub fn find_created_by_request_id(
+    db: &impl DbAccess,
+    user_db_id: DbId,
+    request_id: &str,
+) -> anyhow::Result<Option<DbId>> {
+    let owned = owned_ids(db, user_db_id)?;
+    Ok(
+        super::graph::select_fields(db, &owned, &[CREATED_REQUEST_ID_KEY])?
+            .into_iter()
+            .find_map(|(playlist_db_id, fields)| {
+                (fields.text(CREATED_REQUEST_ID_KEY) == Some(request_id)).then_some(playlist_db_id)
+            }),
+    )
+}
+
 pub fn get_by_id(
     db: &impl super::DbAccess,
     playlist_db_id: DbId,
@@ -205,7 +244,7 @@ pub fn replace_in_transaction(
         .map(|entry| entry.edge_id)
         .collect::<Vec<_>>();
     remove_entries(db, playlist_db_id, &edge_ids)?;
-    insert_entries(db, playlist_db_id, track_db_ids, 0)?;
+    insert_entries(db, playlist_db_id, track_db_ids, 0, None)?;
     Ok(playlist.revision)
 }
 
@@ -269,6 +308,7 @@ fn write_fields(
             ("is_public", playlist.is_public.is_none()),
             ("created_at_ms", playlist.created_at_ms.is_none()),
             ("updated_at_ms", playlist.updated_at_ms.is_none()),
+            ("created_request_id", playlist.created_request_id.is_none()),
         ],
         playlist,
     )
@@ -320,29 +360,30 @@ pub fn add_track(
     playlist_db_id: DbId,
     track_db_id: DbId,
 ) -> anyhow::Result<PlaylistTrack> {
-    add_tracks(db, playlist_db_id, &[track_db_id])?
+    add_tracks(db, playlist_db_id, &[track_db_id], None)?
         .pop()
         .ok_or_else(|| anyhow::anyhow!("adding a playlist entry inserted none"))
 }
 
 /// Add multiple tracks, returning a `PlaylistTrack` per track, and raises the revision unless
-/// there are none.
+/// there are none. Each entry keeps `request_id`, which [`added_by_request`] finds it by.
 pub fn add_tracks(
     db: &mut impl DbAccess,
     playlist_db_id: DbId,
     track_db_ids: &[DbId],
+    request_id: Option<&str>,
 ) -> anyhow::Result<Vec<PlaylistTrack>> {
     if track_db_ids.is_empty() {
         return Ok(Vec::new());
     }
-    bump_revision(db, playlist_db_id)?;
+    let request = entry_request(db, playlist_db_id, request_id)?;
     let stored = stored_entries(db, playlist_db_id)?;
     let next_stored = stored
         .iter()
         .map(|t| t.position.saturating_add(1))
         .max()
         .unwrap_or(0);
-    let mut added = insert_entries(db, playlist_db_id, track_db_ids, next_stored)?;
+    let mut added = insert_entries(db, playlist_db_id, track_db_ids, next_stored, request)?;
     // Positions read as indexes, which a gap left by an older build may put behind the stored one.
     for (index, entry) in (stored.len() as u64..).zip(&mut added) {
         entry.position = index;
@@ -352,17 +393,19 @@ pub fn add_tracks(
 
 /// Inserts `track_db_ids` in order at the 0-based `position`, clamped to the playlist's length,
 /// renumbering every entry as [`move_track`] does. Returns a `PlaylistTrack` per track, and
-/// raises the revision unless there are none.
+/// raises the revision unless there are none. Each entry keeps `request_id`, as [`add_tracks`]
+/// does.
 pub fn insert_tracks(
     db: &mut impl DbAccess,
     playlist_db_id: DbId,
     track_db_ids: &[DbId],
     position: u64,
+    request_id: Option<&str>,
 ) -> anyhow::Result<Vec<PlaylistTrack>> {
     if track_db_ids.is_empty() {
         return Ok(Vec::new());
     }
-    bump_revision(db, playlist_db_id)?;
+    let request = entry_request(db, playlist_db_id, request_id)?;
     let tracks = stored_entries(db, playlist_db_id)?;
     let insert_at = usize::try_from(position)
         .unwrap_or(usize::MAX)
@@ -374,7 +417,20 @@ pub fn insert_tracks(
         after.iter().map(|t| t.edge_id),
         (insert_at + track_db_ids.len()) as u64,
     )?;
-    insert_entries(db, playlist_db_id, track_db_ids, insert_at as u64)
+    insert_entries(db, playlist_db_id, track_db_ids, insert_at as u64, request)
+}
+
+/// Raises the revision for an add, pairing it with the add's `request_id`.
+fn entry_request<'a>(
+    db: &mut impl DbAccess,
+    playlist_db_id: DbId,
+    request_id: Option<&'a str>,
+) -> anyhow::Result<Option<EntryRequest<'a>>> {
+    let revision = bump_revision(db, playlist_db_id)?;
+    Ok(request_id.map(|request_id| EntryRequest {
+        request_id,
+        revision,
+    }))
 }
 
 fn insert_entries(
@@ -382,6 +438,7 @@ fn insert_entries(
     playlist_db_id: DbId,
     track_db_ids: &[DbId],
     first_position: u64,
+    request: Option<EntryRequest<'_>>,
 ) -> anyhow::Result<Vec<PlaylistTrack>> {
     if track_db_ids.is_empty() {
         return Ok(Vec::new());
@@ -393,10 +450,15 @@ fn insert_entries(
     let values = entries
         .iter()
         .map(|(position, entry_id)| {
-            vec![
+            let mut values = vec![
                 ("position", *position).into(),
                 ("entry_id", entry_id.as_str()).into(),
-            ]
+            ];
+            if let Some(request) = request {
+                values.push((REQUEST_ID_KEY, request.request_id).into());
+                values.push((REQUEST_REVISION_KEY, request.revision).into());
+            }
+            values
         })
         .collect::<Vec<_>>();
     // One pairwise insert for every entry: an insert per entry costs a write each.
@@ -515,6 +577,47 @@ pub fn get_tracks(db: &impl DbAccess, playlist_db_id: DbId) -> anyhow::Result<Ve
         track.position = index;
     }
     Ok(tracks)
+}
+
+/// The playlist's entries an add with `request_id` made that it still holds, in order and
+/// numbered as [`get_tracks`] numbers them, or `None` when it holds none.
+pub fn added_by_request(
+    db: &impl DbAccess,
+    playlist_db_id: DbId,
+    request_id: &str,
+) -> anyhow::Result<Option<AddedByRequest>> {
+    let added = db
+        .exec(
+            QueryBuilder::select()
+                .values([REQUEST_REVISION_KEY])
+                .search()
+                .from(playlist_db_id)
+                .where_()
+                .edge()
+                .and()
+                .distance(CountComparison::Equal(1))
+                .and()
+                .key(REQUEST_ID_KEY)
+                .value(request_id)
+                .query(),
+        )?
+        .elements;
+    let Some(first) = added.first() else {
+        return Ok(None);
+    };
+    let revision = first
+        .values
+        .first()
+        .map(|kv| kv.value.to_u64())
+        .transpose()?
+        .ok_or_else(|| anyhow::anyhow!("playlist entry {} has no request revision", first.id.0))?;
+    let added = added
+        .iter()
+        .map(|element| element.id)
+        .collect::<std::collections::HashSet<_>>();
+    let mut entries = get_tracks(db, playlist_db_id)?;
+    entries.retain(|entry| added.contains(&entry.edge_id));
+    Ok(Some(AddedByRequest { revision, entries }))
 }
 
 /// The playlist's entries in order, with their stored positions.
@@ -754,6 +857,7 @@ mod tests {
             created_at_ms: None,
             updated_at_ms: None,
             revision: 1,
+            created_request_id: None,
         };
         let member = create(&mut db, &playlist("Member"), user_db_id)?;
         let stray = db
@@ -784,6 +888,7 @@ mod tests {
             created_at_ms: None,
             updated_at_ms: None,
             revision: 1,
+            created_request_id: None,
         };
         let alices = create(&mut db, &playlist("Alice's"), alice)?;
         create(&mut db, &playlist("Bob's"), bob)?;
@@ -841,6 +946,7 @@ mod tests {
             created_at_ms: None,
             updated_at_ms: None,
             revision: 1,
+            created_request_id: None,
         };
         let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
 
@@ -870,12 +976,13 @@ mod tests {
             created_at_ms: None,
             updated_at_ms: None,
             revision: 1,
+            created_request_id: None,
         };
         let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
 
         let first = add_track(&mut db, playlist_db_id, track_a)?;
         assert_eq!(first.position, 0, "first append into empty playlist");
-        let appended = add_tracks(&mut db, playlist_db_id, &[track_b, track_c])?;
+        let appended = add_tracks(&mut db, playlist_db_id, &[track_b, track_c], None)?;
         assert_eq!(appended[0].position, 1);
         assert_eq!(appended[1].position, 2);
 
@@ -903,10 +1010,11 @@ mod tests {
                 created_at_ms: None,
                 updated_at_ms: None,
                 revision: 1,
+                created_request_id: None,
             },
             user_db_id,
         )?;
-        let bulk = add_tracks(&mut db, empty, &[track_a, track_b])?;
+        let bulk = add_tracks(&mut db, empty, &[track_a, track_b], None)?;
         assert_eq!(bulk[0].position, 0);
         assert_eq!(bulk[1].position, 1);
 
@@ -931,19 +1039,20 @@ mod tests {
                 created_at_ms: None,
                 updated_at_ms: None,
                 revision: 1,
+                created_request_id: None,
             },
             user_db_id,
         )?;
-        let appended = add_tracks(&mut db, playlist_db_id, &[track_a, track_b, track_a])?;
+        let appended = add_tracks(&mut db, playlist_db_id, &[track_a, track_b, track_a], None)?;
         // A removal leaves a gap in the stored positions; insertion counts entries, not positions.
         remove_track(&mut db, appended[1].edge_id)?;
 
-        let inserted = insert_tracks(&mut db, playlist_db_id, &[track_c, track_b], 1)?;
+        let inserted = insert_tracks(&mut db, playlist_db_id, &[track_c, track_b], 1, None)?;
         assert_eq!(
             inserted.iter().map(|t| t.position).collect::<Vec<_>>(),
             [1, 2]
         );
-        let past_end = insert_tracks(&mut db, playlist_db_id, &[track_c], 99)?;
+        let past_end = insert_tracks(&mut db, playlist_db_id, &[track_c], 99, None)?;
         assert_eq!(past_end[0].position, 4);
 
         let tracks = get_tracks(&db, playlist_db_id)?;
@@ -976,6 +1085,7 @@ mod tests {
                 created_at_ms: None,
                 updated_at_ms: None,
                 revision: 1,
+                created_request_id: None,
             },
             user_db_id,
         )?;
@@ -992,6 +1102,7 @@ mod tests {
                 created_at_ms: Some(1),
                 updated_at_ms: Some(2),
                 revision: 1,
+                created_request_id: Some("request".to_string()),
             },
         )?;
 
@@ -1006,6 +1117,7 @@ mod tests {
                 created_at_ms: None,
                 updated_at_ms: None,
                 revision: 1,
+                created_request_id: None,
             },
         )?;
 
@@ -1036,6 +1148,7 @@ mod tests {
                 created_at_ms: None,
                 updated_at_ms: None,
                 revision: 1,
+                created_request_id: None,
             },
             user_db_id,
         )?;
@@ -1052,6 +1165,7 @@ mod tests {
                     created_at_ms: None,
                     updated_at_ms: None,
                     revision: 1,
+                    created_request_id: None,
                 },
             )?;
             anyhow::bail!("force rollback")
@@ -1079,6 +1193,7 @@ mod tests {
             created_at_ms: None,
             updated_at_ms: None,
             revision: 1,
+            created_request_id: None,
         };
         let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
         add_track(&mut db, playlist_db_id, track)?;
@@ -1114,13 +1229,14 @@ mod tests {
             created_at_ms: None,
             updated_at_ms: None,
             revision: 1,
+            created_request_id: None,
         };
         let playlist_db_id = create(db, &playlist, user_db_id)?;
         let tracks = titles
             .iter()
             .map(|title| create_test_track(db, title))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        add_tracks(db, playlist_db_id, &tracks)?;
+        add_tracks(db, playlist_db_id, &tracks, None)?;
         Ok((playlist_db_id, tracks))
     }
 
@@ -1161,7 +1277,7 @@ mod tests {
             "a move to its own place keeps it"
         );
 
-        let appended = add_tracks(&mut db, playlist_db_id, &[a])?;
+        let appended = add_tracks(&mut db, playlist_db_id, &[a], None)?;
         assert_eq!(appended[0].position, 3);
         assert_eq!(order(&db, playlist_db_id)?, [b, c, d, a]);
         assert_eq!(stored(&db, playlist_db_id)?, [0, 1, 2, 3]);
@@ -1188,7 +1304,7 @@ mod tests {
         assert_eq!(order(&db, playlist_db_id)?, [a, b, c]);
 
         let d = create_test_track(&mut db, "D")?;
-        let appended = add_tracks(&mut db, playlist_db_id, &[d])?;
+        let appended = add_tracks(&mut db, playlist_db_id, &[d], None)?;
         assert_eq!(appended[0].position, 3, "an append reports its index");
         assert_eq!(order(&db, playlist_db_id)?, [a, b, c, d]);
 
@@ -1197,7 +1313,7 @@ mod tests {
         assert_eq!(order(&db, playlist_db_id)?, [a, c, b, d]);
 
         let e = create_test_track(&mut db, "E")?;
-        let inserted = insert_tracks(&mut db, playlist_db_id, &[e], 2)?;
+        let inserted = insert_tracks(&mut db, playlist_db_id, &[e], 2, None)?;
         assert_eq!(inserted[0].position, 2);
         assert_eq!(order(&db, playlist_db_id)?, [a, c, e, b, d]);
         assert_eq!(stored(&db, playlist_db_id)?, [0, 1, 2, 3, 4]);
@@ -1254,6 +1370,7 @@ mod tests {
                 created_at_ms: None,
                 updated_at_ms: None,
                 revision: 1,
+                created_request_id: None,
             };
             let playlist_db_id = create(&mut db, &playlist, user_db_id)?;
             // Twice, to prove duplicate entries do not duplicate the playlist.
@@ -1272,6 +1389,123 @@ mod tests {
     }
 
     #[test]
+    fn find_created_by_request_id_reads_only_the_users_playlists() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let alice = create_test_user(&mut db)?;
+        let bob = create_test_user(&mut db)?;
+        let playlist = |request_id: Option<&str>| Playlist {
+            db_id: None,
+            id: nanoid(),
+            name: "Requested".to_string(),
+            description: None,
+            is_public: Some(true),
+            created_at_ms: None,
+            updated_at_ms: None,
+            revision: 1,
+            created_request_id: request_id.map(str::to_string),
+        };
+        let plain = create(&mut db, &playlist(None), alice)?;
+        let alices = create(&mut db, &playlist(Some("request-one")), alice)?;
+        let bobs = create(&mut db, &playlist(Some("request-two")), bob)?;
+        super::super::favorites::add(
+            &mut db,
+            bob,
+            alices,
+            super::super::favorites::FavoriteKind::Playlist,
+            1,
+        )?;
+
+        assert_eq!(
+            find_created_by_request_id(&db, alice, "request-one")?,
+            Some(alices)
+        );
+        assert_eq!(find_created_by_request_id(&db, bob, "request-one")?, None);
+        assert_eq!(find_created_by_request_id(&db, alice, "request-two")?, None);
+        assert_eq!(
+            find_created_by_request_id(&db, bob, "request-two")?,
+            Some(bobs)
+        );
+        let mut owned = owned_ids(&db, alice)?;
+        owned.sort();
+        assert_eq!(owned, [plain, alices]);
+
+        delete(&mut db, alices)?;
+        assert_eq!(
+            find_created_by_request_id(&db, alice, "request-one")?,
+            None,
+            "deleting the playlist frees its request"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn added_by_request_follows_entries_through_moves_removals_and_merges() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let (playlist_db_id, tracks) = playlist_of(&mut db, &["A", "B"])?;
+        let [a, b] = tracks[..] else { unreachable!() };
+        let c = create_test_track(&mut db, "C")?;
+        assert!(added_by_request(&db, playlist_db_id, "request")?.is_none());
+        let added = insert_tracks(&mut db, playlist_db_id, &[c, a, b], 1, Some("request"))?;
+        add_tracks(&mut db, playlist_db_id, &[c], Some("other"))?;
+        let entry_ids = |entries: &[PlaylistTrack]| {
+            entries
+                .iter()
+                .map(|entry| entry.entry_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(revision(&db, playlist_db_id)?, 4);
+        let found = added_by_request(&db, playlist_db_id, "request")?.expect("added");
+        assert_eq!(found.revision, 3, "the revision the add left");
+        let found = found.entries;
+        assert_eq!(entry_ids(&found), entry_ids(&added));
+        assert_eq!(
+            found.iter().map(|entry| entry.position).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+
+        // A move, a removal and a merge of a track keep the request.
+        move_track(&mut db, playlist_db_id, added[0].edge_id, 0)?;
+        remove_tracks(&mut db, playlist_db_id, &[added[1].edge_id])?;
+        let merged = create_test_track(&mut db, "Merged")?;
+        retarget_track(&mut db, b, merged)?;
+        assert_eq!(
+            revision(&db, playlist_db_id)?,
+            7,
+            "a move, a removal and a merge"
+        );
+        // An older build left gaps in the stored positions.
+        let stored = stored_entries(&db, playlist_db_id)?;
+        for (entry, position) in stored.iter().zip([3_u64, 5, 8, 9, 12]) {
+            db.exec_mut(
+                QueryBuilder::insert()
+                    .values_uniform([("position", position).into()])
+                    .ids(entry.edge_id)
+                    .query(),
+            )?;
+        }
+
+        let found = added_by_request(&db, playlist_db_id, "request")?.expect("added");
+        assert_eq!(found.revision, 3);
+        let found = found.entries;
+        assert_eq!(
+            entry_ids(&found),
+            [added[0].entry_id.clone(), added[2].entry_id.clone()]
+        );
+        assert_eq!(
+            found.iter().map(|entry| entry.position).collect::<Vec<_>>(),
+            [0, 2],
+            "positions read as indexes"
+        );
+        let edge_ids = found.iter().map(|entry| entry.edge_id).collect::<Vec<_>>();
+        assert_eq!(resolve_edge_targets(&db, &edge_ids)?, [c, merged]);
+
+        let edge_ids = found.iter().map(|entry| entry.edge_id).collect::<Vec<_>>();
+        remove_tracks(&mut db, playlist_db_id, &edge_ids)?;
+        assert!(added_by_request(&db, playlist_db_id, "request")?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn every_change_raises_the_revision_once_and_no_op_writes_none() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let user_db_id = create_test_user(&mut db)?;
@@ -1286,6 +1520,7 @@ mod tests {
             created_at_ms: None,
             updated_at_ms: None,
             revision: 40,
+            created_request_id: None,
         };
         let playlist_db_id =
             db.transaction_mut(|t| create_in_transaction(t, &playlist, user_db_id, &[a, b]))?;
@@ -1297,16 +1532,16 @@ mod tests {
         );
         assert_eq!(get_tracks(&db, playlist_db_id)?.len(), 2);
 
-        add_tracks(&mut db, playlist_db_id, &[])?;
-        insert_tracks(&mut db, playlist_db_id, &[], 0)?;
+        add_tracks(&mut db, playlist_db_id, &[], None)?;
+        insert_tracks(&mut db, playlist_db_id, &[], 0, None)?;
         remove_tracks(&mut db, playlist_db_id, &[])?;
         let first = get_tracks(&db, playlist_db_id)?[0].edge_id;
         move_track(&mut db, playlist_db_id, first, 0)?;
         assert_eq!(current(&db)?, 1, "writes changing nothing");
 
-        add_tracks(&mut db, playlist_db_id, &[a])?;
+        add_tracks(&mut db, playlist_db_id, &[a], None)?;
         assert_eq!(current(&db)?, 2);
-        insert_tracks(&mut db, playlist_db_id, &[b, a], 0)?;
+        insert_tracks(&mut db, playlist_db_id, &[b, a], 0, None)?;
         assert_eq!(current(&db)?, 3);
         move_track(&mut db, playlist_db_id, first, 0)?;
         assert_eq!(current(&db)?, 4);
@@ -1353,7 +1588,7 @@ mod tests {
             crate::fixtures::insert_track(&mut db, "A")?,
             crate::fixtures::insert_track(&mut db, "B")?,
         ];
-        add_tracks(&mut db, playlist_db_id, &tracks)?;
+        add_tracks(&mut db, playlist_db_id, &tracks, None)?;
         let before = revision(&db, playlist_db_id)?;
         crate::metadata::cascade_remove_entities(&mut db, &[tracks[0]])?;
         assert_eq!(revision(&db, playlist_db_id)?, before + 1);

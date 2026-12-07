@@ -506,6 +506,7 @@ mod tests {
             created_at_ms: None,
             updated_at_ms: None,
             revision: 1,
+            created_request_id: None,
         };
         let db_id = lyra_db::playlists::create(db, &playlist, owner)?;
         Ok((db_id, public_id))
@@ -582,6 +583,7 @@ mod tests {
                 created_at_ms: None,
                 updated_at_ms: None,
                 revision: 1,
+                created_request_id: None,
             },
         )?;
 
@@ -615,6 +617,7 @@ mod tests {
                 created_at_ms: None,
                 updated_at_ms: None,
                 revision: 1,
+                created_request_id: None,
             },
         )?;
 
@@ -635,6 +638,7 @@ mod tests {
                 created_at_ms: None,
                 updated_at_ms: None,
                 revision: 1,
+                created_request_id: None,
             },
         )?;
         let (targets, _) = get_tagged(&db, bob, "Ref")?;
