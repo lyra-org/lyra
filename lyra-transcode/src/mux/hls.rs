@@ -45,7 +45,10 @@ use crate::{
         PacketEncoder,
         aac::Aac,
     },
-    output::HlsTarget,
+    output::{
+        HlsFile,
+        HlsTarget,
+    },
 };
 
 /// The segment files of a rendition.
@@ -102,13 +105,22 @@ impl SegmentFiles {
                 "these segments have no init segment".to_string(),
             ));
         };
-        write_whole(&path, bytes)
+        write_whole(&path, bytes)?;
+        self.tell(HlsFile::Init);
+        Ok(())
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
         write_whole(&self.target.segment_path(self.written), bytes)?;
+        self.tell(HlsFile::Segment(self.written));
         self.written += 1;
         Ok(())
+    }
+
+    fn tell(&self, file: HlsFile) {
+        if let Some(written) = &self.target.written {
+            written(file);
+        }
     }
 }
 

@@ -100,11 +100,21 @@ pub fn hls_segment_count(length_ms: u64, segment_seconds: u32) -> u64 {
         .max(1)
 }
 
+/// A file of an HLS rendition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlsFile {
+    Init,
+    /// Segment `index`, counted from 0.
+    Segment(u64),
+}
+
 /// An HLS rendition's segment files, in `dir`, named as [`HlsSegmentType`] names them.
 pub(crate) struct HlsTarget {
     pub(crate) dir: PathBuf,
     pub(crate) segment_type: HlsSegmentType,
     pub(crate) segment_seconds: u32,
+    /// Told of each file once it is complete under its name.
+    pub(crate) written: Option<Box<dyn Fn(HlsFile) + Send>>,
 }
 
 impl HlsTarget {
@@ -167,7 +177,18 @@ impl Output {
             dir: dir.into(),
             segment_type,
             segment_seconds,
+            written: None,
         }))
+    }
+
+    /// Calls `written` on the transcode's thread with each file of this HLS rendition as soon as
+    /// it is complete under its name, in the order they are written: the init segment, if any,
+    /// then the segments in order. Other outputs have no files and ignore it.
+    pub fn on_hls_file(mut self, written: impl Fn(HlsFile) + Send + 'static) -> Self {
+        if let Target::Hls(target) = &mut self.target {
+            target.written = Some(Box::new(written));
+        }
+        self
     }
 
     pub fn audio_format(mut self, format: AudioFormat) -> Self {

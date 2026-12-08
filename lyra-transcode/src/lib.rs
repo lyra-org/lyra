@@ -37,6 +37,8 @@ pub use input::{
     aac_audio,
 };
 pub use job::{
+    AbortHandle,
+    Completion,
     HlsSegments,
     Transcode,
     TranscodeHandle,
@@ -45,6 +47,7 @@ pub use job::{
 pub use output::{
     EncoderProbe,
     HLS_INIT_SEGMENT,
+    HlsFile,
     HlsSegmentType,
     Output,
     hls_segment_count,

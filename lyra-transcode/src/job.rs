@@ -7,6 +7,7 @@
 //! channels, resampled to its rate and written through its encoder, on a thread of its own.
 
 use std::{
+    future::Future,
     num::NonZeroU32,
     panic::{
         AssertUnwindSafe,
@@ -16,6 +17,7 @@ use std::{
         Path,
         PathBuf,
     },
+    pin::Pin,
     sync::{
         Arc,
         Condvar,
@@ -26,6 +28,11 @@ use std::{
             AtomicU64,
             Ordering,
         },
+    },
+    task::{
+        Context,
+        Poll,
+        Waker,
     },
     thread::JoinHandle,
     time::{
@@ -223,6 +230,8 @@ enum Outcome {
 struct Shared {
     outcome: Mutex<Outcome>,
     ended: Condvar,
+    /// The task a [`Completion`] wakes once the thread has exited.
+    waker: Mutex<Option<Waker>>,
     /// The source's frames decoded, or copied, so far.
     frames: AtomicU64,
 }
@@ -240,6 +249,7 @@ impl TranscodeHandle {
         let shared = Arc::new(Shared {
             outcome: Mutex::new(Outcome::Running(Vec::new())),
             ended: Condvar::new(),
+            waker: Mutex::new(None),
             frames: AtomicU64::new(0),
         });
         let thread = {
@@ -265,6 +275,14 @@ impl TranscodeHandle {
                     drop(held);
                 }
                 shared.ended.notify_all();
+                let waker = shared
+                    .waker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
             })
         };
         Self {
@@ -360,12 +378,76 @@ impl TranscodeHandle {
         };
         result
     }
+
+    /// Lets the transcode's thread run on without this handle, for a caller that awaits its
+    /// outcome with the returned [`Completion`] rather than blocking a thread on it, and stops it
+    /// with the returned [`AbortHandle`]. Dropping either leaves the transcode running.
+    pub fn detach(mut self) -> (Completion, AbortHandle) {
+        // A dropped `JoinHandle` detaches its thread, and a handle without its thread doesn't
+        // abort the transcode as it drops.
+        drop(self.thread.take());
+        (
+            Completion {
+                shared: Arc::clone(&self.shared),
+            },
+            AbortHandle(Arc::clone(&self.abort)),
+        )
+    }
+}
+
+/// Resolves with a detached transcode's outcome once its thread has exited.
+pub struct Completion {
+    shared: Arc<Shared>,
+}
+
+impl Future for Completion {
+    type Output = Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // Registered before the outcome is looked at, as the thread sets its outcome before it
+        // takes the waker, so an exit in between still wakes this task.
+        *self.shared.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+        let mut outcome = self
+            .shared
+            .outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *outcome, Outcome::Given) {
+            running @ Outcome::Running(_) => {
+                *outcome = running;
+                Poll::Pending
+            }
+            Outcome::Ended(result) => Poll::Ready(result),
+            Outcome::Given => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        self.shared
+            .waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+}
+
+/// Stops a detached transcode, from anywhere.
+#[derive(Clone)]
+pub struct AbortHandle(Arc<AtomicBool>);
+
+impl AbortHandle {
+    /// Asks the transcode to stop, which it does at its next check.
+    pub fn abort(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Drop for TranscodeHandle {
     fn drop(&mut self) {
-        self.abort.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
+            self.abort.store(true, Ordering::SeqCst);
             let _ = thread.join();
         }
     }
@@ -1000,6 +1082,7 @@ pub(crate) mod tests {
     };
 
     use super::*;
+    use crate::output::HlsFile;
 
     #[test]
     fn ranges_start_at_the_first_frame_at_or_after_their_time() {
@@ -1843,6 +1926,244 @@ pub(crate) mod tests {
             watch.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What a told file looked like as it was told of: whether it was there whole, as long as
+    /// it ends up, with no temporary file beside it, and whether the file after it had begun.
+    #[derive(Debug, PartialEq)]
+    struct Told {
+        file: HlsFile,
+        whole: bool,
+        next_begun: bool,
+    }
+
+    /// The files of `output`, writing into `dir`, its transcode of `input` tells of, as each
+    /// looked when told of, and the transcode's outcome.
+    fn told_files(
+        input: &Path,
+        dir: &Path,
+        output: Output,
+    ) -> (Vec<Told>, Vec<HlsFile>, Result<()>) {
+        let Target::Hls(target) = &output.target else {
+            unreachable!("an HLS output")
+        };
+        let segment_type = target.segment_type;
+        let path = {
+            let dir = dir.to_path_buf();
+            move |file: HlsFile| match file {
+                HlsFile::Init => dir.join(segment_type.init_segment().expect("an init segment")),
+                HlsFile::Segment(index) => dir.join(segment_type.segment_name(index)),
+            }
+        };
+        let begun = |path: &Path| {
+            let mut temporary = path.as_os_str().to_os_string();
+            temporary.push(".tmp");
+            path.exists() || Path::new(&temporary).exists()
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let output = output.on_hls_file({
+            let seen = Arc::clone(&seen);
+            let path = path.clone();
+            move |file| {
+                let next = match file {
+                    HlsFile::Init => HlsFile::Segment(0),
+                    HlsFile::Segment(index) => HlsFile::Segment(index + 1),
+                };
+                let mut temporary = path(file).into_os_string();
+                temporary.push(".tmp");
+                let size = std::fs::metadata(path(file)).ok().map(|meta| meta.len());
+                let observed = (
+                    file,
+                    size,
+                    Path::new(&temporary).exists(),
+                    begun(&path(next)),
+                );
+                seen.lock().expect("seen").push(observed);
+            }
+        });
+        let outcome = Transcode::new(input, output)
+            .start()
+            .and_then(TranscodeHandle::wait);
+        let told = std::mem::take(&mut *seen.lock().expect("seen"))
+            .into_iter()
+            .map(|(file, size, temporary, next_begun)| Told {
+                file,
+                whole: !temporary
+                    && size.is_some()
+                    && size == std::fs::metadata(path(file)).ok().map(|meta| meta.len()),
+                next_begun,
+            })
+            .collect();
+        let mut on_disk: Vec<HlsFile> = segment_type
+            .init_segment()
+            .filter(|init| dir.join(init).exists())
+            .map(|_| HlsFile::Init)
+            .into_iter()
+            .collect();
+        on_disk.extend((0..segments(dir).len() as u64).map(HlsFile::Segment));
+        (told, on_disk, outcome)
+    }
+
+    /// Each file of a rendition is told of once it is whole under its name, before the next is
+    /// begun, in order, and every file written is told of.
+    #[test]
+    fn each_hls_file_is_told_of_once_whole() {
+        let dir = scratch("told-files");
+        let rate = 44_100;
+        wav(&dir.join("tone.wav"), rate, &tone(rate, 20 * rate as usize));
+        flac(&dir.join("tone.wav"), &dir.join("tone.flac"));
+        let renditions = [
+            ("flac", HlsSegmentType::FragmentedMp4, AudioCodec::Flac),
+            ("mp3", HlsSegmentType::MpegTs, AudioCodec::Mp3),
+            ("copy", HlsSegmentType::FragmentedMp4, AudioCodec::Copy),
+        ];
+        for (name, segment_type, codec) in renditions {
+            let out = dir.join(name);
+            std::fs::create_dir_all(&out).expect("HLS directory");
+            let output = Output::hls(&out, segment_type, 6).codec(codec);
+            let (told, on_disk, outcome) = told_files(&dir.join("tone.flac"), &out, output);
+            outcome.expect("the transcode succeeds");
+
+            assert_eq!(
+                on_disk.len(),
+                4 + usize::from(segment_type.init_segment().is_some())
+            );
+            assert_eq!(
+                told.iter().map(|told| told.file).collect::<Vec<_>>(),
+                on_disk,
+                "{name}"
+            );
+            for told in &told {
+                assert!(told.whole, "{name}: {told:?}");
+                assert!(!told.next_begun, "{name}: {told:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file of a transcode that then fails is told of all the same, and the file it failed on
+    /// isn't.
+    #[test]
+    fn a_failing_rendition_tells_of_the_files_it_completed() {
+        let dir = scratch("told-files-failing");
+        let declared = declared_flac(&dir, 44_100, 1, 3_600);
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).expect("HLS directory");
+        let output = Output::hls(&out, HlsSegmentType::FragmentedMp4, 6).codec(AudioCodec::Flac);
+
+        let (told, on_disk, outcome) = told_files(&declared, &out, output);
+
+        assert!(matches!(outcome, Err(Error::Decode(_))), "{outcome:?}");
+        assert_eq!(on_disk, [HlsFile::Init, HlsFile::Segment(0)]);
+        assert_eq!(
+            told.iter().map(|told| told.file).collect::<Vec<_>>(),
+            on_disk
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Polls `future` to its end on this thread.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                return output;
+            }
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    fn a_detached_transcode_completes_with_its_outcome() {
+        let dir = scratch("detached");
+        wav(&dir.join("tone.wav"), 8_000, &tone(8_000, 8_000));
+        let output = Output::stream(std::io::sink()).audio_format(AudioFormat::Wav);
+        let handle = Transcode::new(dir.join("tone.wav"), output)
+            .start()
+            .expect("valid output");
+        let (held, watch) = std::sync::mpsc::channel::<()>();
+        handle.hold_until_exit(held);
+        let (completion, _) = handle.detach();
+
+        block_on(completion).expect("the transcode succeeds");
+
+        assert_eq!(
+            watch.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "what it held went before it completed"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A detached transcode stops once aborted, and one stuck where it sees no abort runs on,
+    /// holding what it holds, after its completion is dropped.
+    #[test]
+    fn a_detached_transcode_stops_once_aborted() {
+        let dir = scratch("detached-abort");
+        wav(&dir.join("tone.wav"), 8_000, &tone(8_000, 8_000));
+        let (entered, stuck) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let output = Output::stream(Stuck {
+            entered: Some(entered),
+            release: gate,
+        })
+        .audio_format(AudioFormat::Wav);
+        let handle = Transcode::new(dir.join("tone.wav"), output)
+            .start()
+            .expect("valid output");
+        let (held, watch) = std::sync::mpsc::channel::<()>();
+        handle.hold_until_exit(held);
+        let (completion, abort) = handle.detach();
+        stuck.recv().expect("the transcode writes");
+
+        abort.abort();
+        drop(completion);
+        assert_eq!(
+            watch.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty),
+            "held while the thread runs"
+        );
+
+        drop(release);
+        assert_eq!(
+            watch.recv(),
+            Err(std::sync::mpsc::RecvError),
+            "dropped once it exits"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_aborted_detached_transcode_completes_as_aborted() {
+        let dir = scratch("detached-aborted");
+        wav(&dir.join("tone.wav"), 8_000, &tone(8_000, 8_000));
+        let (entered, stuck) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let output = Output::stream(Stuck {
+            entered: Some(entered),
+            release: gate,
+        })
+        .audio_format(AudioFormat::Wav);
+        let (completion, abort) = Transcode::new(dir.join("tone.wav"), output)
+            .start()
+            .expect("valid output")
+            .detach();
+        stuck.recv().expect("the transcode writes");
+
+        abort.abort();
+        drop(release);
+
+        let outcome = block_on(completion);
+        assert!(matches!(outcome, Err(Error::Aborted)), "{outcome:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
