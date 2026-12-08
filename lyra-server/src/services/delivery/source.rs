@@ -29,7 +29,6 @@ use crate::services::{
 #[derive(Debug, Clone)]
 pub(crate) struct ValidatedTrackSource {
     pub(crate) source_id: DbId,
-    pub(crate) source_public_id: String,
     pub(crate) version: SourceVersion,
     pub(crate) track_public_id: String,
     pub(crate) input_path: String,
@@ -170,7 +169,10 @@ async fn pick_source(
 /// slow disk. The file is to be the one `source`'s version was read from: one that can't be
 /// read, or that changed before it was, is refused as delivery refuses it at the start.
 pub(super) async fn hls_copy_fits(source: &ValidatedTrackSource) -> Result<bool, DeliveryError> {
-    let (id, path) = (source.source_public_id.clone(), source.full_path.clone());
+    let (id, path) = (
+        source.version.source_public_id.clone(),
+        source.full_path.clone(),
+    );
     let (fits, version) = tokio::task::spawn_blocking(move || {
         let fits = lyra_transcode::hls_copy_fits(&path);
         (fits, SourceVersion::read(id, &path))
@@ -234,7 +236,6 @@ pub(crate) async fn validate_and_get_track_source(
             DeliveryError::not_found(format!("Playable source not found for track: {track_id}"))
         });
     };
-    let source_public_id = source.source_id;
     let version = version.map_err(|err| unreadable_file(track_id, &source.full_path, &err))?;
     if let TrackAccess::MediaToken(token) = access
         && token.source != version
@@ -246,7 +247,6 @@ pub(crate) async fn validate_and_get_track_source(
 
     Ok(ValidatedTrackSource {
         source_id: source.source_db_id,
-        source_public_id,
         version,
         track_public_id: track.id.clone(),
         input_path: source.input_path,
@@ -274,7 +274,6 @@ mod tests {
     ) -> ValidatedTrackSource {
         ValidatedTrackSource {
             source_id: DbId(2),
-            source_public_id: "source".to_string(),
             version: SourceVersion::fixed("source"),
             track_public_id: "track".to_string(),
             input_path: "track.flac".to_string(),
@@ -305,7 +304,7 @@ mod tests {
         let mut read = source(None, None, None);
         read.full_path = path.clone();
         read.version =
-            SourceVersion::read(read.source_public_id.clone(), &path).expect("its version");
+            SourceVersion::read(read.version.source_public_id.clone(), &path).expect("its version");
         assert!(hls_copy_fits(&read).await.expect("reads"));
 
         let mut rewritten = std::fs::read(&path).expect("the file");
@@ -320,7 +319,7 @@ mod tests {
         let changed = hls_copy_fits(&read).await.expect_err("the file changed");
         assert!(matches!(&changed, DeliveryError::Gone(message) if message.contains("changed")));
         read.version =
-            SourceVersion::read(read.source_public_id.clone(), &path).expect("its version");
+            SourceVersion::read(read.version.source_public_id.clone(), &path).expect("its version");
         let unreadable = hls_copy_fits(&read)
             .await
             .expect_err("the file isn't audio");

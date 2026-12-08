@@ -212,14 +212,6 @@ fn ranged_response(
     Ok(response.body(ranged.body)?)
 }
 
-pub async fn file_response(
-    path: &FsPath,
-    content_type: &str,
-    headers: &HeaderMap,
-) -> Result<Response<Body>, AppError> {
-    file_response_with_cache_control(path, content_type, headers, NO_STORE).await
-}
-
 /// The range `headers` ask for of a body Lyra serves without validators, so a range under an
 /// `If-Range` is never served.
 fn own_range(headers: &HeaderMap) -> Option<&HeaderValue> {
@@ -782,7 +774,7 @@ pub(crate) mod tests {
         )
         .await
         .map_err(delivery_error)?;
-        assert_eq!(rendition.source.source_public_id, fallback);
+        assert_eq!(rendition.source.version.source_public_id, fallback);
         assert_eq!(rendition.duration_ms, file_ms);
 
         let source = crate::services::delivery::validate_and_get_track_source(
@@ -811,7 +803,6 @@ pub(crate) mod tests {
     fn apply_request_start_offset_rejects_offsets_past_available_duration() {
         let source = ValidatedTrackSource {
             source_id: agdb::DbId(2),
-            source_public_id: "source-pub-2".to_string(),
             version: crate::services::playback_sources::SourceVersion::fixed("source-pub-2"),
             track_public_id: "track-pub-test".to_string(),
             input_path: "track.flac".to_string(),
@@ -1511,6 +1502,77 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A credential revoked while its request waits for a segment gets the segment refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_segment_awaited_through_a_sign_out_is_refused() -> anyhow::Result<()> {
+        use crate::services::hls::state::{
+            HLS_JOBS,
+            HLS_SESSIONS,
+            teardown_hls_jobs,
+            test_helpers::{
+                build_test_job,
+                reset_hls_state_for_test,
+                unique_test_dir,
+            },
+        };
+
+        let _guard = runtime_test_lock().await;
+        let test_dir = initialize_test_runtime().await?;
+        let track_id = prepare_streamable_track(&test_dir).await?;
+        reset_hls_state_for_test().await;
+        let headers = create_user_with_permissions("hls-waiter", vec![]).await?;
+        let segment = start_bearer_hls(&track_id, &headers).await?;
+        let segment_name = segment
+            .rsplit('/')
+            .next()
+            .expect("a segment name")
+            .to_string();
+
+        // The session's job is swapped for one that has completed nothing.
+        let job_dir = unique_test_dir("lyra-hls-revoked-wait-test");
+        tokio::fs::create_dir_all(&job_dir).await?;
+        let job_key = HLS_SESSIONS
+            .read()
+            .await
+            .values()
+            .next()
+            .expect("the session")
+            .job_key
+            .clone();
+        let (encoded, progress) = {
+            let mut jobs = HLS_JOBS.write().await;
+            let encoded = jobs.remove(&job_key).expect("the session's job");
+            let mut job = build_test_job(job_dir.clone());
+            job.session_ids = encoded.session_ids.clone();
+            let progress = job.progress.clone();
+            jobs.insert(job_key, job);
+            (encoded, progress)
+        };
+        teardown_hls_jobs([encoded]).await;
+
+        let mut waits = super::hls::SEGMENT_WAITS.subscribe();
+        let seen = *waits.borrow_and_update();
+        let request = tokio::spawn({
+            let segment = segment.clone();
+            async move { hls_segment_status(&segment).await }
+        });
+        waits.wait_for(|waits| *waits > seen).await?;
+
+        assert!(crate::services::auth::logout_with_token(Some(&bearer_token(&headers))).await?);
+        tokio::fs::write(job_dir.join(&segment_name), b"segment").await?;
+        progress.send_modify(|progress| {
+            progress.ready.mark_ready(lyra_transcode::HlsFile::Init);
+            progress
+                .ready
+                .mark_ready(lyra_transcode::HlsFile::Segment(0));
+        });
+        assert_eq!(request.await??, StatusCode::UNAUTHORIZED);
+
+        reset_hls_state_for_test().await;
+        let _ = std::fs::remove_dir_all(test_dir);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_hls_segment_leaves_the_session_idle() -> anyhow::Result<()> {
         use crate::services::hls::state::HLS_SESSIONS;
@@ -1526,7 +1588,7 @@ pub(crate) mod tests {
             let mut sessions = sessions.values();
             let session = sessions.next().expect("the session is still attached");
             assert!(sessions.next().is_none());
-            session.last_access
+            session.activity.last_access()
         };
 
         assert!(crate::services::auth::logout_with_token(Some(&bearer_token(&headers))).await?);
@@ -2916,27 +2978,32 @@ pub(crate) mod tests {
             1
         );
 
-        let started = std::time::Instant::now();
-        let held = loop {
-            let global = STATE.config().transcoding.max_concurrent;
-            let held = (0..global)
-                .map_while(|user| {
-                    crate::services::transcoding::capacity::try_acquire_for(&Caller::User(format!(
-                        "holder-{user}"
-                    )))
-                    .ok()
-                })
-                .collect::<Vec<_>>();
-            if held.len() == global as usize {
-                break held;
-            }
-            drop(held);
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(5),
-                "the finished HLS transcode still holds its permit"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut progress = {
+            let jobs = crate::services::hls::state::HLS_JOBS.read().await;
+            let job = jobs.values().next().expect("the job is registered");
+            job.progress.subscribe()
         };
+        let end = progress
+            .wait_for(|progress| {
+                progress.state != crate::services::hls::progress::EncodeState::Running
+            })
+            .await?
+            .state;
+        assert_eq!(end, crate::services::hls::progress::EncodeState::Finished);
+        let global = STATE.config().transcoding.max_concurrent;
+        let held = (0..global)
+            .map_while(|user| {
+                crate::services::transcoding::capacity::try_acquire_for(&Caller::User(format!(
+                    "holder-{user}"
+                )))
+                .ok()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            held.len(),
+            global as usize,
+            "the finished HLS transcode still holds its permit"
+        );
         assert_eq!(
             crate::services::hls::state::hls_registry_counts().await.0,
             1,

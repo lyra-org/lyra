@@ -402,6 +402,7 @@ impl From<HlsError> for AppError {
         match err {
             HlsError::UnsupportedCodec => Self::bad_request(err.to_string()),
             HlsError::JobNotFound => Self::not_found("HLS transcode job not found"),
+            HlsError::ShuttingDown => Self::service_unavailable(err.to_string()),
             HlsError::Saturated => Self::too_many_requests(
                 crate::services::transcoding::capacity::SATURATED_RETRY_AFTER,
             ),

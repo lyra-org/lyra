@@ -29,12 +29,12 @@ use crate::services::STATE;
 use super::state::{
     HLS_JOB_TEMP_DIR_PREFIX,
     HLS_JOBS,
-    HLS_SESSIONS,
+    HlsJob,
     HlsJobKey,
     cleanup_hls_dir,
-    detach_hls_session_with_timestamp,
+    detach_stale_hls_sessions,
     hls_registry_counts,
-    teardown_hls_job,
+    teardown_hls_jobs,
 };
 
 const HLS_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
@@ -279,39 +279,30 @@ pub(crate) async fn enforce_hls_temp_disk_budget_with_limit(budget_bytes: Option
         return;
     }
 
-    let mut evicted_jobs = Vec::new();
     let mut evicted_bytes = 0u64;
+    let (evicted_job_count, teardown) = {
+        let mut jobs = HLS_JOBS.write().await;
+        let evicted_jobs = eviction_candidates
+            .into_iter()
+            .filter_map(|candidate| {
+                jobs.get(&candidate.job_key)
+                    .filter(|job| job.session_ids.is_empty())?;
+                let job = jobs.remove(&candidate.job_key)?;
+                evicted_bytes = evicted_bytes.saturating_add(candidate.size_bytes);
+                Some(job)
+            })
+            .collect::<Vec<_>>();
+        (evicted_jobs.len(), teardown_hls_jobs(evicted_jobs))
+    };
+    teardown.await;
 
-    for candidate in eviction_candidates {
-        let removed_job = {
-            let mut jobs = HLS_JOBS.write().await;
-            let should_remove = jobs
-                .get(&candidate.job_key)
-                .is_some_and(|job| job.session_ids.is_empty());
-
-            should_remove
-                .then(|| jobs.remove(&candidate.job_key))
-                .flatten()
-        };
-
-        if let Some(job) = removed_job {
-            evicted_bytes = evicted_bytes.saturating_add(candidate.size_bytes);
-            evicted_jobs.push(job);
-        }
-    }
-
-    if evicted_jobs.is_empty() {
+    if evicted_job_count == 0 {
         tracing::warn!(
             budget_bytes,
             total_bytes,
             "temp disk budget for HLS exceeded but inactive eviction candidates became active"
         );
         return;
-    }
-
-    let evicted_job_count = evicted_jobs.len();
-    for job in evicted_jobs {
-        teardown_hls_job(job).await;
     }
 
     let remaining_bytes = total_bytes.saturating_sub(evicted_bytes);
@@ -346,38 +337,44 @@ async fn enforce_hls_temp_disk_budget() {
 }
 
 async fn cleanup_idle_hls_jobs(now: Instant) {
-    let idle_jobs = {
-        let mut jobs = HLS_JOBS.write().await;
-        let stale_keys = jobs
-            .iter()
-            .filter_map(|(job_key, job)| {
-                if !job.session_ids.is_empty() {
-                    return None;
-                }
-
-                match job.idle_since {
-                    Some(idle_since) if now.duration_since(idle_since) >= HLS_JOB_IDLE_GRACE => {
-                        Some(job_key.clone())
-                    }
-                    _ => None,
-                }
-            })
-            .collect::<Vec<_>>();
-
-        stale_keys
-            .into_iter()
-            .filter_map(|job_key| jobs.remove(&job_key))
+    let is_idle = |job: &HlsJob| {
+        job.session_ids.is_empty()
+            && job
+                .idle_since
+                .is_some_and(|idle_since| now.duration_since(idle_since) >= HLS_JOB_IDLE_GRACE)
+    };
+    // Measured while the jobs are still registered: a job held out of the registry across an
+    // await is one the server's shutdown could miss.
+    let candidates = {
+        let jobs = HLS_JOBS.read().await;
+        jobs.iter()
+            .filter(|(_, job)| is_idle(job))
+            .map(|(job_key, job)| (job_key.clone(), job.dir_path.clone()))
             .collect::<Vec<_>>()
     };
-
-    let mut removed_jobs = 0usize;
-    let mut reclaimed_bytes = 0u64;
-
-    for job in idle_jobs {
-        reclaimed_bytes = reclaimed_bytes.saturating_add(hls_dir_size_bytes(&job.dir_path).await);
-        teardown_hls_job(job).await;
-        removed_jobs = removed_jobs.saturating_add(1);
+    if candidates.is_empty() {
+        return;
     }
+    let mut sized = Vec::with_capacity(candidates.len());
+    for (job_key, dir_path) in candidates {
+        sized.push((job_key, hls_dir_size_bytes(&dir_path).await));
+    }
+
+    let mut reclaimed_bytes = 0u64;
+    let (removed_jobs, teardown) = {
+        let mut jobs = HLS_JOBS.write().await;
+        let idle_jobs = sized
+            .into_iter()
+            .filter_map(|(job_key, size_bytes)| {
+                jobs.get(&job_key).filter(|job| is_idle(job))?;
+                let job = jobs.remove(&job_key)?;
+                reclaimed_bytes = reclaimed_bytes.saturating_add(size_bytes);
+                Some(job)
+            })
+            .collect::<Vec<_>>();
+        (idle_jobs.len(), teardown_hls_jobs(idle_jobs))
+    };
+    teardown.await;
 
     if removed_jobs > 0 {
         let (active_jobs, active_sessions) = hls_registry_counts().await;
@@ -393,21 +390,7 @@ async fn cleanup_idle_hls_jobs(now: Instant) {
 
 pub(crate) async fn cleanup_stale_hls_sessions() {
     let now = Instant::now();
-    let stale_session_ids = {
-        let sessions = HLS_SESSIONS.read().await;
-        sessions
-            .iter()
-            .filter_map(|(session_id, session)| {
-                (now.duration_since(session.last_access) >= HLS_SESSION_TTL)
-                    .then_some(session_id.clone())
-            })
-            .collect::<Vec<_>>()
-    };
-
-    for session_id in stale_session_ids {
-        let _ = detach_hls_session_with_timestamp(&session_id, now).await;
-    }
-
+    detach_stale_hls_sessions(now, HLS_SESSION_TTL).await;
     cleanup_idle_hls_jobs(now).await;
     enforce_hls_temp_disk_budget().await;
 }
@@ -446,6 +429,7 @@ mod tests {
         HlsOutputConfig,
     };
     use super::super::state::{
+        HLS_SESSIONS,
         HlsJobKey,
         test_helpers::*,
     };
@@ -565,15 +549,11 @@ mod tests {
         }
         {
             let mut sessions = HLS_SESSIONS.write().await;
-            sessions.insert(
-                session_id.clone(),
-                super::super::state::HlsSession {
-                    playlist_segment_count: 1,
-                    job_key: job_key.clone(),
-                    last_access: Instant::now() - HLS_SESSION_TTL - Duration::from_secs(1),
-                    holder: crate::services::hls::state::HlsSessionHolder::Public,
-                },
+            let mut session = test_session(job_key.clone(), 1);
+            session.activity = super::super::state::SessionActivity::since(
+                Instant::now() - HLS_SESSION_TTL - Duration::from_secs(1),
             );
+            sessions.insert(session_id.clone(), session);
         }
 
         cleanup_stale_hls_sessions().await;
@@ -595,6 +575,63 @@ mod tests {
             "job should be marked idle after stale detach"
         );
         drop(jobs);
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A request waiting on a session keeps it, and with it its job, from session cleanup and
+    /// from disk-budget eviction, however long it waits.
+    #[tokio::test]
+    async fn a_session_in_use_is_kept_with_its_job() {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        reset_hls_state_for_test().await;
+
+        let test_dir = unique_test_dir("lyra-hls-session-in-use-test");
+        tokio::fs::create_dir_all(&test_dir)
+            .await
+            .expect("test dir created");
+        tokio::fs::write(test_dir.join("segment-00000.ts"), vec![0u8; 64])
+            .await
+            .expect("segment written");
+        let profile = HlsCodecProfile::from_requested(Some(AudioCodec::Aac)).expect("aac profile");
+        let job_key = HlsJobKey::new(
+            "track-pub-334".to_string(),
+            crate::services::playback_sources::SourceVersion::fixed("source-pub-3341"),
+            None,
+            None,
+            HlsOutputConfig::new(profile, None, None, None),
+        );
+        let mut job = build_test_job(test_dir.clone());
+        job.session_ids.insert("waiting-session".to_string());
+        HLS_JOBS.write().await.insert(job_key.clone(), job);
+        let session = test_session(job_key.clone(), 1);
+        let in_use = session.activity.begin_use();
+        HLS_SESSIONS
+            .write()
+            .await
+            .insert("waiting-session".to_string(), session);
+
+        let later = Instant::now() + HLS_SESSION_TTL + Duration::from_secs(1);
+        detach_stale_hls_sessions(later, HLS_SESSION_TTL).await;
+        cleanup_idle_hls_jobs(later + HLS_JOB_IDLE_GRACE).await;
+        enforce_hls_temp_disk_budget_with_limit(Some(1)).await;
+        assert!(HLS_SESSIONS.read().await.contains_key("waiting-session"));
+        assert!(
+            HLS_JOBS.read().await[&job_key]
+                .session_ids
+                .contains("waiting-session")
+        );
+
+        let activity =
+            std::sync::Arc::clone(&HLS_SESSIONS.read().await["waiting-session"].activity);
+        let ending = Instant::now();
+        drop(in_use);
+        assert!(
+            activity.last_access() >= ending,
+            "the request's end counts as an access"
+        );
+        detach_stale_hls_sessions(activity.last_access() + HLS_SESSION_TTL, HLS_SESSION_TTL).await;
+        assert!(!HLS_SESSIONS.read().await.contains_key("waiting-session"));
 
         reset_hls_state_for_test().await;
     }

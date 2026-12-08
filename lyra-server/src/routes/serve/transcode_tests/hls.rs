@@ -11,11 +11,7 @@ use std::{
         Path,
         PathBuf,
     },
-    sync::atomic::Ordering,
-    time::{
-        Duration,
-        Instant,
-    },
+    time::Duration,
 };
 
 use axum::http::StatusCode;
@@ -26,6 +22,10 @@ use crate::services::{
     delivery::HlsPlaylistOptions,
     hls::{
         codec::HLS_SEGMENT_TIME_SECONDS,
+        progress::{
+            EncodeState,
+            HlsProgress,
+        },
         state::{
             HLS_JOBS,
             HLS_SESSIONS,
@@ -52,63 +52,70 @@ struct Rendition {
     unlisted: String,
 }
 
-/// Fetches `uri`, a segment's path under `/api/stream`, waiting while the transcode has yet to
-/// write it.
+/// Fetches `uri`, a segment's path under `/api/stream`, which the route answers once the
+/// transcode has written it.
 async fn fetch_segment(uri: &str) -> anyhow::Result<Served> {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let (status, served) = get_segment(uri).await?;
-        if status == StatusCode::OK {
-            return Ok(served);
-        }
-        anyhow::ensure!(
-            matches!(
-                status,
-                StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE
-            ) && Instant::now() < deadline,
-            "{uri}: {status}"
-        );
-    }
+    let (status, served) = get_segment(uri).await?;
+    anyhow::ensure!(status == StatusCode::OK, "{uri}: {status}");
+    Ok(served)
 }
 
-/// The directory of the job behind the session `uri` is a segment of, and whether its transcode
-/// has stopped.
-async fn session_job(uri: &str) -> anyhow::Result<(PathBuf, bool)> {
-    let session_id = uri
-        .strip_prefix("/api/stream/hls/")
+/// The session `uri` is a segment of.
+fn session_id(uri: &str) -> anyhow::Result<&str> {
+    uri.strip_prefix("/api/stream/hls/")
         .and_then(|rest| rest.split('/').next())
-        .ok_or_else(|| anyhow::anyhow!("{uri} is not an HLS segment path"))?;
+        .ok_or_else(|| anyhow::anyhow!("{uri} is not an HLS segment path"))
+}
+
+/// The progress of the job behind the session `uri` is a segment of, to publish to.
+async fn session_job_progress(
+    uri: &str,
+) -> anyhow::Result<tokio::sync::watch::Sender<HlsProgress>> {
     let job_key = HLS_SESSIONS
         .read()
         .await
-        .get(session_id)
+        .get(session_id(uri)?)
         .map(|session| session.job_key.clone())
         .ok_or_else(|| anyhow::anyhow!("{uri}: no session"))?;
     let jobs = HLS_JOBS.read().await;
     let job = jobs
         .get(&job_key)
         .ok_or_else(|| anyhow::anyhow!("{uri}: no job"))?;
-    Ok((
-        job.dir_path.clone(),
-        job.transcode_stopped.load(Ordering::Acquire),
-    ))
+    Ok(job.progress.clone())
+}
+
+/// The job behind the session `uri` is a segment of: its directory and its progress.
+async fn session_job(
+    uri: &str,
+) -> anyhow::Result<(PathBuf, tokio::sync::watch::Receiver<HlsProgress>)> {
+    let progress = session_job_progress(uri).await?;
+    let job_key = HLS_SESSIONS
+        .read()
+        .await
+        .get(session_id(uri)?)
+        .map(|session| session.job_key.clone())
+        .ok_or_else(|| anyhow::anyhow!("{uri}: no session"))?;
+    let dir = HLS_JOBS
+        .read()
+        .await
+        .get(&job_key)
+        .map(|job| job.dir_path.clone())
+        .ok_or_else(|| anyhow::anyhow!("{uri}: no job"))?;
+    Ok((dir, progress.subscribe()))
 }
 
 /// The directory of the job behind the session `uri` is a segment of, once its transcode has
-/// stopped.
-async fn stopped_job_dir(uri: &str) -> anyhow::Result<PathBuf> {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let (dir, stopped) = session_job(uri).await?;
-        if stopped {
-            return Ok(dir);
-        }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "{uri}: the transcode never stopped"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+/// ended, and how it ended.
+async fn ended_job(uri: &str) -> anyhow::Result<(PathBuf, EncodeState)> {
+    let (dir, mut progress) = session_job(uri).await?;
+    let state = tokio::time::timeout(
+        Duration::from_secs(60),
+        progress.wait_for(|progress| progress.state != EncodeState::Running),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("{uri}: the transcode never ended"))??
+    .state;
+    Ok((dir, state))
 }
 
 async fn get_segment(uri: &str) -> anyhow::Result<(StatusCode, Served)> {
@@ -197,20 +204,25 @@ impl Library {
     ) -> anyhow::Result<Rendition> {
         let playlist = self.playlist_of(id, options).await?;
         let mut init_uri = None;
-        let mut segments = Vec::new();
+        let mut listed = Vec::new();
         let mut lines = playlist.lines();
-        let mut last_uri = None;
         while let Some(line) = lines.next() {
             if let Some(map) = line.strip_prefix("#EXT-X-MAP:URI=\"") {
                 init_uri = Some(map.trim_end_matches('"').to_string());
             } else if let Some(duration) = line.strip_prefix("#EXTINF:") {
                 let duration: f64 = duration.trim_end_matches(',').parse()?;
                 let uri = lines.next().expect("a segment follows its #EXTINF");
-                segments.push((fetch_segment(uri).await?, duration));
-                last_uri = Some(uri);
+                listed.push((uri, duration));
             }
         }
-        let last_uri = last_uri.expect("the playlist lists a segment");
+        let (last_uri, _) = *listed.last().expect("the playlist lists a segment");
+        // The last segment first, ahead of the transcode, as a seek to the end asks for it.
+        let last = fetch_segment(last_uri).await?;
+        let mut segments = Vec::with_capacity(listed.len());
+        for (uri, duration) in &listed[..listed.len() - 1] {
+            segments.push((fetch_segment(uri).await?, *duration));
+        }
+        segments.push((last, listed[listed.len() - 1].1));
         let (base, name) = last_uri.rsplit_once('/').expect("a segment path");
         let (stem, extension) = name.split_once('.').expect("a segment extension");
         let index: u64 = stem.trim_start_matches("segment-").parse()?;
@@ -321,11 +333,14 @@ async fn check_rendition_in(
 
     check_segments(library, &rendition, &init, codec, fmp4, expected.edit);
     let (_, unlisted_name) = rendition.unlisted.rsplit_once('/').expect("a segment path");
+    let (dir, end) = ended_job(&rendition.unlisted).await?;
+    assert_eq!(
+        end,
+        EncodeState::Finished,
+        "{codec}: the transcode finished"
+    );
     assert!(
-        !stopped_job_dir(&rendition.unlisted)
-            .await?
-            .join(unlisted_name)
-            .exists(),
+        !dir.join(unlisted_name).exists(),
         "{codec}: the transcode writes no segment past the playlist"
     );
     let (status, _) = get_segment(&rendition.unlisted).await?;
@@ -1084,7 +1099,6 @@ async fn a_rendition_runs_to_the_stored_length_of_its_file() -> anyhow::Result<(
             .lines()
             .rfind(|line| line.starts_with("/api/stream/hls/"))
             .expect("a segment");
-        stopped_job_dir(last).await?;
         let (status, _) = get_segment(last).await?;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         anyhow::Ok(())
@@ -1108,7 +1122,8 @@ async fn a_failed_transcode_is_logged_with_its_error() -> anyhow::Result<()> {
             .lines()
             .find(|line| line.starts_with("/api/stream/hls/"))
             .expect("a segment");
-        stopped_job_dir(first).await?;
+        let (_, end) = ended_job(first).await?;
+        assert_eq!(end, EncodeState::Failed);
         anyhow::Ok(())
     }
     .await;
@@ -1363,24 +1378,33 @@ async fn a_gap_in_a_copied_file_is_filled_with_silence() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A listed segment the stopped transcode left no file for fails at once rather than after the
-/// wait for a running transcode.
+/// Playlists requested together for a track with no job yet share the one job the first starts,
+/// and each session is served from it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_segment_missing_after_the_transcode_stops_fails() -> anyhow::Result<()> {
+async fn concurrent_first_playlists_share_one_job() -> anyhow::Result<()> {
     let library = Library::of(&[LONG]).await?;
+    reset_hls_state_for_test().await;
     let checked = async {
-        let rendition = library.hls(LONG, "flac").await?;
-        let (base, _) = rendition.unlisted.rsplit_once('/').expect("a segment path");
-        let first = format!("{base}/segment-00000.m4s");
-        let dir = stopped_job_dir(&first).await?;
-        std::fs::remove_file(dir.join("segment-00000.m4s"))?;
-        let started = Instant::now();
-        let (status, _) = get_segment(&first).await?;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "the request waited {:?}",
-            started.elapsed()
+        let (first, second) = tokio::join!(
+            library.hls_playlist(LONG, "flac"),
+            library.hls_playlist(LONG, "flac")
+        );
+        let uri = |playlist: &str| {
+            playlist
+                .lines()
+                .find(|line| line.starts_with("/api/stream/hls/"))
+                .expect("a segment")
+                .to_string()
+        };
+        let (first, second) = (uri(&first?), uri(&second?));
+        assert_ne!(first, second, "each playlist has a session of its own");
+        let (first_dir, _) = session_job(&first).await?;
+        let (second_dir, _) = session_job(&second).await?;
+        assert_eq!(first_dir, second_dir, "both sessions are on one job");
+        assert_eq!(HLS_JOBS.read().await.len(), 1);
+        assert_eq!(
+            fetch_segment(&first).await?.body,
+            fetch_segment(&second).await?.body
         );
         anyhow::Ok(())
     }
@@ -1389,8 +1413,108 @@ async fn a_segment_missing_after_the_transcode_stops_fails() -> anyhow::Result<(
     checked
 }
 
-/// A client fetches the init segment as soon as it exists; the transcode creates it when it
-/// starts and fills it once the first media segment is done.
+/// A job whose transcode failed is replaced by a new one for the next playlist, which its
+/// earlier sessions move to as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_job_is_replaced_for_new_playback() -> anyhow::Result<()> {
+    let library = Library::of(&[LONG]).await?;
+    reset_hls_state_for_test().await;
+    let checked = async {
+        let first = library.hls_playlist(LONG, "flac").await?;
+        let first_uri = first
+            .lines()
+            .find(|line| line.starts_with("/api/stream/hls/"))
+            .expect("a segment")
+            .to_string();
+        let (failed_dir, _) = ended_job(&first_uri).await?;
+        let failed = session_job_progress(&first_uri).await?;
+        failed.send_modify(|progress| progress.state = EncodeState::Failed);
+
+        let rendition = library.hls(LONG, "flac").await?;
+        let (dir, end) = ended_job(&rendition.unlisted).await?;
+        assert_eq!(end, EncodeState::Finished);
+        assert_ne!(dir, failed_dir, "a new job encodes the new playlist");
+        assert_eq!(failed.borrow().state, EncodeState::TornDown);
+        assert!(!failed_dir.exists(), "the failed job's files were removed");
+
+        let (served_dir, _) = session_job(&first_uri).await?;
+        assert_eq!(served_dir, dir, "the earlier session moved to the new job");
+        fetch_segment(&first_uri).await?;
+        anyhow::Ok(())
+    }
+    .await;
+    reset_hls_state_for_test().await;
+    checked
+}
+
+/// A segment ahead of the transcode, as a seek asks for, is answered once the transcode reaches
+/// it, however long its input holds it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_segment_ahead_of_the_transcode_is_served_once_reached() -> anyhow::Result<()> {
+    use crate::services::transcoding::testing::{
+        feed_next_encode,
+        gated_input,
+        held_from,
+        sweep_wav,
+    };
+
+    let library = Library::of(&[LONG]).await?;
+    reset_hls_state_for_test().await;
+    let checked = async {
+        let (_, wav) = sweep_wav(10);
+        let mut input = gated_input(&library.scratch("held.wav"), wav, held_from(1));
+        feed_next_encode(&assets().join(LONG.input), &input);
+        // Opus, which encodes the fed input whatever the source's codec.
+        let playlist = library.hls_playlist(LONG, "opus").await?;
+        input.opened().await;
+        let last = playlist
+            .lines()
+            .rfind(|line| line.starts_with("/api/stream/hls/"))
+            .expect("a segment")
+            .to_string();
+        assert!(last.ends_with("segment-00001.m4s"), "{playlist}");
+
+        let mut waits = super::super::hls::SEGMENT_WAITS.subscribe();
+        let seen = *waits.borrow_and_update();
+        let request = tokio::spawn({
+            let last = last.clone();
+            async move { fetch_segment(&last).await }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            waits.wait_for(|waits| *waits > seen),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("the request never waited"))??;
+        let (_, progress) = session_job(&last).await?;
+        assert!(
+            !progress
+                .borrow()
+                .ready
+                .contains(lyra_transcode::HlsFile::Segment(0)),
+            "the held transcode completed a segment"
+        );
+        assert!(
+            !request.is_finished(),
+            "answered before the segment was written"
+        );
+
+        input.release();
+        let served = request.await??;
+        assert!(
+            served.body.windows(4).any(|window| window == b"moof"),
+            "the segment holds {} bytes and no fragment",
+            served.body.len()
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    reset_hls_state_for_test().await;
+    checked
+}
+
+/// A client fetches the init segment as soon as it has the playlist, which may be before the
+/// transcode has written it, and gets it whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_init_segment_is_served_only_once_written() -> anyhow::Result<()> {
     let library = Library::of(&[LONG]).await?;
@@ -1401,15 +1525,6 @@ async fn an_init_segment_is_served_only_once_written() -> anyhow::Result<()> {
             .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
             .expect("an init segment")
             .trim_end_matches('"');
-        let (dir, _) = session_job(uri).await?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !dir.join("init.mp4").exists() {
-            anyhow::ensure!(
-                Instant::now() < deadline,
-                "the transcode made no init segment"
-            );
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
         let init = fetch_segment(uri).await?;
         assert!(
             init.body.windows(4).any(|window| window == b"moov"),

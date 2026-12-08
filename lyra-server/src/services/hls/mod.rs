@@ -5,7 +5,9 @@
 
 pub(crate) mod cleanup;
 pub(crate) mod codec;
+pub(crate) mod driver;
 pub(crate) mod init;
+pub(crate) mod progress;
 pub(crate) mod state;
 
 #[derive(Debug, thiserror::Error)]
@@ -19,6 +21,8 @@ pub(crate) enum HlsError {
     JobNotFound,
     #[error("too many transcodes are running; retry shortly")]
     Saturated,
+    #[error("server is shutting down")]
+    ShuttingDown,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }

@@ -23,26 +23,19 @@ use axum::{
         header,
     },
 };
-use lyra_transcode::HlsSegments;
+use lyra_transcode::{
+    HlsFile,
+    HlsSegments,
+};
 use serde::Deserialize;
 use std::{
     fmt::Write as _,
     io::ErrorKind,
-    path::Path as FsPath,
-    sync::atomic::{
-        AtomicBool,
-        Ordering,
-    },
-    time::{
-        Duration,
-        Instant,
-    },
+    time::Instant,
 };
-use tokio::time::sleep;
 
 use crate::{
     routes::AppError,
-    services::STATE,
     services::delivery::{
         HlsPlaylistOptions,
         HlsRendition,
@@ -56,23 +49,19 @@ use crate::{
             hls_media_content_type,
             hls_segments,
         },
+        progress::EncodeState,
         state::{
             HLS_JOBS,
             HLS_SESSIONS,
             HlsJobKey,
-            attach_session_to_job,
+            NewHlsSession,
             generate_hls_session_id,
-            get_or_create_hls_job,
             hls_registry_counts,
+            open_hls_session,
         },
     },
 };
 
-use super::file_response;
-
-const HLS_SEGMENT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
-const HLS_INITIAL_SEGMENT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-const HLS_FILE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const HLS_PLAYLIST_VERSION_MPEGTS: u32 = 6;
 const HLS_PLAYLIST_VERSION_FMP4: u32 = 7;
 
@@ -146,46 +135,10 @@ fn sanitize_segment_name(segment: &str) -> Result<&str, AppError> {
     Ok(segment)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum SegmentWait {
-    Ready,
-    /// The transcode stopped without writing the file.
-    TranscodeStopped,
-    TimedOut,
-}
-
-/// How many times a wait for a segment found it missing.
+/// How many segment requests found their segment not yet ready and began waiting for it.
 #[cfg(test)]
-static SEGMENT_MISSES: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
+pub(crate) static SEGMENT_WAITS: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
-
-async fn wait_for_generated_segment(
-    segment_path: &FsPath,
-    timeout: Duration,
-    transcode_stopped: &AtomicBool,
-) -> Result<SegmentWait, std::io::Error> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let stopped = transcode_stopped.load(Ordering::Acquire);
-        match tokio::fs::metadata(segment_path).await {
-            Ok(metadata) if metadata.is_file() => return Ok(SegmentWait::Ready),
-            Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
-
-        if stopped {
-            return Ok(SegmentWait::TranscodeStopped);
-        }
-        if Instant::now() >= deadline {
-            return Ok(SegmentWait::TimedOut);
-        }
-
-        #[cfg(test)]
-        SEGMENT_MISSES.send_modify(|misses| *misses += 1);
-        sleep(HLS_FILE_POLL_INTERVAL).await;
-    }
-}
 
 fn hls_playlist_version(profile: HlsCodecProfile) -> u32 {
     if profile.init_segment().is_some() {
@@ -201,24 +154,15 @@ fn parse_hls_segment_index(segment: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// Whether `segment` is a name the session's playlist lists: its init segment or one of its
+/// The file `name` is in the session's playlist: its init segment or one of its
 /// `segment_count` media segments.
-fn is_listed_hls_segment(profile: HlsCodecProfile, segment: &str, segment_count: u64) -> bool {
-    profile.init_segment() == Some(segment)
-        || parse_hls_segment_index(segment)
-            .is_some_and(|index| index < segment_count && profile.segment_name(index) == segment)
-}
-
-fn is_initial_hls_segment(segment: &str) -> bool {
-    segment == "init.mp4" || matches!(parse_hls_segment_index(segment), Some(0))
-}
-
-fn hls_segment_wait_timeout(segment: &str) -> Duration {
-    if is_initial_hls_segment(segment) {
-        HLS_INITIAL_SEGMENT_WAIT_TIMEOUT
-    } else {
-        HLS_SEGMENT_WAIT_TIMEOUT
+fn listed_hls_segment(profile: HlsCodecProfile, name: &str, segment_count: u64) -> Option<HlsFile> {
+    if profile.init_segment() == Some(name) {
+        return Some(HlsFile::Init);
     }
+    parse_hls_segment_index(name)
+        .filter(|&index| index < segment_count && profile.segment_name(index) == name)
+        .map(HlsFile::Segment)
 }
 
 fn build_hls_segment_uri(session_id: &str, segment_name: &str) -> String {
@@ -318,23 +262,17 @@ pub(crate) async fn serve_hls_playlist_for_track(
         output,
     );
 
-    let reused_job = get_or_create_hls_job(&job_key, &source.input_path).await?;
     let playlist_segment_count = segments.seconds.len() as u64;
-    {
-        let db = STATE.db.read().await;
-        if lyra_db::lookup::find_node_id_by_id(&*db, &source.track_public_id)?.is_none()
-            || lyra_db::lookup::find_node_id_by_id(&*db, &source.source_public_id)?.is_none()
-        {
-            return Err(AppError::not_found("track source no longer exists"));
-        }
-        attach_session_to_job(
-            &session_id,
+    let reused_job = open_hls_session(
+        &job_key,
+        &source.input_path,
+        NewHlsSession {
+            id: session_id.clone(),
             playlist_segment_count,
-            job_key,
-            access.session_holder(),
-        )
-        .await?;
-    }
+            holder: access.session_holder(),
+        },
+    )
+    .await?;
     let response =
         hls_playlist_response(build_hls_media_playlist(&session_id, &segments, profile))?;
 
@@ -372,14 +310,13 @@ fn hls_playlist_response(playlist: String) -> Result<Response<Body>, AppError> {
 
 async fn get_hls_segment(
     headers: HeaderMap,
-    Path((session_id, segment)): Path<(String, String)>,
+    Path((session_id, segment_name)): Path<(String, String)>,
 ) -> Result<Response<Body>, AppError> {
-    let segment = sanitize_segment_name(&segment)?;
+    let segment_name = sanitize_segment_name(&segment_name)?;
+    let session_gone = || AppError::not_found("HLS session not found");
     let (job_key, playlist_segment_count, holder) = {
         let sessions = HLS_SESSIONS.read().await;
-        let session = sessions
-            .get(&session_id)
-            .ok_or_else(|| AppError::not_found("HLS session not found"))?;
+        let session = sessions.get(&session_id).ok_or_else(session_gone)?;
         (
             session.job_key.clone(),
             session.playlist_segment_count,
@@ -387,99 +324,112 @@ async fn get_hls_segment(
         )
     };
     require_session_access(&holder, job_key.track_public_id()).await?;
-    if !is_listed_hls_segment(job_key.profile(), segment, playlist_segment_count) {
-        return Err(AppError::not_found("HLS segment not found"));
-    }
-    HLS_SESSIONS
-        .write()
+    let segment = listed_hls_segment(job_key.profile(), segment_name, playlist_segment_count)
+        .ok_or_else(|| AppError::not_found("HLS segment not found"))?;
+    let _in_use = HLS_SESSIONS
+        .read()
         .await
-        .get_mut(&session_id)
-        .ok_or_else(|| AppError::not_found("HLS session not found"))?
-        .last_access = Instant::now();
+        .get(&session_id)
+        .ok_or_else(session_gone)?
+        .activity
+        .begin_use();
 
-    let (segment_dir, transcode_stopped) = {
-        let jobs = HLS_JOBS.read().await;
-        let job = jobs
-            .get(&job_key)
-            .ok_or_else(|| AppError::not_found("HLS session not found"))?;
-        (job.dir_path.clone(), job.transcode_stopped.clone())
-    };
-
-    let segment_path = segment_dir.join(segment);
-    let segment_wait_started = Instant::now();
-    let segment_wait = wait_for_generated_segment(
-        &segment_path,
-        hls_segment_wait_timeout(segment),
-        &transcode_stopped,
-    )
-    .await?;
-    let segment_wait_ms = segment_wait_started.elapsed().as_millis() as u64;
-    if segment_wait == SegmentWait::TranscodeStopped {
-        let job_replaced = HLS_JOBS
-            .read()
-            .await
-            .get(&job_key)
-            .is_none_or(|job| job.dir_path != segment_dir);
-        if job_replaced {
-            return Err(AppError::not_found("HLS session not found"));
+    let shutdown = crate::services::shutdown::token();
+    let wait_started = Instant::now();
+    let (segment_path, file) = loop {
+        let (segment_dir, mut progress) = {
+            let jobs = HLS_JOBS.read().await;
+            let job = jobs.get(&job_key).ok_or_else(session_gone)?;
+            (job.dir_path.clone(), job.progress.subscribe())
+        };
+        #[cfg(test)]
+        if !progress.borrow().ready.contains(segment) {
+            SEGMENT_WAITS.send_modify(|waits| *waits += 1);
         }
-        tracing::warn!(
-            track_public_id = %job_key.track_public_id(),
-            %session_id,
-            segment,
-            playlist_segment_count,
-            "HLS transcode stopped without generating a listed segment"
-        );
-        return Err(anyhow::anyhow!("HLS transcode stopped without generating the segment").into());
-    }
-    if segment_wait == SegmentWait::TimedOut {
-        let requested_segment_index = parse_hls_segment_index(segment);
-        let final_advertised_segment_missing = requested_segment_index
-            .map(|segment_index| segment_index + 1 == playlist_segment_count)
-            .unwrap_or(false);
-
-        tracing::warn!(
-            track_public_id = %job_key.track_public_id(),
-            %session_id,
-            segment,
-            segment_wait_ms,
-            playlist_segment_count,
-            requested_segment_index,
-            "segment request for HLS did not resolve to a generated segment"
-        );
-        if final_advertised_segment_missing {
+        let reached = tokio::select! {
+            reached = progress.wait_for(|progress| {
+                progress.ready.contains(segment) || progress.state != EncodeState::Running
+            }) => *reached.map_err(|_| session_gone())?,
+            () = shutdown.cancelled() => {
+                return Err(AppError::service_unavailable("server is shutting down"));
+            }
+        };
+        // A job being torn down serves nothing, whatever it had ready: its files are going away.
+        // The session waits on the job that replaced it, if one did.
+        if reached.state == EncodeState::TornDown {
+            match session_job_dir(&session_id).await {
+                Some(dir) if dir != segment_dir => continue,
+                _ => return Err(session_gone()),
+            }
+        }
+        if !reached.ready.contains(segment) {
+            // The job may have been replaced, or the session ended, since the wait saw it end.
+            match session_job_dir(&session_id).await {
+                None => return Err(session_gone()),
+                Some(dir) if dir != segment_dir => continue,
+                Some(_) => {}
+            }
             tracing::warn!(
                 track_public_id = %job_key.track_public_id(),
                 %session_id,
-                segment,
+                segment = segment_name,
+                state = ?reached.state,
+                segment_wait_ms = wait_started.elapsed().as_millis() as u64,
                 playlist_segment_count,
-                "final advertised HLS segment was not generated; possible playlist/segment drift"
+                "HLS transcode stopped without generating a listed segment"
+            );
+            return Err(
+                anyhow::anyhow!("HLS transcode stopped without generating the segment").into(),
             );
         }
-        if is_initial_hls_segment(segment) {
-            return Err(AppError::service_unavailable(
-                "HLS segment is still being generated",
-            ));
-        }
-        return Err(AppError::not_found("HLS segment not found"));
-    }
 
-    if segment_wait_ms > HLS_FILE_POLL_INTERVAL.as_millis() as u64 {
+        // The session's credential may have been revoked during the wait.
+        require_session_access(&holder, job_key.track_public_id()).await?;
+        let segment_path = segment_dir.join(segment_name);
+        let opened = match tokio::fs::File::open(&segment_path).await {
+            Ok(file) => Some(file),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        // The job may have been torn down since the segment was ready, its directory removed or
+        // still going, and the session ended or moved to the job that replaced it. Checked once
+        // the file is open, so a file that opened is served only from the session's own job.
+        match (session_job_dir(&session_id).await, opened) {
+            (Some(dir), Some(file)) if dir == segment_dir => break (segment_path, file),
+            (Some(dir), _) if dir != segment_dir => continue,
+            _ => return Err(session_gone()),
+        }
+    };
+    let segment_wait_ms = wait_started.elapsed().as_millis() as u64;
+    if segment_wait_ms > 0 {
         tracing::debug!(
             track_public_id = %job_key.track_public_id(),
             %session_id,
-            segment,
+            segment = segment_name,
             segment_wait_ms,
             "segment for HLS required wait before serving"
         );
     }
-
-    file_response(
-        &segment_path,
+    let size = file.metadata().await?.len();
+    super::open_file_response_with_cache_control(
+        file,
+        size,
         hls_media_content_type(&segment_path),
         &headers,
+        super::NO_STORE,
     )
     .await
+}
+
+/// The directory of the job session `session_id` is on, while the session and its job are both
+/// registered.
+async fn session_job_dir(session_id: &str) -> Option<std::path::PathBuf> {
+    let job_key = HLS_SESSIONS.read().await.get(session_id)?.job_key.clone();
+    HLS_JOBS
+        .read()
+        .await
+        .get(&job_key)
+        .map(|job| job.dir_path.clone())
 }
 
 #[cfg(feature = "docgen")]
@@ -494,7 +444,7 @@ fn hls_playlist_docs(op: TransformOperation) -> TransformOperation {
 #[cfg(feature = "docgen")]
 fn hls_segment_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get HLS segment").description(
-        "Serves a public HLS segment generated from `/api/stream/{track_id}/hls.m3u8`: the init segment or a media segment its playlist lists, waiting while the transcode is still writing it. Any other name is not found. The init segment and the first media segment answer 503 when the transcode has yet to write them after a while, and a listed segment the transcode stopped without writing fails with 500.",
+        "Serves a public HLS segment generated from `/api/stream/{track_id}/hls.m3u8`: the init segment or a media segment its playlist lists. A segment the transcode has yet to complete is answered once it does, however far ahead of the transcode it is, or with 503 if the server begins shutting down first. Any other name is not found, as is every segment once the session or its transcode has been cleaned up. A listed segment the transcode stopped without completing fails with 500: one it finished without, or one past where it failed, as a transcode that completes no segment for 15 seconds, or nothing for 30 seconds as it starts, does. The next playlist request for the track replaces a failed transcode with a new one, which the earlier sessions on it then use too.",
     )
 }
 
@@ -522,16 +472,18 @@ pub(crate) fn hls_openapi_routes() -> aide::axum::ApiRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::delivery::decision::RateControl;
-
-    use crate::services::hls::codec::{
-        HLS_SEGMENT_TIME_SECONDS,
-        HlsOutputConfig,
-    };
-    use crate::services::hls::state::{
-        HlsJobKey,
-        HlsSession,
-        test_helpers::*,
+    use crate::services::hls::{
+        codec::{
+            HLS_SEGMENT_TIME_SECONDS,
+            HlsOutputConfig,
+        },
+        driver::test_encode::test_encode,
+        progress::HlsProgress,
+        state::{
+            HlsJob,
+            HlsJobKey,
+            test_helpers::*,
+        },
     };
     use axum::{
         body::to_bytes,
@@ -543,10 +495,8 @@ mod tests {
         response::IntoResponse,
     };
     use lyra_transcode::AudioCodec;
-    use std::time::{
-        Duration,
-        Instant,
-    };
+    use std::time::Duration;
+    use tokio::sync::watch;
 
     #[test]
     fn sanitize_segment_rejects_path_traversal() {
@@ -633,199 +583,78 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn get_hls_segment_allows_public_session_without_auth_header() {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::services::shutdown::reset();
-        reset_hls_state_for_test().await;
-
-        let track_public_id = "track-pub-812".to_string();
-        let session_id = "public-session".to_string();
-        let segment_name = "segment-00001.ts";
-        let test_dir = unique_test_dir("lyra-hls-public-segment-test");
-        tokio::fs::create_dir_all(&test_dir)
-            .await
-            .expect("test dir created");
-        tokio::fs::write(test_dir.join(segment_name), b"public-bytes")
-            .await
-            .expect("segment created");
-
-        let profile = HlsCodecProfile::from_requested(Some(AudioCodec::Mp3)).expect("mp3 profile");
-        let job_key = HlsJobKey::new(
-            track_public_id.clone(),
-            crate::services::playback_sources::SourceVersion::fixed("source-pub-9991"),
-            None,
-            None,
-            HlsOutputConfig::new(
-                profile,
-                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
-                None,
-                None,
-            ),
-        );
-        let mut job = build_test_job(test_dir.clone());
-        job.session_ids.insert(session_id.clone());
-        {
-            let mut jobs = HLS_JOBS.write().await;
-            jobs.insert(job_key.clone(), job);
-        }
-        {
-            let mut sessions = HLS_SESSIONS.write().await;
-            sessions.insert(
-                session_id.clone(),
-                HlsSession {
-                    playlist_segment_count: 2,
-                    job_key,
-                    last_access: Instant::now(),
-                    holder: crate::services::hls::state::HlsSessionHolder::Public,
-                },
-            );
-        }
-
-        let response = match get_hls_segment(
-            HeaderMap::new(),
-            Path((session_id.clone(), segment_name.to_string())),
-        )
-        .await
-        {
-            Ok(response) => response,
-            Err(_) => panic!("public segment request should succeed"),
-        };
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("segment body read");
-        assert_eq!(&body[..], b"public-bytes");
-
-        reset_hls_state_for_test().await;
-    }
-
-    /// The count of [`SEGMENT_MISSES`] so far, for [`missed_twice`].
-    fn segment_misses() -> usize {
-        *SEGMENT_MISSES.borrow()
-    }
-
-    /// Waits until segment waits have looked twice more than `seen` and found nothing.
-    async fn missed_twice(seen: usize) {
-        let mut misses = SEGMENT_MISSES.subscribe();
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            misses.wait_for(|misses| *misses >= seen + 2),
-        )
-        .await
-        .expect("the segment was waited for")
-        .expect("the misses are counted");
-    }
-
-    #[tokio::test]
-    async fn get_hls_segment_waits_for_the_init_segment() {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::services::shutdown::reset();
-        reset_hls_state_for_test().await;
-
-        let session_id = "init-session".to_string();
-        let test_dir = unique_test_dir("lyra-hls-init-segment-test");
-        tokio::fs::create_dir_all(&test_dir)
-            .await
-            .expect("test dir created");
-
-        let profile =
-            HlsCodecProfile::from_requested(Some(AudioCodec::Flac)).expect("flac profile");
-        let job_key = HlsJobKey::new(
-            "track-pub-813".to_string(),
-            crate::services::playback_sources::SourceVersion::fixed("source-pub-9992"),
-            None,
-            None,
-            HlsOutputConfig::new(profile, None, None, None),
-        );
-        let mut job = build_test_job(test_dir.clone());
-        job.session_ids.insert(session_id.clone());
-        HLS_JOBS.write().await.insert(job_key.clone(), job);
-        HLS_SESSIONS.write().await.insert(
-            session_id.clone(),
-            HlsSession {
-                playlist_segment_count: 1,
-                job_key,
-                last_access: Instant::now(),
-                holder: crate::services::hls::state::HlsSessionHolder::Public,
-            },
-        );
-
-        let misses = segment_misses();
-        let request = tokio::spawn(get_hls_segment(
-            HeaderMap::new(),
-            Path((session_id, "init.mp4".to_string())),
-        ));
-        missed_twice(misses).await;
-        assert!(
-            !request.is_finished(),
-            "the init segment was answered before it was written"
-        );
-
-        tokio::fs::write(test_dir.join("init.mp4"), b"init-bytes")
-            .await
-            .expect("init segment written");
-        let response = match request.await.expect("request task finished") {
-            Ok(response) => response,
-            Err(_) => panic!("init segment request should succeed"),
-        };
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("init body read");
-        assert_eq!(&body[..], b"init-bytes");
-
-        reset_hls_state_for_test().await;
-    }
     #[test]
     fn only_the_playlists_segment_names_are_listed() {
         let flac = HlsCodecProfile::from_requested(Some(AudioCodec::Flac)).expect("flac profile");
-        assert!(is_listed_hls_segment(flac, "init.mp4", 2));
-        assert!(is_listed_hls_segment(flac, "segment-00000.m4s", 2));
-        assert!(is_listed_hls_segment(flac, "segment-00001.m4s", 2));
-        assert!(!is_listed_hls_segment(flac, "segment-00002.m4s", 2));
-        assert!(!is_listed_hls_segment(flac, "segment-00000.m4s.tmp", 2));
-        assert!(!is_listed_hls_segment(flac, "segment-0.m4s", 2));
-        assert!(!is_listed_hls_segment(flac, "segment-00000.ts", 2));
-        assert!(!is_listed_hls_segment(flac, "index.m3u8", 2));
+        assert_eq!(listed_hls_segment(flac, "init.mp4", 2), Some(HlsFile::Init));
+        assert_eq!(
+            listed_hls_segment(flac, "segment-00000.m4s", 2),
+            Some(HlsFile::Segment(0))
+        );
+        assert_eq!(
+            listed_hls_segment(flac, "segment-00001.m4s", 2),
+            Some(HlsFile::Segment(1))
+        );
+        for unlisted in [
+            "segment-00002.m4s",
+            "segment-00000.m4s.tmp",
+            "segment-0.m4s",
+            "segment-00000.ts",
+            "index.m3u8",
+        ] {
+            assert_eq!(listed_hls_segment(flac, unlisted, 2), None, "{unlisted}");
+        }
 
         let mp3 = HlsCodecProfile::from_requested(Some(AudioCodec::Mp3)).expect("mp3 profile");
-        assert!(is_listed_hls_segment(mp3, "segment-00000.ts", 1));
-        assert!(!is_listed_hls_segment(mp3, "init.mp4", 1));
+        assert_eq!(
+            listed_hls_segment(mp3, "segment-00000.ts", 1),
+            Some(HlsFile::Segment(0))
+        );
+        assert_eq!(listed_hls_segment(mp3, "init.mp4", 1), None);
     }
 
-    /// Registers a public session `session_id` on a job over `dir` with `segment_count` FLAC
-    /// segments, returning the job's transcode-stopped flag.
-    async fn insert_flac_session(
-        session_id: &str,
-        dir: &std::path::Path,
-        segment_count: u64,
-    ) -> std::sync::Arc<AtomicBool> {
+    fn flac_job_key(session_id: &str) -> HlsJobKey {
         let profile =
             HlsCodecProfile::from_requested(Some(AudioCodec::Flac)).expect("flac profile");
-        let job_key = HlsJobKey::new(
+        HlsJobKey::new(
             format!("track-{session_id}"),
             crate::services::playback_sources::SourceVersion::fixed("source-pub-9993"),
             None,
             None,
             HlsOutputConfig::new(profile, None, None, None),
-        );
-        let mut job = build_test_job(dir.to_path_buf());
+        )
+    }
+
+    /// A fresh directory for a test job, holding `files`.
+    async fn job_dir(prefix: &str, files: &[(&str, &[u8])]) -> std::path::PathBuf {
+        let dir = unique_test_dir(prefix);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .expect("test dir created");
+        for (name, bytes) in files {
+            tokio::fs::write(dir.join(name), bytes)
+                .await
+                .expect("file written");
+        }
+        dir
+    }
+
+    /// Registers `job` under a public session `session_id` with `segment_count` FLAC segments,
+    /// returning the job's progress.
+    async fn insert_flac_session(
+        session_id: &str,
+        mut job: HlsJob,
+        segment_count: u64,
+    ) -> watch::Sender<HlsProgress> {
+        let job_key = flac_job_key(session_id);
         job.session_ids.insert(session_id.to_string());
-        let stopped = job.transcode_stopped.clone();
+        let progress = job.progress.clone();
         HLS_JOBS.write().await.insert(job_key.clone(), job);
-        HLS_SESSIONS.write().await.insert(
-            session_id.to_string(),
-            HlsSession {
-                playlist_segment_count: segment_count,
-                job_key,
-                last_access: Instant::now(),
-                holder: crate::services::hls::state::HlsSessionHolder::Public,
-            },
-        );
-        stopped
+        HLS_SESSIONS
+            .write()
+            .await
+            .insert(session_id.to_string(), test_session(job_key, segment_count));
+        progress
     }
 
     async fn request_segment(session_id: &str, segment: &str) -> Result<Response<Body>, AppError> {
@@ -836,80 +665,548 @@ mod tests {
         .await
     }
 
-    #[tokio::test]
-    async fn get_hls_segment_refuses_names_the_playlist_does_not_list() {
-        let _guard = crate::services::testing::runtime_test_lock().await;
+    async fn status_of(response: Result<Response<Body>, AppError>) -> StatusCode {
+        match response {
+            Ok(response) => response.status(),
+            Err(err) => err.into_response().status(),
+        }
+    }
+
+    async fn body_of(response: Result<Response<Body>, AppError>) -> Vec<u8> {
+        let Ok(response) = response else {
+            panic!("the segment was not served");
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body read")
+            .to_vec()
+    }
+
+    /// Requests `segment` of `session_id` in a task of its own, returning once the request is
+    /// waiting for the segment.
+    async fn waiting_request(
+        session_id: &str,
+        segment: &str,
+    ) -> tokio::task::JoinHandle<Result<Response<Body>, AppError>> {
+        let mut waits = SEGMENT_WAITS.subscribe();
+        let seen = *waits.borrow_and_update();
+        let request = tokio::spawn(request_segment_owned(
+            session_id.to_string(),
+            segment.to_string(),
+        ));
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            waits.wait_for(|waits| *waits > seen),
+        )
+        .await
+        .expect("the request waited for the segment")
+        .expect("the waits are counted");
+        request
+    }
+
+    async fn request_segment_owned(
+        session_id: String,
+        segment: String,
+    ) -> Result<Response<Body>, AppError> {
+        request_segment(&session_id, &segment).await
+    }
+
+    async fn reset() -> crate::services::testing::RuntimeTestGuard {
+        let guard = crate::services::testing::runtime_test_lock().await;
         crate::services::shutdown::reset();
         reset_hls_state_for_test().await;
+        guard
+    }
 
-        let test_dir = unique_test_dir("lyra-hls-unlisted-segment-test");
-        tokio::fs::create_dir_all(&test_dir)
-            .await
-            .expect("test dir created");
-        for name in ["segment-00000.m4s.tmp", "segment-00001.m4s", "index.m3u8"] {
-            tokio::fs::write(test_dir.join(name), b"bytes")
-                .await
-                .expect("file created");
+    #[tokio::test]
+    async fn get_hls_segment_allows_public_session_without_auth_header() {
+        let _guard = reset().await;
+        let dir = job_dir(
+            "lyra-hls-public-segment-test",
+            &[("segment-00001.m4s", b"public-bytes")],
+        )
+        .await;
+        let progress = insert_flac_session("public-session", build_test_job(dir), 2).await;
+        progress.send_modify(|progress| progress.ready.mark_ready(HlsFile::Segment(1)));
+
+        let body = body_of(request_segment("public-session", "segment-00001.m4s").await).await;
+        assert_eq!(&body[..], b"public-bytes");
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A segment far ahead of the encode, as a seek asks for, waits for the encode to reach it
+    /// rather than failing, and the session it waits on is kept in use meanwhile.
+    #[tokio::test]
+    async fn a_segment_ahead_of_the_encode_is_served_once_ready() {
+        let _guard = reset().await;
+        let dir = job_dir("lyra-hls-ahead-segment-test", &[]).await;
+        let progress = insert_flac_session("ahead-session", build_test_job(dir.clone()), 40).await;
+        progress.send_modify(|progress| progress.ready.mark_ready(HlsFile::Segment(0)));
+
+        let request = waiting_request("ahead-session", "segment-00030.m4s").await;
+        let far_future = std::time::Instant::now() + Duration::from_secs(24 * 60 * 60);
+        crate::services::hls::state::detach_stale_hls_sessions(far_future, Duration::ZERO).await;
+        assert!(
+            HLS_SESSIONS.read().await.contains_key("ahead-session"),
+            "a session with a waiting request was cleaned up"
+        );
+
+        for index in 1..30 {
+            progress.send_modify(|progress| progress.ready.mark_ready(HlsFile::Segment(index)));
         }
-        insert_flac_session("unlisted-session", &test_dir, 1).await;
+        assert!(
+            !request.is_finished(),
+            "served before the segment was ready"
+        );
+        tokio::fs::write(dir.join("segment-00030.m4s"), b"thirtieth")
+            .await
+            .expect("segment written");
+        progress.send_modify(|progress| progress.ready.mark_ready(HlsFile::Segment(30)));
 
-        for name in ["segment-00000.m4s.tmp", "segment-00001.m4s", "index.m3u8"] {
-            let started = Instant::now();
-            match request_segment("unlisted-session", name).await {
-                Ok(_) => panic!("{name} was served"),
-                Err(err) => assert_eq!(
-                    err.into_response().status(),
-                    StatusCode::NOT_FOUND,
-                    "{name}"
-                ),
-            }
+        let body = body_of(request.await.expect("request ended")).await;
+        assert_eq!(&body[..], b"thirtieth");
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A waiting request has no time limit of its own: it waits as long as the encode, which its
+    /// driver stops once it stalls, takes to reach the segment.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_request_outlasts_any_fixed_timeout() {
+        let _guard = reset().await;
+        let dir = job_dir("lyra-hls-long-wait-test", &[]).await;
+        let progress = insert_flac_session("long-wait", build_test_job(dir.clone()), 2).await;
+        let waits = *SEGMENT_WAITS.borrow();
+
+        let mut request = Box::pin(request_segment_owned(
+            "long-wait".to_string(),
+            "segment-00001.m4s".to_string(),
+        ));
+        assert!(futures::poll!(&mut request).is_pending());
+        assert_eq!(*SEGMENT_WAITS.borrow(), waits + 1, "the request waits");
+        for waited in [2, 10, 60] {
+            tokio::time::advance(Duration::from_secs(waited)).await;
             assert!(
-                started.elapsed() < HLS_SEGMENT_WAIT_TIMEOUT,
-                "{name} waited"
+                futures::poll!(&mut request).is_pending(),
+                "after {waited} s"
+            );
+        }
+
+        tokio::fs::write(dir.join("segment-00001.m4s"), b"second")
+            .await
+            .expect("segment written");
+        progress.send_modify(|progress| progress.ready.mark_ready(HlsFile::Segment(1)));
+        let body = body_of(request.await).await;
+        assert_eq!(&body[..], b"second");
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A request waiting when the server begins shutting down is answered at once, rather than
+    /// holding its connection through the drain.
+    #[tokio::test]
+    async fn a_waiting_request_is_answered_when_the_server_shuts_down() {
+        let _guard = reset().await;
+        let dir = job_dir("lyra-hls-shutdown-wait-test", &[]).await;
+        insert_flac_session("shutdown-wait", build_test_job(dir), 2).await;
+
+        let request = waiting_request("shutdown-wait", "segment-00001.m4s").await;
+        crate::services::shutdown::cancel();
+        assert_eq!(
+            status_of(request.await.expect("request ended")).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        crate::services::shutdown::reset();
+        reset_hls_state_for_test().await;
+    }
+
+    #[tokio::test]
+    async fn an_init_segment_is_served_once_ready() {
+        let _guard = reset().await;
+        let dir = job_dir("lyra-hls-init-segment-test", &[("init.mp4", b"")]).await;
+        let progress = insert_flac_session("init-session", build_test_job(dir.clone()), 1).await;
+
+        let request = waiting_request("init-session", "init.mp4").await;
+        tokio::fs::write(dir.join("init.mp4"), b"init-bytes")
+            .await
+            .expect("init segment written");
+        progress.send_modify(|progress| progress.ready.mark_ready(HlsFile::Init));
+
+        let body = body_of(request.await.expect("request ended")).await;
+        assert_eq!(&body[..], b"init-bytes");
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A request whose client goes away stops using the session.
+    #[tokio::test]
+    async fn a_dropped_request_releases_its_session() {
+        let _guard = reset().await;
+        let dir = job_dir("lyra-hls-dropped-request-test", &[]).await;
+        insert_flac_session("dropped-session", build_test_job(dir), 2).await;
+
+        let request = waiting_request("dropped-session", "segment-00001.m4s").await;
+        request.abort();
+        assert!(request.await.expect_err("aborted").is_cancelled());
+        let far_future = std::time::Instant::now() + Duration::from_secs(24 * 60 * 60);
+        crate::services::hls::state::detach_stale_hls_sessions(far_future, Duration::ZERO).await;
+        assert!(!HLS_SESSIONS.read().await.contains_key("dropped-session"));
+
+        reset_hls_state_for_test().await;
+    }
+
+    #[tokio::test]
+    async fn get_hls_segment_refuses_names_the_playlist_does_not_list() {
+        let _guard = reset().await;
+        let names = ["segment-00000.m4s.tmp", "segment-00001.m4s", "index.m3u8"];
+        let files = names.map(|name| (name, b"bytes".as_slice()));
+        let dir = job_dir("lyra-hls-unlisted-segment-test", &files).await;
+        let progress = insert_flac_session("unlisted-session", build_test_job(dir), 1).await;
+        progress.send_modify(|progress| progress.ready.mark_ready(HlsFile::Segment(1)));
+
+        for name in names {
+            assert_eq!(
+                status_of(request_segment("unlisted-session", name).await).await,
+                StatusCode::NOT_FOUND,
+                "{name}"
             );
         }
 
         reset_hls_state_for_test().await;
     }
 
+    /// A listed segment an ended encode never completed fails, while those it did complete are
+    /// still served.
     #[tokio::test]
-    async fn get_hls_segment_fails_once_the_transcode_stops_without_the_segment() {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::services::shutdown::reset();
-        reset_hls_state_for_test().await;
+    async fn a_segment_the_encode_ended_without_fails() {
+        for end in [EncodeState::Finished, EncodeState::Failed] {
+            let _guard = reset().await;
+            let dir = job_dir(
+                "lyra-hls-ended-encode-test",
+                &[("segment-00000.m4s", b"first")],
+            )
+            .await;
+            let progress = insert_flac_session("ended-session", build_test_job(dir), 2).await;
+            progress.send_modify(|progress| progress.ready.mark_ready(HlsFile::Segment(0)));
 
-        let test_dir = unique_test_dir("lyra-hls-stopped-transcode-test");
-        tokio::fs::create_dir_all(&test_dir)
-            .await
-            .expect("test dir created");
-        tokio::fs::write(test_dir.join("segment-00000.m4s"), b"first")
-            .await
-            .expect("first segment published");
-        let stopped = insert_flac_session("stopped-session", &test_dir, 2).await;
+            let request = waiting_request("ended-session", "segment-00001.m4s").await;
+            progress.send_modify(|progress| progress.state = end);
+            assert_eq!(
+                status_of(request.await.expect("request ended")).await,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{end:?}"
+            );
+            let body = body_of(request_segment("ended-session", "segment-00000.m4s").await).await;
+            assert_eq!(&body[..], b"first", "{end:?}");
 
-        let misses = segment_misses();
-        let request = tokio::spawn(request_segment("stopped-session", "segment-00001.m4s"));
-        missed_twice(misses).await;
-        assert!(
-            !request.is_finished(),
-            "a running transcode's segment is waited for"
-        );
-        stopped.store(true, Ordering::Release);
-        let started = Instant::now();
-        match request.await.expect("request task finished") {
-            Ok(_) => panic!("a segment the transcode never wrote was served"),
-            Err(err) => assert_eq!(
-                err.into_response().status(),
-                StatusCode::INTERNAL_SERVER_ERROR
-            ),
+            reset_hls_state_for_test().await;
         }
-        assert!(started.elapsed() < HLS_SEGMENT_WAIT_TIMEOUT);
+    }
 
-        let response = request_segment("stopped-session", "segment-00000.m4s")
-            .await
-            .expect("a written segment is served after the transcode stops");
-        assert_eq!(response.status(), StatusCode::OK);
+    /// A request waiting on an encode that fails learns of it from the job's driver.
+    #[tokio::test]
+    async fn a_failing_encode_fails_the_requests_waiting_on_it() {
+        let _guard = reset().await;
+        let dir = job_dir("lyra-hls-failing-encode-test", &[]).await;
+        let (encode, control) = test_encode();
+        let (permit, mut released) = tokio::sync::oneshot::channel::<()>();
+        control.hold_until_exit(permit);
+        insert_flac_session("failing-session", build_driven_test_job(dir, encode), 2).await;
+
+        let request = waiting_request("failing-session", "segment-00000.m4s").await;
+        control.finish(Err("broken input".to_string()));
+        assert_eq!(
+            status_of(request.await.expect("request ended")).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(matches!(
+            released.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
 
         reset_hls_state_for_test().await;
+    }
+
+    /// A request waiting on a job that is torn down, as a removed track's is, isn't found.
+    #[tokio::test]
+    async fn a_torn_down_job_leaves_its_waiting_requests_not_found() {
+        let _guard = reset().await;
+        let dir = job_dir("lyra-hls-torn-down-test", &[]).await;
+        let (encode, control) = test_encode();
+        insert_flac_session(
+            "torn-down-session",
+            build_driven_test_job(dir.clone(), encode),
+            2,
+        )
+        .await;
+
+        let request = waiting_request("torn-down-session", "segment-00000.m4s").await;
+        let track_ids = std::collections::HashSet::from(["track-torn-down-session".to_string()]);
+        crate::services::hls::state::teardown_hls_jobs_for_tracks(track_ids).await;
+        assert_eq!(
+            status_of(request.await.expect("request ended")).await,
+            StatusCode::NOT_FOUND
+        );
+        assert!(*control.aborted().borrow(), "the encode was stopped");
+        assert!(!dir.exists());
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A job being torn down serves nothing, even a segment it had ready whose file is still
+    /// there.
+    #[tokio::test]
+    async fn a_torn_down_job_serves_nothing_it_had_ready() {
+        let _guard = reset().await;
+        let dir = job_dir(
+            "lyra-hls-torn-down-ready-test",
+            &[("segment-00000.m4s", b"first")],
+        )
+        .await;
+        let progress = insert_flac_session("torn-down-ready", build_test_job(dir), 2).await;
+        progress.send_modify(|progress| {
+            progress.ready.mark_ready(HlsFile::Segment(0));
+            progress.state = EncodeState::TornDown;
+        });
+
+        assert_eq!(
+            status_of(request_segment("torn-down-ready", "segment-00000.m4s").await).await,
+            StatusCode::NOT_FOUND
+        );
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A segment marked ready whose file is gone by the time it is opened, as a teardown
+    /// removing it under the request leaves it, isn't found.
+    #[tokio::test]
+    async fn a_ready_segment_removed_before_it_opens_is_not_found() {
+        let _guard = reset().await;
+        let dir = job_dir("lyra-hls-removed-segment-test", &[]).await;
+        let progress = insert_flac_session("removed-session", build_test_job(dir), 2).await;
+        progress.send_modify(|progress| progress.ready.mark_ready(HlsFile::Segment(0)));
+
+        assert_eq!(
+            status_of(request_segment("removed-session", "segment-00000.m4s").await).await,
+            StatusCode::NOT_FOUND
+        );
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A waiting request that sees its job fail fails, and one that sees the failed job already
+    /// torn down isn't found, whichever came first.
+    #[tokio::test]
+    async fn a_waiting_request_answers_by_whether_it_saw_the_failure_or_the_teardown() {
+        let _guard = reset().await;
+        let dir = job_dir("lyra-hls-failure-order-test", &[]).await;
+        let progress = insert_flac_session("failure-order", build_test_job(dir), 2).await;
+
+        let saw_failure = waiting_request("failure-order", "segment-00001.m4s").await;
+        progress.send_modify(|progress| progress.state = EncodeState::Failed);
+        assert_eq!(
+            status_of(saw_failure.await.expect("request ended")).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        progress.send_modify(|progress| progress.state = EncodeState::Running);
+        let saw_teardown = waiting_request("failure-order", "segment-00001.m4s").await;
+        progress.send_modify(|progress| progress.state = EncodeState::Failed);
+        progress.send_modify(|progress| progress.state = EncodeState::TornDown);
+        assert_eq!(
+            status_of(saw_teardown.await.expect("request ended")).await,
+            StatusCode::NOT_FOUND
+        );
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A request in flight on a failed job fails; once a new playlist replaces the job, the
+    /// session's next request waits on the new one and is served.
+    #[tokio::test]
+    async fn a_session_on_a_replaced_job_is_served_by_its_replacement() {
+        let _guard = reset().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
+        let old_dir = job_dir("lyra-hls-replaced-old-test", &[]).await;
+        let new_dir = job_dir("lyra-hls-replaced-new-test", &[]).await;
+        let job_key = flac_job_key("replaced-session");
+        insert_test_source(&job_key).await;
+        let old = insert_flac_session("replaced-session", build_test_job(old_dir.clone()), 2).await;
+
+        let in_flight = waiting_request("replaced-session", "segment-00001.m4s").await;
+        old.send_modify(|progress| progress.state = EncodeState::Failed);
+        assert_eq!(
+            status_of(in_flight.await.expect("request ended")).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        let replacement = build_test_job(new_dir.clone());
+        let new = replacement.progress.clone();
+        replace_with_test_job(&job_key, replacement, "new-playlist").await;
+        assert_eq!(old.borrow().state, EncodeState::TornDown);
+        assert!(!old_dir.exists());
+
+        let next = waiting_request("replaced-session", "segment-00001.m4s").await;
+        tokio::fs::write(new_dir.join("segment-00001.m4s"), b"second")
+            .await
+            .expect("segment written");
+        new.send_modify(|progress| progress.ready.mark_ready(HlsFile::Segment(1)));
+        let body = body_of(next.await.expect("request ended")).await;
+        assert_eq!(&body[..], b"second");
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A request waiting on a job that fails and is replaced before the request sees it fail
+    /// waits on the replacement its session moved to.
+    #[tokio::test]
+    async fn a_request_waiting_on_a_replaced_job_waits_on_its_replacement() {
+        let _guard = reset().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
+        let old_dir = job_dir("lyra-hls-moved-old-test", &[]).await;
+        let new_dir = job_dir("lyra-hls-moved-new-test", &[]).await;
+        let job_key = flac_job_key("moved-session");
+        insert_test_source(&job_key).await;
+        let old = insert_flac_session("moved-session", build_test_job(old_dir), 2).await;
+
+        let mut request = Box::pin(request_segment_owned(
+            "moved-session".to_string(),
+            "segment-00001.m4s".to_string(),
+        ));
+        assert!(futures::poll!(&mut request).is_pending());
+        old.send_modify(|progress| progress.state = EncodeState::Failed);
+        let replacement = build_test_job(new_dir.clone());
+        let new = replacement.progress.clone();
+        replace_with_test_job(&job_key, replacement, "new-playlist").await;
+        assert_eq!(old.borrow().state, EncodeState::TornDown);
+
+        tokio::fs::write(new_dir.join("segment-00001.m4s"), b"second")
+            .await
+            .expect("segment written");
+        new.send_modify(|progress| progress.ready.mark_ready(HlsFile::Segment(1)));
+        let body = body_of(request.await).await;
+        assert_eq!(&body[..], b"second");
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A request that found its segment ready on a job replaced before it opened the file, which
+    /// the replacement's teardown of the job removed, is served by the replacement its session
+    /// moved to.
+    #[tokio::test]
+    async fn a_ready_segment_whose_job_was_replaced_before_it_opened_is_served_by_the_replacement()
+    {
+        use crate::services::hls::state::teardown_hls_jobs;
+
+        let _guard = reset().await;
+        let old_dir = job_dir("lyra-hls-replaced-ready-old-test", &[]).await;
+        let new_dir = job_dir("lyra-hls-replaced-ready-new-test", &[]).await;
+        let job_key = flac_job_key("replaced-ready");
+        let old = insert_flac_session("replaced-ready", build_test_job(old_dir.clone()), 2).await;
+
+        let mut request = Box::pin(request_segment_owned(
+            "replaced-ready".to_string(),
+            "segment-00001.m4s".to_string(),
+        ));
+        assert!(futures::poll!(&mut request).is_pending());
+        // Held so the request, past the wait, can't see where its session is until the job has
+        // been replaced.
+        let sessions = HLS_SESSIONS.write().await;
+        old.send_modify(|progress| progress.ready.mark_ready(HlsFile::Segment(1)));
+        assert!(futures::poll!(&mut request).is_pending());
+
+        old.send_modify(|progress| progress.state = EncodeState::Failed);
+        let replacement = build_test_job(new_dir.clone());
+        let new = replacement.progress.clone();
+        let replaced = HLS_JOBS
+            .write()
+            .await
+            .insert(job_key, replacement)
+            .expect("the old job");
+        teardown_hls_jobs([replaced]).await;
+        assert!(!old_dir.exists());
+        drop(sessions);
+
+        tokio::fs::write(new_dir.join("segment-00001.m4s"), b"second")
+            .await
+            .expect("segment written");
+        new.send_modify(|progress| progress.ready.mark_ready(HlsFile::Segment(1)));
+        let body = body_of(request.await).await;
+        assert_eq!(&body[..], b"second");
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A request on a job replaced after the request saw `old` reach `reached`, whose file of
+    /// the segment, if it had one, is still there, is served by the replacement its session moved
+    /// to, never by the replaced job.
+    async fn assert_served_by_replacement(session_id: &str, reached: fn(&mut HlsProgress)) {
+        let old_dir = job_dir(
+            "lyra-hls-superseded-old-test",
+            &[("segment-00001.m4s", b"stale")],
+        )
+        .await;
+        let new_dir = job_dir("lyra-hls-superseded-new-test", &[]).await;
+        let job_key = flac_job_key(session_id);
+        let old = insert_flac_session(session_id, build_test_job(old_dir.clone()), 2).await;
+
+        let mut request = Box::pin(request_segment_owned(
+            session_id.to_string(),
+            "segment-00001.m4s".to_string(),
+        ));
+        assert!(futures::poll!(&mut request).is_pending());
+        // Held so the request, past the wait, can't see where its session is until the job has
+        // been replaced.
+        let sessions = HLS_SESSIONS.write().await;
+        old.send_modify(reached);
+        assert!(futures::poll!(&mut request).is_pending());
+
+        let mut replacement = build_test_job(new_dir.clone());
+        replacement.session_ids.insert(session_id.to_string());
+        let new = replacement.progress.clone();
+        let replaced = HLS_JOBS
+            .write()
+            .await
+            .insert(job_key, replacement)
+            .expect("the old job");
+        drop(sessions);
+
+        tokio::fs::write(new_dir.join("segment-00001.m4s"), b"second")
+            .await
+            .expect("segment written");
+        new.send_modify(|progress| progress.ready.mark_ready(HlsFile::Segment(1)));
+        let body = body_of(request.await).await;
+        assert_eq!(&body[..], b"second");
+        assert!(old_dir.exists(), "the replaced job's file stayed");
+
+        drop(replaced);
+        let _ = tokio::fs::remove_dir_all(old_dir).await;
+        reset_hls_state_for_test().await;
+    }
+
+    /// A request that opened its segment's file on a job replaced meanwhile serves the
+    /// replacement's.
+    #[tokio::test]
+    async fn a_ready_segment_of_a_replaced_job_is_not_served_from_it() {
+        let _guard = reset().await;
+        assert_served_by_replacement("superseded-ready", |progress| {
+            progress.ready.mark_ready(HlsFile::Segment(1));
+            progress.state = EncodeState::Failed;
+        })
+        .await;
+    }
+
+    /// A request that saw its job fail without the segment waits on the job that replaced it
+    /// rather than failing.
+    #[tokio::test]
+    async fn a_request_that_saw_its_job_fail_waits_on_its_replacement() {
+        let _guard = reset().await;
+        assert_served_by_replacement("superseded-failed", |progress| {
+            progress.state = EncodeState::Failed;
+        })
+        .await;
     }
 }

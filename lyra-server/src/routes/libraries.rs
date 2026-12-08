@@ -488,7 +488,7 @@ async fn delete_library(
         crate::services::covers::discard_listed_cover_files(&*db);
         removed
     };
-    crate::services::hls::state::teardown_hls_jobs_for_tracks(&removed.track_ids).await;
+    crate::services::hls::state::teardown_hls_jobs_for_tracks(removed.track_ids).await;
     // The artists only this library referenced stay candidates if this fails, for the next
     // collection.
     if let Err(err) =

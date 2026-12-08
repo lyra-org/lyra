@@ -11,10 +11,7 @@ use base64::{
         general_purpose,
     },
 };
-use lyra_transcode::{
-    Transcode,
-    TranscodeHandle,
-};
+use lyra_transcode::Transcode;
 use rand::{
     Rng,
     rand_core::UnwrapErr,
@@ -25,6 +22,7 @@ use std::{
         HashMap,
         HashSet,
     },
+    future::Future,
     io::ErrorKind,
     path::{
         Path as FsPath,
@@ -34,7 +32,7 @@ use std::{
         Arc,
         LazyLock,
         atomic::{
-            AtomicBool,
+            AtomicUsize,
             Ordering,
         },
     },
@@ -43,10 +41,18 @@ use std::{
         Instant,
     },
 };
-use tokio::sync::{
-    Mutex,
-    Notify,
-    RwLock,
+use tokio::{
+    sync::{
+        Mutex,
+        Notify,
+        RwLock,
+        watch,
+    },
+    task::JoinHandle,
+};
+use tokio_util::{
+    sync::CancellationToken,
+    task::TaskTracker,
 };
 
 use super::HlsError;
@@ -54,6 +60,16 @@ use super::codec::{
     HlsCodecProfile,
     HlsOutputConfig,
     build_hls_output,
+};
+use super::driver::{
+    DRIVER_STOP_TIMEOUT,
+    HlsEncode,
+    drive_hls_encode,
+    publish_files,
+};
+use super::progress::{
+    EncodeState,
+    HlsProgress,
 };
 use crate::services::playback_sources::SourceVersion;
 
@@ -73,8 +89,64 @@ pub(crate) static HLS_JOB_CREATING: LazyLock<HlsJobWaiters> =
 pub(crate) struct HlsSession {
     pub(crate) playlist_segment_count: u64,
     pub(crate) job_key: HlsJobKey,
-    pub(crate) last_access: Instant,
     pub(crate) holder: HlsSessionHolder,
+    pub(crate) activity: Arc<SessionActivity>,
+}
+
+/// When a session was last used, and how many segment requests are using it now.
+#[derive(Debug)]
+pub(crate) struct SessionActivity {
+    last_access: std::sync::Mutex<Instant>,
+    in_use: AtomicUsize,
+}
+
+impl SessionActivity {
+    pub(crate) fn since(last_access: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            last_access: std::sync::Mutex::new(last_access),
+            in_use: AtomicUsize::new(0),
+        })
+    }
+
+    pub(crate) fn last_access(&self) -> Instant {
+        *self
+            .last_access
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn touch(&self) {
+        *self
+            .last_access
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Instant::now();
+    }
+
+    /// Whether the session went unused for `ttl` before `now`, with no request using it.
+    pub(crate) fn is_stale(&self, now: Instant, ttl: Duration) -> bool {
+        self.in_use.load(Ordering::Acquire) == 0
+            && now.saturating_duration_since(self.last_access()) >= ttl
+    }
+
+    /// Marks the session used by a request until the returned guard drops, and as accessed when
+    /// the request begins and when it ends. Call it while holding [`HLS_SESSIONS`] with the
+    /// session in it, so cleanup, which removes stale sessions under the write lock, sees it.
+    pub(crate) fn begin_use(self: &Arc<Self>) -> SessionUse {
+        self.in_use.fetch_add(1, Ordering::AcqRel);
+        self.touch();
+        SessionUse(Arc::clone(self))
+    }
+}
+
+/// A request using a session, which keeps cleanup from removing the session, and with it the
+/// session's job, however long the request waits for a segment.
+pub(crate) struct SessionUse(Arc<SessionActivity>);
+
+impl Drop for SessionUse {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.in_use.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Who an HLS session was created for. Segments are only served while they still may be.
@@ -96,41 +168,20 @@ pub(crate) struct HlsJobKey {
 
 pub(crate) struct HlsJob {
     pub(crate) dir_path: PathBuf,
-    pub(crate) transcode_handle: Arc<Mutex<Option<TranscodeHandle>>>,
-    /// Set once the transcode has stopped, by finishing, failing or being taken away, so the
-    /// files it wrote are all it will write.
-    pub(crate) transcode_stopped: Arc<AtomicBool>,
+    /// What the job's encode has completed and whether it still runs, which segment requests
+    /// wait on.
+    pub(crate) progress: watch::Sender<HlsProgress>,
+    /// Stops the job's driver, and with it the encode.
+    stop: CancellationToken,
+    driver: Option<JoinHandle<()>>,
     pub(crate) session_ids: HashSet<String>,
     pub(crate) idle_since: Option<Instant>,
 }
 
-/// How often a running HLS transcode is checked for having stopped.
-const TRANSCODE_STOP_POLL_INTERVAL: Duration = Duration::from_millis(500);
-
-/// Waits for the transcode in `handle` to stop or be taken away, logs how it failed if it did,
-/// then sets `stopped`.
-async fn mark_when_stopped(
-    handle: std::sync::Weak<Mutex<Option<TranscodeHandle>>>,
-    stopped: Arc<AtomicBool>,
-    track_public_id: String,
-) {
-    loop {
-        tokio::time::sleep(TRANSCODE_STOP_POLL_INTERVAL).await;
-        let Some(handle) = handle.upgrade() else {
-            break;
-        };
-        let mut handle = handle.lock().await;
-        let Some(running) = handle.as_mut() else {
-            break;
-        };
-        if running.is_finished() {
-            if let Some(Err(err)) = running.wait_completion_timeout(Duration::ZERO) {
-                tracing::warn!(%track_public_id, error = %err, "HLS transcode failed");
-            }
-            break;
-        }
+impl HlsJob {
+    fn failed(&self) -> bool {
+        self.progress.borrow().state == EncodeState::Failed
     }
-    stopped.store(true, Ordering::Release);
 }
 
 pub(crate) fn generate_hls_session_id() -> String {
@@ -179,68 +230,91 @@ pub(crate) async fn cleanup_hls_dir(dir_path: &FsPath) {
     }
 }
 
-pub(crate) async fn stop_hls_transcode(transcode_handle: Arc<Mutex<Option<TranscodeHandle>>>) {
-    let handle = {
-        let mut guard = transcode_handle.lock().await;
-        guard.take()
-    };
+/// The tasks that hold jobs outside the registry, registering them or stopping their drivers and
+/// removing their files, which the server's shutdown waits for.
+static HLS_JOB_TASKS: LazyLock<TaskTracker> = LazyLock::new(TaskTracker::new);
 
-    if let Some(handle) = handle {
-        match tokio::task::spawn_blocking(move || {
-            handle.abort_with_timeout(crate::services::shutdown::TRANSCODE_ABORT_TIMEOUT)
+/// Takes `jobs`, already out of the registry, out of service. Before it returns, it wakes the
+/// requests waiting on them and tells their encodes to stop; stopping their drivers and removing
+/// their files runs in a task of its own, which the returned future waits for and which runs to
+/// the end whether or not that future is awaited, so a cancelled caller leaves nothing behind.
+/// Call it under the registry guard that took the jobs out: the server's shutdown drains the
+/// registry under that guard and then waits for these tasks, so one started after the guard is
+/// let go could outlive the drain.
+pub(crate) fn teardown_hls_jobs(
+    jobs: impl IntoIterator<Item = HlsJob>,
+) -> impl Future<Output = ()> + Send + 'static {
+    let stopping = jobs
+        .into_iter()
+        .map(|job| {
+            job.progress
+                .send_modify(|progress| progress.state = EncodeState::TornDown);
+            job.stop.cancel();
+            stop_hls_job(job.driver, job.dir_path)
         })
-        .await
-        {
-            Ok(Ok(()) | Err(lyra_transcode::Error::Aborted)) => {}
-            Ok(Err(err @ lyra_transcode::Error::Timeout)) => {
-                tracing::warn!(
-                    error = %err,
-                    timeout_ms = crate::services::shutdown::TRANSCODE_ABORT_TIMEOUT.as_millis() as u64,
-                    "HLS transcode did not stop cleanly"
-                );
-            }
-            // It failed before the job's watcher saw it stop.
-            Ok(Err(err)) => tracing::warn!(error = %err, "HLS transcode failed"),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "failed to join HLS transcode stop task"
-                );
-            }
+        .collect::<Vec<_>>();
+    let teardown = HLS_JOB_TASKS.spawn(futures::future::join_all(stopping));
+    async move {
+        if let Err(err) = teardown.await {
+            tracing::warn!(error = %err, "HLS job teardown failed");
         }
     }
 }
 
-pub(crate) async fn teardown_hls_job(job: HlsJob) {
-    stop_hls_transcode(job.transcode_handle).await;
-    cleanup_hls_dir(&job.dir_path).await;
+async fn stop_hls_job(driver: Option<JoinHandle<()>>, dir_path: PathBuf) {
+    if let Some(mut driver) = driver {
+        match tokio::time::timeout(DRIVER_STOP_TIMEOUT, &mut driver).await {
+            Ok(Err(err)) if !err.is_cancelled() => {
+                tracing::warn!(error = %err, "HLS job driver failed");
+            }
+            Ok(_) => {}
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = DRIVER_STOP_TIMEOUT.as_millis() as u64,
+                    "HLS job driver did not stop in time; cutting it off"
+                );
+                driver.abort();
+            }
+        }
+    }
+    cleanup_hls_dir(&dir_path).await;
 }
 
-pub(crate) async fn teardown_hls_jobs_for_tracks(track_ids: &HashSet<String>) {
-    let removed = {
-        let mut jobs = HLS_JOBS.write().await;
-        let keys: Vec<_> = jobs
-            .keys()
-            .filter(|key| track_ids.contains(key.track_public_id()))
-            .cloned()
-            .collect();
-        keys.into_iter()
-            .filter_map(|key| jobs.remove(&key))
-            .collect::<Vec<_>>()
-    };
-    HLS_SESSIONS
-        .write()
-        .await
-        .retain(|_, session| !track_ids.contains(session.job_key.track_public_id()));
-    for job in removed {
-        teardown_hls_job(job).await;
+/// Ends the sessions and tears down the jobs of `track_ids`, in a task of its own started before
+/// this returns, which the returned future waits for. Called once the tracks are gone, it runs to
+/// the end however long it waits for the registries and whether or not the future is awaited, so
+/// a cancelled caller never leaves a session serving a removed track.
+pub(crate) fn teardown_hls_jobs_for_tracks(
+    track_ids: HashSet<String>,
+) -> impl Future<Output = ()> + Send + 'static {
+    let teardown = HLS_JOB_TASKS.spawn(async move {
+        let teardown = {
+            let mut jobs = HLS_JOBS.write().await;
+            let mut sessions = HLS_SESSIONS.write().await;
+            sessions.retain(|_, session| !track_ids.contains(session.job_key.track_public_id()));
+            let keys: Vec<_> = jobs
+                .keys()
+                .filter(|key| track_ids.contains(key.track_public_id()))
+                .cloned()
+                .collect();
+            teardown_hls_jobs(keys.into_iter().filter_map(|key| jobs.remove(&key)))
+        };
+        teardown.await;
+    });
+    async move {
+        if let Err(err) = teardown.await {
+            tracing::warn!(error = %err, "HLS track teardown failed");
+        }
     }
 }
 
+/// Tears down every job, and waits for the tasks already holding jobs outside the registry too.
+/// Call it once the server's shutdown has begun, which registration checks for under the job
+/// registry, so no job is registered after the drain.
 pub(crate) async fn teardown_all_hls_jobs() {
-    let jobs = {
+    let teardown = {
         let mut jobs = HLS_JOBS.write().await;
-        jobs.drain().map(|(_, job)| job).collect::<Vec<_>>()
+        teardown_hls_jobs(jobs.drain().map(|(_, job)| job))
     };
     HLS_SESSIONS.write().await.clear();
     let creating_notifies = {
@@ -254,9 +328,10 @@ pub(crate) async fn teardown_all_hls_jobs() {
         notify.notify_waiters();
     }
 
-    for job in jobs {
-        teardown_hls_job(job).await;
-    }
+    teardown.await;
+    HLS_JOB_TASKS.close();
+    HLS_JOB_TASKS.wait().await;
+    HLS_JOB_TASKS.reopen();
 }
 
 pub(crate) async fn hls_registry_counts() -> (usize, usize) {
@@ -279,7 +354,11 @@ async fn create_hls_job(input_path: &str, job_key: &HlsJobKey) -> Result<HlsJob,
         .await
         .map_err(anyhow::Error::from)?;
 
-    let output = build_hls_output(&job_dir, job_key.output);
+    let progress = watch::Sender::new(HlsProgress::running());
+    let output =
+        build_hls_output(&job_dir, job_key.output).on_hls_file(publish_files(progress.clone()));
+    #[cfg(test)]
+    let input_path = crate::services::transcoding::testing::fed_input(input_path.to_string());
     let transcode = Transcode::new(input_path, output)
         .start_ms(job_key.start_ms)
         .end_ms(job_key.end_ms);
@@ -291,21 +370,18 @@ async fn create_hls_job(input_path: &str, job_key: &HlsJobKey) -> Result<HlsJob,
             return Err(anyhow::Error::from(err).into());
         }
     };
-    // Its thread holds the permit until it exits, so a transcode stuck where it never sees an
-    // abort, once stopped and taken away, keeps counting against the limit.
-    transcode_handle.hold_until_exit(transcode_permit);
 
-    let transcode_handle = Arc::new(Mutex::new(Some(transcode_handle)));
-    let transcode_stopped = Arc::new(AtomicBool::new(false));
-    tokio::spawn(mark_when_stopped(
-        Arc::downgrade(&transcode_handle),
-        transcode_stopped.clone(),
-        job_key.track_public_id.clone(),
+    let encode = HlsEncode::transcode(transcode_handle, transcode_permit);
+    let stop = CancellationToken::new();
+    let driver = tokio::spawn(tracing::Instrument::instrument(
+        drive_hls_encode(encode, progress.clone(), stop.clone()),
+        tracing::warn_span!("hls_job", track_public_id = %job_key.track_public_id),
     ));
     Ok(HlsJob {
         dir_path: job_dir,
-        transcode_handle,
-        transcode_stopped,
+        progress,
+        stop,
+        driver: Some(driver),
         session_ids: HashSet::new(),
         idle_since: Some(Instant::now()),
     })
@@ -346,91 +422,148 @@ async fn finish_hls_job_creation(job_key: &HlsJobKey) {
     }
 }
 
-pub(crate) async fn get_or_create_hls_job(
+/// A session a playlist request opens on the job for its rendition.
+pub(crate) struct NewHlsSession {
+    pub(crate) id: String,
+    pub(crate) playlist_segment_count: u64,
+    pub(crate) holder: HlsSessionHolder,
+}
+
+/// Opens `session` on the job for `job_key`, starting the job when there is none or its encode
+/// failed, and returns whether it joined a running one. The session joins the job in the same
+/// step that finds or registers it, so no job sits in the registry without its first session,
+/// where cleanup would take it for idle.
+pub(crate) async fn open_hls_session(
     job_key: &HlsJobKey,
     input_path: &str,
+    session: NewHlsSession,
 ) -> Result<bool, HlsError> {
     loop {
-        if HLS_JOBS.read().await.contains_key(job_key) {
+        if attach_to_registered_job(job_key, &session).await? {
             return Ok(true);
         }
 
-        let (notify, is_creator) = {
-            let mut creating = HLS_JOB_CREATING.lock().await;
-            if let Some(notify) = creating.get(job_key) {
-                (Arc::clone(notify), false)
-            } else {
-                let notify = Arc::new(Notify::new());
-                creating.insert(job_key.clone(), Arc::clone(&notify));
-                (notify, true)
-            }
-        };
-
-        if !is_creator {
-            notify.notified().await;
+        let mut creating = HLS_JOB_CREATING.lock().await;
+        if let Some(notify) = creating.get(job_key).map(Arc::clone) {
+            // Waiting from before the marker is let go, so the creator's wake can't come first.
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            drop(creating);
+            notified.await;
             continue;
         }
-
+        creating.insert(job_key.clone(), Arc::new(Notify::new()));
+        drop(creating);
         let creation = CreationGuard {
             job_key: job_key.clone(),
         };
+
+        // A creator that finished since the check above has registered its job, which this
+        // joins rather than starting another.
+        if attach_to_registered_job(job_key, &session).await? {
+            return Ok(true);
+        }
         let job = create_hls_job(input_path, job_key).await?;
         // Registering runs to the end even if this request is cancelled, so a started job is
         // either registered or torn down, never dropped with its transcode still running.
-        return tokio::spawn(register_hls_job(job_key.clone(), job, creation))
+        return HLS_JOB_TASKS
+            .spawn(register_hls_job(job_key.clone(), job, session, creation))
             .await
             .map_err(anyhow::Error::from)?;
     }
 }
 
-async fn register_hls_job(
-    job_key: HlsJobKey,
-    job: HlsJob,
-    _creation: CreationGuard,
-) -> Result<bool, HlsError> {
-    let replaced_job = {
-        let db = crate::services::STATE.db.read().await;
-        let exists = lyra_db::lookup::find_node_id_by_id(&*db, job_key.track_public_id());
-        let source_exists =
-            lyra_db::lookup::find_node_id_by_id(&*db, &job_key.source.source_public_id);
-        if !matches!(exists, Ok(Some(_))) || !matches!(source_exists, Ok(Some(_))) {
-            drop(db);
-            teardown_hls_job(job).await;
-            return Err(HlsError::JobNotFound);
-        }
-        HLS_JOBS.write().await.insert(job_key, job)
-    };
-    if let Some(replaced_job) = replaced_job {
-        teardown_hls_job(replaced_job).await;
-    }
-    Ok(false)
+/// Whether the track and source `job_key` encodes still exist.
+fn job_source_exists(db: &impl lyra_db::DbAccess, job_key: &HlsJobKey) -> Result<bool, HlsError> {
+    Ok(
+        lyra_db::lookup::find_node_id_by_id(db, job_key.track_public_id())?.is_some()
+            && lyra_db::lookup::find_node_id_by_id(db, &job_key.source.source_public_id)?.is_some(),
+    )
 }
 
-pub(crate) async fn attach_session_to_job(
-    session_id: &str,
-    playlist_segment_count: u64,
-    job_key: HlsJobKey,
-    holder: HlsSessionHolder,
-) -> Result<(), HlsError> {
-    {
-        let mut jobs = HLS_JOBS.write().await;
-        let job = jobs.get_mut(&job_key).ok_or(HlsError::JobNotFound)?;
-        job.session_ids.insert(session_id.to_string());
-        job.idle_since = None;
+/// Attaches `session` to the registered job for `job_key`, returning whether there is one whose
+/// encode hasn't failed.
+async fn attach_to_registered_job(
+    job_key: &HlsJobKey,
+    session: &NewHlsSession,
+) -> Result<bool, HlsError> {
+    let db = crate::services::STATE.db.read().await;
+    let mut jobs = HLS_JOBS.write().await;
+    let Some(job) = jobs.get_mut(job_key).filter(|job| !job.failed()) else {
+        return Ok(false);
+    };
+    if !job_source_exists(&*db, job_key)? {
+        return Err(HlsError::JobNotFound);
     }
+    attach_session(job, job_key, session, &mut *HLS_SESSIONS.write().await);
+    Ok(true)
+}
 
-    let mut sessions = HLS_SESSIONS.write().await;
+/// Adds `session` to `job`, the registered job for `job_key`, while its caller holds the job
+/// registry and `sessions`. It awaits nothing, so a cancelled request never leaves the job
+/// holding a session that isn't registered.
+fn attach_session(
+    job: &mut HlsJob,
+    job_key: &HlsJobKey,
+    session: &NewHlsSession,
+    sessions: &mut HashMap<String, HlsSession>,
+) {
+    job.session_ids.insert(session.id.clone());
+    job.idle_since = None;
     sessions.insert(
-        session_id.to_string(),
+        session.id.clone(),
         HlsSession {
-            playlist_segment_count,
-            job_key,
-            last_access: Instant::now(),
-            holder,
+            playlist_segment_count: session.playlist_segment_count,
+            job_key: job_key.clone(),
+            holder: session.holder.clone(),
+            activity: SessionActivity::since(Instant::now()),
         },
     );
+}
 
-    Ok(())
+/// Registers `job` for `job_key` with `session` on it, in place of a job whose encode failed,
+/// and returns whether the session joined a running job instead: one registered since `job` was
+/// started, which stays and takes the session, while `job` is torn down.
+async fn register_hls_job(
+    job_key: HlsJobKey,
+    mut job: HlsJob,
+    session: NewHlsSession,
+    _creation: CreationGuard,
+) -> Result<bool, HlsError> {
+    let (teardown, joined) = {
+        let db = crate::services::STATE.db.read().await;
+        if !matches!(job_source_exists(&*db, &job_key), Ok(true)) {
+            drop(db);
+            teardown_hls_jobs([job]).await;
+            return Err(HlsError::JobNotFound);
+        }
+        let mut jobs = HLS_JOBS.write().await;
+        // Shutdown begins before it drains the registry under this lock, so a job registered
+        // once it has begun would outlive the drain.
+        if crate::services::shutdown::token().is_cancelled() {
+            drop((jobs, db));
+            teardown_hls_jobs([job]).await;
+            return Err(HlsError::ShuttingDown);
+        }
+        let mut sessions = HLS_SESSIONS.write().await;
+        match jobs.get_mut(&job_key) {
+            Some(running) if !running.failed() => {
+                attach_session(running, &job_key, &session, &mut sessions);
+                (teardown_hls_jobs(Some(job)), true)
+            }
+            failed => {
+                // The failed job's sessions move to the new one, which encodes the same segments.
+                if let Some(failed) = failed {
+                    job.session_ids.extend(failed.session_ids.drain());
+                }
+                attach_session(&mut job, &job_key, &session, &mut sessions);
+                (teardown_hls_jobs(jobs.insert(job_key, job)), false)
+            }
+        }
+    };
+    teardown.await;
+    Ok(joined)
 }
 
 pub(crate) fn mark_job_session_detached(job: &mut HlsJob, session_id: &str, now: Instant) {
@@ -439,21 +572,31 @@ pub(crate) fn mark_job_session_detached(job: &mut HlsJob, session_id: &str, now:
     }
 }
 
-pub(crate) async fn detach_hls_session_with_timestamp(
-    session_id: &str,
-    now: Instant,
-) -> Option<HlsSession> {
-    let detached = {
+/// Detaches the sessions unused for `ttl` before `now`, leaving their jobs idle when no session is
+/// left on them.
+pub(crate) async fn detach_stale_hls_sessions(now: Instant, ttl: Duration) {
+    let stale = {
         let mut sessions = HLS_SESSIONS.write().await;
-        sessions.remove(session_id)
-    }?;
+        let stale_ids = sessions
+            .iter()
+            .filter(|(_, session)| session.activity.is_stale(now, ttl))
+            .map(|(session_id, _)| session_id.clone())
+            .collect::<Vec<_>>();
+        stale_ids
+            .into_iter()
+            .filter_map(|session_id| {
+                let session = sessions.remove(&session_id)?;
+                Some((session_id, session.job_key))
+            })
+            .collect::<Vec<_>>()
+    };
 
     let mut jobs = HLS_JOBS.write().await;
-    if let Some(job) = jobs.get_mut(&detached.job_key) {
-        mark_job_session_detached(job, session_id, now);
+    for (session_id, job_key) in stale {
+        if let Some(job) = jobs.get_mut(&job_key) {
+            mark_job_session_detached(job, &session_id, now);
+        }
     }
-
-    Some(detached)
 }
 
 #[cfg(test)]
@@ -484,13 +627,77 @@ pub(crate) mod test_helpers {
         teardown_all_hls_jobs().await;
     }
 
+    /// Stores nodes with the public ids of `job_key`'s track and source, so jobs for it may take
+    /// sessions.
+    pub(crate) async fn insert_test_source(job_key: &HlsJobKey) {
+        let mut db = crate::services::STATE.db.write().await;
+        for id in [job_key.track_public_id(), &job_key.source.source_public_id] {
+            db.exec_mut(
+                agdb::QueryBuilder::insert()
+                    .nodes()
+                    .values([[("id", id).into()]])
+                    .query(),
+            )
+            .expect("node inserted");
+        }
+    }
+
+    pub(crate) fn public_session(id: &str, playlist_segment_count: u64) -> NewHlsSession {
+        NewHlsSession {
+            id: id.to_string(),
+            playlist_segment_count,
+            holder: HlsSessionHolder::Public,
+        }
+    }
+
+    /// Registers `job` for `job_key` as a new playlist's job does, opening `session_id` on it
+    /// in place of the failed job registered before.
+    pub(crate) async fn replace_with_test_job(job_key: &HlsJobKey, job: HlsJob, session_id: &str) {
+        register_hls_job(
+            job_key.clone(),
+            job,
+            public_session(session_id, 1),
+            CreationGuard {
+                job_key: job_key.clone(),
+            },
+        )
+        .await
+        .expect("job registered");
+    }
+
+    /// A job over `dir_path` whose progress the test publishes, with no encode of its own.
     pub(crate) fn build_test_job(dir_path: PathBuf) -> HlsJob {
         HlsJob {
             dir_path,
-            transcode_handle: Arc::new(Mutex::new(None)),
-            transcode_stopped: Arc::new(AtomicBool::new(false)),
+            progress: watch::Sender::new(HlsProgress::running()),
+            stop: CancellationToken::new(),
+            driver: None,
             session_ids: HashSet::new(),
             idle_since: None,
+        }
+    }
+
+    /// A job over `dir_path` driving `encode`.
+    pub(crate) fn build_driven_test_job(
+        dir_path: PathBuf,
+        encode: crate::services::hls::driver::HlsEncode,
+    ) -> HlsJob {
+        let mut job = build_test_job(dir_path);
+        job.driver = Some(tokio::spawn(drive_hls_encode(
+            encode,
+            job.progress.clone(),
+            job.stop.clone(),
+        )));
+        job
+    }
+
+    /// A public session on `job_key` for a playlist of `playlist_segment_count` segments.
+    pub(crate) fn test_session(job_key: HlsJobKey, playlist_segment_count: u64) -> HlsSession {
+        HlsSession {
+            playlist_segment_count,
+            job_key,
+            holder: HlsSessionHolder::Public,
+            activity: SessionActivity::since(Instant::now()),
         }
     }
 }
@@ -506,20 +713,11 @@ mod tests {
     use crate::services::delivery::decision::RateControl;
     use lyra_transcode::AudioCodec;
 
-    #[tokio::test]
-    async fn attach_session_to_job_keeps_single_shared_job_for_concurrent_sessions() {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        reset_hls_state_for_test().await;
-
-        let test_dir = unique_test_dir("lyra-hls-shared-job-test");
-        tokio::fs::create_dir_all(&test_dir)
-            .await
-            .expect("test dir created");
-
+    fn aac_job_key(track_public_id: &str, source_public_id: &str) -> HlsJobKey {
         let profile = HlsCodecProfile::from_requested(Some(AudioCodec::Aac)).expect("aac profile");
-        let job_key = HlsJobKey::new(
-            "track-pub-601".to_string(),
-            crate::services::playback_sources::SourceVersion::fixed("source-pub-6011"),
+        HlsJobKey::new(
+            track_public_id.to_string(),
+            crate::services::playback_sources::SourceVersion::fixed(source_public_id),
             None,
             None,
             HlsOutputConfig::new(
@@ -528,31 +726,35 @@ mod tests {
                 None,
                 None,
             ),
-        );
-        {
-            let mut jobs = HLS_JOBS.write().await;
-            jobs.insert(job_key.clone(), build_test_job(test_dir.clone()));
-        }
+        )
+    }
 
-        let key_a = job_key.clone();
-        let key_b = job_key.clone();
-        let attach_a = tokio::spawn(async move {
-            attach_session_to_job("session-a", 1, key_a, HlsSessionHolder::Public).await
-        });
-        let attach_b = tokio::spawn(async move {
-            attach_session_to_job("session-b", 1, key_b, HlsSessionHolder::Public).await
-        });
+    #[tokio::test]
+    async fn concurrent_sessions_share_one_job() {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
+        reset_hls_state_for_test().await;
 
-        let attach_a_result = attach_a.await.expect("session-a task should finish");
-        let attach_b_result = attach_b.await.expect("session-b task should finish");
-        assert!(
-            attach_a_result.is_ok(),
-            "session-a should attach to shared job"
-        );
-        assert!(
-            attach_b_result.is_ok(),
-            "session-b should attach to shared job"
-        );
+        let test_dir = unique_test_dir("lyra-hls-shared-job-test");
+        tokio::fs::create_dir_all(&test_dir)
+            .await
+            .expect("test dir created");
+        let job_key = aac_job_key("track-pub-601", "source-pub-6011");
+        insert_test_source(&job_key).await;
+        HLS_JOBS
+            .write()
+            .await
+            .insert(job_key.clone(), build_test_job(test_dir.clone()));
+
+        let open = |id: &'static str| {
+            let job_key = job_key.clone();
+            tokio::spawn(async move {
+                open_hls_session(&job_key, "unused", public_session(id, 1)).await
+            })
+        };
+        let (a, b) = (open("session-a"), open("session-b"));
+        assert!(matches!(a.await.expect("session-a opened"), Ok(true)));
+        assert!(matches!(b.await.expect("session-b opened"), Ok(true)));
 
         let jobs = HLS_JOBS.read().await;
         assert_eq!(jobs.len(), 1, "job registry should still contain one job");
@@ -564,15 +766,376 @@ mod tests {
 
         let sessions = HLS_SESSIONS.read().await;
         assert_eq!(sessions.len(), 2, "two sessions should be tracked");
-        assert_eq!(
-            sessions
-                .get("session-a")
-                .expect("session-a should exist")
-                .job_key,
-            job_key
-        );
+        assert_eq!(sessions["session-a"].job_key, job_key);
         drop(sessions);
 
         reset_hls_state_for_test().await;
+    }
+
+    /// A request that finds another creating the job waits for it, and joins the job once its
+    /// creator registers it and lets the marker go.
+    #[tokio::test]
+    async fn a_request_waiting_on_a_creator_joins_its_job() {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
+        reset_hls_state_for_test().await;
+
+        let test_dir = unique_test_dir("lyra-hls-creation-wait-test");
+        tokio::fs::create_dir_all(&test_dir)
+            .await
+            .expect("test dir created");
+        let job_key = aac_job_key("track-pub-604", "source-pub-6041");
+        insert_test_source(&job_key).await;
+        HLS_JOB_CREATING
+            .lock()
+            .await
+            .insert(job_key.clone(), Arc::new(Notify::new()));
+
+        let mut follower = std::pin::pin!(open_hls_session(
+            &job_key,
+            "unused",
+            public_session("follower", 1)
+        ));
+        assert!(futures::poll!(follower.as_mut()).is_pending());
+
+        HLS_JOBS
+            .write()
+            .await
+            .insert(job_key.clone(), build_test_job(test_dir.clone()));
+        finish_hls_job_creation(&job_key).await;
+        assert!(matches!(follower.await, Ok(true)));
+        assert!(
+            HLS_JOBS.read().await[&job_key]
+                .session_ids
+                .contains("follower")
+        );
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A request that found no job, then became the creator after another had registered one and
+    /// let the marker go, joins that job rather than starting a second.
+    #[tokio::test]
+    async fn a_creator_joins_a_job_registered_since_it_looked() {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
+        reset_hls_state_for_test().await;
+
+        let test_dir = unique_test_dir("lyra-hls-late-creator-test");
+        tokio::fs::create_dir_all(&test_dir)
+            .await
+            .expect("test dir created");
+        let job_key = aac_job_key("track-pub-605", "source-pub-6051");
+        insert_test_source(&job_key).await;
+        // Starting a second job would wait for a permit, then fail.
+        let global = crate::services::STATE.config().transcoding.max_concurrent;
+        let held = (0..global)
+            .map_while(|holder| {
+                crate::services::transcoding::capacity::try_acquire_for(
+                    &crate::services::auth::caller::Caller::User(format!("holder-{holder}")),
+                )
+                .ok()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(held.len(), global as usize);
+
+        let creating = HLS_JOB_CREATING.lock().await;
+        let mut late = std::pin::pin!(open_hls_session(
+            &job_key,
+            "unused",
+            public_session("late", 1)
+        ));
+        assert!(
+            futures::poll!(late.as_mut()).is_pending(),
+            "the request found no job and waits for the creation markers"
+        );
+        HLS_JOBS
+            .write()
+            .await
+            .insert(job_key.clone(), build_test_job(test_dir.clone()));
+        drop(creating);
+
+        assert!(
+            matches!(late.await, Ok(true)),
+            "the registered job was joined"
+        );
+        let jobs = HLS_JOBS.read().await;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[&job_key].dir_path, test_dir);
+        assert!(jobs[&job_key].session_ids.contains("late"));
+        drop(jobs);
+        assert!(HLS_JOB_CREATING.lock().await.is_empty());
+        drop(held);
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A new job registered where a running one already is gives way to it: the session joins
+    /// the running job and the new one is torn down.
+    #[tokio::test]
+    async fn registering_over_a_running_job_keeps_the_running_one() {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
+        reset_hls_state_for_test().await;
+
+        let running_dir = unique_test_dir("lyra-hls-kept-running-test");
+        let duplicate_dir = unique_test_dir("lyra-hls-duplicate-job-test");
+        for dir in [&running_dir, &duplicate_dir] {
+            tokio::fs::create_dir_all(dir)
+                .await
+                .expect("test dir created");
+        }
+        let job_key = aac_job_key("track-pub-606", "source-pub-6061");
+        insert_test_source(&job_key).await;
+        HLS_JOBS
+            .write()
+            .await
+            .insert(job_key.clone(), build_test_job(running_dir.clone()));
+
+        let joined = register_hls_job(
+            job_key.clone(),
+            build_test_job(duplicate_dir.clone()),
+            public_session("duplicate", 1),
+            CreationGuard {
+                job_key: job_key.clone(),
+            },
+        )
+        .await
+        .expect("registered");
+
+        assert!(joined);
+        let jobs = HLS_JOBS.read().await;
+        assert_eq!(jobs[&job_key].dir_path, running_dir);
+        assert!(jobs[&job_key].session_ids.contains("duplicate"));
+        drop(jobs);
+        assert!(!duplicate_dir.exists(), "the duplicate job was torn down");
+        assert!(running_dir.exists());
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A request cancelled while joining a job, as a client going away cancels it, leaves the
+    /// job without its session rather than holding one that was never registered, which would
+    /// keep cleanup from ever taking the job.
+    #[tokio::test]
+    async fn a_cancelled_join_leaves_the_job_as_it_was() {
+        use futures::FutureExt;
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
+        reset_hls_state_for_test().await;
+
+        let test_dir = unique_test_dir("lyra-hls-cancelled-join-test");
+        tokio::fs::create_dir_all(&test_dir)
+            .await
+            .expect("test dir created");
+        let job_key = aac_job_key("track-pub-603", "source-pub-6031");
+        insert_test_source(&job_key).await;
+        let mut job = build_test_job(test_dir);
+        let idle_since = Instant::now();
+        job.idle_since = Some(idle_since);
+        HLS_JOBS.write().await.insert(job_key.clone(), job);
+
+        let sessions = HLS_SESSIONS.write().await;
+        let joined =
+            open_hls_session(&job_key, "unused", public_session("cancelled", 1)).now_or_never();
+        assert!(joined.is_none(), "the join waited for the session registry");
+        drop(sessions);
+
+        let jobs = HLS_JOBS.read().await;
+        let job = &jobs[&job_key];
+        assert!(job.session_ids.is_empty());
+        assert_eq!(job.idle_since, Some(idle_since));
+        drop(jobs);
+        assert!(HLS_SESSIONS.read().await.is_empty());
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A new job joins the registry with the session that started it, so the disk budget, which
+    /// evicts jobs without sessions, can't take it before the session attaches.
+    #[tokio::test]
+    async fn a_new_job_is_registered_with_its_first_session() {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
+        reset_hls_state_for_test().await;
+
+        let test_dir = unique_test_dir("lyra-hls-new-job-session-test");
+        tokio::fs::create_dir_all(&test_dir)
+            .await
+            .expect("test dir created");
+        tokio::fs::write(test_dir.join("segment-00000.ts"), vec![0u8; 64])
+            .await
+            .expect("segment written");
+        let job_key = aac_job_key("track-pub-602", "source-pub-6021");
+        insert_test_source(&job_key).await;
+        let mut job = build_test_job(test_dir.clone());
+        job.idle_since = Some(Instant::now());
+
+        register_hls_job(
+            job_key.clone(),
+            job,
+            public_session("first-session", 1),
+            CreationGuard {
+                job_key: job_key.clone(),
+            },
+        )
+        .await
+        .expect("job registered");
+        super::super::cleanup::enforce_hls_temp_disk_budget_with_limit(Some(1)).await;
+
+        let jobs = HLS_JOBS.read().await;
+        let job = jobs.get(&job_key).expect("the new job was not evicted");
+        assert!(job.session_ids.contains("first-session"));
+        assert!(job.idle_since.is_none());
+        drop(jobs);
+        assert!(HLS_SESSIONS.read().await.contains_key("first-session"));
+
+        reset_hls_state_for_test().await;
+    }
+
+    /// A caller cancelled while tearing down a track's jobs, as a client going away cancels a
+    /// library deletion, even while it waits for the registries, leaves the teardown to run to
+    /// the end without it: the track's sessions end and its jobs are taken out of service.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_track_teardown_still_tears_down_every_job() {
+        use super::super::driver::test_encode::{
+            test_encode,
+            test_encode_ignoring_abort,
+        };
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        reset_hls_state_for_test().await;
+
+        let mut jobs = Vec::new();
+        for (index, (encode, control)) in [test_encode_ignoring_abort(), test_encode()]
+            .into_iter()
+            .enumerate()
+        {
+            let dir = unique_test_dir(&format!("lyra-hls-cancelled-teardown-{index}-test"));
+            tokio::fs::create_dir_all(&dir)
+                .await
+                .expect("test dir created");
+            let job_key = aac_job_key("track-pub-607", &format!("source-pub-607{index}"));
+            let session_id = format!("cancelled-teardown-{index}");
+            let mut job = build_driven_test_job(dir.clone(), encode);
+            job.session_ids.insert(session_id.clone());
+            jobs.push((job.progress.clone(), control, dir));
+            HLS_JOBS.write().await.insert(job_key.clone(), job);
+            HLS_SESSIONS
+                .write()
+                .await
+                .insert(session_id, test_session(job_key, 1));
+        }
+
+        let sessions = HLS_SESSIONS.write().await;
+        let track_ids = HashSet::from(["track-pub-607".to_string()]);
+        let mut teardown = Box::pin(teardown_hls_jobs_for_tracks(track_ids));
+        assert!(futures::poll!(teardown.as_mut()).is_pending());
+        drop(teardown);
+        drop(sessions);
+
+        for (progress, _, _) in &jobs {
+            progress
+                .subscribe()
+                .wait_for(|progress| progress.state == EncodeState::TornDown)
+                .await
+                .expect("the job keeps its sender");
+        }
+        assert!(HLS_JOBS.read().await.is_empty());
+        assert!(HLS_SESSIONS.read().await.is_empty());
+        teardown_all_hls_jobs().await;
+        for (_, control, dir) in &jobs {
+            assert!(*control.aborted().borrow(), "an encode was left running");
+            assert!(!dir.exists(), "a job's files were left behind");
+            control.finish(Err("aborted at last".to_string()));
+        }
+    }
+
+    /// A job whose registration waits through the start of shutdown and the registry's drain is
+    /// torn down rather than registered, and the drain waits for it: the registration is held
+    /// until the drain waits on the job tasks, and the job is gone once the drain returns.
+    #[tokio::test]
+    async fn a_job_registered_after_the_shutdown_drain_is_torn_down() {
+        use super::super::driver::test_encode::test_encode;
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
+        crate::services::shutdown::reset();
+        reset_hls_state_for_test().await;
+
+        let dir = unique_test_dir("lyra-hls-late-registration-test");
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .expect("test dir created");
+        let job_key = aac_job_key("track-pub-608", "source-pub-6081");
+        insert_test_source(&job_key).await;
+        let (encode, control) = test_encode();
+        let job = build_driven_test_job(dir.clone(), encode);
+
+        let db = crate::services::STATE.db.write().await;
+        let registration = HLS_JOB_TASKS.spawn(register_hls_job(
+            job_key.clone(),
+            job,
+            public_session("late", 1),
+            CreationGuard {
+                job_key: job_key.clone(),
+            },
+        ));
+        crate::services::shutdown::cancel();
+        let mut drain = Box::pin(teardown_all_hls_jobs());
+        // The drain closes the job tasks once it waits on them.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !HLS_JOB_TASKS.is_closed() {
+                assert!(
+                    futures::poll!(drain.as_mut()).is_pending(),
+                    "the drain ended before the registration"
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the drain waited on the job tasks in time");
+        assert!(!registration.is_finished());
+        drop(db);
+        tokio::time::timeout(Duration::from_secs(60), drain)
+            .await
+            .expect("the drain ended in time");
+
+        assert!(
+            registration.is_finished(),
+            "the drain left the registration"
+        );
+        assert!(*control.aborted().borrow(), "the encode was left running");
+        assert!(!dir.exists(), "the job's files were left behind");
+        assert!(HLS_JOBS.read().await.is_empty());
+        assert!(HLS_SESSIONS.read().await.is_empty());
+        assert!(matches!(
+            registration.await.expect("registration ran"),
+            Err(HlsError::ShuttingDown)
+        ));
+
+        crate::services::shutdown::reset();
+    }
+
+    /// A driver that doesn't end once stopped holds teardown up only so long, and is cut off.
+    #[tokio::test(start_paused = true)]
+    async fn teardown_cuts_off_a_driver_that_does_not_stop() {
+        let (alive, mut driver_ended) = tokio::sync::oneshot::channel::<()>();
+        let mut job = build_test_job(unique_test_dir("lyra-hls-stuck-driver-test"));
+        job.driver = Some(tokio::spawn(async move {
+            let _alive = alive;
+            std::future::pending::<()>().await;
+        }));
+        let started = tokio::time::Instant::now();
+
+        teardown_hls_jobs([job]).await;
+
+        assert_eq!(started.elapsed(), DRIVER_STOP_TIMEOUT);
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            driver_ended.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
     }
 }

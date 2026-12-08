@@ -3649,7 +3649,7 @@ mod tests {
     ) -> crate::services::delivery::ValidatedTrackSource {
         source.full_path = crate::services::transcoding::testing::assets().join(name);
         source.version = crate::services::playback_sources::SourceVersion::read(
-            source.source_public_id.clone(),
+            source.version.source_public_id.clone(),
             &source.full_path,
         )
         .expect("the input's version");
@@ -3659,7 +3659,6 @@ mod tests {
     fn flac_playback_source() -> crate::services::delivery::ValidatedTrackSource {
         let source = crate::services::delivery::ValidatedTrackSource {
             source_id: DbId(2),
-            source_public_id: "source-pub".to_string(),
             version: crate::services::playback_sources::SourceVersion::fixed("source-pub"),
             track_public_id: "track-pub".to_string(),
             input_path: "track.flac".to_string(),
