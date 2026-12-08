@@ -18,6 +18,7 @@ pub(crate) use hls::serve_hls_playlist_for_track;
 use ranged_file::{
     FinalCheck,
     RangedFileBody,
+    asks_for_whole_body,
     build_ranged_body,
     none_match_fails,
     requested_range,
@@ -986,7 +987,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn stream_forced_transcode_advertises_no_byte_ranges() -> anyhow::Result<()> {
+    async fn stream_forced_transcode_follows_its_encode() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         let test_dir = initialize_test_runtime().await?;
         let track_id = prepare_streamable_track(&test_dir).await?;
@@ -1016,8 +1017,8 @@ pub(crate) mod tests {
                 .headers()
                 .get(axum::http::header::ACCEPT_RANGES)
                 .and_then(|v| v.to_str().ok()),
-            Some("none"),
-            "transcoded responses must advertise Accept-Ranges: none so clients don't request byte ranges"
+            Some("bytes"),
+            "a ranged request for a transcode is served once its encode finishes"
         );
         assert_eq!(
             response
@@ -1098,6 +1099,101 @@ pub(crate) mod tests {
             format!("bytes 10-19/{}", full.len())
         );
         assert_eq!(&partial[..], &full[10..20]);
+
+        let _ = std::fs::remove_dir_all(test_dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_of_a_running_encode_waits_for_it_unless_it_names_another() -> anyhow::Result<()>
+    {
+        use axum::http::header::{
+            CONTENT_RANGE,
+            IF_RANGE,
+            RANGE,
+            TRANSFER_ENCODING,
+        };
+
+        use crate::services::transcoding::testing::{
+            feed_next_encode,
+            gated_input,
+            held_from,
+            sweep_wav,
+        };
+
+        let _guard = runtime_test_lock().await;
+        let test_dir = initialize_test_runtime().await?;
+        let track_id = prepare_streamable_track(&test_dir).await?;
+        // Held with enough encoded for a follower to start, until it is released.
+        let (_, wav) = sweep_wav(30);
+        let mut input = gated_input(&test_dir.join("fed.wav"), wav, held_from(20));
+        feed_next_encode(&test_dir.join("integration_track.flac"), &input);
+        let serve = |request: &[(axum::http::HeaderName, &'static str)]| {
+            let request = request
+                .iter()
+                .map(|(name, value)| (name.clone(), axum::http::HeaderValue::from_static(value)))
+                .collect::<HeaderMap>();
+            let track_id = track_id.clone();
+            async move {
+                super::track_response(
+                    &Method::GET,
+                    &request,
+                    &track_id,
+                    &crate::services::delivery::TrackAccess::PublicPluginRoute(Caller::Client(
+                        ClientAddress::default(),
+                    )),
+                    ServeTrackOptions {
+                        format: Some("mp3".to_string()),
+                        bitrate_bps: Some(64_000),
+                        ..ServeTrackOptions::default()
+                    },
+                    crate::services::delivery::DeliveryTarget::Stream,
+                    false,
+                )
+                .await
+                .map_err(|err| anyhow::anyhow!("stream failed: {err:?}"))
+            }
+        };
+        let body = |response: axum::http::Response<axum::body::Body>| {
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+        };
+
+        let ranged = tokio::spawn(serve(&[(RANGE, "bytes=1000-")]));
+        input.opened().await;
+        let followed = serve(&[]).await?;
+        let resumed = serve(&[(RANGE, "bytes=1000-"), (IF_RANGE, "\"another-encode\"")]).await?;
+        for response in [&followed, &resumed] {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[TRANSFER_ENCODING], "chunked");
+        }
+        let unfinished = std::fs::read_dir(&STATE.boot.get().transcode_cache_dir)?
+            .map(|entry| anyhow::Ok(entry?.path()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        assert!(
+            unfinished.len() == 1
+                && unfinished[0]
+                    .extension()
+                    .is_some_and(|extension| extension == "part"),
+            "one encode, held: {unfinished:?}"
+        );
+        assert!(!ranged.is_finished(), "a range waits for the encode");
+
+        input.release();
+        let ranged = ranged.await??;
+        assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        let content_range = ranged.headers()[CONTENT_RANGE].to_str()?.to_string();
+        let ranged = body(ranged).await?;
+        let whole = body(followed).await?;
+        assert_eq!(
+            body(resumed).await?,
+            whole,
+            "another encode's range is ignored"
+        );
+        assert_eq!(
+            content_range,
+            format!("bytes 1000-{}/{}", whole.len() - 1, whole.len())
+        );
+        assert!(ranged == whole[1000..], "the range of the encode followed");
 
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())
@@ -1790,7 +1886,7 @@ pub(crate) mod tests {
 
         let (status, first_headers, encoded) = send(Method::GET, uri.clone()).await?;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(first_headers[ACCEPT_RANGES], "none");
+        assert_eq!(first_headers[ACCEPT_RANGES], "bytes");
         assert_eq!(first_headers[TRANSFER_ENCODING], "chunked");
         assert!(!encoded.is_empty());
 
@@ -2577,6 +2673,7 @@ pub(crate) mod tests {
             ACCEPT_RANGES,
             CONTENT_LENGTH,
             CONTENT_TYPE,
+            TRANSFER_ENCODING,
         };
 
         let _guard = runtime_test_lock().await;
@@ -2610,7 +2707,8 @@ pub(crate) mod tests {
             send(Method::HEAD, format!("/{track_id}?{mp3_query}")).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[CONTENT_TYPE], "audio/mpeg");
-        assert_eq!(headers[ACCEPT_RANGES], "none");
+        assert_eq!(headers[ACCEPT_RANGES], "bytes");
+        assert_eq!(headers[TRANSFER_ENCODING], "chunked");
         assert!(
             headers.get(CONTENT_LENGTH).is_none(),
             "a transcode's length is unknown, not zero"
@@ -2891,6 +2989,21 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Whether `response` sends the source file of the track `prepare_streamable_track` made in
+    /// `test_dir` as it is, by its length.
+    fn sends_the_source(
+        response: &axum::http::Response<axum::body::Body>,
+        test_dir: &std::path::Path,
+    ) -> bool {
+        let size = std::fs::metadata(test_dir.join("integration_track.flac"))
+            .expect("the track's source")
+            .len();
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_LENGTH)
+            .is_some_and(|length| *length == size.to_string())
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn stream_keeps_direct_copy_when_knobs_ask_for_no_downward_change() -> anyhow::Result<()>
     {
@@ -2922,12 +3035,8 @@ pub(crate) mod tests {
             .map_err(|err| anyhow::anyhow!("stream failed: {err:?}"))?;
 
             assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(
-                response
-                    .headers()
-                    .get(axum::http::header::ACCEPT_RANGES)
-                    .and_then(|v| v.to_str().ok()),
-                Some("bytes"),
+            assert!(
+                sends_the_source(&response, &test_dir),
                 "sample_rate_hz={sample_rate_hz} channels={channels} asks for no downsample or downmix, so the source must still be served byte-exact"
             );
         }

@@ -860,7 +860,7 @@ struct PlaybackUrlQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Adds `wait_for_transcode=true` to `stream_url`, so a transcode still being encoded is sent only once it is complete, with its length and byte ranges. Defaults to false."
+            description = "Adds `wait_for_transcode=true` to `stream_url`, so a transcode still being encoded is sent only once it is complete, with its length, even to a request with no `Range`, which otherwise streams it chunked as it is written. Defaults to false."
         )
     )]
     #[serde(default)]

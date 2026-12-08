@@ -21,6 +21,142 @@ pub(crate) fn assets() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/assets/transcoding")
 }
 
+/// A WAV of a 44.1 kHz stereo sweep of `seconds` seconds.
+pub(crate) fn sweep_wav(seconds: usize) -> (Input, Vec<u8>) {
+    let input = Input {
+        name: "the fed sweep",
+        clip: Clip {
+            signal: Signal::Sweep,
+            rate: 44_100,
+            channels: 2,
+            frames: 44_100 * seconds,
+        },
+    };
+    let data: Vec<u8> = input
+        .clip
+        .quantized(16)
+        .into_iter()
+        .flat_map(|sample| (sample as i16).to_le_bytes())
+        .collect();
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + data.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(2_u16.to_le_bytes());
+    wav.extend(44_100_u32.to_le_bytes());
+    wav.extend((44_100_u32 * 4).to_le_bytes());
+    wav.extend(4_u16.to_le_bytes());
+    wav.extend(16_u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend((data.len() as u32).to_le_bytes());
+    wav.extend(data);
+    (input, wav)
+}
+
+/// A WAV header and this many seconds of [`sweep_wav`]'s audio.
+pub(crate) fn held_from(seconds: usize) -> usize {
+    44 + 44_100 * 4 * seconds
+}
+
+/// A FIFO an encode reads a WAV from: the bytes before a point at once, and the rest once it is
+/// released or dropped. An encode of a held input can't finish, so whatever joins it meanwhile
+/// joins a running encode.
+pub(crate) struct GatedInput {
+    path: PathBuf,
+    opened: Option<tokio::sync::oneshot::Receiver<()>>,
+    release: Option<std::sync::mpsc::Sender<()>>,
+}
+
+/// A FIFO at `path` that an encode reads `wav` from, holding back the bytes from `held_from`.
+pub(crate) fn gated_input(path: &Path, wav: Vec<u8>, held_from: usize) -> GatedInput {
+    use std::io::Write;
+
+    use rustix::fs::{
+        CWD,
+        Mode,
+    };
+
+    rustix::fs::mkfifoat(CWD, path, Mode::RUSR | Mode::WUSR).expect("the FIFO is made");
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (opened, opening) = tokio::sync::oneshot::channel();
+    let fifo_path = path.to_path_buf();
+    std::thread::spawn(move || -> std::io::Result<()> {
+        // Blocks until an encode opens the FIFO to read it.
+        let mut fifo = std::fs::OpenOptions::new().write(true).open(fifo_path)?;
+        let _ = opened.send(());
+        fifo.write_all(&wav[..held_from])?;
+        let _ = released.recv();
+        // The encode may stop reading before the end, which fails this write.
+        fifo.write_all(&wav[held_from..])
+    });
+    GatedInput {
+        path: path.to_path_buf(),
+        opened: Some(opening),
+        release: Some(release),
+    }
+}
+
+impl GatedInput {
+    pub(crate) fn path(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+
+    /// Waits until an encode opens the FIFO, by which time the request that started the encode
+    /// reads it.
+    pub(crate) async fn opened(&mut self) {
+        if let Some(opening) = self.opened.take() {
+            opening.await.expect("an encode opens the FIFO");
+        }
+    }
+
+    /// Sends the rest of the input.
+    pub(crate) fn release(&mut self) {
+        self.release.take();
+    }
+}
+
+impl Drop for GatedInput {
+    fn drop(&mut self) {
+        let path = self.path();
+        FED_INPUTS
+            .lock()
+            .expect("fed inputs poisoned")
+            .retain(|(_, input)| *input != path);
+        // A reader of its own lets a feeder no encode opened the FIFO for end.
+        let _ = std::os::unix::fs::OpenOptionsExt::custom_flags(
+            std::fs::OpenOptions::new().read(true),
+            rustix::fs::OFlags::NONBLOCK.bits() as i32,
+        )
+        .open(&self.path);
+    }
+}
+
+/// Inputs fed to the next encode of a source in place of its file, by the source's path.
+static FED_INPUTS: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Feeds `input` to the next encode of the file at `source` in place of the file, below the
+/// checks of the source's version, so a request can be served from an encode a test holds.
+pub(crate) fn feed_next_encode(source: &Path, input: &GatedInput) {
+    let source = std::fs::canonicalize(source).expect("the source exists");
+    FED_INPUTS
+        .lock()
+        .expect("fed inputs poisoned")
+        .push((source, input.path()));
+}
+
+/// What an encode of `input_path` reads: the input fed in place of it, once, or the file.
+pub(crate) fn fed_input(input_path: String) -> String {
+    let Ok(source) = std::fs::canonicalize(&input_path) else {
+        return input_path;
+    };
+    let mut fed = FED_INPUTS.lock().expect("fed inputs poisoned");
+    match fed.iter().position(|(fed_source, _)| *fed_source == source) {
+        Some(at) => fed.remove(at).1,
+        None => input_path,
+    }
+}
+
 /// What an input holds, as `generate.py` synthesizes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Signal {

@@ -338,7 +338,7 @@ pub(crate) fn track_stream_options_interface() -> InterfaceDescriptor {
     descriptor.fields.push(option_field(
         "wait_for_transcode",
         Option::<bool>::luau_type(),
-        "Sends a transcode still being encoded only once it is complete, with its length and byte ranges, rather than streaming it as it is written. Playback starts only after the whole encode, however long it takes. A HEAD request never waits, so it answers without a length while the transcode is unfinished. Defaults to false.",
+        "Sends a transcode still being encoded only once it is complete, with its length, even to a request with no range or for `bytes=0-`, which otherwise streams it as it is written; a request for any other range waits regardless. Playback starts only after the whole encode, however long it takes. A HEAD request never waits, so it answers without a length while the transcode is unfinished. Defaults to false.",
     ));
     descriptor.fields.push(option_field(
         "public",

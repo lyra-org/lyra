@@ -12,6 +12,7 @@ mod knobs;
 mod outputs;
 mod ranges;
 mod routers;
+mod unfinished;
 
 use std::path::{
     Path,
@@ -21,6 +22,7 @@ use std::path::{
 use axum::http::{
     HeaderMap,
     Method,
+    StatusCode,
     header::CONTENT_TYPE,
 };
 
@@ -214,9 +216,49 @@ impl Library {
         target: DeliveryTarget,
     ) -> anyhow::Result<Delivered> {
         let label = format!("{} {options:?} {target:?}", track.key());
-        let response = super::track_response(
-            &Method::GET,
-            &HeaderMap::new(),
+        let (_, headers, body) = self
+            .answer(Method::GET, track, options, target, &HeaderMap::new())
+            .await?;
+        let content_type = headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        Ok(self.delivered(label, content_type, body))
+    }
+
+    /// The status, headers and body a `method` request for `track` with `request` headers is
+    /// answered with, served to `target` with `options` as a public plugin route serves it.
+    pub(super) async fn answer(
+        &self,
+        method: Method,
+        track: Track,
+        options: ServeTrackOptions,
+        target: DeliveryTarget,
+        request: &HeaderMap,
+    ) -> anyhow::Result<(StatusCode, HeaderMap, Vec<u8>)> {
+        let response = self
+            .respond(method, track, options, target, request)
+            .await?;
+        let (parts, body) = response.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX).await?;
+        Ok((parts.status, parts.headers, body.to_vec()))
+    }
+
+    /// The response to a `method` request for `track` with `request` headers, served to `target`
+    /// with `options` as a public plugin route serves it, before its body is read.
+    pub(super) async fn respond(
+        &self,
+        method: Method,
+        track: Track,
+        options: ServeTrackOptions,
+        target: DeliveryTarget,
+        request: &HeaderMap,
+    ) -> anyhow::Result<axum::http::Response<axum::body::Body>> {
+        let label = format!("{} {options:?} {target:?}", track.key());
+        super::track_response(
+            &method,
+            request,
             self.id(track),
             &TrackAccess::PublicPluginRoute(Caller::User("listener".to_string())),
             options,
@@ -224,15 +266,17 @@ impl Library {
             false,
         )
         .await
-        .map_err(|error| anyhow::anyhow!("{label}: {error:?}"))?;
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-        Ok(self.delivered(label, content_type, body.to_vec()))
+        .map_err(|error| anyhow::anyhow!("{label}: {error:?}"))
+    }
+
+    /// Drops every finished transcode, so the next request for one starts its encode afresh.
+    pub(super) fn evict_transcodes(&self) {
+        for entry in std::fs::read_dir(&STATE.boot.get().transcode_cache_dir)
+            .expect("the transcode cache is listed")
+        {
+            std::fs::remove_file(entry.expect("a cache entry").path())
+                .expect("a finished transcode is removed");
+        }
     }
 
     /// `body`, as FFmpeg reads it.

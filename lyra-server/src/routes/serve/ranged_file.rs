@@ -60,44 +60,58 @@ pub(crate) struct RangedFileBody {
     pub(crate) content_range: Option<HeaderValue>,
 }
 
-fn parse_range_header(value: &HeaderValue, size: u64) -> RangeParse {
-    let range = match value.to_str() {
-        Ok(range) => range,
-        Err(_) => return RangeParse::Invalid,
-    };
-    let Some(range_spec) = range.strip_prefix("bytes=") else {
-        return RangeParse::Invalid;
-    };
-    if range_spec.contains(',') {
-        return RangeParse::Invalid;
+/// One byte range as a `Range` header asks for it, before it is resolved against a body's size.
+#[derive(Debug, PartialEq, Eq)]
+enum ByteRange {
+    /// From `start` through `end`, or through the body's last byte without one.
+    From { start: u64, end: Option<u64> },
+    /// The body's last bytes, this many of them.
+    Suffix(u64),
+}
+
+impl ByteRange {
+    /// The single range `value` asks for, or `None` when it asks for several or doesn't parse.
+    fn parse(value: &HeaderValue) -> Option<Self> {
+        let range_spec = value.to_str().ok()?.strip_prefix("bytes=")?;
+        if range_spec.contains(',') {
+            return None;
+        }
+        let (start_str, end_str) = range_spec.split_once('-')?;
+        if start_str.is_empty() {
+            let suffix = end_str.parse::<u64>().ok()?;
+            return (suffix > 0).then_some(Self::Suffix(suffix));
+        }
+        let start = start_str.parse::<u64>().ok()?;
+        if end_str.is_empty() {
+            return Some(Self::From { start, end: None });
+        }
+        let end = end_str.parse::<u64>().ok()?;
+        (start <= end).then_some(Self::From {
+            start,
+            end: Some(end),
+        })
     }
-    let Some((start_str, end_str)) = range_spec.split_once('-') else {
+}
+
+/// Whether `range`, a `Range` header, asks for a whole body: from its first byte through its last.
+pub(crate) fn asks_for_whole_body(range: &HeaderValue) -> bool {
+    ByteRange::parse(range)
+        == Some(ByteRange::From {
+            start: 0,
+            end: None,
+        })
+}
+
+fn parse_range_header(value: &HeaderValue, size: u64) -> RangeParse {
+    let Some(range) = ByteRange::parse(value) else {
         return RangeParse::Invalid;
     };
     if size == 0 {
         return RangeParse::Invalid;
     }
-    if start_str.is_empty() {
-        let Ok(suffix) = end_str.parse::<u64>() else {
-            return RangeParse::Invalid;
-        };
-        if suffix == 0 {
-            return RangeParse::Invalid;
-        }
-        let end = size.saturating_sub(1);
-        let start = size.saturating_sub(suffix);
-        return RangeParse::Valid { start, end };
-    }
-    let Ok(start) = start_str.parse::<u64>() else {
-        return RangeParse::Invalid;
-    };
-    let end = if end_str.is_empty() {
-        size.saturating_sub(1)
-    } else {
-        let Ok(end) = end_str.parse::<u64>() else {
-            return RangeParse::Invalid;
-        };
-        end.min(size - 1)
+    let (start, end) = match range {
+        ByteRange::Suffix(suffix) => (size.saturating_sub(suffix), size - 1),
+        ByteRange::From { start, end } => (start, end.map_or(size - 1, |end| end.min(size - 1))),
     };
     if start > end {
         return RangeParse::Invalid;
@@ -434,6 +448,23 @@ mod tests {
     fn range_start_at_or_past_size_is_unsatisfiable() {
         assert_eq!(parse("bytes=1000-", 1000), None);
         assert_eq!(parse("bytes=1000-2000", 1000), None);
+    }
+
+    #[test]
+    fn only_an_open_range_from_the_first_byte_asks_for_the_whole_body() {
+        let whole = |range: &'static str| asks_for_whole_body(&HeaderValue::from_static(range));
+        assert!(whole("bytes=0-"));
+        for range in [
+            "bytes=0-1",
+            "bytes=0-99999999999",
+            "bytes=1-",
+            "bytes=-100",
+            "bytes=0-,5-",
+            "bytes= 0-",
+            "items=0-",
+        ] {
+            assert!(!whole(range), "{range}");
+        }
     }
 
     #[tokio::test]

@@ -427,11 +427,15 @@ impl TranscodeCache {
         let final_path = dir.join(format!("{}.{}", key.0, spec.extension));
         let input_unchanged = spec.input_unchanged;
         let input_path = spec.input_path.clone();
+        #[cfg(test)]
+        let encode_input = super::testing::fed_input(spec.input_path);
+        #[cfg(not(test))]
+        let encode_input = spec.input_path;
         let transcode = build_encode(
             self,
             &job,
             write_file,
-            spec.input_path,
+            encode_input,
             spec.start_ms,
             spec.end_ms,
             spec.configure,
@@ -1015,6 +1019,11 @@ impl EncodingTranscode {
         })
     }
 
+    /// The encode being read, which also names the file it finishes as.
+    pub(crate) fn encode(&self) -> EncodeId {
+        self.reader.job.encode
+    }
+
     /// Lets the encode run to the end even if every reader leaves, for a caller that will not
     /// get its response until it does.
     pub(crate) fn keep_running(&self) {
@@ -1111,12 +1120,12 @@ mod tests {
             TranscodeCapacity,
         },
         testing::{
-            Clip,
             Fidelity,
-            Input,
             Length,
             MAX_PRIMING,
-            Signal,
+            gated_input,
+            held_from,
+            sweep_wav,
         },
     };
     use lyra_transcode::{
@@ -1135,35 +1144,6 @@ mod tests {
             .join("tests/assets/metadata/integration_track.flac")
             .to_string_lossy()
             .into_owned()
-    }
-
-    /// A WAV of `seconds` of stereo noise, long enough that its encode is still running when a
-    /// test looks.
-    fn long_wav(dir: &Path, seconds: u32) -> anyhow::Result<String> {
-        let rate = 44_100_u32;
-        let data_len = rate * 4 * seconds;
-        let mut file = b"RIFF".to_vec();
-        file.extend((36 + data_len).to_le_bytes());
-        file.extend(b"WAVEfmt ");
-        file.extend(16_u32.to_le_bytes());
-        file.extend(1_u16.to_le_bytes());
-        file.extend(2_u16.to_le_bytes());
-        file.extend(rate.to_le_bytes());
-        file.extend((rate * 4).to_le_bytes());
-        file.extend(4_u16.to_le_bytes());
-        file.extend(16_u16.to_le_bytes());
-        file.extend(b"data");
-        file.extend(data_len.to_le_bytes());
-        let mut state = 0x2545_f491_u32;
-        file.extend((0..data_len).map(|_| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            state as u8
-        }));
-        let path = dir.join("long.wav");
-        std::fs::write(&path, file)?;
-        Ok(path.to_string_lossy().into_owned())
     }
 
     fn mp3_spec(input_path: String, bitrate_kbps: u32) -> EncodeSpec {
@@ -1340,20 +1320,22 @@ mod tests {
     async fn a_second_request_joins_the_running_encode() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let cache = Arc::new(TranscodeCache::with_budget(LARGE, ABANDONED_ENCODE_GRACE));
-        let input = long_wav(dir.path(), 60)?;
+        let (_, wav) = sweep_wav(10);
+        let mut input = gated_input(&dir.path().join("shared.wav"), wav, held_from(7));
         let key = CacheKey::of(&"shared");
 
-        let first = start(&cache, dir.path(), "shared", flac_spec(input.clone()));
-        let joined = cache.get_or_start(key.clone(), dir.path(), flac_spec(input), admit)?;
+        let first = start(&cache, dir.path(), "shared", flac_spec(input.path()));
+        let joined = cache.get_or_start(key.clone(), dir.path(), flac_spec(input.path()), admit)?;
         assert!(
             matches!(joined, Lookup::Encoding(_)),
-            "a minute of audio is still encoding, so the second request joins it"
+            "the held encode is still running, so the second request joins it"
         );
         assert_eq!(
             cache.next_part_id.load(Ordering::Relaxed),
             1,
             "one encode ran"
         );
+        input.release();
 
         let (first, joined) = tokio::join!(read_all(Lookup::Encoding(first)), read_all(joined));
         let (first, joined) = (first?, joined?);
@@ -1821,12 +1803,13 @@ mod tests {
             global: 1,
             per_user: 0,
         };
-        let input = long_wav(dir.path(), 60)?;
+        let (_, wav) = sweep_wav(10);
+        let mut input = gated_input(&dir.path().join("running.wav"), wav, held_from(7));
 
         let running = cache.get_or_start(
             CacheKey::of(&"running"),
             dir.path(),
-            flac_spec(input),
+            flac_spec(input.path()),
             || capacity.try_acquire(one, &Caller::User("listener".to_string())),
         )?;
         let refused = cache.get_or_start(
@@ -1841,6 +1824,7 @@ mod tests {
         let Lookup::Encoding(running) = running else {
             panic!("a new key starts an encode");
         };
+        input.release();
         running.finished().await?;
         drop(capacity.try_acquire(one, &Caller::User("listener".to_string()))?);
 
@@ -1859,65 +1843,6 @@ mod tests {
         assert!(failed.finished().await.is_err());
         drop(capacity.try_acquire(one, &Caller::User("listener".to_string()))?);
         Ok(())
-    }
-
-    /// A WAV of a 44.1 kHz stereo sweep of `seconds` seconds.
-    fn sweep_wav(seconds: usize) -> (Input, Vec<u8>) {
-        let input = Input {
-            name: "the fed sweep",
-            clip: Clip {
-                signal: Signal::Sweep,
-                rate: 44_100,
-                channels: 2,
-                frames: 44_100 * seconds,
-            },
-        };
-        let data: Vec<u8> = input
-            .clip
-            .quantized(16)
-            .into_iter()
-            .flat_map(|sample| (sample as i16).to_le_bytes())
-            .collect();
-        let mut wav = b"RIFF".to_vec();
-        wav.extend((36 + data.len() as u32).to_le_bytes());
-        wav.extend(b"WAVEfmt ");
-        wav.extend(16_u32.to_le_bytes());
-        wav.extend(1_u16.to_le_bytes());
-        wav.extend(2_u16.to_le_bytes());
-        wav.extend(44_100_u32.to_le_bytes());
-        wav.extend((44_100_u32 * 4).to_le_bytes());
-        wav.extend(4_u16.to_le_bytes());
-        wav.extend(16_u16.to_le_bytes());
-        wav.extend(b"data");
-        wav.extend((data.len() as u32).to_le_bytes());
-        wav.extend(data);
-        (input, wav)
-    }
-
-    /// A FIFO at `path` that an encode reads `wav` from: the bytes before `held_from` at once,
-    /// and the rest once the returned sender sends, or is dropped.
-    fn gated_input(path: &Path, wav: Vec<u8>, held_from: usize) -> std::sync::mpsc::Sender<()> {
-        use rustix::fs::{
-            CWD,
-            Mode,
-        };
-
-        rustix::fs::mkfifoat(CWD, path, Mode::RUSR | Mode::WUSR).expect("the FIFO is made");
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let path = path.to_path_buf();
-        std::thread::spawn(move || -> io::Result<()> {
-            let mut fifo = OpenOptions::new().write(true).open(path)?;
-            fifo.write_all(&wav[..held_from])?;
-            let _ = released.recv();
-            // The encode may stop reading before the end, which fails this write.
-            fifo.write_all(&wav[held_from..])
-        });
-        release
-    }
-
-    /// A WAV header and this many seconds of its audio.
-    fn held_from(seconds: usize) -> usize {
-        44 + 44_100 * 4 * seconds
     }
 
     type StreamedOutput = (
@@ -2304,8 +2229,15 @@ mod tests {
             per_user: 1,
         };
         let acquire = || capacity.try_acquire(limits, &user("amy"));
-        let input = long_wav(dir.path(), 60)?;
-        let waiting = start_with(&cache, dir.path(), "waited", flac_spec(input), acquire);
+        let (_, wav) = sweep_wav(10);
+        let mut input = gated_input(&dir.path().join("waited.wav"), wav, held_from(7));
+        let waiting = start_with(
+            &cache,
+            dir.path(),
+            "waited",
+            flac_spec(input.path()),
+            acquire,
+        );
         waiting.keep_running();
         let waited = Arc::clone(&waiting.reader.job);
         drop(waiting);
@@ -2320,8 +2252,9 @@ mod tests {
 
         assert!(
             waited.abort.load(Ordering::Acquire),
-            "a minute of audio is still encoding, so it is stopped for the next one"
+            "the held encode is stopped for the next one"
         );
+        input.release();
         next.finished().await?;
         let mut progress = waited.progress.subscribe();
         tokio::time::timeout(

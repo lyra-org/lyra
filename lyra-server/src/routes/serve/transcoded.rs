@@ -7,6 +7,7 @@ use axum::{
     body::Body,
     http::{
         HeaderMap,
+        HeaderValue,
         Method,
         Response,
         header,
@@ -46,8 +47,11 @@ use crate::{
 
 use super::{
     NO_STORE,
+    asks_for_whole_body,
     etag,
     head_body,
+    none_match_fails,
+    requested_range,
     track_file_response,
 };
 
@@ -81,9 +85,14 @@ fn cache_key(
 
 /// Serves the transcode `delivery` describes. A finished transcode is served from the cache with
 /// byte ranges and its length. Otherwise a stream follows the encode as it writes, unless it
-/// waits for the transcode, and a download waits for it to finish. Requests for the same transcode
-/// share one encode, and `HEAD` never starts one. Starting an encode takes a transcoding permit
-/// for `caller`; when none is free the request is refused with 429 rather than queued.
+/// waits for the transcode or asks for a range other than the whole body, and a download waits
+/// for it to finish; a request that waits is then served as a finished transcode is. Requests
+/// for the same transcode share one encode, and `HEAD` never starts one. Its bytes are the same
+/// whichever way they are served, but for header fields the muxer rewrites in place once the
+/// encode ends, such as a WAV header's lengths: a request following the encode may get their
+/// provisional values, and gets no ETag, so a client can't combine it with a later range.
+/// Starting an encode takes a transcoding permit for `caller`; when none is free the request is
+/// refused with 429 rather than queued.
 pub(super) async fn transcoded_response(
     method: &Method,
     headers: &HeaderMap,
@@ -94,7 +103,7 @@ pub(super) async fn transcoded_response(
     wait_for_transcode: bool,
 ) -> Result<Response<Body>, AppError> {
     let streaming = target.is_streaming();
-    let follow_encode = streaming && !wait_for_transcode;
+    let may_follow = streaming && !wait_for_transcode;
     let key = cache_key(&source, &delivery, target);
     let cache = STATE.generation().transcode_cache.clone();
 
@@ -107,7 +116,7 @@ pub(super) async fn transcoded_response(
             Some(ready) => {
                 ready_response(method, &key, ready, delivery.content_type, headers).await
             }
-            None => unfinished_head_response(delivery.content_type, follow_encode),
+            None => unfinished_response(delivery.content_type, may_follow, head_body()),
         };
     }
 
@@ -142,12 +151,17 @@ pub(super) async fn transcoded_response(
         Lookup::Ready(ready) => {
             ready_response(method, &key, ready, delivery.content_type, headers).await
         }
-        Lookup::Encoding(encoding) if follow_encode => {
-            let mut encoding = encoding;
-            encoding.started().await?;
-            encoding_stream_response(delivery.content_type, streamed_body(encoding.into_stream()))
-        }
-        Lookup::Encoding(encoding) => {
+        Lookup::Encoding(mut encoding) => {
+            // The ETag its finished file will carry.
+            let running = etag::transcode(&key, encoding.encode());
+            if may_follow && follows_encode(method, headers, &running) {
+                encoding.started().await?;
+                return unfinished_response(
+                    delivery.content_type,
+                    true,
+                    streamed_body(encoding.into_stream()),
+                );
+            }
             // Nothing is sent until the file is complete, so the encode must not depend on the
             // client still waiting: a retry then finds it finished or further along.
             encoding.keep_running();
@@ -155,6 +169,20 @@ pub(super) async fn transcoded_response(
             ready_response(method, &key, ready, delivery.content_type, headers).await
         }
     }
+}
+
+/// Whether a stream request may follow, as it writes, the running encode whose finished file's
+/// ETag is `running`: it asks for no range, or for the whole body, and has no `If-Match` nor an
+/// `If-None-Match` naming the encode, which are answered as the finished file answers them, as a
+/// response following the encode carries no ETag. Any other request is served once the encode
+/// finishes. A range under an `If-Range`, or an `If-None-Match`, that names only other encodes
+/// stands for none, as it would on the finished file.
+fn follows_encode(method: &Method, headers: &HeaderMap, running: &HeaderValue) -> bool {
+    if headers.contains_key(header::IF_MATCH) || none_match_fails(headers, running) {
+        return false;
+    }
+    method != Method::GET
+        || requested_range(headers, Some(running), None).is_none_or(asks_for_whole_body)
 }
 
 /// Serves `ready`, the finished transcode of `key`, with the ETag of the encode that wrote it.
@@ -190,30 +218,94 @@ fn refusal_to_app_error(err: anyhow::Error) -> AppError {
     }
 }
 
-/// The headers a `GET` would answer with while the transcode is not finished, without its length.
-fn unfinished_head_response(
+/// The headers of a transcode that is not finished, without its length, as a `GET` without a
+/// range is answered: chunked when it follows the encode. Ranges are accepted, as a request for
+/// one is served once the encode finishes.
+fn unfinished_response(
     content_type: &str,
-    follow_encode: bool,
+    following: bool,
+    body: Body,
 ) -> Result<Response<Body>, AppError> {
-    if follow_encode {
-        return encoding_stream_response(content_type, head_body());
-    }
-    Ok(Response::builder()
+    let mut response = Response::builder()
         .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, NO_STORE)
         .header(header::PRAGMA, "no-cache")
-        .header(header::EXPIRES, "0")
-        .body(head_body())?)
+        .header(header::EXPIRES, "0");
+    if following {
+        response = response.header(header::TRANSFER_ENCODING, "chunked");
+    }
+    Ok(response.body(body)?)
 }
 
-fn encoding_stream_response(content_type: &str, body: Body) -> Result<Response<Body>, AppError> {
-    Ok(Response::builder()
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, NO_STORE)
-        .header(header::TRANSFER_ENCODING, "chunked")
-        .header(header::ACCEPT_RANGES, "none")
-        .header(header::PRAGMA, "no-cache")
-        .header(header::EXPIRES, "0")
-        .body(body)?)
+#[cfg(test)]
+mod tests {
+    use axum::http::header::{
+        IF_MATCH,
+        IF_NONE_MATCH,
+        IF_RANGE,
+        RANGE,
+    };
+
+    use super::*;
+    use crate::services::transcoding::cache::EncodeId;
+
+    #[test]
+    fn a_stream_follows_its_encode_unless_it_asks_for_part_of_it() {
+        let key = CacheKey::of(&"key");
+        let encode = EncodeId([7; 16]);
+        let running = etag::transcode(&key, encode);
+        let current = running.to_str().expect("an ASCII ETag");
+        let follows = |method: Method, request: &[(header::HeaderName, &str)]| {
+            let request = request
+                .iter()
+                .map(|(name, value)| (name.clone(), value.parse().expect("a header value")))
+                .collect::<HeaderMap>();
+            follows_encode(&method, &request, &running)
+        };
+
+        assert!(follows(Method::GET, &[]));
+        assert!(follows(Method::GET, &[(RANGE, "bytes=0-")]));
+        for range in [
+            "bytes=0-1",
+            "bytes=100-",
+            "bytes=10-19",
+            "bytes=-100",
+            "bytes=0-1,5-9",
+        ] {
+            assert!(!follows(Method::GET, &[(RANGE, range)]), "{range}");
+        }
+        assert!(
+            follows(
+                Method::GET,
+                &[(RANGE, "bytes=0-1"), (IF_RANGE, "\"another-encode\"")]
+            ),
+            "a range of another encode stands for none"
+        );
+        assert!(!follows(
+            Method::GET,
+            &[(RANGE, "bytes=0-1"), (IF_RANGE, current)]
+        ));
+        assert!(
+            follows(Method::POST, &[(RANGE, "bytes=0-1")]),
+            "only a GET is served a range"
+        );
+        let weak = format!("W/{current}");
+        for value in ["*", current, &weak, "\"another-encode\""] {
+            assert!(
+                !follows(Method::GET, &[(IF_MATCH, value)]),
+                "If-Match {value} is answered from the finished file"
+            );
+        }
+        for value in ["*", current, &weak] {
+            assert!(
+                !follows(Method::GET, &[(IF_NONE_MATCH, value)]),
+                "If-None-Match {value} names the encode, whose file answers it with 304"
+            );
+        }
+        assert!(
+            follows(Method::GET, &[(IF_NONE_MATCH, "\"another-encode\"")]),
+            "an If-None-Match naming only other encodes stands for none"
+        );
+    }
 }
