@@ -212,7 +212,8 @@ impl AudioWriter for SamplesWriter<'_> {
 
 /// Where a transcode's thread is.
 enum Outcome {
-    Running,
+    /// Running, with the values it keeps until it exits.
+    Running(Vec<Box<dyn Send>>),
     Ended(Result<()>),
     /// Ended, its outcome given out.
     Given,
@@ -237,7 +238,7 @@ impl TranscodeHandle {
     fn start(transcode: Transcode) -> Self {
         let abort = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
-            outcome: Mutex::new(Outcome::Running),
+            outcome: Mutex::new(Outcome::Running(Vec::new())),
             ended: Condvar::new(),
             frames: AtomicU64::new(0),
         });
@@ -248,7 +249,21 @@ impl TranscodeHandle {
                 let outcome =
                     catch_unwind(AssertUnwindSafe(|| run(transcode, &abort, &shared.frames)))
                         .unwrap_or(Err(Error::Panicked));
-                *shared.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Outcome::Ended(outcome);
+                // What it holds goes before it counts as ended, including what is handed to it
+                // meanwhile.
+                loop {
+                    let mut state = shared.outcome.lock().unwrap_or_else(|e| e.into_inner());
+                    let held = match &mut *state {
+                        Outcome::Running(held) => std::mem::take(held),
+                        Outcome::Ended(_) | Outcome::Given => Vec::new(),
+                    };
+                    if held.is_empty() {
+                        *state = Outcome::Ended(outcome);
+                        break;
+                    }
+                    drop(state);
+                    drop(held);
+                }
                 shared.ended.notify_all();
             })
         };
@@ -259,12 +274,30 @@ impl TranscodeHandle {
         }
     }
 
+    /// Keeps `value` until the transcode's thread exits, however long it outlives this handle
+    /// and an abort, then drops it there, before the transcode counts as ended. A value given
+    /// after the thread exited is dropped at once.
+    pub fn hold_until_exit(&self, value: impl Send + 'static) {
+        let mut outcome = self
+            .shared
+            .outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match &mut *outcome {
+            Outcome::Running(held) => held.push(Box::new(value)),
+            Outcome::Ended(_) | Outcome::Given => {
+                drop(outcome);
+                drop(value);
+            }
+        }
+    }
+
     pub fn wait(mut self) -> Result<()> {
         let shared = self.shared.clone();
         let outcome = shared.outcome.lock().unwrap_or_else(|e| e.into_inner());
         let outcome = shared
             .ended
-            .wait_while(outcome, |outcome| matches!(outcome, Outcome::Running))
+            .wait_while(outcome, |outcome| matches!(outcome, Outcome::Running(_)))
             .unwrap_or_else(|e| e.into_inner());
         self.give(outcome).unwrap_or(Ok(()))
     }
@@ -277,7 +310,7 @@ impl TranscodeHandle {
                 .outcome
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
-            Outcome::Running
+            Outcome::Running(_)
         )
     }
 
@@ -295,7 +328,7 @@ impl TranscodeHandle {
         let (outcome, _) = shared
             .ended
             .wait_timeout_while(outcome, timeout, |outcome| {
-                matches!(outcome, Outcome::Running)
+                matches!(outcome, Outcome::Running(_))
             })
             .unwrap_or_else(|e| e.into_inner());
         self.give(outcome)
@@ -304,8 +337,8 @@ impl TranscodeHandle {
     /// The outcome of a transcode that has ended, once its thread has exited.
     fn give(&mut self, mut outcome: MutexGuard<'_, Outcome>) -> Option<Result<()>> {
         let result = match std::mem::replace(&mut *outcome, Outcome::Given) {
-            Outcome::Running => {
-                *outcome = Outcome::Running;
+            running @ Outcome::Running(_) => {
+                *outcome = running;
                 return None;
             }
             Outcome::Ended(result) => result,
@@ -1710,6 +1743,106 @@ pub(crate) mod tests {
         let outcome = handle.wait_completion_timeout(Duration::from_secs(30));
         assert!(matches!(outcome, Some(Err(Error::Panicked))), "{outcome:?}");
         assert!(handle.is_finished());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An output whose first write blocks until it is let go, so its transcode heeds no abort
+    /// meanwhile, as one stuck on a hung disk would.
+    struct Stuck {
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Write for Stuck {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+                let _ = self.release.recv();
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_held_value_lives_until_the_thread_exits_however_its_abort_ends() {
+        let dir = scratch("held");
+        wav(&dir.join("tone.wav"), 8_000, &tone(8_000, 8_000));
+        let (entered, stuck) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let output = Output::stream(Stuck {
+            entered: Some(entered),
+            release: gate,
+        })
+        .audio_format(AudioFormat::Wav);
+        let handle = Transcode::new(dir.join("tone.wav"), output)
+            .start()
+            .expect("valid output");
+        let (held, watch) = std::sync::mpsc::channel::<()>();
+        handle.hold_until_exit(held);
+        stuck.recv().expect("the transcode writes");
+
+        let aborted = handle.abort_with_timeout(Duration::ZERO);
+
+        assert!(matches!(aborted, Err(Error::Timeout)), "{aborted:?}");
+        assert_eq!(
+            watch.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty),
+            "held while the thread runs"
+        );
+        drop(release);
+        assert_eq!(
+            watch.recv(),
+            Err(std::sync::mpsc::RecvError),
+            "dropped once it exits"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_held_value_is_dropped_before_the_outcome_is_given() {
+        let dir = scratch("held-outcome");
+        wav(&dir.join("tone.wav"), 8_000, &tone(8_000, 8_000));
+        let output = Output::stream(std::io::sink()).audio_format(AudioFormat::Wav);
+        let handle = Transcode::new(dir.join("tone.wav"), output)
+            .start()
+            .expect("valid output");
+        let (held, watch) = std::sync::mpsc::channel::<()>();
+        handle.hold_until_exit(held);
+
+        handle.wait().expect("the transcode succeeds");
+
+        assert_eq!(
+            watch.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_value_held_after_the_thread_exited_is_dropped_at_once() {
+        let dir = scratch("held-late");
+        wav(&dir.join("tone.wav"), 8_000, &tone(8_000, 8_000));
+        let output = Output::stream(std::io::sink()).audio_format(AudioFormat::Wav);
+        let mut handle = Transcode::new(dir.join("tone.wav"), output)
+            .start()
+            .expect("valid output");
+        assert!(
+            handle
+                .wait_completion_timeout(Duration::from_secs(60))
+                .is_some()
+        );
+        let (held, watch) = std::sync::mpsc::channel::<()>();
+
+        handle.hold_until_exit(held);
+
+        assert_eq!(
+            watch.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
