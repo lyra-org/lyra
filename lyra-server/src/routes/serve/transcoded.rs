@@ -162,9 +162,6 @@ pub(super) async fn transcoded_response(
                     streamed_body(encoding.into_stream()),
                 );
             }
-            // Nothing is sent until the file is complete, so the encode must not depend on the
-            // client still waiting: a retry then finds it finished or further along.
-            encoding.keep_running();
             let ready = encoding.finished().await?;
             ready_response(method, &key, ready, delivery.content_type, headers).await
         }
