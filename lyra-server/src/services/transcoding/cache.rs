@@ -211,11 +211,7 @@ struct Job {
     progress: watch::Sender<Progress>,
     readers: Mutex<Readers>,
     abort: AtomicBool,
-    /// The bytes this encode counts in the cache's `encoding_bytes`.
-    accounted: AtomicU64,
-    /// Set once the encode is finished or failed. Writes after that, from an encode thread that
-    /// outlived its abort, are refused.
-    settled: AtomicBool,
+    accounting: Mutex<Accounting>,
     /// Held while the encode runs, and given up as soon as it is asked to stop.
     permit: Mutex<Option<TranscodePermit>>,
     /// Read while a reader reads the part file, and written while the encode rewrites bytes it
@@ -232,6 +228,16 @@ impl Job {
         self.release_permit();
     }
 
+    /// Refuses further writes, and hands back the bytes it counted.
+    fn settle(&self) -> u64 {
+        let mut accounting = self
+            .accounting
+            .lock()
+            .expect("transcode accounting poisoned");
+        accounting.settled = true;
+        std::mem::take(&mut accounting.bytes)
+    }
+
     fn release_permit(&self) {
         drop(
             self.permit
@@ -240,6 +246,16 @@ impl Job {
                 .take(),
         );
     }
+}
+
+/// An encode's share of the cache's `encoding_bytes`. A write grows it, and the cache's count
+/// with it, under the same lock its end settles it under, so a write racing that end, from an
+/// encode thread that outlived its abort, is either counted before it is taken back or refused.
+#[derive(Default)]
+struct Accounting {
+    bytes: u64,
+    /// Set once the encode is finished or failed; writes after that are refused.
+    settled: bool,
 }
 
 #[derive(Default)]
@@ -406,8 +422,7 @@ impl TranscodeCache {
                 progress: watch::Sender::new(Progress::Encoding { written: 0 }),
                 readers: Mutex::default(),
                 abort: AtomicBool::new(false),
-                accounted: AtomicU64::new(0),
-                settled: AtomicBool::new(false),
+                accounting: Mutex::default(),
                 permit: Mutex::new(Some(permit)),
                 rewrite: RwLock::new(()),
             });
@@ -538,10 +553,9 @@ impl TranscodeCache {
     /// Settles `job` and releases what it held while it ran: its transcoding permit, and its
     /// bytes in the running encodes' count.
     fn release(&self, job: &Job) {
-        job.settled.store(true, Ordering::Release);
+        self.encoding_bytes
+            .fetch_sub(job.settle(), Ordering::AcqRel);
         job.release_permit();
-        let accounted = job.accounted.swap(0, Ordering::AcqRel);
-        self.encoding_bytes.fetch_sub(accounted, Ordering::AcqRel);
     }
 
     /// Hands the finished file to `job`'s readers, and keeps it when it fits the cache.
@@ -607,16 +621,24 @@ impl TranscodeCache {
     /// Counts `grown` more bytes written by `job`, evicting finished transcodes to make room.
     /// Refuses writes from a job already settled, and from one whose disk runs low on space.
     fn grow(&self, job: &Job, grown: u64) -> io::Result<()> {
-        if job.settled.load(Ordering::Acquire) {
-            return Err(io::Error::other("the transcode has already ended"));
-        }
-        let accounted = job.accounted.fetch_add(grown, Ordering::AcqRel);
+        let (accounted, encoding) = {
+            let mut accounting = job
+                .accounting
+                .lock()
+                .expect("transcode accounting poisoned");
+            if accounting.settled {
+                return Err(io::Error::other("the transcode has already ended"));
+            }
+            let accounted = accounting.bytes;
+            accounting.bytes += grown;
+            let encoding = self.encoding_bytes.fetch_add(grown, Ordering::AcqRel) + grown;
+            (accounted, encoding)
+        };
         if accounted / FREE_SPACE_CHECK_BYTES != (accounted + grown) / FREE_SPACE_CHECK_BYTES
             && let Some(dir) = job.part_path.parent()
         {
             self.keep_free_space(dir)?;
         }
-        let encoding = self.encoding_bytes.fetch_add(grown, Ordering::AcqRel) + grown;
         let budget = self.budget();
         // Running encodes that alone exceed the size will not be kept, so evicting finished
         // transcodes for them would gain nothing.
@@ -869,7 +891,8 @@ impl EncodeOutcome {
     }
 
     fn orphan(&self) {
-        self.job.settled.store(true, Ordering::Release);
+        // The cache whose count holds the bytes is gone.
+        self.job.settle();
         self.job.release_permit();
         remove_file(&self.job.part_path);
         self.job
@@ -1249,8 +1272,7 @@ mod tests {
             progress: watch::Sender::new(Progress::Encoding { written: 0 }),
             readers: Mutex::default(),
             abort: AtomicBool::new(false),
-            accounted: AtomicU64::new(0),
-            settled: AtomicBool::new(false),
+            accounting: Mutex::default(),
             permit: Mutex::new(None),
             rewrite: RwLock::new(()),
         }))
@@ -1449,6 +1471,46 @@ mod tests {
         Ok(())
     }
 
+    /// Whichever way writes from an encode thread that outlived its abort interleave with the
+    /// encode's end, the running count never dips below what is written, and ends at nothing.
+    #[test]
+    fn writes_racing_an_encodes_end_leave_nothing_counted() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = TranscodeCache::with_min_free_bytes(0);
+        for round in 0..200 {
+            let job = test_job(dir.path(), &format!("{round}.part"))?;
+            let started = std::sync::Barrier::new(4);
+            let writing = AtomicU64::new(2);
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        started.wait();
+                        while cache.grow(&job, 1).is_ok() {}
+                        writing.fetch_sub(1, Ordering::AcqRel);
+                    });
+                }
+                scope.spawn(|| {
+                    started.wait();
+                    while writing.load(Ordering::Acquire) > 0 {
+                        let counted = cache.encoding_bytes.load(Ordering::Acquire);
+                        assert!(
+                            counted < u64::MAX / 2,
+                            "round {round}: wrapped to {counted}"
+                        );
+                    }
+                });
+                started.wait();
+                cache.release(&job);
+            });
+            assert_eq!(
+                cache.encoding_bytes.load(Ordering::Acquire),
+                0,
+                "round {round}"
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(all(unix, not(target_vendor = "apple")))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stalled_encode_is_stopped() -> anyhow::Result<()> {
@@ -1612,6 +1674,14 @@ mod tests {
             dir_entries(dir.path()),
             vec![dir.path().join("growing.part")]
         );
+
+        full.fail(
+            &CacheKey::of(&"growing"),
+            &job,
+            TranscodeFailed::encode("the disk is full"),
+        );
+        assert_eq!(full.encoding_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(dir_entries(dir.path()), Vec::<PathBuf>::new());
         Ok(())
     }
 
@@ -2127,7 +2197,7 @@ mod tests {
         assert!(matches!(*job.progress.borrow(), Progress::Encoding { .. }));
 
         // The cache refuses every write that grows the file from here on.
-        job.settled.store(true, Ordering::Release);
+        job.accounting.lock().expect("accounting").settled = true;
         drop(release);
 
         let result = tokio::time::timeout(Duration::from_secs(30), encoding.finished()).await?;
