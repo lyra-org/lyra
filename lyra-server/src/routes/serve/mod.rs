@@ -20,6 +20,7 @@ use ranged_file::{
     RangedFileBody,
     asks_for_whole_body,
     build_ranged_body,
+    match_fails,
     none_match_fails,
     requested_range,
 };
@@ -173,7 +174,7 @@ const REVALIDATE: &str = "private, no-cache";
 
 /// How a whole track body is validated and cached, as the stream and download routes describe it.
 #[cfg(feature = "docgen")]
-const VALIDATION_DOCS: &str = "A source sent as it is and a finished transcode carry a strong `ETag` naming their exact bytes, with `Cache-Control: private, no-cache`, so a client may keep them but revalidates before each use. A `GET` or `HEAD` whose `If-None-Match` names the ETag, or is `*` alone, is answered 304 with the ETag, no body and no length once the request is authorized, before any `Range`; an `If-None-Match` that doesn't parse is ignored. Only a `GET` is served a `Range`, and under an `If-Range` only when it names the current ETag; the whole body is sent otherwise. A source keeps its ETag until its file changes, including a change of its owner or permissions, and one that changes while it is sent is cut short of its length; a finished transcode's ETag names the encode that wrote it, so the same transcode encoded again, as after the cache drops it, has another. A transcode still being encoded, and a source on a platform that can't tell one file from another put in its place, carry no ETag and must not be stored.";
+const VALIDATION_DOCS: &str = "A source sent as it is and a finished transcode carry a strong `ETag` naming their exact bytes, with `Cache-Control: private, no-cache`, so a client may keep them but revalidates before each use. A request whose `If-Match` is neither `*` alone nor lists the ETag, compared strongly, is answered 412 with no body once it is authorized, before any other condition; a body without an ETag matches only `*`, and an `If-Match` that doesn't parse matches nothing. A `GET` or `HEAD` whose `If-None-Match` names the ETag, or is `*` alone, is answered 304 with the ETag, no body and no length once the request is authorized, before any `Range`; an `If-None-Match` that doesn't parse is ignored. Only a `GET` is served a `Range`, and under an `If-Range` only when it names the current ETag; the whole body is sent otherwise. A source keeps its ETag until its file changes, including a change of its owner or permissions, and one that changes while it is sent is cut short of its length; a finished transcode's ETag names the encode that wrote it, so the same transcode encoded again, as after the cache drops it, has another. A transcode still being encoded, and a source on a platform that can't tell one file from another put in its place, carry no ETag and must not be stored.";
 
 /// A response carrying `ranged`, the body of a file served with byte ranges.
 fn ranged_response(
@@ -280,8 +281,8 @@ async fn source_file_response(
 }
 
 /// Serves a whole track body, an open `file` of `size` bytes whose strong ETag is `etag`, with
-/// `final_check` run before its last bytes are sent. A `GET` or `HEAD` whose `If-None-Match`
-/// names the ETag is answered with 304. Only a `GET` is served a range, and under an `If-Range`
+/// `final_check` run before its last bytes are sent. A request whose `If-Match` doesn't name the
+/// ETag is answered with 412, and a `GET` or `HEAD` whose `If-None-Match` names it with 304. Only a `GET` is served a range, and under an `If-Range`
 /// only when it names the ETag. A body without an ETag is answered unconditionally and must not
 /// be stored.
 async fn track_file_response(
@@ -293,6 +294,9 @@ async fn track_file_response(
     etag: Option<HeaderValue>,
     final_check: Option<FinalCheck>,
 ) -> Result<Response<Body>, AppError> {
+    if match_fails(headers, etag.as_ref()) {
+        return precondition_failed();
+    }
     if let Some(etag) = &etag
         && (method == Method::GET || method == Method::HEAD)
         && none_match_fails(headers, etag)
@@ -319,6 +323,14 @@ async fn track_file_response(
         response.headers_mut().insert(header::ETAG, etag);
     }
     Ok(response)
+}
+
+/// The answer to a request whose `If-Match` names no current version of the body.
+fn precondition_failed() -> Result<Response<Body>, AppError> {
+    Ok(Response::builder()
+        .status(StatusCode::PRECONDITION_FAILED)
+        .header(header::CACHE_CONTROL, NO_STORE)
+        .body(Body::empty())?)
 }
 
 pub(crate) async fn open_file_response_with_cache_control(
@@ -2335,6 +2347,84 @@ pub(crate) mod tests {
         assert_eq!(second.len(), first.len());
         let (status, _, _) = send_with_headers(Method::GET, uri, &[(IF_NONE_MATCH, &etag)]).await?;
         assert_eq!(status, StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(test_dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_if_match_naming_no_current_version_fails() -> anyhow::Result<()> {
+        use axum::http::header::{
+            ETAG,
+            IF_MATCH,
+            RANGE,
+        };
+
+        let _guard = runtime_test_lock().await;
+        let test_dir = initialize_test_runtime().await?;
+        let track_id = prepare_streamable_track(&test_dir).await?;
+        let headers = create_user_with_permissions("if-match-listener", vec![]).await?;
+        let source_query = playback_url_query(&track_id, &headers, "stream_url", "").await?;
+        let source = format!("/{track_id}?{source_query}");
+        let stale = "\"another-version\"";
+
+        let (_, served, _) = send(Method::GET, source.clone()).await?;
+        let current = served[ETAG].to_str()?.to_string();
+        let weak = format!("W/{current}");
+        for (method, if_match, answered) in [
+            (Method::GET, current.as_str(), StatusCode::OK),
+            (Method::GET, "*", StatusCode::OK),
+            (Method::GET, stale, StatusCode::PRECONDITION_FAILED),
+            (Method::GET, weak.as_str(), StatusCode::PRECONDITION_FAILED),
+            (Method::HEAD, stale, StatusCode::PRECONDITION_FAILED),
+        ] {
+            let (status, _, _) =
+                send_with_headers(method.clone(), source.clone(), &[(IF_MATCH, if_match)]).await?;
+            assert_eq!(status, answered, "{method} {if_match}");
+        }
+
+        let mp3_query = playback_url_query(
+            &track_id,
+            &headers,
+            "stream_url",
+            "format=mp3&bitrate_bps=96000",
+        )
+        .await?;
+        let transcode = format!("/{track_id}?{mp3_query}");
+        for (if_match, answered) in [
+            (stale, StatusCode::PRECONDITION_FAILED),
+            ("*", StatusCode::OK),
+        ] {
+            let (status, _, _) =
+                send_with_headers(Method::HEAD, transcode.clone(), &[(IF_MATCH, if_match)]).await?;
+            assert_eq!(
+                status, answered,
+                "HEAD of an unfinished transcode: {if_match}"
+            );
+        }
+        let (status, _, body) = send_with_headers(
+            Method::GET,
+            transcode.clone(),
+            &[(IF_MATCH, stale), (RANGE, "bytes=1000-")],
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::PRECONDITION_FAILED,
+            "a stale If-Match fails against the running encode"
+        );
+        assert!(body.is_empty());
+        // Followed to its end, so it is finished.
+        send(Method::GET, transcode.clone()).await?;
+        let (_, finished, _) = send(Method::HEAD, transcode.clone()).await?;
+        let encoded = finished[ETAG].to_str()?.to_string();
+        let (status, _, _) = send_with_headers(
+            Method::GET,
+            transcode,
+            &[(IF_MATCH, &encoded), (RANGE, "bytes=1000-")],
+        )
+        .await?;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
 
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())

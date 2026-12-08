@@ -18,6 +18,7 @@ use axum::http::header::{
     CONTENT_LENGTH,
     CONTENT_RANGE,
     ETAG,
+    IF_MATCH,
     IF_NONE_MATCH,
     RANGE,
     TRANSFER_ENCODING,
@@ -385,6 +386,7 @@ async fn a_conditional_request_for_a_running_encode_is_answered_as_its_file_is()
     for (at, (precondition, value, answered, follows)) in [
         (IF_NONE_MATCH, "\"another-encode\"", StatusCode::OK, true),
         (IF_NONE_MATCH, "*", StatusCode::NOT_MODIFIED, false),
+        (IF_MATCH, "*", StatusCode::OK, false),
     ]
     .into_iter()
     .enumerate()
@@ -412,5 +414,22 @@ async fn a_conditional_request_for_a_running_encode_is_answered_as_its_file_is()
         assert_eq!(headers.contains_key(ETAG), !follows, "{label}");
         library.evict_transcodes();
     }
+
+    // Answered while the encode is held, so without waiting for it.
+    let _input = hold_next_encode(&library, FLAC_SOURCE, "fed-stale.wav");
+    let stale = HeaderMap::from_iter([(IF_MATCH, "\"another-encode\"".parse()?)]);
+    let (status, _, body) = tokio::time::timeout(
+        Duration::from_secs(60),
+        library.answer(
+            Method::GET,
+            FLAC_SOURCE,
+            request("mp3", None),
+            DeliveryTarget::Stream,
+            &stale,
+        ),
+    )
+    .await??;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert!(body.is_empty());
     Ok(())
 }

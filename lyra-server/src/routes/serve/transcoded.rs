@@ -50,7 +50,9 @@ use super::{
     asks_for_whole_body,
     etag,
     head_body,
+    match_fails,
     none_match_fails,
+    precondition_failed,
     requested_range,
     track_file_response,
 };
@@ -116,6 +118,8 @@ pub(super) async fn transcoded_response(
             Some(ready) => {
                 ready_response(method, &key, ready, delivery.content_type, headers).await
             }
+            // Its ETag isn't known until the encode ends.
+            None if match_fails(headers, None) => precondition_failed(),
             None => unfinished_response(delivery.content_type, may_follow, head_body()),
         };
     }
@@ -154,6 +158,9 @@ pub(super) async fn transcoded_response(
         Lookup::Encoding(mut encoding) => {
             // The ETag its finished file will carry.
             let running = etag::transcode(&key, encoding.encode());
+            if match_fails(headers, Some(&running)) {
+                return precondition_failed();
+            }
             if may_follow && follows_encode(method, headers, &running) {
                 encoding.started().await?;
                 return unfinished_response(

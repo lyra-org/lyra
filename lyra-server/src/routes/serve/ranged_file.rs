@@ -21,6 +21,7 @@ use axum::http::{
     StatusCode,
     header::{
         ETAG,
+        IF_MATCH,
         IF_NONE_MATCH,
         IF_RANGE,
         LAST_MODIFIED,
@@ -145,23 +146,53 @@ pub(crate) fn requested_range<'a>(
 /// `HEAD` is answered with 304: it is `*` alone, or lists the same entity tag, weak or not. Its
 /// field lines are one list, and a list that doesn't parse is ignored, as if it were absent.
 pub(crate) fn none_match_fails(request: &HeaderMap, etag: &HeaderValue) -> bool {
-    let mut lines = request.get_all(IF_NONE_MATCH).iter().peekable();
-    if lines.peek().is_none() {
+    let Some(list) = tag_list(request, &IF_NONE_MATCH) else {
         return false;
-    }
-    let list = lines
-        .map(HeaderValue::as_bytes)
-        .collect::<Vec<_>>()
-        .join(&b","[..]);
+    };
     if list.trim_ascii() == b"*" {
         return true;
     }
-    entity_tags(&list).is_some_and(|tags| tags.contains(&etag.as_bytes()))
+    entity_tags(&list).is_some_and(|tags| tags.iter().any(|tag| tag.quoted == etag.as_bytes()))
 }
 
-/// The entity tags of an `If-None-Match` list, each quoted and without any `W/`, or `None` when
-/// the list doesn't parse: tags separated by commas, with optional whitespace and empty elements.
-fn entity_tags(mut list: &[u8]) -> Option<Vec<&[u8]>> {
+/// Whether `request`'s `If-Match` fails for the body whose strong ETag is `etag`, so it is
+/// answered with 412: it is not `*` alone, and lists no strong entity tag the same as the ETag,
+/// which a body without one never has. Its field lines are one list, and a list that doesn't
+/// parse names nothing.
+pub(crate) fn match_fails(request: &HeaderMap, etag: Option<&HeaderValue>) -> bool {
+    let Some(list) = tag_list(request, &IF_MATCH) else {
+        return false;
+    };
+    if list.trim_ascii() == b"*" {
+        return false;
+    }
+    !entity_tags(&list).is_some_and(|tags| {
+        tags.iter()
+            .any(|tag| !tag.weak && etag.is_some_and(|etag| tag.quoted == etag.as_bytes()))
+    })
+}
+
+/// The field lines of `request`'s `name` joined into one list, or `None` without any.
+fn tag_list(request: &HeaderMap, name: &axum::http::HeaderName) -> Option<Vec<u8>> {
+    let mut lines = request.get_all(name).iter().peekable();
+    lines.peek()?;
+    Some(
+        lines
+            .map(HeaderValue::as_bytes)
+            .collect::<Vec<_>>()
+            .join(&b","[..]),
+    )
+}
+
+/// An entity tag of a list: the tag in its quotes, and whether it was marked weak.
+struct EntityTag<'a> {
+    quoted: &'a [u8],
+    weak: bool,
+}
+
+/// The entity tags of an `If-Match` or `If-None-Match` list, or `None` when the list doesn't
+/// parse: tags separated by commas, with optional whitespace and empty elements.
+fn entity_tags(mut list: &[u8]) -> Option<Vec<EntityTag<'_>>> {
     let mut tags = Vec::new();
     loop {
         list = list.trim_ascii_start();
@@ -173,7 +204,10 @@ fn entity_tags(mut list: &[u8]) -> Option<Vec<&[u8]>> {
             }
             Some(_) => {}
         }
-        let tag = list.strip_prefix(b"W/").unwrap_or(list);
+        let (tag, weak) = match list.strip_prefix(b"W/") {
+            Some(tag) => (tag, true),
+            None => (list, false),
+        };
         let closing = tag
             .strip_prefix(b"\"")?
             .iter()
@@ -183,7 +217,7 @@ fn entity_tags(mut list: &[u8]) -> Option<Vec<&[u8]>> {
         if !opaque.iter().all(|&byte| byte == 0x21 || byte >= 0x23) || opaque.contains(&0x7f) {
             return None;
         }
-        tags.push(tag);
+        tags.push(EntityTag { quoted: tag, weak });
         list = rest.trim_ascii_start();
         match list.split_first() {
             None => return Some(tags),
@@ -411,6 +445,43 @@ mod tests {
         let asked = request(&[(RANGE, "bytes=100-"), (IF_RANGE, "\"v2\"")]);
         let settled = settle_if_range(&asked, &validators);
         assert!(settled.contains_key(RANGE) && !settled.contains_key(IF_RANGE));
+    }
+
+    #[test]
+    fn if_match_needs_the_body_strongly_named_or_a_star() {
+        let etag = HeaderValue::from_static("\"v2\"");
+        let fails = |values: &[&'static str], etag: Option<&HeaderValue>| {
+            let mut request = HeaderMap::new();
+            for value in values {
+                request.append(IF_MATCH, HeaderValue::from_static(value));
+            }
+            match_fails(&request, etag)
+        };
+        let current = Some(&etag);
+        assert!(!fails(&[], current));
+        assert!(!fails(&["\"v2\""], current));
+        assert!(!fails(&["*"], current));
+        assert!(!fails(&["\"v1\", \"v2\""], current), "anywhere in a list");
+        assert!(
+            !fails(&["\"v1\"", "\"v2\""], current),
+            "in any of the headers"
+        );
+        assert!(fails(&["\"v1\""], current));
+        assert!(fails(&["W/\"v2\""], current), "compared strongly");
+        assert!(
+            fails(&["\"v2"], current),
+            "a list that doesn't parse names nothing"
+        );
+        assert!(
+            fails(&["\"v1\", *"], current),
+            "a star in a list is no star"
+        );
+        assert!(
+            fails(&["\"v2\""], None),
+            "a body without an ETag matches no tag"
+        );
+        assert!(!fails(&["*"], None));
+        assert!(!fails(&[], None));
     }
 
     #[test]
