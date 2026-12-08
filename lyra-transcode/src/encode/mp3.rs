@@ -104,6 +104,11 @@ impl Mp3 {
         })
     }
 
+    /// The samples each frame holds.
+    pub(crate) fn frame_samples(&self) -> u32 {
+        self.frame_samples
+    }
+
     /// The Xing/Info tag to write over the stream's first frame, once it has ended.
     pub(crate) fn take_info_tag(&mut self) -> Option<Vec<u8>> {
         self.info_tag.take()

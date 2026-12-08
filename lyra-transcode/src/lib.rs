@@ -6,6 +6,7 @@
 //! Lyra's audio transcoding in Rust: a file's audio decoded with Symphonia, mixed and
 //! resampled, and encoded into the containers Lyra serves, HLS segments among them.
 
+mod bits;
 mod copy;
 mod encode;
 mod error;
@@ -35,6 +36,7 @@ pub use input::{
     aac_audio,
 };
 pub use job::{
+    HlsSegments,
     Transcode,
     TranscodeHandle,
     decode_pcm_s16,

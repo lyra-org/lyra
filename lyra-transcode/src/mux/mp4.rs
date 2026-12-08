@@ -21,10 +21,7 @@ use crate::{
     encode::{
         EncodedPacket,
         PacketEncoder,
-        aac::{
-            self,
-            Aac,
-        },
+        aac::Aac,
         alac::Alac,
         flac::Flac,
         opus::Opus,
@@ -36,8 +33,8 @@ use crate::{
 pub(crate) enum Mp4Encoder {
     Aac(Box<Aac>),
     Alac(Box<Alac>),
-    Flac(Flac),
-    Opus(Opus),
+    Flac(Box<Flac>),
+    Opus(Box<Opus>),
 }
 
 impl Mp4Encoder {
@@ -45,20 +42,15 @@ impl Mp4Encoder {
         match self {
             Self::Aac(encoder) => encoder.as_mut(),
             Self::Alac(encoder) => encoder.as_mut(),
-            Self::Flac(encoder) => encoder,
-            Self::Opus(encoder) => encoder,
+            Self::Flac(encoder) => encoder.as_mut(),
+            Self::Opus(encoder) => encoder.as_mut(),
         }
     }
 
     /// The track of the packets so far: for FLAC, whose STREAMINFO counts them, of those.
     pub(crate) fn track(&self) -> Result<Track> {
         let track = match self {
-            Self::Aac(encoder) => mp4::aac::Config::from_audio_specific_config(
-                encoder.audio_specific_config(),
-                Some(aac::DELAY),
-            )
-            .map(Track::from)
-            .map_err(|error| Error::Encode(format!("MP4 AAC: {error}")))?,
+            Self::Aac(encoder) => encoder.track()?,
             Self::Alac(encoder) => mp4::alac::Config::from_magic_cookie(&encoder.magic_cookie())
                 .map(Track::from)
                 .map_err(|error| Error::Encode(format!("MP4 ALAC: {error}")))?,

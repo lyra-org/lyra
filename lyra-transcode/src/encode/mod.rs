@@ -49,7 +49,7 @@ pub(crate) fn channels(codec: AudioCodec, requested: usize) -> usize {
     let requested = requested.max(1);
     match codec {
         AudioCodec::Mp3 => requested.min(2),
-        AudioCodec::Aac => match requested {
+        AudioCodec::Aac | AudioCodec::HeAac => match requested {
             7 => 6,
             n => n.min(8),
         },
@@ -64,7 +64,7 @@ pub(crate) fn layout(codec: AudioCodec, count: usize) -> Layout {
     use Position as P;
     match (codec, count) {
         (AudioCodec::Vorbis | AudioCodec::Opus, _) => vorbis_layout(count),
-        (AudioCodec::Aac, 4) => Layout::Positioned(vec![
+        (AudioCodec::Aac | AudioCodec::HeAac, 4) => Layout::Positioned(vec![
             P::FRONT_LEFT,
             P::FRONT_RIGHT,
             P::FRONT_CENTER,
@@ -167,7 +167,11 @@ pub(crate) fn probe(output: &Output, sample_rate_hz: u32, channels: u32) -> Opti
     let settings = Settings::resolve(output, sample_rate_hz, channels as usize, None);
     let bitrate_bps = match settings.codec {
         AudioCodec::Mp3 => mp3::config(&settings, false, None).ok()?.1,
-        AudioCodec::Aac => aac::config(&settings, chelys::aac::Framing::Raw).ok()?.1,
+        AudioCodec::Aac | AudioCodec::HeAac => {
+            aac::config(&settings, chelys::aac::Framing::Raw, None)
+                .ok()?
+                .1
+        }
         AudioCodec::Vorbis => vorbis::vorbis_config(&settings).ok()?.1,
         AudioCodec::Opus => Some(opus::bitrate_bps(&settings)),
         _ => None,
@@ -213,6 +217,18 @@ mod tests {
             probed.is_some_and(|bps| bps < 512_000),
             "AAC lowers what an 8 kHz mono frame can't hold: {probed:?}"
         );
+        let he_aac = output(AudioFormat::M4a, AudioCodec::HeAac);
+        assert_eq!(
+            probe(he_aac, 44_100, 2),
+            Some(EncoderProbe { bitrate_bps: None }),
+            "HE-AAC has a default but no target asked for"
+        );
+        let he_aac = output(AudioFormat::M4a, AudioCodec::HeAac).audio_abr_bitrate_kbps(1);
+        let probed = probe(he_aac, 44_100, 2).and_then(|probe| probe.bitrate_bps);
+        assert!(
+            probed.is_some_and(|bps| bps > 1_000 && bps < 24_000),
+            "HE-AAC v2 raises a mean below its floor: {probed:?}"
+        );
         let opus = output(AudioFormat::Opus, AudioCodec::Opus).audio_bitrate_kbps(256);
         assert_eq!(
             probe(opus, 48_000, 2),
@@ -239,6 +255,8 @@ mod tests {
         assert_eq!(channels(AudioCodec::Mp3, 6), 2);
         assert_eq!(channels(AudioCodec::Aac, 7), 6);
         assert_eq!(channels(AudioCodec::Aac, 10), 8);
+        assert_eq!(channels(AudioCodec::HeAac, 7), 6);
+        assert_eq!(channels(AudioCodec::HeAac, 1), 1);
         assert_eq!(channels(AudioCodec::Opus, 10), 10);
         assert_eq!(channels(AudioCodec::PcmS16Le, 10), 10);
     }

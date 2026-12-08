@@ -33,7 +33,7 @@ use crate::{
 };
 
 /// The samples of each channel a frame codes, as the reference encoder's default.
-const BLOCK_SIZE: usize = 4_096;
+pub(crate) const BLOCK_SIZE: usize = 4_096;
 const MIN_STREAMINFO_BLOCK: u16 = 16;
 
 /// The STREAMINFO metadata block's data (RFC 9639, clause 8.2).

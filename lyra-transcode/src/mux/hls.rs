@@ -7,8 +7,10 @@
 //!
 //! A segment is cut before the packet that ends past the middle of the next boundary, a
 //! multiple of the segment duration: the packet whose start lies nearest it, up to the count of
-//! segments [`hls_segment_count`](crate::hls_segment_count) gives the rendition's length. MP3's
-//! encoder begins a frame's main data in itself at the same packets, so that each segment
+//! segments [`hls_segment_count`](crate::hls_segment_count) gives the rendition's length, and
+//! [`Timeline`] counts those cuts ahead of the packets, for the playlist to list. MP3's
+//! encoder begins a frame's main data in itself at the same packets, and HE-AAC's sends the
+//! headers of its spectral band replication and parametric stereo in them, so that each segment
 //! decodes alone. Each file is written whole under a temporary name and then renamed, so that a
 //! file present is complete; a fragmented rendition's init segment comes before its first
 //! segment.
@@ -31,7 +33,6 @@ use chelys::mp4::{
 use super::{
     AudioWriter,
     ts::{
-        AdtsHeader,
         StreamType,
         TsMuxer,
     },
@@ -42,6 +43,7 @@ use crate::{
     encode::{
         EncodedPacket,
         PacketEncoder,
+        aac::Aac,
     },
     output::HlsTarget,
 };
@@ -154,7 +156,7 @@ impl Cutter {
 /// A rendition's packets, cut into segments.
 pub(crate) enum Segmenter {
     Ts(TsSegmenter),
-    Fmp4(Fmp4Segmenter),
+    Fmp4(Box<Fmp4Segmenter>),
 }
 
 impl Segmenter {
@@ -173,26 +175,18 @@ impl Segmenter {
     }
 }
 
-/// MPEG-TS segments of MP3 frames or AAC in ADTS.
+/// MPEG-TS segments of MP3 frames.
 pub(crate) struct TsSegmenter {
     muxer: TsMuxer,
     files: SegmentFiles,
     cutter: Cutter,
-    /// The ADTS header to give each raw AAC packet, where packets come without one.
-    adts: Option<AdtsHeader>,
     segment: Vec<u8>,
-    frame: Vec<u8>,
     position: u64,
     segment_start: u64,
 }
 
 impl TsSegmenter {
-    pub(crate) fn new(
-        stream_type: StreamType,
-        sample_rate: u32,
-        adts: Option<AdtsHeader>,
-        files: SegmentFiles,
-    ) -> Self {
+    pub(crate) fn new(stream_type: StreamType, sample_rate: u32, files: SegmentFiles) -> Self {
         let mut muxer = TsMuxer::new(stream_type, sample_rate);
         let mut segment = Vec::new();
         muxer.start_segment(&mut segment);
@@ -200,9 +194,7 @@ impl TsSegmenter {
             muxer,
             cutter: files.cutter(),
             files,
-            adts,
             segment,
-            frame: Vec::new(),
             position: 0,
             segment_start: 0,
         }
@@ -221,16 +213,7 @@ impl TsSegmenter {
             self.end_segment()?;
             self.muxer.start_segment(&mut self.segment);
         }
-        let frame = match &self.adts {
-            Some(header) => {
-                self.frame.clear();
-                header.write(packet.len(), &mut self.frame);
-                self.frame.extend_from_slice(packet);
-                &self.frame
-            }
-            None => packet,
-        };
-        self.muxer.frame(frame, self.position, &mut self.segment);
+        self.muxer.frame(packet, self.position, &mut self.segment);
         self.position += u64::from(samples);
         Ok(())
     }
@@ -243,35 +226,166 @@ impl TsSegmenter {
     }
 }
 
+/// The packets the writer of `track`'s fragments holds, and the samples at the start of the
+/// stream its segments are cut after: Opus's segments, and those of AAC of a known delay, start
+/// on the presentation's multiples of their duration, after the pre-skip or the delay. The
+/// writer holds the latest packet of either, which may end past the input.
+fn track_cut(track: &Track) -> Result<(usize, u64)> {
+    match track {
+        Track::Opus(config) => Ok((1, u64::from(config.pre_skip()))),
+        Track::Aac(config) => Ok(match config.delay() {
+            Some(delay) => (1, u64::from(delay)),
+            None => (0, 0),
+        }),
+        Track::Flac(_) | Track::Alac(_) => Ok((0, 0)),
+        _ => Err(Error::InvalidOutputSpec(
+            "no fMP4 segments of this codec".to_string(),
+        )),
+    }
+}
+
+/// Where the packets of an encoded rendition fall on its timeline, in its timescale: each
+/// lasts `packet`, but the last may end early, its segments are cut on the timeline from
+/// `cut_delay` into the stream, and its edit, if any, presents the stream from `edit` into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Timeline {
+    pub(crate) packet: u64,
+    pub(crate) cut_delay: u64,
+    pub(crate) edit: u64,
+}
+
+impl Timeline {
+    /// Of `track`'s packets of `packet` samples, as [`Fmp4Segmenter::new`] cuts them.
+    pub(crate) fn of_track(track: &Track, packet: u64) -> Result<Self> {
+        let (_, delay) = track_cut(track)?;
+        Ok(Self {
+            packet,
+            cut_delay: delay,
+            edit: delay,
+        })
+    }
+
+    /// Of `encoder`'s AAC, as [`Fmp4Segmenter::aac`] cuts it.
+    pub(crate) fn of_aac(encoder: &Aac) -> Self {
+        Self {
+            packet: u64::from(encoder.frame_samples()),
+            cut_delay: 0,
+            edit: u64::from(encoder.delay()),
+        }
+    }
+
+    /// Of MPEG-TS segments of packets of `packet` samples, cut from the start of the stream.
+    pub(crate) fn of_ts(packet: u64) -> Self {
+        Self {
+            packet,
+            cut_delay: 0,
+            edit: 0,
+        }
+    }
+
+    /// The packets, by index, before which a rendition presenting `length` samples is cut
+    /// every `period`, as a segmenter cuts them, up to `limit` cuts, a step for each. They are
+    /// counted of packets whose last ends with the length: a stream whose last packets run on
+    /// past it, as an encoder's padding does, is cut there the same, and its segmenter makes no
+    /// more cuts than counted.
+    fn cuts(&self, period: u64, length: u64, limit: u64) -> Vec<u64> {
+        let packet = self.packet.max(1);
+        let end = self.edit + length;
+        let packets = end.div_ceil(packet);
+        // The start of the packet at `index`, doubled, on the timeline cuts are made on, and
+        // its duration added.
+        let reach = |index: u64| {
+            let duration = if index + 1 == packets {
+                end - index * packet
+            } else {
+                packet
+            };
+            2 * (index * packet).saturating_sub(self.cut_delay) + duration
+        };
+        let mut cuts = Vec::new();
+        let mut next = 1;
+        while (cuts.len() as u64) < limit {
+            let bound = 2 * next * period;
+            // The first packet reaching past the boundary, of those that last `packet`.
+            let index = if packet > bound {
+                0
+            } else {
+                (bound + 2 * self.cut_delay - packet) / (2 * packet) + 1
+            };
+            if index >= packets || (index + 1 == packets && reach(index) <= bound) {
+                break;
+            }
+            if index > 0 {
+                cuts.push(index);
+            }
+            next = reach(index).div_ceil(2 * period);
+        }
+        cuts
+    }
+
+    /// The segments a rendition presenting `length` samples makes, cut every `period`, of at
+    /// most `limit`: as many as there are packets to cut them before.
+    pub(crate) fn segments(&self, period: u64, length: u64, limit: u64) -> u64 {
+        self.cuts(period, length, limit.saturating_sub(1)).len() as u64 + 1
+    }
+
+    /// The samples each of the `count` segments of a rendition of `length` samples presents,
+    /// cut every `period` as a segmenter cuts them: from where its edit presents the packet
+    /// each starts with to where it presents the next segment's, the first from the start and
+    /// the last to the end.
+    pub(crate) fn presented(&self, period: u64, length: u64, count: u64) -> Vec<u64> {
+        let mut bounds = vec![0];
+        bounds.extend(
+            self.cuts(period, length, count.saturating_sub(1))
+                .into_iter()
+                .map(|index| (index * self.packet).saturating_sub(self.edit).min(length)),
+        );
+        bounds.push(length);
+        bounds.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    }
+}
+
 /// fMP4 segments, each one fragment, after an init segment.
 pub(crate) struct Fmp4Segmenter {
     writer: Box<FragmentedWriter>,
     files: SegmentFiles,
     cutter: Cutter,
-    /// Whether the writer holds each packet until the next, as of a stream that ends with
-    /// padding: a fragment ended after a packet is pushed then ends before it.
-    holds: bool,
-    /// The samples a decoder's output starts with before the input, which segments are cut
-    /// after.
+    /// The latest packets the writer holds until the next comes, of a stream that ends with
+    /// padding, so that the last can end with the input: a fragment ended after a packet is
+    /// pushed ends before as many packets.
+    held: usize,
+    /// The samples at the start of the stream that its segments are cut after.
     delay: u64,
+    /// Where a segment is to be cut before a packet pushed already: how many more packets to
+    /// push before the writer has taken every packet before it, and no other.
+    cut_in: Option<usize>,
     fragments: Vec<Vec<u8>>,
     position: u64,
 }
 
 impl Fmp4Segmenter {
-    /// Segments of `track`, which `files` gives in the track's timescale. With `trim`, the
-    /// rendition presents only the samples of the files' length, after the delay its edit
-    /// leaves out, and not the padding of the last packet.
+    /// Segments of `track`, FLAC, ALAC, Opus or AAC-LC, which `files` gives in the track's
+    /// timescale.
+    /// With `trim`, the rendition presents only the samples of the files' length, after the
+    /// delay its edit leaves out, and not the padding of the last packet.
     pub(crate) fn new(track: Track, trim: bool, files: SegmentFiles) -> Result<Self> {
-        let (holds, delay) = match &track {
-            Track::Opus(config) => (true, u64::from(config.pre_skip())),
-            Track::Flac(_) | Track::Alac(_) => (false, 0),
-            _ => {
-                return Err(Error::InvalidOutputSpec(
-                    "no fMP4 segments of this codec".to_string(),
-                ));
-            }
-        };
+        let (held, delay) = track_cut(&track)?;
+        Self::cut(track, held, delay, trim, files)
+    }
+
+    /// Segments of `encoder`'s AAC, presenting only the samples of the files' length. Under
+    /// HE-AAC, the encoder is to send its headers in the frames that start nearest each multiple
+    /// of the segment duration, counted as it counts them: from the start of its output, its
+    /// delay included, which the segments are then cut on.
+    pub(crate) fn aac(encoder: &Aac, files: SegmentFiles) -> Result<Self> {
+        // The writer holds the latest packet, or the latest two under SBR, whose last may lie
+        // wholly past the input's end.
+        let held = if encoder.sbr() { 2 } else { 1 };
+        let delay = Timeline::of_aac(encoder).cut_delay;
+        Self::cut(encoder.track()?, held, delay, true, files)
+    }
+
+    fn cut(track: Track, held: usize, delay: u64, trim: bool, files: SegmentFiles) -> Result<Self> {
         // The fragments end only where a segment is cut.
         let mut options = FragmentOptions::default().manual();
         if trim && let Some(length) = files.length {
@@ -283,8 +397,9 @@ impl Fmp4Segmenter {
             writer,
             cutter: files.cutter(),
             files,
-            holds,
+            held,
             delay,
+            cut_in: None,
             fragments: Vec::new(),
             position: 0,
         })
@@ -296,17 +411,24 @@ impl Fmp4Segmenter {
 
     fn push(&mut self, packet: &[u8], samples: u32) -> Result<()> {
         let start = self.position.saturating_sub(self.delay);
-        let cut = self.cutter.cuts_before(start, u64::from(samples)) && self.files.may_cut();
+        if self.cutter.cuts_before(start, u64::from(samples)) && self.files.may_cut() {
+            self.cut_in = Some(self.held);
+        }
         let fragments = &mut self.fragments;
         let mut sink = |bytes: &[u8], _: FragmentInfo| fragments.push(bytes.to_vec());
-        if cut && !self.holds {
+        if self.cut_in == Some(0) {
             self.writer.end_fragment(&mut sink);
+            self.cut_in = None;
         }
         self.writer
             .push_with_duration(packet, samples, &mut sink)
             .map_err(|error| Error::Encode(format!("fMP4: {error}")))?;
-        if cut && self.holds {
-            self.writer.end_fragment(&mut sink);
+        if let Some(pushes) = &mut self.cut_in {
+            *pushes -= 1;
+            if *pushes == 0 {
+                self.writer.end_fragment(&mut sink);
+                self.cut_in = None;
+            }
         }
         self.position += u64::from(samples);
         self.write_fragments()
@@ -390,6 +512,47 @@ mod tests {
             let start = frame * 1_152;
             assert!(2 * start + 1_152 > 2 * boundary);
             assert!(2 * start < 2 * boundary + 1_152);
+        }
+    }
+
+    /// The cuts a timeline counts are those a cutter makes of its packets, the last ending
+    /// with the length.
+    #[test]
+    fn a_timeline_cuts_where_its_packets_are_cut() {
+        for (packet, cut_delay, edit) in [
+            (1_152, 0, 0),
+            (4_096, 0, 0),
+            (960, 312, 312),
+            (2_048, 0, 3_587),
+            (5_000, 0, 0),
+            (13_000, 700, 0),
+        ] {
+            let timeline = Timeline {
+                packet,
+                cut_delay,
+                edit,
+            };
+            for period in [1_000, 6_000, 264_600] {
+                for length in (0..40_000).step_by(997).chain([264_600 * 3 + 17]) {
+                    let end = edit + length;
+                    let mut cutter = Cutter::new(period);
+                    let walked: Vec<u64> = (0..end.div_ceil(packet))
+                        .filter(|&index| {
+                            let start = index * packet;
+                            let duration = packet.min(end - start);
+                            cutter.cuts_before(start.saturating_sub(cut_delay), duration)
+                        })
+                        .collect();
+                    let case = (packet, cut_delay, edit, period, length);
+                    assert_eq!(timeline.cuts(period, length, u64::MAX), walked, "{case:?}");
+                    let limit = walked.len() as u64 / 2;
+                    assert_eq!(
+                        timeline.cuts(period, length, limit),
+                        &walked[..limit as usize],
+                        "{case:?}"
+                    );
+                }
+            }
         }
     }
 

@@ -6,6 +6,9 @@
 //! Reading a file's audio: its container, chosen by the type lofty reads it as, and its
 //! decoder.
 
+pub(crate) mod adts;
+pub(crate) mod flac;
+mod mpeg;
 pub(crate) mod opus;
 
 use std::{
@@ -51,13 +54,8 @@ use symphonia::{
             FormatReader,
             SeekMode,
             SeekTo,
+            SeekedTo,
             TrackType,
-            well_known::{
-                FORMAT_ID_ADTS,
-                FORMAT_ID_MP1,
-                FORMAT_ID_MP2,
-                FORMAT_ID_MP3,
-            },
         },
         io::{
             MediaSourceStream,
@@ -71,7 +69,6 @@ use symphonia::{
         },
     },
     default::formats::{
-        AdtsReader,
         AiffReader,
         FlacReader,
         IsoMp4Reader,
@@ -138,6 +135,13 @@ pub(crate) struct Source {
     /// delay out, which a seek can't go back to: given again where a seek's pre-roll reaches
     /// the start. `None` where they hold more than a source keeps.
     head: Option<Vec<Packet>>,
+    /// Whether the container doesn't count the stream's frames, which its reader estimates
+    /// from the first frames' bitrate: ADTS, and MPEG audio whose first frame holds no Xing,
+    /// Info or VBRI frame count.
+    pub(crate) uncounted: bool,
+    /// The AudioSpecificConfig of an ADTS stream, which its reader gives none of: made of its
+    /// first frame, where that describes one.
+    adts_config: Option<Vec<u8>>,
 }
 
 /// What a packet decoded to.
@@ -182,7 +186,8 @@ impl Source {
         let mut file = File::open(path).map_err(Error::ReadInput)?;
         // A file is opened once, so that a pipe's audio is read whole: the start a type is
         // guessed from is read again from a regular file, and kept for the decoder of a pipe.
-        let (file_type, head, mss) = if file.metadata().map_err(Error::ReadInput)?.is_file() {
+        let regular = file.metadata().map_err(Error::ReadInput)?.is_file();
+        let (file_type, head, mss) = if regular {
             let file_type = guess_file_type(BufReader::new(&mut file))?;
             let mut head = [0; 4];
             file.rewind().map_err(Error::ReadInput)?;
@@ -204,13 +209,32 @@ impl Source {
                 MediaSourceStream::new(Box::new(source), Default::default()),
             )
         };
+        // An ADTS stream's first frame, read apart from the reader, which keeps neither its
+        // profile nor a program_config_element() in place of a channel configuration.
+        let adts_frame = match file_type {
+            FileType::Aac if regular => {
+                adts::first_frame(File::open(path).map_err(Error::ReadInput)?)
+            }
+            FileType::Aac => adts::first_frame(Cursor::new(&head)),
+            _ => Ok(None),
+        }
+        .map_err(Error::ReadInput)?;
+        let uncounted = match file_type {
+            FileType::Aac => true,
+            FileType::Mpeg if regular => {
+                !mpeg::counts_frames(File::open(path).map_err(Error::ReadInput)?)
+                    .map_err(Error::ReadInput)?
+            }
+            FileType::Mpeg => !mpeg::counts_frames(Cursor::new(&head)).map_err(Error::ReadInput)?,
+            _ => false,
+        };
         let ogg = head.starts_with(b"OggS");
         let options = FormatOptions::default();
         let reader: Box<dyn FormatReader> = match file_type {
             FileType::Vorbis | FileType::Opus => Box::new(OggReader::try_new(mss, options)?),
             FileType::Flac if ogg => Box::new(OggReader::try_new(mss, options)?),
             FileType::Flac => Box::new(FlacReader::try_new(mss, options)?),
-            FileType::Aac => Box::new(AdtsReader::try_new(mss, options)?),
+            FileType::Aac => Box::new(adts::AdtsReader::try_new(mss)?),
             FileType::Mpeg => Box::new(MpaReader::try_new(mss, options)?),
             FileType::Mp4 => Box::new(IsoMp4Reader::try_new(mss, options)?),
             FileType::Wav => Box::new(WavReader::try_new(mss, options)?),
@@ -221,10 +245,14 @@ impl Source {
                 )));
             }
         };
-        Self::from_reader(reader)
+        let mut source = Self::from_reader(reader, uncounted)?;
+        source.adts_config = adts_frame.and_then(|frame| adts::audio_specific_config(&frame).ok());
+        Ok(source)
     }
 
-    fn from_reader(reader: Box<dyn FormatReader>) -> Result<Self> {
+    /// The source of the track `reader` reads, whose length the reader estimates where
+    /// `uncounted`.
+    fn from_reader(reader: Box<dyn FormatReader>, uncounted: bool) -> Result<Self> {
         let track = reader
             .default_track(TrackType::Audio)
             .ok_or(Error::NoAudioStream)?;
@@ -237,14 +265,8 @@ impl Source {
         let time_base = track
             .time_base
             .or_else(|| TimeBase::try_from_recip(track_rate));
-        // The readers of ADTS and of MPEG audio estimate a stream's length from its first
-        // frames' bitrate, unless an MP3's header counts its frames, which is not told apart.
-        let counted = !matches!(
-            reader.format_info().format,
-            FORMAT_ID_ADTS | FORMAT_ID_MP1 | FORMAT_ID_MP2 | FORMAT_ID_MP3
-        );
-        let num_frames = track.num_frames.filter(|_| counted);
-        let duration = track.duration.filter(|_| counted);
+        let num_frames = track.num_frames.filter(|_| !uncounted);
+        let duration = track.duration.filter(|_| !uncounted);
 
         let (decoder, codec, sample_rate) = if params.codec == CODEC_ID_OPUS {
             let decoder = opus::Decoder::new(&params)?;
@@ -305,6 +327,8 @@ impl Source {
             lost_to: None,
             pending: VecDeque::new(),
             head: None,
+            adts_config: None,
+            uncounted,
         };
         if codec == SourceCodec::Aac {
             source.settle()?;
@@ -341,8 +365,7 @@ impl Source {
     fn settle(&mut self) -> Result<()> {
         const MAX_PACKETS: usize = 8;
         while self.pending.len() < MAX_PACKETS {
-            let Some(packet) = read_packet(&mut *self.reader, self.track_id, &mut self.decoder)?
-            else {
+            let Some(packet) = self.read_packet()? else {
                 break;
             };
             let Decoder::Symphonia { decoder, .. } = &mut self.decoder else {
@@ -375,7 +398,7 @@ impl Source {
         let mut bytes = 0;
         loop {
             if head.len() == self.pending.len() {
-                match read_packet(&mut *self.reader, self.track_id, &mut self.decoder)? {
+                match self.read_packet()? {
                     Some(packet) => self.pending.push_back(packet),
                     None => break,
                 }
@@ -450,27 +473,38 @@ impl Source {
         self.frame(packet.pts)
     }
 
-    /// Goes to the packet that holds `frame`, for packets copied as they are.
-    pub(crate) fn seek_packet(&mut self, frame: u64) {
+    /// The frames a source not yet read holds before the first it presents, as an edit list
+    /// leaves an encoder's delay out: where its first packet starts before its timeline does.
+    pub(crate) fn priming(&self) -> u64 {
+        self.pending
+            .front()
+            .map_or(0, |packet| (-self.packet_start(packet)).max(0) as u64)
+    }
+
+    /// Goes to the packet that holds `frame`, for packets copied as they are. A source that
+    /// can't seek is read from where it is; one that fails to read on the way fails.
+    pub(crate) fn seek_packet(&mut self, frame: u64) -> Result<()> {
         let to = SeekTo::Timestamp {
             ts: Timestamp::new(self.timestamp(frame)),
             track_id: self.track_id,
         };
-        if self.reader.seek(SeekMode::Accurate, to).is_ok() {
+        if seeked(self.reader.seek(SeekMode::Accurate, to))?.is_some() {
             self.reset();
         }
+        Ok(())
     }
 
     /// Goes back far enough before `frame` that the frames from it on decode as the whole
     /// stream's do. A source that can't seek is read from its start. Fails where that reaches
-    /// back to a start it didn't keep the packets before.
+    /// back to a start it didn't keep the packets before, or the stream fails to read on the
+    /// way.
     pub(crate) fn seek(&mut self, frame: u64) -> Result<()> {
         let from = frame.saturating_sub(self.pre_roll);
         let to = SeekTo::Timestamp {
             ts: Timestamp::new(self.timestamp(from)),
             track_id: self.track_id,
         };
-        let Ok(seeked) = self.reader.seek(SeekMode::Accurate, to) else {
+        let Some(seeked) = seeked(self.reader.seek(SeekMode::Accurate, to))? else {
             return Ok(());
         };
         self.reset();
@@ -491,12 +525,41 @@ impl Source {
         self.decoder.reset();
     }
 
+    /// The next packet of the track that the reader gives, starting the decoder over where the
+    /// reader asks. A stream whose length the reader estimates ends where its packets do, not
+    /// where the estimate trims them.
+    fn read_packet(&mut self) -> Result<Option<Packet>> {
+        loop {
+            match self.reader.next_packet() {
+                Ok(Some(mut packet)) if packet.track_id == self.track_id => {
+                    if self.uncounted
+                        && packet.trim_end > Duration::ZERO
+                        && let Some(frames) = mpeg::frame_samples(&packet.data)
+                    {
+                        packet.dur = Duration::new(frames.saturating_sub(packet.trim_start.get()));
+                        packet.trim_end = Duration::ZERO;
+                    }
+                    return Ok(Some(packet));
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(None),
+                Err(SymphoniaError::IoError(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    return Ok(None);
+                }
+                Err(SymphoniaError::ResetRequired) => self.decoder.reset(),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     /// The next packet of the track, as the container holds it.
     pub(crate) fn next_packet(&mut self) -> Result<Option<Packet>> {
         if let Some(packet) = self.pending.pop_front() {
             return Ok(Some(packet));
         }
-        read_packet(&mut *self.reader, self.track_id, &mut self.decoder)
+        self.read_packet()
     }
 
     /// The next run of decoded audio, `None` at the end of the track. A packet that fails to
@@ -597,30 +660,42 @@ impl Source {
     /// The codec's own configuration, as the container gives it: an AudioSpecificConfig, a
     /// FLAC STREAMINFO block, an ALAC magic cookie or an Opus identification header.
     pub(crate) fn extra_data(&self) -> Option<&[u8]> {
-        self.params.extra_data.as_deref()
+        self.params
+            .extra_data
+            .as_deref()
+            .or(self.adts_config.as_deref())
     }
 }
 
-/// The next packet of `track_id` that `reader` gives, starting `decoder` over where the reader
-/// asks.
-fn read_packet(
-    reader: &mut dyn FormatReader,
-    track_id: u32,
-    decoder: &mut Decoder,
-) -> Result<Option<Packet>> {
+/// Where a seek went, or `None` where the reader can't seek there, which leaves the source
+/// read from where it is; a failure to read the stream on the way fails.
+fn seeked(result: symphonia::core::errors::Result<SeekedTo>) -> Result<Option<SeekedTo>> {
+    match result {
+        Ok(seeked) => Ok(Some(seeked)),
+        Err(SymphoniaError::SeekError(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Reads past the ID3v2 tags that begin `reader`, giving the bytes after them it read to tell,
+/// at most 10, which the stream goes on from.
+fn skip_id3v2(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::with_capacity(10);
     loop {
-        match reader.next_packet() {
-            Ok(Some(packet)) if packet.track_id == track_id => return Ok(Some(packet)),
-            Ok(Some(_)) => {}
-            Ok(None) => return Ok(None),
-            Err(SymphoniaError::IoError(error))
-                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                return Ok(None);
-            }
-            Err(SymphoniaError::ResetRequired) => decoder.reset(),
-            Err(error) => return Err(error.into()),
+        head.clear();
+        reader.by_ref().take(10).read_to_end(&mut head)?;
+        if head.len() < 10 || !head.starts_with(b"ID3") {
+            return Ok(head);
         }
+        // A syncsafe size, of the tag after its header, and a footer where flagged.
+        let size = head[6..10]
+            .iter()
+            .fold(0u64, |size, &byte| size << 7 | u64::from(byte & 0x7f));
+        let footer = if head[5] & 0x10 != 0 { 10 } else { 0 };
+        std::io::copy(
+            &mut reader.by_ref().take(size + footer),
+            &mut std::io::sink(),
+        )?;
     }
 }
 
@@ -792,7 +867,7 @@ mod tests {
     #[test]
     fn a_seek_to_a_packet_gives_each_packet_once() {
         let mut source = Source::open(&asset("aac.aac")).expect("opens");
-        source.seek_packet(44);
+        source.seek_packet(44).expect("seeks");
         let mut starts = Vec::new();
         while let Some(packet) = source.next_packet().expect("reads") {
             starts.push(source.packet_start(&packet));
@@ -850,7 +925,7 @@ mod tests {
     fn mp4(bytes: Vec<u8>) -> Source {
         let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
         let reader = IsoMp4Reader::try_new(mss, FormatOptions::default()).expect("reads");
-        Source::from_reader(Box::new(reader)).expect("opens")
+        Source::from_reader(Box::new(reader), false).expect("opens")
     }
 
     /// Where the first box of `kind` in `bytes` starts its contents, past its type.

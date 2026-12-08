@@ -135,13 +135,18 @@ FIXTURES = {
     "flac-24-96k.flac": ("sweep", 96000, 2, 24000, "s24", "flac", []),
     "flac-24-192k.flac": ("sweep", 192000, 2, 48000, "s24", "flac", []),
     "flac-51.flac": ("sweep", 48000, 6, 12000, "s16", "flac", []),
+    "flac-32.flac": ("sweep", 22050, 1, 4410, "s32", "flac", []),
+    "flac-variable.flac": ("sweep", 48000, 2, 24000, "s16", "flac", ["--blocksize=1024"]),
     "noise.flac": ("noise", 44100, 1, 11025, "s16", "flac", []),
     "sweep-long.flac": ("sweep", 22050, 1, 154350, "s16", "flac", []),
     "alac-16.m4a": ("sweep", 44100, 2, 22050, "s16", "ffmpeg", ["-c:a", "alac", "-f", "ipod"]),
     "alac-24.m4a": ("sweep", 48000, 2, 6000, "s24", "ffmpeg", ["-c:a", "alac", "-sample_fmt", "s32p", "-f", "ipod"]),
+    "alac-mono.m4a": ("sweep", 22050, 1, 11025, "s16", "ffmpeg", ["-c:a", "alac", "-f", "ipod"]),
+    "alac-51.m4a": ("sweep", 48000, 6, 4800, "s16", "ffmpeg", ["-c:a", "alac", "-f", "ipod"]),
     "wavpack.wv": ("sweep", 44100, 2, 22050, "s16", "wavpack", []),
     "mp3-cbr.mp3": ("sweep", 44100, 2, 44100, "s16", "lame", ["-b", "128", "--cbr"]),
     "mp3-vbr.mp3": ("sweep", 44100, 2, 44100, "s16", "lame", ["-V", "4"]),
+    "mp3-vbr-unindexed.mp3": ("sweep", 44100, 2, 88200, "s16", "lame", ["-V", "4", "-t"]),
     "noise.mp3": ("noise", 44100, 1, 44100, "s16", "lame", ["-b", "96", "--cbr"]),
     "aac.aac": ("sweep", 44100, 2, 44100, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "128k", "-f", "adts"]),
     "aac.m4a": ("sweep", 44100, 2, 44100, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "128k", "-metadata", "title=fixture", "-f", "ipod"]),
@@ -192,11 +197,11 @@ def encode(name, spec, scratch):
     if encoder == "ffmpeg":
         run(ffmpeg_input(raw, rate, channels, sample_format) + FFMPEG_OUTPUT + args + [out], commands)
     elif encoder == "flac":
-        bits = {"s16": "16", "s24": "24"}[sample_format]
+        bits = {"s16": "16", "s24": "24", "s32": "32"}[sample_format]
         run([
             "flac", "--silent", "--force", "-8", "--no-padding", "--no-seektable",
             "--force-raw-format", "--endian=little", "--sign=signed",
-            f"--channels={channels}", f"--bps={bits}", f"--sample-rate={rate}",
+            f"--channels={channels}", f"--bps={bits}", f"--sample-rate={rate}", *args,
             "-o", out, raw,
         ], commands)
     elif encoder == "lame":
@@ -225,7 +230,122 @@ def encode(name, spec, scratch):
     if name == "aac.m4a":
         add_itunsmpb(out, frames)
         commands.append(f"then an iTunSMPB freeform atom, written by {os.path.basename(__file__)}")
+    if name == "flac-variable.flac":
+        wide = os.path.join(scratch, "wide.flac")
+        run([
+            "flac", "--silent", "--force", "-8", "--no-padding", "--no-seektable",
+            "--force-raw-format", "--endian=little", "--sign=signed",
+            f"--channels={channels}", "--bps=16", f"--sample-rate={rate}", "--blocksize=4096",
+            "-o", wide, raw,
+        ], commands)
+        mix_blocks(out, wide, 4096)
+        commands.append(
+            f"then each run of 4096 samples taken by turns from the two, starting with the "
+            f"first's frames, and every frame numbered by its first sample, as variable blocking "
+            f"numbers them, by {os.path.basename(__file__)}"
+        )
     return commands
+
+
+def crc8(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
+
+
+def crc16(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x8005) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def coded_number(number):
+    """`number` in the UTF-8-like coding of FLAC frame headers."""
+    if number < 0x80:
+        return bytes([number])
+    continuations = next(n for n in range(1, 7) if number < 1 << (5 * n + 6))
+    lead = (0xFF00 >> (continuations + 1)) & 0xFF
+    out = [lead | (number >> (6 * continuations))]
+    out += [0x80 | ((number >> (6 * index)) & 0x3F) for index in reversed(range(continuations))]
+    return bytes(out)
+
+
+def flac_frames(path):
+    """The STREAMINFO block and the frames of the fixed-blocking FLAC at `path`, each frame as
+    its bytes, its header's end before the CRC-8, the length of its frame number and its block
+    size. The frames' positions come from ffprobe."""
+    with open(path, "rb") as file:
+        data = file.read()
+    positions = [int(line) for line in subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pos",
+         "-of", "csv=p=0", path],
+        check=True, capture_output=True, text=True,
+    ).stdout.split()]
+    frames = []
+    for index, start in enumerate(positions):
+        end = positions[index + 1] if index + 1 < len(positions) else len(data)
+        frame = data[start:end]
+        assert frame[0] == 0xFF and frame[1] == 0xF8, f"a fixed-blocking frame at {start}"
+        # The frame number's length, from its first byte's leading ones.
+        lead = frame[4]
+        length = 1 if lead < 0x80 else 8 - (lead ^ 0xFF).bit_length()
+        size_code = frame[2] >> 4
+        extra = {0b0110: 1, 0b0111: 2}.get(size_code, 0)
+        if size_code == 0b0110:
+            block = frame[4 + length] + 1
+        elif size_code == 0b0111:
+            block = struct.unpack(">H", frame[4 + length:6 + length])[0] + 1
+        else:
+            block = {0b0001: 192}.get(size_code) or (
+                576 << (size_code - 2) if size_code <= 0b0101 else 256 << (size_code - 8)
+            )
+        rate_code = frame[2] & 0x0F
+        rate_extra = {0b1100: 1, 0b1101: 2, 0b1110: 2}.get(rate_code, 0)
+        frames.append((frame, 4 + length + extra + rate_extra, length, block))
+    return data[:positions[0]], frames
+
+
+def mix_blocks(path, other, run):
+    """Rewrites the fixed-blocking FLAC at `path` as one of variable blocks: each `run` samples
+    taken by turns from its frames and from those of `other`, of the same audio in another
+    block size, starting with its own; every frame header's blocking bit set and its frame
+    number replaced by its first sample's, with both CRCs recomputed; and STREAMINFO's block
+    sizes those of the two, its frame sizes left unknown."""
+    head, narrow = flac_frames(path)
+    _, wide = flac_frames(other)
+    sources = [narrow, wide]
+    out = bytearray(head)
+    # STREAMINFO follows the marker and its block's header.
+    blocks = sorted({frames[0][3] for frames in sources})
+    out[8:12] = struct.pack(">HH", blocks[0], blocks[-1])
+    out[12:18] = bytes(6)
+    starts = [[], []]
+    for which, frames in enumerate(sources):
+        sample = 0
+        for frame in frames:
+            starts[which].append((sample, frame))
+            sample += frame[3]
+    total = sum(frame[3] for frame in narrow)
+    sample = 0
+    while sample < total:
+        which = (sample // run) % 2
+        frame, header_end, length, block = next(f for s, f in starts[which] if s == sample)
+        header = bytearray(frame[:4]) + coded_number(sample)
+        header[1] |= 0x01
+        header += frame[4 + length:header_end]
+        header.append(crc8(header))
+        body = bytearray(header) + frame[header_end + 1:-2]
+        body += struct.pack(">H", crc16(body))
+        out += body
+        sample += block
+    with open(path, "wb") as file:
+        file.write(out)
 
 
 def boxes(data, start, end):

@@ -93,6 +93,20 @@ sweep, 48000 Hz, 6 channels, 12000 frames, raw s16
 
     flac --silent --force -8 --no-padding --no-seektable --force-raw-format --endian=little --sign=signed --channels=6 --bps=16 --sample-rate=48000 -o flac-51.flac flac-51.flac.raw
 
+### flac-32.flac
+
+sweep, 22050 Hz, 1 channels, 4410 frames, raw s32
+
+    flac --silent --force -8 --no-padding --no-seektable --force-raw-format --endian=little --sign=signed --channels=1 --bps=32 --sample-rate=22050 -o flac-32.flac flac-32.flac.raw
+
+### flac-variable.flac
+
+sweep, 48000 Hz, 2 channels, 24000 frames, raw s16
+
+    flac --silent --force -8 --no-padding --no-seektable --force-raw-format --endian=little --sign=signed --channels=2 --bps=16 --sample-rate=48000 --blocksize=1024 -o flac-variable.flac flac-variable.flac.raw
+    flac --silent --force -8 --no-padding --no-seektable --force-raw-format --endian=little --sign=signed --channels=2 --bps=16 --sample-rate=48000 --blocksize=4096 -o wide.flac flac-variable.flac.raw
+    then each run of 4096 samples taken by turns from the two, starting with the first's frames, and every frame numbered by its first sample, as variable blocking numbers them, by generate.py
+
 ### noise.flac
 
 noise, 44100 Hz, 1 channels, 11025 frames, raw s16
@@ -117,6 +131,18 @@ sweep, 48000 Hz, 2 channels, 6000 frames, raw s24
 
     ffmpeg -nostdin -y -v error -f s24le -ar 48000 -ch_layout stereo -i alac-24.m4a.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a alac -sample_fmt s32p -f ipod alac-24.m4a
 
+### alac-mono.m4a
+
+sweep, 22050 Hz, 1 channels, 11025 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 22050 -ch_layout mono -i alac-mono.m4a.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a alac -f ipod alac-mono.m4a
+
+### alac-51.m4a
+
+sweep, 48000 Hz, 6 channels, 4800 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 48000 -ch_layout 5.1 -i alac-51.m4a.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a alac -f ipod alac-51.m4a
+
 ### wavpack.wv
 
 sweep, 44100 Hz, 2 channels, 22050 frames, raw s16
@@ -134,6 +160,12 @@ sweep, 44100 Hz, 2 channels, 44100 frames, raw s16
 sweep, 44100 Hz, 2 channels, 44100 frames, raw s16
 
     lame --quiet -r -s 44.1 --bitwidth 16 --signed --little-endian -m j -V 4 mp3-vbr.mp3.raw mp3-vbr.mp3
+
+### mp3-vbr-unindexed.mp3
+
+sweep, 44100 Hz, 2 channels, 88200 frames, raw s16
+
+    lame --quiet -r -s 44.1 --bitwidth 16 --signed --little-endian -m j -V 4 -t mp3-vbr-unindexed.mp3.raw mp3-vbr-unindexed.mp3
 
 ### noise.mp3
 

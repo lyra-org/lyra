@@ -28,6 +28,9 @@ pub(crate) struct Alac {
     buffer: Vec<u8>,
 }
 
+/// The frames each packet holds, but the last.
+pub(crate) const FRAMES_PER_PACKET: u32 = DEFAULT_FRAMES_PER_PACKET;
+
 impl Alac {
     pub(crate) fn new(settings: &Settings) -> Result<Self> {
         if !(1..=8).contains(&settings.channels) || !matches!(settings.bits, 16 | 24) {

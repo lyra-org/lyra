@@ -120,6 +120,11 @@ impl Opus {
         &self.head
     }
 
+    /// The samples at 48 kHz each packet lasts.
+    pub(crate) fn packet_samples(&self) -> u64 {
+        self.frame as u64 * u64::from(self.scale)
+    }
+
     /// The input's samples at 48 kHz, after the pre-skip.
     pub(crate) fn length(&self) -> u64 {
         self.frames_in * u64::from(self.scale)

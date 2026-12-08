@@ -44,8 +44,14 @@ use crate::{
         PacketEncoder,
         Settings,
         aac::Aac,
-        alac::Alac,
-        flac::Flac,
+        alac::{
+            self,
+            Alac,
+        },
+        flac::{
+            self,
+            Flac,
+        },
         mp3::Mp3,
         opus::{
             self,
@@ -68,6 +74,7 @@ use crate::{
             HlsWriter,
             SegmentFiles,
             Segmenter,
+            Timeline,
             TsSegmenter,
         },
         mp4::{
@@ -100,10 +107,13 @@ use crate::{
 
 /// The frames a run of silence is written in.
 const SILENCE_FRAMES: u64 = 4_096;
-/// The most silence a transcode writes where the source's audio is missing, in seconds: in a
-/// gap its packets leave, as where one fails to decode, or at the end of an HLS rendition whose
-/// source ends short of its length. Past it the source is taken as broken.
-pub(crate) const MAX_SILENCE_SECONDS: u64 = 6;
+/// The most silence a transcode writes for audio missing within the source, in seconds: in a gap
+/// its packets leave, as where they fail to decode. Past it the source is taken as broken.
+pub(crate) const MAX_GAP_SILENCE_SECONDS: u64 = 6;
+/// The most silence a transcode writes after the source's audio, where it ends short of the
+/// length the caller gave, in seconds: as where that length was estimated from a bitrate. Past
+/// it the length is taken as wrong.
+pub(crate) const MAX_TAIL_SILENCE_SECONDS: u64 = 60;
 
 pub struct Transcode {
     input: PathBuf,
@@ -353,9 +363,9 @@ fn run(transcode: Transcode, abort: &AtomicBool, frames: &AtomicU64) -> Result<(
     let rate = source.sample_rate;
     let start = start_ms.map_or(0, |ms| frame_at(ms, rate));
     let mut end = end_ms.map(|ms| frame_at(ms, rate));
-    // An HLS rendition's playlist lists the segments of its length, which its segments are to
+    // An HLS rendition's playlist lists segments of its length, which its segments are to
     // have exactly: the source's frames are cut there, and silence fills them out where the
-    // decoder ends short of it.
+    // decoder ends short of it. Its length gives the most segments it may have.
     let (fill_to, segments) = match &output.target {
         Target::Hls(target) => {
             end = end.or(source.frames);
@@ -429,11 +439,10 @@ fn decode<'a>(
         source.seek(start)?;
     }
     let rate = source.sample_rate;
-    let max_silence = MAX_SILENCE_SECONDS * u64::from(rate);
-    let fills = |gap: u64| fills_gap(gap, rate);
-    let skips = |gap: u64, at: u64| skips(gap, at, rate);
     let mut make = Some(pipeline);
     let mut pipeline: Option<Pipeline> = None;
+    // Whether the source gave any audio, before the range or in it.
+    let mut audio = false;
     // The source frame the output continues from.
     let mut next = start;
     let mut samples = Vec::new();
@@ -444,6 +453,7 @@ fn decode<'a>(
             continue;
         }
         let frames = decoded.samples.len() / channels;
+        audio |= frames > 0;
         decoded_frames.fetch_add(frames as u64, Ordering::Relaxed);
         let position = decoded.position;
         let past_end = end.filter(|&end| position >= end as i64);
@@ -461,10 +471,8 @@ fn decode<'a>(
         // Where the audio resumes, or the output ends before it does.
         let first = past_end.unwrap_or((position + from as i64) as u64);
         let gap = first.saturating_sub(next);
-        if gap > max_silence {
-            return Err(skips(gap, next));
-        }
-        if fills(gap) {
+        check_gap(gap, next, rate)?;
+        if fills_gap(gap, rate) {
             pipeline.silence(gap, decoded.layout, stop)?;
             next = first;
         }
@@ -480,35 +488,35 @@ fn decode<'a>(
         pipeline.push(&samples, decoded.layout)?;
         next = first.max(next) + (to - from) as u64;
     }
+    if !audio {
+        return Err(no_audio());
+    }
     let mut pipeline = match pipeline {
         Some(pipeline) => pipeline,
-        None => {
-            let layout = match source.layout() {
-                layout if layout.count() > 0 => layout.clone(),
-                _ => return Err(Error::NoAudioStream),
-            };
-            make.take().expect("a pipeline")(&layout)?
-        }
+        // The audio ends before the range starts.
+        None => make.take().expect("a pipeline")(source.layout())?,
     };
     let layout = pipeline.from.clone();
     // Packets at the end that failed to decode leave a gap no later audio closes.
     if let Some(lost_to) = source.lost_to() {
         let lost_to = end.map_or(lost_to, |end| lost_to.min(end));
         let gap = lost_to.saturating_sub(next);
-        if gap > max_silence {
-            pipeline.finish()?;
-            return Err(skips(gap, next));
+        if let Err(error) = check_gap(gap, next, rate) {
+            // What it wrote is kept; its own complaint of the length it ends short of isn't
+            // the failure.
+            let _ = pipeline.finish();
+            return Err(error);
         }
-        if fills(gap) {
+        if fills_gap(gap, rate) {
             pipeline.silence(gap, &layout, stop)?;
             next = lost_to;
         }
     }
     if let Some(fill_to) = fill_to {
         let missing = fill_to.saturating_sub(next);
-        if missing > max_silence {
-            pipeline.finish()?;
-            return Err(ends_short(missing, rate));
+        if let Err(error) = check_tail(missing, rate) {
+            let _ = pipeline.finish();
+            return Err(error);
         }
         pipeline.silence(missing, &layout, stop)?;
     }
@@ -648,9 +656,9 @@ fn writer(
             let encoder = Mp3::new(settings, sink.rewritable(), None)?;
             Box::new(FramedWriter::new(encoder, sink)?)
         }
-        (AudioFormat::Aac, AudioCodec::Aac) if output.streaming => {
-            Box::new(FramedWriter::new(Aac::new(settings, Framing::Adts)?, sink)?)
-        }
+        (AudioFormat::Aac, AudioCodec::Aac | AudioCodec::HeAac) if output.streaming => Box::new(
+            FramedWriter::new(Aac::new(settings, Framing::Adts, None)?, sink)?,
+        ),
         (AudioFormat::Flac, AudioCodec::Flac) => {
             Box::new(FramedWriter::new(Flac::new(settings)?, sink)?)
         }
@@ -664,11 +672,11 @@ fn writer(
         }
         (
             AudioFormat::Aac | AudioFormat::M4a | AudioFormat::Alac,
-            AudioCodec::Aac | AudioCodec::Alac,
+            AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::Alac,
         ) => {
             let encoder = match codec {
-                AudioCodec::Aac => Mp4Encoder::Aac(Box::new(Aac::new(settings, Framing::Raw)?)),
-                _ => Mp4Encoder::Alac(Box::new(Alac::new(settings)?)),
+                AudioCodec::Alac => Mp4Encoder::Alac(Box::new(Alac::new(settings)?)),
+                _ => Mp4Encoder::Aac(Box::new(Aac::new(settings, Framing::Raw, None)?)),
             };
             if output.streaming {
                 Box::new(FragmentedMp4Writer::new(encoder, expected, sink)?)
@@ -701,9 +709,15 @@ fn fragmented_mp4_stream(output: &Output) -> bool {
             output.format.or_else(|| codec.preferred_format()),
             Some(AudioFormat::M4a | AudioFormat::Alac)
         )
-        && matches!(codec, AudioCodec::Aac | AudioCodec::Alac)
+        && matches!(
+            codec,
+            AudioCodec::Aac | AudioCodec::HeAac | AudioCodec::Alac
+        )
 }
 
+/// The writer of an HLS rendition of audio as `settings` give it, from a source at
+/// `source_rate`. `expected` is the frames it will take where known, and `segments` the most
+/// segments its playlist lists, of which it writes as many as it has packets to cut them before.
 fn hls_writer(
     target: HlsTarget,
     settings: &Settings,
@@ -714,56 +728,197 @@ fn hls_writer(
     let rate = settings.sample_rate;
     let period = target.segment_seconds.max(1) * rate;
     let segment_type = target.segment_type;
+    let (timeline, timescale) = hls_timeline(segment_type, settings, source_rate, period)?;
+    let length = expected.map(|frames| frames * u64::from(timescale / rate));
+    let segments = segments.zip(length).map(|(limit, length)| {
+        let period = u64::from(target.segment_seconds.max(1)) * u64::from(timescale);
+        timeline.segments(period, length, limit)
+    });
+    let files = SegmentFiles::new(target, length, segments, timescale);
     let (encoder, segmenter) = match (segment_type, settings.codec) {
-        (HlsSegmentType::MpegTs, AudioCodec::Aac) => (
-            Box::new(Aac::new(settings, Framing::Adts)?) as Box<dyn PacketEncoder>,
-            Segmenter::Ts(TsSegmenter::new(
-                StreamType::AdtsAac,
-                rate,
-                None,
-                SegmentFiles::new(target, expected, segments, rate),
-            )),
-        ),
         (HlsSegmentType::MpegTs, AudioCodec::Mp3) => (
             Box::new(Mp3::new(settings, false, NonZeroU32::new(period))?) as Box<dyn PacketEncoder>,
-            Segmenter::Ts(TsSegmenter::new(
-                mp3_stream_type(rate),
-                rate,
-                None,
-                SegmentFiles::new(target, expected, segments, rate),
-            )),
+            Segmenter::Ts(TsSegmenter::new(mp3_stream_type(rate), rate, files)),
         ),
         (
             HlsSegmentType::FragmentedMp4,
             codec @ (AudioCodec::Flac | AudioCodec::Alac | AudioCodec::Opus),
         ) => {
-            let (encoder, timescale) = match codec {
-                AudioCodec::Flac => (Mp4Encoder::Flac(Flac::new(settings)?), rate),
-                AudioCodec::Alac => (Mp4Encoder::Alac(Box::new(Alac::new(settings)?)), rate),
-                _ => (
-                    Mp4Encoder::Opus(Opus::new(settings, source_rate)?),
-                    opus::TIMESCALE,
-                ),
+            let encoder = match codec {
+                AudioCodec::Flac => Mp4Encoder::Flac(Box::new(Flac::new(settings)?)),
+                AudioCodec::Alac => Mp4Encoder::Alac(Box::new(Alac::new(settings)?)),
+                _ => Mp4Encoder::Opus(Box::new(Opus::new(settings, source_rate)?)),
             };
-            let length = expected.map(|frames| frames * u64::from(timescale / rate));
-            let files = SegmentFiles::new(target, length, segments, timescale);
             // Opus presents its input after the pre-skip, and its last segment leaves out the
             // padding after the input's length.
             let trim = codec == AudioCodec::Opus;
             let segmenter = Fmp4Segmenter::new(encoder.track()?, trim, files)?;
             (
                 Box::new(encoder) as Box<dyn PacketEncoder>,
-                Segmenter::Fmp4(segmenter),
+                Segmenter::Fmp4(Box::new(segmenter)),
             )
         }
-        (segment_type, codec) => {
-            return Err(Error::InvalidOutputSpec(format!(
-                "no HLS {segment_type:?} segments of {}",
-                codec.as_str()
-            )));
+        // The edit leaves out the encoder's delay. Under HE-AAC each segment starts with a frame
+        // that sends the headers a decoder starts from.
+        (HlsSegmentType::FragmentedMp4, AudioCodec::Aac | AudioCodec::HeAac) => {
+            let encoder = Aac::new(settings, Framing::Raw, NonZeroU32::new(period))?;
+            let segmenter = Fmp4Segmenter::aac(&encoder, files)?;
+            (
+                Box::new(encoder) as Box<dyn PacketEncoder>,
+                Segmenter::Fmp4(Box::new(segmenter)),
+            )
         }
+        (segment_type, codec) => return Err(no_hls_segments(segment_type, codec)),
     };
     Ok(Box::new(HlsWriter::new(encoder, segmenter)))
+}
+
+fn no_hls_segments(segment_type: HlsSegmentType, codec: AudioCodec) -> Error {
+    Error::InvalidOutputSpec(format!(
+        "no HLS {segment_type:?} segments of {}",
+        codec.as_str()
+    ))
+}
+
+/// How the packets of HLS segments of `segment_type` of `settings`, of `period` samples each,
+/// fall, as [`hls_writer`] encodes and cuts them, and the segments' timescale.
+fn hls_timeline(
+    segment_type: HlsSegmentType,
+    settings: &Settings,
+    source_rate: u32,
+    period: u32,
+) -> Result<(Timeline, u32)> {
+    let rate = settings.sample_rate;
+    Ok(match (segment_type, settings.codec) {
+        (HlsSegmentType::MpegTs, AudioCodec::Mp3) => {
+            let encoder = Mp3::new(settings, false, NonZeroU32::new(period))?;
+            (Timeline::of_ts(u64::from(encoder.frame_samples())), rate)
+        }
+        (HlsSegmentType::FragmentedMp4, AudioCodec::Flac) => {
+            let track = Mp4Encoder::Flac(Box::new(Flac::new(settings)?)).track()?;
+            (Timeline::of_track(&track, flac::BLOCK_SIZE as u64)?, rate)
+        }
+        (HlsSegmentType::FragmentedMp4, AudioCodec::Alac) => {
+            let track = Mp4Encoder::Alac(Box::new(Alac::new(settings)?)).track()?;
+            let packet = u64::from(alac::FRAMES_PER_PACKET);
+            (Timeline::of_track(&track, packet)?, rate)
+        }
+        (HlsSegmentType::FragmentedMp4, AudioCodec::Opus) => {
+            let encoder = Opus::new(settings, source_rate)?;
+            let packet = encoder.packet_samples();
+            let track = Mp4Encoder::Opus(Box::new(encoder)).track()?;
+            (Timeline::of_track(&track, packet)?, opus::TIMESCALE)
+        }
+        (HlsSegmentType::FragmentedMp4, AudioCodec::Aac | AudioCodec::HeAac) => {
+            let encoder = Aac::new(settings, Framing::Raw, NonZeroU32::new(period))?;
+            (Timeline::of_aac(&encoder), rate)
+        }
+        (segment_type, codec) => return Err(no_hls_segments(segment_type, codec)),
+    })
+}
+
+/// The segments of an HLS rendition, as its playlist lists them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HlsSegments {
+    /// How long each lasts, in seconds.
+    pub seconds: Vec<f64>,
+    /// Whether each lasts exactly as long as listed, rather than nominally: within about a
+    /// packet of it.
+    pub exact: bool,
+}
+
+impl HlsSegments {
+    /// The playlist's target duration, which the duration of no segment rounded to the
+    /// nearest second exceeds: the longest listed rounded so where they are exact, and rounded
+    /// up where they are nominal, so that a segment longer by less than half a second is not
+    /// longer rounded.
+    pub fn target_seconds(&self) -> u64 {
+        let longest = self.seconds.iter().copied().fold(0.0, f64::max);
+        let target = if self.exact {
+            longest.round()
+        } else {
+            longest.ceil()
+        };
+        (target as u64).max(1)
+    }
+}
+
+impl Output {
+    /// The segments of this HLS rendition of the part of a source from `start_ms` to
+    /// `end_ms` that a [`Transcode`] with those times encodes, the source's audio at the rate
+    /// and with the channels `source` gives: those that its length, as
+    /// [`hls_segment_count`] counts them, and its packets make, as many as there are packets to
+    /// cut them before.
+    ///
+    /// Segments encoded in fragmented MP4 last exactly what they present: from the packet each
+    /// starts with, as the track's edit presents it, to the next segment's, the first from the
+    /// start and the last to the end of the part, which requires the source's rate and
+    /// channels. Segments of MPEG-TS, which no edit trims, and those of a copy, cut where the
+    /// source's packets fall, last nominally their share of the length: the segment duration
+    /// each, the last what remains. A copy's are as many as its length makes, as are those of
+    /// a source whose rate and channels are unknown.
+    pub fn hls_segments(
+        &self,
+        source: Option<(u32, u32)>,
+        start_ms: Option<u64>,
+        end_ms: u64,
+    ) -> Result<HlsSegments> {
+        let Target::Hls(target) = &self.target else {
+            return Err(Error::InvalidOutputSpec("not an HLS rendition".to_string()));
+        };
+        let start_ms = start_ms.unwrap_or(0);
+        let length_ms = end_ms.saturating_sub(start_ms);
+        let segment_seconds = target.segment_seconds.max(1);
+        let limit = hls_segment_count(length_ms, segment_seconds);
+        let nominal = |count: u64| {
+            let segment_ms = u64::from(segment_seconds) * 1000;
+            let seconds = (0..count)
+                .map(|index| {
+                    let ms = if index + 1 < count {
+                        segment_ms
+                    } else {
+                        length_ms.saturating_sub(index * segment_ms)
+                    };
+                    ms as f64 / 1000.0
+                })
+                .collect();
+            HlsSegments {
+                seconds,
+                exact: false,
+            }
+        };
+        let fmp4 = target.segment_type == HlsSegmentType::FragmentedMp4;
+        let source = match source {
+            _ if self.resolved_codec() == AudioCodec::Copy => return Ok(nominal(limit)),
+            Some(source) => source,
+            None if fmp4 => {
+                return Err(Error::InvalidOutputSpec(
+                    "encoded fMP4 segments of a source of unknown rate and channels".to_string(),
+                ));
+            }
+            None => return Ok(nominal(limit)),
+        };
+        let (rate, channels) = source;
+        let settings = Settings::resolve(self, rate, channels as usize, None);
+        let period = segment_seconds * settings.sample_rate;
+        let (timeline, timescale) = hls_timeline(target.segment_type, &settings, rate, period)?;
+        let frames = frame_at(end_ms, rate).saturating_sub(frame_at(start_ms, rate));
+        let length = resampled_frames(frames, rate, settings.sample_rate)
+            * u64::from(timescale / settings.sample_rate);
+        let period = u64::from(segment_seconds) * u64::from(timescale);
+        if !fmp4 {
+            return Ok(nominal(timeline.segments(period, length, limit)));
+        }
+        let seconds = timeline
+            .presented(period, length, limit)
+            .into_iter()
+            .map(|samples| samples as f64 / f64::from(timescale))
+            .collect();
+        Ok(HlsSegments {
+            seconds,
+            exact: true,
+        })
+    }
 }
 
 pub(crate) fn mp3_stream_type(sample_rate: u32) -> StreamType {
@@ -774,21 +929,34 @@ pub(crate) fn mp3_stream_type(sample_rate: u32) -> StreamType {
     }
 }
 
-/// The failure of audio at `rate` that skips `gap` frames from frame `at`, more than silence
-/// fills.
-pub(crate) fn skips(gap: u64, at: u64, rate: u32) -> Error {
-    Error::Decode(format!(
+/// Fails where audio at `rate` skips `gap` frames from frame `at`, more than silence fills
+/// within a source.
+pub(crate) fn check_gap(gap: u64, at: u64, rate: u32) -> Result<()> {
+    if gap <= MAX_GAP_SILENCE_SECONDS * u64::from(rate) {
+        return Ok(());
+    }
+    Err(Error::Decode(format!(
         "the audio skips {:.1} s at {:.1} s",
         gap as f64 / f64::from(rate),
         at as f64 / f64::from(rate)
-    ))
+    )))
 }
 
-pub(crate) fn ends_short(missing: u64, rate: u32) -> Error {
-    Error::Decode(format!(
+/// Fails where audio at `rate` ends `missing` frames short of its length, more than silence
+/// fills after a source.
+pub(crate) fn check_tail(missing: u64, rate: u32) -> Result<()> {
+    if missing <= MAX_TAIL_SILENCE_SECONDS * u64::from(rate) {
+        return Ok(());
+    }
+    Err(Error::Decode(format!(
         "the audio ends {:.1} s short of its length",
         missing as f64 / f64::from(rate)
-    ))
+    )))
+}
+
+/// The failure of a source that gives no audio at all, which no silence stands for.
+pub(crate) fn no_audio() -> Error {
+    Error::Decode("the source holds no audio".to_string())
 }
 
 #[cfg(test)]
@@ -942,7 +1110,12 @@ pub(crate) mod tests {
     }
 
     /// A FLAC of `frames` of a tone at `rate` whose frame `damaged` fails to decode, in `dir`.
-    fn damaged_flac(dir: &Path, rate: u32, frames: usize, damaged: usize) -> (PathBuf, Vec<i16>) {
+    pub(crate) fn damaged_flac(
+        dir: &Path,
+        rate: u32,
+        frames: usize,
+        damaged: usize,
+    ) -> (PathBuf, Vec<i16>) {
         let original = tone(rate, frames);
         wav(&dir.join("tone.wav"), rate, &original);
         flac(&dir.join("tone.wav"), &dir.join("tone.flac"));
@@ -1063,6 +1236,73 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The decode time of fMP4 segment `segment`'s fragment, its `tfdt`.
+    fn decode_time(segment: &[u8]) -> u64 {
+        let at = segment
+            .windows(4)
+            .position(|window| window == b"tfdt")
+            .expect("a tfdt")
+            + 4;
+        match segment[at] {
+            0 => u64::from(u32::from_be_bytes(
+                segment[at + 4..at + 8].try_into().expect("4 bytes"),
+            )),
+            _ => u64::from_be_bytes(segment[at + 4..at + 12].try_into().expect("8 bytes")),
+        }
+    }
+
+    /// HE-AAC's encoder sends its headers in the frame whose start, its delay included, lies
+    /// nearest each multiple of the segment duration, and each segment starts there.
+    #[test]
+    fn he_aac_segments_begin_at_the_encoders_independent_frames() {
+        let dir = scratch("he-aac-independent");
+        let rate = 44_100;
+        let out = dir.join("hls");
+        wav(&dir.join("tone.wav"), rate, &tone(rate, 13 * rate as usize));
+        std::fs::create_dir_all(&out).expect("HLS directory");
+        let output = Output::hls(&out, HlsSegmentType::FragmentedMp4, 6).codec(AudioCodec::HeAac);
+        Transcode::new(dir.join("tone.wav"), output)
+            .start()
+            .expect("valid output")
+            .wait()
+            .expect("HLS encode");
+        let names = segments(&out);
+        assert_eq!(names.len(), 3);
+        for (index, name) in names.iter().enumerate() {
+            let start = decode_time(&std::fs::read(out.join(name)).expect("segment"));
+            let boundary = index as u64 * 6 * u64::from(rate);
+            assert_eq!(start % 2_048, 0, "{name} starts on a frame");
+            assert!(
+                start.abs_diff(boundary) <= 1_024,
+                "{name} starts at {start}, not the frame nearest {boundary}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A rendition resampled to another rate is declared as long as the resampler makes it: a
+    /// length a sample short would refuse the packet that sample starts.
+    #[test]
+    fn a_resampled_rendition_is_declared_as_long_as_the_resampler_makes_it() {
+        let dir = scratch("resampled-length");
+        let rate = 48_000;
+        wav(&dir.join("tone.wav"), rate, &tone(rate, 16_848));
+        let out = dir.join("hls");
+        std::fs::create_dir_all(&out).expect("HLS directory");
+        // 16 848 frames make 7 739.55 at 22.05 kHz.
+        let output = Output::hls(&out, HlsSegmentType::FragmentedMp4, 6)
+            .codec(AudioCodec::HeAac)
+            .sample_rate_hz(22_050);
+        Transcode::new(dir.join("tone.wav"), output)
+            .end_ms(Some(351))
+            .start()
+            .expect("valid output")
+            .wait()
+            .expect("HLS encode");
+        assert_eq!(segments(&out).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A streamed MP4 file declares the length the source or the range gives, so that a player
     /// that honours it presents the input and none of the padding after it; it is cut and filled
     /// out to that length.
@@ -1108,7 +1348,7 @@ pub(crate) mod tests {
             ("tone.aac", None, None),
             ("tone.aac", Some(500), Some(22_050)),
         ];
-        for codec in [AudioCodec::Aac, AudioCodec::Alac] {
+        for codec in [AudioCodec::Aac, AudioCodec::HeAac, AudioCodec::Alac] {
             for (source, end_ms, length) in cases {
                 let bytes = stream(source, AudioFormat::M4a, codec, end_ms);
                 assert_eq!(
@@ -1119,6 +1359,156 @@ pub(crate) mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The media time the edit of `init`'s track starts at, or 0 without an edit list.
+    fn edit_start(init: &[u8]) -> u64 {
+        let Some(at) = init.windows(4).position(|window| window == b"elst") else {
+            return 0;
+        };
+        // The version, the flags, the entry count and the first entry's duration.
+        match init[at + 4] {
+            0 => u64::from(u32::from_be_bytes(
+                init[at + 16..at + 20].try_into().expect("4 bytes"),
+            )),
+            _ => u64::from_be_bytes(init[at + 20..at + 28].try_into().expect("8 bytes")),
+        }
+    }
+
+    /// The segments an encoded fMP4 rendition is listed with last what they present: from
+    /// where the edit presents the decode time of each to where it presents the next's.
+    #[test]
+    fn fmp4_segments_are_listed_as_long_as_they_present() {
+        let dir = scratch("listed-durations");
+        let rate = 44_100;
+        wav(&dir.join("tone.wav"), rate, &tone(rate, 14 * rate as usize));
+        let out = dir.join("hls");
+        let (start_ms, end_ms) = (300, 13_300);
+        for codec in [
+            AudioCodec::Flac,
+            AudioCodec::Alac,
+            AudioCodec::Opus,
+            AudioCodec::Aac,
+            AudioCodec::HeAac,
+        ] {
+            let _ = std::fs::remove_dir_all(&out);
+            std::fs::create_dir_all(&out).expect("HLS directory");
+            let output = || Output::hls(&out, HlsSegmentType::FragmentedMp4, 6).codec(codec);
+            let listed = output()
+                .hls_segments(Some((rate, 1)), Some(start_ms), end_ms)
+                .expect("listed segments")
+                .seconds;
+            Transcode::new(dir.join("tone.wav"), output())
+                .start_ms(Some(start_ms))
+                .end_ms(Some(end_ms))
+                .start()
+                .expect("valid output")
+                .wait()
+                .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
+            let names = segments(&out);
+            assert_eq!(listed.len(), names.len(), "{codec:?}");
+            let init = std::fs::read(out.join(crate::HLS_INIT_SEGMENT)).expect("init segment");
+            let edit = edit_start(&init) as f64;
+            let timescale = if codec == AudioCodec::Opus {
+                48_000.0
+            } else {
+                44_100.0
+            };
+            let mut starts = vec![0.0];
+            for seconds in &listed {
+                starts.push(starts.last().expect("a start") + seconds);
+            }
+            for (index, name) in names.iter().enumerate().skip(1) {
+                let segment = std::fs::read(out.join(name)).expect("segment");
+                let presented = (decode_time(&segment) as f64 - edit) / timescale;
+                assert!(
+                    (starts[index] - presented).abs() < 1e-9,
+                    "{codec:?}: {name} is listed from {}, presented from {presented}",
+                    starts[index]
+                );
+            }
+            let total = starts.last().expect("an end");
+            assert!(
+                (total - 13.0).abs() < 1e-9,
+                "{codec:?}: listed as {total} s of 13 s"
+            );
+        }
+        let he = Output::hls(&out, HlsSegmentType::FragmentedMp4, 6)
+            .codec(AudioCodec::HeAac)
+            .hls_segments(Some((rate, 2)), None, 13_000)
+            .expect("listed segments")
+            .seconds;
+        let first = (264_192.0 - 3_587.0) / 44_100.0;
+        assert_eq!(he.len(), 3);
+        assert!((he[0] - first).abs() < 1e-9, "{he:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Packets as long as a segment, at a low rate, may leave a boundary no packet starts
+    /// near: the playlist lists only the segments the packets make, as many as are written.
+    #[test]
+    fn a_rendition_lists_the_segments_its_packets_make() {
+        let dir = scratch("packet-segments");
+        let rate = 44_100;
+        wav(
+            &dir.join("tone.wav"),
+            rate,
+            &tone(rate, 6_501 * rate as usize / 1000),
+        );
+        let out = dir.join("hls");
+        for codec in [AudioCodec::Flac, AudioCodec::Alac] {
+            let _ = std::fs::remove_dir_all(&out);
+            std::fs::create_dir_all(&out).expect("HLS directory");
+            let output = || {
+                Output::hls(&out, HlsSegmentType::FragmentedMp4, 6)
+                    .codec(codec)
+                    .sample_rate_hz(1_000)
+            };
+            let listed = output()
+                .hls_segments(Some((rate, 1)), None, 6_501)
+                .expect("listed segments");
+            // Of 6 501 frames at 1 kHz, the last of the two packets starts 4 096 in and lasts
+            // 2 405, ending before the 6 000 a cut there would reach past.
+            assert_eq!(listed.seconds, [6.501], "{codec:?}");
+            Transcode::new(dir.join("tone.wav"), output())
+                .end_ms(Some(6_501))
+                .start()
+                .expect("valid output")
+                .wait()
+                .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
+            assert_eq!(segments(&out).len(), 1, "{codec:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Nominal durations bound the target duration rounded up, exact ones rounded.
+    #[test]
+    fn a_target_duration_bounds_the_segments_rounded() {
+        let rate = 48_000;
+        let target = |segment_type, codec| {
+            Output::hls("", segment_type, 6)
+                .codec(codec)
+                .hls_segments(Some((rate, 2)), None, 6_490)
+                .expect("listed segments")
+        };
+        let ts = target(HlsSegmentType::MpegTs, AudioCodec::Mp3);
+        assert_eq!(
+            (ts.seconds.as_slice(), ts.exact),
+            ([6.49].as_slice(), false)
+        );
+        assert_eq!(ts.target_seconds(), 7);
+        let fmp4 = target(HlsSegmentType::FragmentedMp4, AudioCodec::Flac);
+        assert!(fmp4.exact);
+        assert_eq!(fmp4.target_seconds(), 6);
+        let copy = target(HlsSegmentType::FragmentedMp4, AudioCodec::Copy);
+        assert_eq!((copy.exact, copy.target_seconds()), (false, 7));
+        // Encoded fMP4's durations need the source's rate.
+        assert!(
+            Output::hls("", HlsSegmentType::FragmentedMp4, 6)
+                .codec(AudioCodec::HeAac)
+                .hls_segments(None, None, 6_490)
+                .is_err()
+        );
     }
 
     /// A FLAC whose STREAMINFO declares `declared_seconds` of the `seconds` of tone it holds.
@@ -1151,7 +1541,8 @@ pub(crate) mod tests {
         let rate = 44_100;
         wav(&dir.join("tone.wav"), rate, &tone(rate, 5 * rate as usize));
         let out = dir.join("hls");
-        for (end_ms, fills) in [(10_000, true), (12_000, false)] {
+        // 5 s of the 60 s of silence that fill a source short of its end, and 61.
+        for (end_ms, fills) in [(10_000, true), (66_000, false)] {
             let _ = std::fs::remove_dir_all(&out);
             std::fs::create_dir_all(&out).expect("HLS directory");
             let output =
@@ -1180,6 +1571,65 @@ pub(crate) mod tests {
         let result = hls_flac(&declared, &out);
         assert!(matches!(result, Err(Error::Decode(_))), "{result:?}");
         assert_eq!(segments(&out), ["segment-00000.m4s"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A gap within the source keeps the strict cap a shortfall at its end doesn't: seven
+    /// seconds missing from its middle fail an encode.
+    #[test]
+    fn a_gap_longer_than_silence_fills_fails_an_encode() {
+        let dir = scratch("encode-long-gap");
+        let rate = 8_000;
+        wav(&dir.join("tone.wav"), rate, &tone(rate, 20 * rate as usize));
+        flac(&dir.join("tone.wav"), &dir.join("tone.flac"));
+        let whole = std::fs::read(dir.join("tone.flac")).expect("FLAC");
+        // 14 frames of 4,096 samples at 8 kHz, 7.2 s, go missing.
+        let starts = flac_frames(&whole);
+        let mut gapped = whole[..starts[5]].to_vec();
+        gapped.extend_from_slice(&whole[starts[5 + 14]..]);
+        std::fs::write(dir.join("gapped.flac"), &gapped).expect("gapped FLAC");
+
+        let out = dir.join("hls");
+        std::fs::create_dir_all(&out).expect("HLS directory");
+        let result = hls_flac(&dir.join("gapped.flac"), &out);
+        assert!(
+            matches!(&result, Err(Error::Decode(message)) if message.contains("skips")),
+            "{result:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A source that holds no audio fails, encoded or copied, rather than be taken as silence
+    /// as long as it is asked to last.
+    #[test]
+    fn a_source_of_no_audio_fails_rather_than_become_silence() {
+        let dir = scratch("no-audio");
+        let out = dir.join("hls");
+        let transcode = |input: &Path, codec: AudioCodec| {
+            let _ = std::fs::remove_dir_all(&out);
+            std::fs::create_dir_all(&out).expect("HLS directory");
+            let output = Output::hls(&out, HlsSegmentType::FragmentedMp4, 6).codec(codec);
+            let result = Transcode::new(input, output)
+                .end_ms(Some(10_000))
+                .start()
+                .expect("valid output")
+                .wait();
+            assert!(segments(&out).is_empty(), "{codec:?}");
+            result
+        };
+        wav(&dir.join("empty.wav"), 44_100, &[]);
+        let result = transcode(&dir.join("empty.wav"), AudioCodec::Flac);
+        assert!(
+            matches!(&result, Err(Error::Decode(message)) if message.contains("no audio")),
+            "{result:?}"
+        );
+        // A FLAC of its metadata alone.
+        let declared = declared_flac(&dir, 44_100, 1, 10);
+        let flac = std::fs::read(&declared).expect("FLAC");
+        let first = flac_frames(&flac)[0];
+        std::fs::write(&declared, &flac[..first]).expect("FLAC of no frames");
+        let result = transcode(&declared, AudioCodec::Copy);
+        assert!(result.is_err(), "{result:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

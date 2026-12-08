@@ -53,10 +53,15 @@ impl HlsSegmentType {
     /// Whether segments of this type hold what `codec` encodes, or a copy.
     fn holds(self, codec: AudioCodec) -> bool {
         match self {
-            Self::MpegTs => matches!(codec, AudioCodec::Aac | AudioCodec::Mp3 | AudioCodec::Copy),
+            Self::MpegTs => matches!(codec, AudioCodec::Mp3 | AudioCodec::Copy),
             Self::FragmentedMp4 => matches!(
                 codec,
-                AudioCodec::Alac | AudioCodec::Flac | AudioCodec::Opus | AudioCodec::Copy
+                AudioCodec::Aac
+                    | AudioCodec::Alac
+                    | AudioCodec::Flac
+                    | AudioCodec::HeAac
+                    | AudioCodec::Opus
+                    | AudioCodec::Copy
             ),
         }
     }
@@ -348,7 +353,10 @@ mod tests {
         assert!(copy.validate().is_err(), "only HLS copies");
         let hls = |segment_type, codec| Output::hls("a", segment_type, 6).codec(codec).validate();
         assert!(hls(HlsSegmentType::MpegTs, AudioCodec::Flac).is_err());
-        assert!(hls(HlsSegmentType::FragmentedMp4, AudioCodec::Aac).is_err());
+        assert!(hls(HlsSegmentType::MpegTs, AudioCodec::Aac).is_err());
+        assert!(hls(HlsSegmentType::FragmentedMp4, AudioCodec::Aac).is_ok());
         assert!(hls(HlsSegmentType::FragmentedMp4, AudioCodec::Flac).is_ok());
+        assert!(hls(HlsSegmentType::MpegTs, AudioCodec::HeAac).is_err());
+        assert!(hls(HlsSegmentType::FragmentedMp4, AudioCodec::HeAac).is_ok());
     }
 }

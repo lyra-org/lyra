@@ -10,6 +10,10 @@ pub const SUPPORTED_SAMPLE_RATES_HZ: RangeInclusive<u32> = 1_000..=768_000;
 
 const OPUS_SAMPLE_RATES: [u32; 5] = [8_000, 12_000, 16_000, 24_000, 48_000];
 
+/// The rates HE-AAC is decoded at that chelys encodes it at: those of AAC from 16 to 48 kHz, as
+/// its `Profile::He` documents, each twice the rate of the AAC-LC beneath it.
+const HE_AAC_SAMPLE_RATES: [u32; 6] = [48_000, 44_100, 32_000, 24_000, 22_050, 16_000];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AudioFormat {
     Mp3,
@@ -29,6 +33,9 @@ pub enum AudioCodec {
     Mp3,
     Flac,
     Aac,
+    /// HE-AAC, or HE-AAC v2 where it codes better: AAC-LC at half the rate with spectral band
+    /// replication, and parametric stereo under v2.
+    HeAac,
     Alac,
     Opus,
     Vorbis,
@@ -128,8 +135,8 @@ impl AudioFormat {
             Self::Flac => &[AudioCodec::Flac],
             Self::Wav => &[AudioCodec::PcmS16Le, AudioCodec::PcmS24Le],
             Self::Ogg => &[AudioCodec::Vorbis, AudioCodec::Opus, AudioCodec::Flac],
-            Self::Aac => &[AudioCodec::Aac],
-            Self::M4a => &[AudioCodec::Aac, AudioCodec::Alac],
+            Self::Aac => &[AudioCodec::Aac, AudioCodec::HeAac],
+            Self::M4a => &[AudioCodec::Aac, AudioCodec::Alac, AudioCodec::HeAac],
             Self::Opus => &[AudioCodec::Opus],
             Self::Aiff => &[AudioCodec::PcmS16Be, AudioCodec::PcmS24Be],
             Self::Alac => &[AudioCodec::Alac],
@@ -148,6 +155,7 @@ impl AudioCodec {
             "mp3" => Some(Self::Mp3),
             "flac" => Some(Self::Flac),
             "aac" => Some(Self::Aac),
+            "he_aac" => Some(Self::HeAac),
             "alac" => Some(Self::Alac),
             "opus" => Some(Self::Opus),
             "vorbis" => Some(Self::Vorbis),
@@ -165,6 +173,7 @@ impl AudioCodec {
             Self::Mp3 => "mp3",
             Self::Flac => "flac",
             Self::Aac => "aac",
+            Self::HeAac => "he_aac",
             Self::Alac => "alac",
             Self::Opus => "opus",
             Self::Vorbis => "vorbis",
@@ -185,7 +194,7 @@ impl AudioCodec {
             Self::Copy => None,
             Self::Mp3 => Some(AudioFormat::Mp3),
             Self::Flac => Some(AudioFormat::Flac),
-            Self::Aac | Self::Alac => Some(AudioFormat::M4a),
+            Self::Aac | Self::HeAac | Self::Alac => Some(AudioFormat::M4a),
             Self::Opus => Some(AudioFormat::Opus),
             Self::Vorbis => Some(AudioFormat::Ogg),
             Self::PcmS16Le | Self::PcmS24Le => Some(AudioFormat::Wav),
@@ -212,7 +221,7 @@ impl AudioCodec {
             Self::Flac | Self::Alac => Some(if source_bits <= 16 { 16 } else { 24 }),
             Self::PcmS16Le | Self::PcmS16Be => Some(16),
             Self::PcmS24Le | Self::PcmS24Be => Some(24),
-            Self::Copy | Self::Mp3 | Self::Aac | Self::Opus | Self::Vorbis => None,
+            Self::Copy | Self::Mp3 | Self::Aac | Self::HeAac | Self::Opus | Self::Vorbis => None,
         }
     }
 
@@ -226,12 +235,15 @@ impl AudioCodec {
         }
     }
 
+    /// A floor below which a bitrate is raised before it reaches the encoder, where the codec
+    /// has one. HE-AAC has none: its encoder raises a bitrate below what the audio allows.
     pub fn min_bitrate_bps(&self) -> Option<u32> {
         match self {
             Self::Mp3 | Self::Aac => Some(32_000),
             Self::Opus => Some(6_000),
             Self::Vorbis => Some(45_000),
-            Self::Flac
+            Self::HeAac
+            | Self::Flac
             | Self::Alac
             | Self::PcmS16Le
             | Self::PcmS16Be
@@ -254,6 +266,7 @@ impl AudioCodec {
         match self {
             Self::Mp3 => Some(&chelys::mp3::SAMPLE_RATES),
             Self::Aac => Some(&chelys::aac::SAMPLE_RATES),
+            Self::HeAac => Some(&HE_AAC_SAMPLE_RATES),
             Self::Opus => Some(&OPUS_SAMPLE_RATES),
             _ => None,
         }
@@ -295,7 +308,7 @@ impl AudioCodec {
 
     /// The VBR mode of an encode of `channels` channels aiming at about `bitrate_bps`: a
     /// quality level whose streams average about that much, or for MP3 outside the range its
-    /// levels cover, a mean bitrate.
+    /// levels cover, and for HE-AAC, which has no quality scale, a mean bitrate.
     pub fn vbr_mode(&self, bitrate_bps: u32, channels: u32) -> Option<AudioVbrMode> {
         let per_channel = bitrate_bps / channels.max(1);
         match self {
@@ -306,6 +319,7 @@ impl AudioCodec {
                 64_000..=95_999 => 50,
                 _ => 85,
             })),
+            Self::HeAac => Some(AudioVbrMode::Abr),
             Self::Mp3 => {
                 if (48_001..122_500).contains(&per_channel) {
                     Some(AudioVbrMode::Quality(match per_channel {
@@ -339,6 +353,7 @@ pub const SUPPORTED_CODECS: &[&str] = &[
     "mp3",
     "flac",
     "aac",
+    "he_aac",
     "alac",
     "opus",
     "vorbis",
@@ -368,6 +383,35 @@ mod tests {
         assert_eq!(rate(AudioCodec::Flac, 96_000, None), 96_000);
         assert_eq!(rate(AudioCodec::Flac, 96_000, Some(50_000)), 50_000);
         assert_eq!(rate(AudioCodec::Copy, 22_050, None), 22_050);
+    }
+
+    #[test]
+    fn he_aac_takes_the_rates_chelys_encodes_it_at() {
+        use chelys::aac::{
+            Config,
+            Profile,
+            Rate,
+        };
+        let rates = AudioCodec::HeAac.sample_rates().expect("HE-AAC's rates");
+        for &rate in &chelys::aac::SAMPLE_RATES {
+            let config = Config::new(
+                rate,
+                2,
+                Rate::Constant {
+                    bits_per_second: 48_000,
+                },
+            )
+            .profile(Profile::He);
+            let takes = !matches!(
+                config.check(),
+                Err(chelys::aac::ConfigError::ProfileSampleRate { .. })
+            );
+            assert_eq!(rates.contains(&rate), takes, "{rate}");
+        }
+        let rate = |hz, cap| AudioCodec::HeAac.encoded_sample_rate_hz(hz, cap);
+        assert_eq!(rate(96_000, None), 48_000);
+        assert_eq!(rate(8_000, None), 16_000);
+        assert_eq!(rate(44_100, Some(30_000)), 24_000);
     }
 
     #[test]
@@ -443,5 +487,9 @@ mod tests {
             Some(AudioVbrMode::Quality(75))
         );
         assert_eq!(AudioCodec::Flac.vbr_mode(160_000, 2), None);
+        assert_eq!(
+            AudioCodec::HeAac.vbr_mode(64_000, 2),
+            Some(AudioVbrMode::Abr)
+        );
     }
 }

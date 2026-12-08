@@ -3,7 +3,7 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-//! MPEG-2 transport streams of one audio stream (ISO/IEC 13818-1), as HLS segments hold them:
+//! MPEG-2 transport streams of one MP3 stream (ISO/IEC 13818-1), as HLS segments hold them:
 //! each segment begins with the program's tables and a PES packet, so that a client can start
 //! at any segment.
 //!
@@ -31,8 +31,6 @@ pub(crate) enum StreamType {
     Mpeg1Audio = 0x03,
     /// MPEG-2 audio (ISO/IEC 13818-3), as MP3 at the lower rates.
     Mpeg2Audio = 0x04,
-    /// AAC in ADTS (ISO/IEC 13818-7).
-    AdtsAac = 0x0f,
 }
 
 /// Packs frames into a transport stream, in segments.
@@ -223,68 +221,6 @@ fn pmt_section(stream_type: StreamType) -> Vec<u8> {
     long_section(0x02, PROGRAM_NUMBER, &body)
 }
 
-/// An ADTS header for a raw AAC frame of `payload_len` bytes (ISO/IEC 13818-7, clause 6.2),
-/// of the object type, rate index and channel configuration an AudioSpecificConfig gives.
-pub(crate) struct AdtsHeader {
-    profile: u8,
-    rate_index: u8,
-    channel_config: u8,
-}
-
-impl AdtsHeader {
-    /// From an AudioSpecificConfig's first fields: AAC Main, LC, SSR or LTP, at a rate the
-    /// rate table holds, of a channel configuration ADTS can give.
-    pub(crate) fn from_audio_specific_config(asc: &[u8]) -> Option<Self> {
-        let [first, second, ..] = *asc else {
-            return None;
-        };
-        let object_type = first >> 3;
-        let rate_index = ((first & 0x07) << 1) | (second >> 7);
-        let channel_config = (second >> 3) & 0x0f;
-        if !(1..=4).contains(&object_type) || rate_index > 12 || !(1..=7).contains(&channel_config)
-        {
-            return None;
-        }
-        Some(Self {
-            profile: object_type - 1,
-            rate_index,
-            channel_config,
-        })
-    }
-
-    /// For AAC LC at `sample_rate`, of `channels` in their default configuration.
-    pub(crate) fn lc(sample_rate: u32, channels: usize) -> Option<Self> {
-        const RATES: [u32; 13] = [
-            96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
-            8_000, 7_350,
-        ];
-        let rate_index = RATES.iter().position(|&rate| rate == sample_rate)? as u8;
-        let channel_config = match channels {
-            1..=6 => channels as u8,
-            8 => 7,
-            _ => return None,
-        };
-        Some(Self {
-            profile: 1,
-            rate_index,
-            channel_config,
-        })
-    }
-
-    pub(crate) fn write(&self, payload_len: usize, out: &mut Vec<u8>) {
-        let frame_len = payload_len + 7;
-        out.extend_from_slice(&[
-            0xff,
-            0xf1,
-            (self.profile << 6) | (self.rate_index << 2) | (self.channel_config >> 2),
-            ((self.channel_config & 0x03) << 6) | ((frame_len >> 11) as u8 & 0x03),
-            (frame_len >> 3) as u8,
-            ((frame_len as u8 & 0x07) << 5) | 0x1f,
-            0xfc,
-        ]);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,13 +233,13 @@ mod tests {
             0,
             "a section's CRC zeroes the register"
         );
-        let pmt = pmt_section(StreamType::AdtsAac);
+        let pmt = pmt_section(StreamType::Mpeg1Audio);
         assert_eq!(crc32_from(0xffff_ffff, &pmt), 0);
     }
 
     #[test]
     fn packets_are_whole() {
-        let mut muxer = TsMuxer::new(StreamType::AdtsAac, 48_000);
+        let mut muxer = TsMuxer::new(StreamType::Mpeg1Audio, 48_000);
         let mut out = Vec::new();
         muxer.start_segment(&mut out);
         for (index, len) in [7usize, 183, 184, 400, 3_000].into_iter().enumerate() {
@@ -317,13 +253,5 @@ mod tests {
     #[test]
     fn timestamps_keep_their_markers() {
         assert_eq!(timestamp(0x2, FIRST_PTS), [0x21, 0x00, 0x07, 0xd8, 0x61]);
-    }
-
-    #[test]
-    fn adts_headers_follow_the_config() {
-        let header = AdtsHeader::from_audio_specific_config(&[0x12, 0x10]).expect("LC");
-        let mut out = Vec::new();
-        header.write(100, &mut out);
-        assert_eq!(out, [0xff, 0xf1, 0x50, 0x80, 0x0d, 0x7f, 0xfc]);
     }
 }
