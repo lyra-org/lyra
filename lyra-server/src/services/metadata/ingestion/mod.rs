@@ -137,6 +137,7 @@ pub(crate) fn apply_whole_read(
     let yields = SourceYields::of(&metadata);
     let result = db.transaction_mut(|t| apply_read_batch(t, library_db_id, metadata, &yields))?;
     crate::services::covers::discard_listed_cover_files(db);
+    crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(db);
     Ok(result)
 }
 

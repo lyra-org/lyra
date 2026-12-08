@@ -934,6 +934,7 @@ mod tests {
     #[tokio::test]
     async fn a_torn_down_job_leaves_its_waiting_requests_not_found() {
         let _guard = reset().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
         let dir = job_dir("lyra-hls-torn-down-test", &[]).await;
         let (encode, control) = test_encode();
         insert_flac_session(
@@ -944,16 +945,17 @@ mod tests {
         .await;
 
         let request = waiting_request("torn-down-session", "segment-00000.m4s").await;
-        let track_ids = std::collections::HashSet::from(["track-torn-down-session".to_string()]);
-        crate::services::hls::state::teardown_hls_jobs_for_tracks(track_ids).await;
+        crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(
+            &*crate::services::STATE.db.write().await,
+        );
         assert_eq!(
             status_of(request.await.expect("request ended")).await,
             StatusCode::NOT_FOUND
         );
+        // Waits for the teardown's task to stop the job.
+        reset_hls_state_for_test().await;
         assert!(*control.aborted().borrow(), "the encode was stopped");
         assert!(!dir.exists());
-
-        reset_hls_state_for_test().await;
     }
 
     /// A job being torn down serves nothing, even a segment it had ready whose file is still

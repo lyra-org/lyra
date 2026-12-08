@@ -6902,6 +6902,224 @@ FILE "two.flac" WAVE
         Ok(())
     }
 
+    /// Opens an HLS session on `track`, as a playlist request for it does; its job's progress and
+    /// the session's id.
+    async fn hls_session_on(
+        track: DbId,
+    ) -> anyhow::Result<(
+        tokio::sync::watch::Receiver<crate::services::hls::progress::HlsProgress>,
+        String,
+    )> {
+        let (track_id, source_id) = {
+            let db = STATE.db.read().await;
+            let track_id = lyra_db::lookup::find_id_by_db_id(&*db, track)?
+                .ok_or_else(|| anyhow::anyhow!("track has no public id"))?;
+            let source = lyra_db::track_sources::get_by_track(&db, track)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("track has no source"))?;
+            (track_id, source.id)
+        };
+        Ok(
+            crate::services::hls::state::test_helpers::register_test_session(&track_id, &source_id)
+                .await,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_purge_tears_down_the_hls_jobs_of_the_tracks_it_removes() -> anyhow::Result<()> {
+        use crate::services::hls::{
+            progress::EncodeState,
+            state::test_helpers::{
+                assert_torn_down,
+                reset_hls_state_for_test,
+            },
+        };
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        reset_hls_state_for_test().await;
+        let (root, library, gone, kept) = library_with_a_missing_album("purge-hls").await?;
+        let (gone_job, gone_session) = hls_session_on(gone).await?;
+        let (kept_job, kept_session) = hls_session_on(kept).await?;
+
+        super::super::purge::purge(
+            &STATE.db.get(),
+            &library,
+            &lyra_db::entries::PurgeScope::All,
+            &SyncRunProgress::unreported_for_test(),
+        )
+        .await?;
+
+        assert!(!track_exists(gone).await?);
+        assert_torn_down(gone_job, &gone_session).await;
+        assert_eq!(kept_job.borrow().state, EncodeState::Running);
+        assert!(
+            crate::services::hls::state::HLS_SESSIONS
+                .read()
+                .await
+                .contains_key(&kept_session)
+        );
+        reset_hls_state_for_test().await;
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    /// A purge that fails once it has removed its missing files still tears down the HLS jobs
+    /// of the sources they took with them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_purge_failing_after_removing_its_missing_files_tears_down_their_hls_jobs()
+    -> anyhow::Result<()> {
+        use crate::services::hls::state::test_helpers::{
+            assert_torn_down,
+            register_test_session,
+            reset_hls_state_for_test,
+        };
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        reset_hls_state_for_test().await;
+        let (root, library, gone, kept) = library_with_a_missing_album("purge-partial-hls").await?;
+        let missing_entry = entry_for(&library, &root.join("Gone/track.flac"))
+            .await?
+            .db_id
+            .expect("entry");
+        // The kept track has a copy among the missing files, and no track plays from them alone.
+        let (kept_id, copy_id) = {
+            let mut db = STATE.db.write().await;
+            let copy = db.transaction_mut(|t| {
+                lyra_db::track_sources::upsert(
+                    t,
+                    kept,
+                    missing_entry,
+                    lyra_db::track_sources::TrackSourceUpsert {
+                        source_kind: "embedded_tags".into(),
+                        source_key: "missing-copy".into(),
+                        is_primary: false,
+                        start_ms: None,
+                        end_ms: None,
+                        format: Default::default(),
+                        gain: Default::default(),
+                    },
+                    None,
+                )
+            })?;
+            lyra_db::metadata::cascade_remove_entities(&mut db, &[gone])?;
+            (
+                lyra_db::lookup::find_id_by_db_id(&*db, kept)?.expect("public id"),
+                lyra_db::lookup::find_id_by_db_id(&*db, copy)?.expect("public id"),
+            )
+        };
+        let (job, session) = register_test_session(&kept_id, &copy_id).await;
+
+        let purged = super::super::purge::FAIL_RELEASE
+            .scope(
+                (),
+                super::super::purge::purge(
+                    &STATE.db.get(),
+                    &library,
+                    &lyra_db::entries::PurgeScope::All,
+                    &SyncRunProgress::unreported_for_test(),
+                ),
+            )
+            .await;
+
+        assert!(purged.is_err(), "the release didn't fail");
+        assert!(
+            lyra_db::lookup::find_node_id_by_id(&*STATE.db.read().await, &copy_id)?.is_none(),
+            "the copy outlived its missing file"
+        );
+        assert!(track_exists(kept).await?);
+        assert_torn_down(job, &session).await;
+        reset_hls_state_for_test().await;
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_that_drops_a_track_tears_down_its_hls_jobs() -> anyhow::Result<()> {
+        use crate::services::hls::state::test_helpers::{
+            assert_torn_down,
+            reset_hls_state_for_test,
+        };
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        reset_hls_state_for_test().await;
+        let split = SplitSheet::new("cue-drops-hls", |path| retag(path, drop_album)).await?;
+        let dropped =
+            lyra_db::lookup::find_node_id_by_id(&*STATE.db.read().await, &split.dropped_segment)?
+                .expect("dropped segment");
+        let (job, session) = hls_session_on(dropped).await?;
+
+        split.edit(KEPT_SHEET)?;
+        sync(&split.library).await?;
+
+        assert!(!split.segment_exists(&split.dropped_segment).await?);
+        assert_torn_down(job, &session).await;
+        reset_hls_state_for_test().await;
+        let _ = std::fs::remove_dir_all(&split.root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remap_tears_down_the_hls_jobs_of_the_track_it_removes() -> anyhow::Result<()> {
+        use crate::services::hls::{
+            progress::EncodeState,
+            state::{
+                HLS_SESSIONS,
+                test_helpers::{
+                    assert_torn_down,
+                    reset_hls_state_for_test,
+                },
+            },
+        };
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        reset_hls_state_for_test().await;
+        let (root, library, missing, _) = library_with_a_missing_album("remap-hls").await?;
+        let retagged = album_track(&root.join("New"), "New")?;
+        sync(&library).await?;
+        let target_entry = entry_for(&library, &retagged).await?;
+        let (target, missing_id, target_id, admin) = {
+            let mut db = STATE.db.write().await;
+            let target = lyra_db::tracks::get_by_entry(&db, target_entry.db_id.expect("db id"))?[0]
+                .db_id
+                .clone()
+                .map(DbId::from)
+                .expect("target");
+            let missing_id = lyra_db::lookup::find_id_by_db_id(&*db, missing)?.expect("public id");
+            let target_id = lyra_db::lookup::find_id_by_db_id(&*db, target)?.expect("public id");
+            let admin = lyra_db::test_db::insert_user(&mut db, "remap-hls-admin")?;
+            lyra_db::roles::ensure_builtin_roles(&mut db)?;
+            lyra_db::roles::ensure_user_has_role(
+                &mut db,
+                admin,
+                lyra_db::roles::BUILTIN_ADMIN_ROLE,
+            )?;
+            let principal = crate::services::auth::Principal::for_user(
+                &*db,
+                admin,
+                vec![lyra_db::Permission::Admin],
+                std::collections::HashSet::new(),
+            );
+            (target, missing_id, target_id, principal)
+        };
+        let (job, session) = hls_session_on(target).await?;
+
+        crate::services::metadata::remap::remap(&admin, &missing_id, &target_id).await?;
+
+        // Already by the remap's end, a public session no longer serves the track's segments.
+        assert_eq!(job.borrow().state, EncodeState::TornDown);
+        assert!(!HLS_SESSIONS.read().await.contains_key(&session));
+        assert!(!track_exists(target).await?);
+        assert_torn_down(job, &session).await;
+        reset_hls_state_for_test().await;
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cue_sheet_in_a_legacy_encoding_keeps_its_segments() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;

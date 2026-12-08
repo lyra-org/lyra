@@ -65,7 +65,7 @@ pub(crate) async fn remap(
         }
     }
 
-    {
+    let hls_sweep = {
         let mut db = STATE.db.write().await;
         let missing = track_db_id(&db, missing_id)?;
         let target = track_db_id(&db, target_id)?;
@@ -86,7 +86,10 @@ pub(crate) async fn remap(
         }
         db.transaction_mut(|t| take_over(t, missing, target))?;
         crate::services::covers::discard_listed_cover_files(&*db);
-    }
+        crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db)
+    };
+    // Public HLS sessions serve without checking the database, so none may outlive the remap.
+    hls_sweep.wait().await;
     Ok(())
 }
 

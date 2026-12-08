@@ -471,13 +471,13 @@ async fn delete_library(
             "Wait for the library sync or refresh to finish before deleting it.",
         ));
     }
-    let removed = {
+    let hls_sweep = {
         let mut db = STATE.db.write().await;
         // The caller may have lost the permission or the library while waiting on the guard.
         let (principal, library) = control::managed_library(&db, &principal, &id)?;
         let user_db_id = principal.require(&db)?;
         let library_db_id = library.db_id.ok_or_else(|| library_not_found(&id))?;
-        let removed = db.transaction_mut(|t| -> Result<_, AppError> {
+        db.transaction_mut(|t| -> Result<_, AppError> {
             if !principal.permissions.contains(&Permission::Admin)
                 && !lyra_db::libraries::user_has_access_in_txn(t, user_db_id, library_db_id)?
             {
@@ -486,9 +486,10 @@ async fn delete_library(
             Ok(lyra_db::libraries::delete(t, &library)?)
         })?;
         crate::services::covers::discard_listed_cover_files(&*db);
-        removed
+        crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db)
     };
-    crate::services::hls::state::teardown_hls_jobs_for_tracks(removed.track_ids).await;
+    // Public HLS sessions serve without checking the database, so none may outlive the response.
+    hls_sweep.wait().await;
     // The artists only this library referenced stay candidates if this fails, for the next
     // collection.
     if let Err(err) =
@@ -1299,6 +1300,68 @@ mod tests {
                 .status(),
             StatusCode::NOT_FOUND
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleting_a_library_tears_down_the_hls_jobs_of_its_tracks() -> anyhow::Result<()> {
+        use crate::services::hls::{
+            progress::EncodeState,
+            state::{
+                HLS_SESSIONS,
+                test_helpers::{
+                    assert_torn_down,
+                    register_test_session,
+                    reset_hls_state_for_test,
+                },
+            },
+        };
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        setup_route_test().await?;
+        reset_hls_state_for_test().await;
+        let (manager, library, track_id, source_id) = {
+            let mut db = STATE.db.write().await;
+            let manager = create_user_with_permissions(
+                &mut db,
+                "deleter",
+                vec![Permission::ManageLibraries],
+            )?;
+            let library = db.transaction_mut(|t| -> anyhow::Result<_> {
+                Ok(lyra_db::libraries::create_with_creator(
+                    t,
+                    library_insert("Delete me", "delete-hls"),
+                    manager,
+                )?)
+            })?;
+            let library_db_id = library.db_id.expect("library db id");
+            let release = lyra_db::fixtures::insert_release(&mut db, "Deleted album")?;
+            let track = lyra_db::fixtures::insert_track(&mut db, "Deleted track")?;
+            lyra_db::fixtures::connect(&mut db, library_db_id, release)?;
+            lyra_db::fixtures::link_track(&mut db, release, track)?;
+            let entry = lyra_db::fixtures::insert_file_entry(&mut db, library_db_id, "hls.flac")?;
+            lyra_db::fixtures::insert_track_source(&mut db, track, entry, "hls")?;
+            let track_id = lyra_db::lookup::find_id_by_db_id(&*db, track)?.expect("public id");
+            let source_id = lyra_db::track_sources::get_by_track(&db, track)?[0]
+                .id
+                .clone();
+            (manager, library, track_id, source_id)
+        };
+        let (job, session) = register_test_session(&track_id, &source_id).await;
+        let manager_session =
+            crate::services::testing::create_session(manager, Default::default()).await?;
+
+        assert_eq!(
+            delete_library(bearer_headers(&manager_session.token), Path(library.id))
+                .await
+                .map_err(|e| anyhow!("{e:?}"))?,
+            StatusCode::NO_CONTENT
+        );
+        // Already by the response, a public session no longer serves the track's segments.
+        assert_eq!(job.borrow().state, EncodeState::TornDown);
+        assert!(!HLS_SESSIONS.read().await.contains_key(&session));
+        assert_torn_down(job, &session).await;
+        reset_hls_state_for_test().await;
         Ok(())
     }
 

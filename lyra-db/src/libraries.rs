@@ -464,20 +464,10 @@ fn library_entry_ids(db: &impl super::DbAccess, library_id: DbId) -> anyhow::Res
         .collect())
 }
 
-/// What deleting a library removed.
-#[derive(Debug, Default)]
-pub struct RemovedLibrary {
-    /// Public ids of the removed tracks.
-    pub track_ids: HashSet<String>,
-}
-
 /// Remove the library's exclusive media graph in the caller's transaction.
 /// Media reachable from another library remains available there, and the artists only this
 /// library's media referenced become candidates for collection.
-pub fn delete(
-    db: &mut DbAnyTransactionMut<'_>,
-    library: &Library,
-) -> anyhow::Result<RemovedLibrary> {
+pub fn delete(db: &mut DbAnyTransactionMut<'_>, library: &Library) -> anyhow::Result<()> {
     let library_id = library
         .db_id
         .ok_or_else(|| anyhow!("library missing db_id"))?;
@@ -503,7 +493,6 @@ pub fn delete(
     }
     let mut entities = Vec::new();
     let mut children: Vec<DbId> = Vec::new();
-    let mut track_ids = HashSet::new();
     for element in descendants.elements {
         if retained.contains(&element.id) {
             continue;
@@ -515,31 +504,18 @@ pub fn delete(
             .and_then(|kv| kv.value.string().ok())
             .map(String::as_str);
         match kind {
-            Some("Track" | "Release") => {
-                entities.push(element.id);
-                if kind == Some("Track")
-                    && let Some(id) = element
-                        .values
-                        .iter()
-                        .find(|kv| kv.key == DbValue::from("id"))
-                        .and_then(|kv| kv.value.string().ok())
-                {
-                    track_ids.insert(id.clone());
-                }
-            }
+            Some("Track" | "Release") => entities.push(element.id),
             Some("TrackSource" | "CueSheet" | "CueTrack") => children.push(element.id),
             _ => {}
         }
     }
     let mut left = super::orphans::Candidates::default();
     for &entry_id in &removed_entries {
-        for source_id in super::graph::inbound_neighbor_ids(db, entry_id, "TrackSource")? {
-            let tracks = super::graph::inbound_neighbor_ids(db, source_id, "Track")?;
-            for track in super::tracks::get_existing_by_ids(db, &tracks)?.into_values() {
-                track_ids.insert(track.id);
-            }
-            children.push(source_id);
-        }
+        children.extend(super::graph::inbound_neighbor_ids(
+            db,
+            entry_id,
+            "TrackSource",
+        )?);
     }
     // Cue sheets point to their file entry, so the forward media walk cannot find them.
     let mut cue_children = HashSet::new();
@@ -619,8 +595,7 @@ pub fn delete(
     super::lyrics::remove_with_local_rows(db, &children)?;
     super::metadata::cascade_remove_entities_in_txn(db, &entities)?;
     // A track another library reaches may have played this library's files alone.
-    super::orphans::collect(db, left)?;
-    Ok(RemovedLibrary { track_ids })
+    super::orphans::collect(db, left)
 }
 
 const ACCESS_KIND_KEY: &str = "library_access_kind";
@@ -1042,9 +1017,7 @@ mod tests {
             &crate::MetadataLayer::new("local-scanner", Default::default(), 0),
         )?;
         let layer_ids = crate::metadata::collect_layer_ids(&db, track)?;
-        let track_public_id = crate::tracks::get_by_id(&db, track)?.unwrap().id;
-        let removed = db.transaction_mut(|t| delete(t, &deleted))?;
-        assert_eq!(removed.track_ids, HashSet::from([track_public_id]));
+        db.transaction_mut(|t| delete(t, &deleted))?;
         assert!(get_by_id(&db, deleted_id)?.is_none());
         assert!(get_by_id(&db, kept_id)?.is_some());
         assert!(crate::tracks::get_by_id(&db, track)?.is_none());
@@ -1118,9 +1091,7 @@ mod tests {
         assert!(get_for_entity(&db, layer_only_artist)?.is_empty());
         assert!(get_for_entity(&db, jazz)?.is_empty());
 
-        let deleted_track_id = crate::tracks::get_by_id(&db, deleted_track)?.unwrap().id;
-        let removed = db.transaction_mut(|t| delete(t, &deleted))?;
-        assert_eq!(removed.track_ids, HashSet::from([deleted_track_id]));
+        db.transaction_mut(|t| delete(t, &deleted))?;
         assert!(crate::tracks::get_by_id(&db, deleted_track)?.is_none());
         assert!(crate::tracks::get_by_id(&db, kept_track)?.is_some());
         assert!(crate::genres::get_by_id(&db, jazz)?.is_some());
@@ -1267,9 +1238,7 @@ mod tests {
                 )?;
                 Ok((sheet, selected, unselected, source))
             })?;
-        let track_id = crate::tracks::get_by_id(&db, track)?.unwrap().id;
-        let affected = db.transaction_mut(|t| delete(t, &deleted))?;
-        assert!(affected.track_ids.contains(&track_id));
+        db.transaction_mut(|t| delete(t, &deleted))?;
         // The other library reached the track, but only this library's file played it.
         for id in [entry_id, sheet, selected, unselected, source, track] {
             assert!(

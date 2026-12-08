@@ -80,6 +80,7 @@ impl TestCatalog {
             lyra_db::metadata::cascade_remove_entities(&mut db, &[node])
                 .map_err(crate::plugins::runtime_error)?;
             crate::services::covers::discard_listed_cover_files(&*db);
+            crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db);
             Ok(())
         }))
     }

@@ -22,6 +22,12 @@ use lyra_db::{
     },
 };
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Fails a purge's release of its rejected files, once it has removed its missing ones.
+    pub(crate) static FAIL_RELEASE: ();
+}
+
 /// How many tracks one write removes; agdb's edge removal grows with what a hub gained since, so
 /// a purge holds the write lock a batch at a time.
 const BATCH: usize = 256;
@@ -63,6 +69,7 @@ pub(crate) async fn apply(
                 crate::services::metadata::ingestion::forget_reshaped(t, shapes)
             })?;
             crate::services::covers::discard_listed_cover_files(&*db_write);
+            crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db_write);
         }
         for _ in batch {
             let work_id = progress
@@ -74,6 +81,13 @@ pub(crate) async fn apply(
     let (removed, released) = {
         let mut db_write = db.write().await;
         let removed = lyra_db::entries::remove_missing(&mut db_write, library, &plan.entries)?;
+        // Requested under the guard, the sweep sees the release's write too, and still runs
+        // should the release fail.
+        crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db_write);
+        #[cfg(test)]
+        if FAIL_RELEASE.try_with(|()| ()).is_ok() {
+            anyhow::bail!("releasing the rejected files fails");
+        }
         let released = lyra_db::entries::release_rejected(&mut db_write, library, &plan.released)?;
         crate::services::covers::discard_listed_cover_files(&*db_write);
         (removed, released)

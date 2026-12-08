@@ -905,6 +905,7 @@ async fn settle_unyielding(
         Ok(held)
     })?;
     crate::services::covers::discard_listed_cover_files(&*db_write);
+    crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db_write);
     Ok(held)
 }
 
@@ -970,6 +971,7 @@ async fn apply_linked_batches(
     });
     if result.is_ok() {
         crate::services::covers::discard_listed_cover_files(&*db_write);
+        crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db_write);
     }
     drop(db_write);
     tracing::info!(
