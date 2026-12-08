@@ -270,6 +270,18 @@ sweep, 48000 Hz, 6 channels, 24000 frames, raw s16
 
     ffmpeg -nostdin -y -v error -f s16le -ar 48000 -ch_layout 5.1 -i opus-51.opus.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a libopus -b:a 192k -mapping_family 1 -apply_phase_inv 0 -f ogg opus-51.opus
 
+### opus.m4a
+
+sweep, 48000 Hz, 2 channels, 48000 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 48000 -ch_layout stereo -i opus.m4a.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a libopus -b:a 96k -f mp4 opus.m4a
+
+### opus-51.m4a
+
+sweep, 48000 Hz, 6 channels, 24000 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 48000 -ch_layout 5.1 -i opus-51.m4a.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a libopus -b:a 192k -mapping_family 1 -apply_phase_inv 0 -f mp4 opus-51.m4a
+
 ### speex.spx
 
 sweep, 16000 Hz, 1 channels, 16000 frames, raw s16

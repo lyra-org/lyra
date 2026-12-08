@@ -33,8 +33,9 @@ pub use format::{
     SUPPORTED_SAMPLE_RATES_HZ,
 };
 pub use input::{
-    AacAudio,
-    aac_audio,
+    ProbedAudio,
+    ProbedCodec,
+    probe_audio,
 };
 pub use job::{
     AbortHandle,

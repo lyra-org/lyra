@@ -340,8 +340,8 @@ fn read_tagged_file(path: &std::path::Path, read_tags: bool) -> anyhow::Result<R
             by_type,
         ),
     };
-    let format = format::with_properties(format, file.properties());
-    let format = format::with_aac_audio(format, path)?;
+    let format =
+        format::with_decoded_codec(format::with_properties(format, file.properties()), path)?;
     Ok(ReadFile {
         file,
         fallbacks,

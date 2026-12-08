@@ -342,6 +342,8 @@ pub(crate) const INPUTS: &[Input] = &[
     input("vorbis-51.ogg", Sweep, 48_000, 6, 24_000),
     input("opus-stereo.opus", Sweep, 48_000, 2, 48_000),
     input("opus-51.opus", Sweep, 48_000, 6, 24_000),
+    input("opus.m4a", Sweep, 48_000, 2, 48_000),
+    input("opus-51.m4a", Sweep, 48_000, 6, 24_000),
     input("speex.spx", Sweep, 16_000, 1, 16_000),
     input("melody.flac", Melody, 11_025, 1, 88_200),
     input("melody.opus", Melody, 48_000, 2, 624_000),

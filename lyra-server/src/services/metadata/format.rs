@@ -36,6 +36,7 @@ use lyra_db::track_sources::{
     SourceContainer,
     SourceFormat,
 };
+use lyra_transcode::ProbedCodec;
 
 fn format(container: SourceContainer, codec: Option<SourceCodec>) -> SourceFormat {
     SourceFormat {
@@ -96,31 +97,42 @@ pub(super) fn of_mp4(properties: &Mp4Properties) -> SourceFormat {
     format(SourceContainer::M4a, codec)
 }
 
-/// Tells HE-AAC from AAC by decoding the start of the audio, with the rate and channels it
-/// decodes to: lofty reads neither SBR nor parametric stereo, and gives those of its AAC LC. AAC
-/// whose channels a program config element in the stream gives, which lofty doesn't read,
-/// takes them from the decoder too. Audio the transcoder can't read stays as lofty reads it,
-/// and a file it fails to read for a passing reason fails the read.
-pub(super) fn with_aac_audio(format: SourceFormat, path: &Path) -> anyhow::Result<SourceFormat> {
-    if format.codec != Some(SourceCodec::Aac) {
+/// Reads by opening the audio what lofty can't tell of it: HE-AAC, whose SBR and parametric
+/// stereo it doesn't read, giving its AAC LC's rate and channels instead of those it decodes to;
+/// AAC whose channels a program config element in the stream gives, which it doesn't read either;
+/// and Opus in MP4, whose sample entry it skips. Audio the transcoder can't read keeps what lofty
+/// read, and a file it fails to read for a passing reason fails the read.
+pub(super) fn with_decoded_codec(
+    format: SourceFormat,
+    path: &Path,
+) -> anyhow::Result<SourceFormat> {
+    let unknown_in_mp4 = format.container == Some(SourceContainer::M4a) && format.codec.is_none();
+    if format.codec != Some(SourceCodec::Aac) && !unknown_in_mp4 {
         return Ok(format);
     }
-    match lyra_transcode::aac_audio(path) {
-        Ok(Some(aac)) if aac.high_efficiency => Ok(SourceFormat {
-            codec: Some(SourceCodec::HeAac),
-            sample_rate_hz: Some(aac.sample_rate_hz),
-            channel_count: Some(aac.channels),
-            ..format
-        }),
-        Ok(Some(aac)) => Ok(SourceFormat {
-            sample_rate_hz: format.sample_rate_hz.or(Some(aac.sample_rate_hz)),
-            channel_count: format.channel_count.or(Some(aac.channels)),
-            ..format
+    match lyra_transcode::probe_audio(path) {
+        Ok(audio) => Ok(match audio.codec {
+            ProbedCodec::HeAac => SourceFormat {
+                codec: Some(SourceCodec::HeAac),
+                sample_rate_hz: Some(audio.sample_rate_hz),
+                channel_count: Some(audio.channels),
+                ..format
+            },
+            ProbedCodec::Aac => SourceFormat {
+                sample_rate_hz: format.sample_rate_hz.or(Some(audio.sample_rate_hz)),
+                channel_count: format.channel_count.or(Some(audio.channels)),
+                ..format
+            },
+            ProbedCodec::Opus if unknown_in_mp4 => SourceFormat {
+                codec: Some(SourceCodec::Opus),
+                ..format
+            },
+            _ => format,
         }),
         Err(lyra_transcode::Error::ReadInput(error)) if super::transient(&error) => {
-            Err(anyhow::Error::new(error).context("failed to decode the start of the AAC audio"))
+            Err(anyhow::Error::new(error).context("failed to read the audio for its codec"))
         }
-        Ok(None) | Err(_) => Ok(format),
+        Err(_) => Ok(format),
     }
 }
 
@@ -330,20 +342,40 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_fails_to_read_for_now_is_not_taken_for_aac() -> anyhow::Result<()> {
+    fn reads_opus_in_mp4_by_the_audio() -> anyhow::Result<()> {
+        let transcoding = crate::services::transcoding::testing::assets();
+        for (name, channels) in [("opus.m4a", 2), ("opus-51.m4a", 6)] {
+            let format = read_source_format(&transcoding.join(name))?;
+            assert_eq!(
+                container_and_codec(format),
+                expect(SourceContainer::M4a, SourceCodec::Opus),
+                "{name}"
+            );
+            assert_eq!(
+                (format.sample_rate_hz, format.channel_count),
+                (Some(48_000), Some(channels)),
+                "{name}"
+            );
+            assert!(format.bitrate_bps.is_some(), "{name}: {format:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_fails_to_read_for_now_keeps_its_codec_unread() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let aac = SourceFormat {
             codec: Some(SourceCodec::Aac),
             ..Default::default()
         };
 
-        let error = super::with_aac_audio(aac, &dir.path().join("gone.m4a"))
+        let error = super::with_decoded_codec(aac, &dir.path().join("gone.m4a"))
             .expect_err("a file gone before it is decoded fails the read");
         assert!(super::super::ReadError::from(&error).transient);
 
         let damaged = dir.path().join("damaged.aac");
         std::fs::write(&damaged, b"not audio")?;
-        assert_eq!(super::with_aac_audio(aac, &damaged)?, aac);
+        assert_eq!(super::with_decoded_codec(aac, &damaged)?, aac);
         Ok(())
     }
 

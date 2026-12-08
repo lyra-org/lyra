@@ -712,26 +712,47 @@ fn high_efficiency(params: &AudioCodecParameters) -> bool {
 /// far more than an encoder's delay.
 const MAX_HEAD_BYTES: usize = 1 << 20;
 
-/// What AAC decodes to, which its container may not give: HE-AAC's rate and channels, where it
-/// gives those of its AAC LC, and the channels a program config element in the stream gives,
-/// where it gives none.
+/// The codec of a file's audio, as its decoder takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AacAudio {
-    /// Whether it is HE-AAC.
-    pub high_efficiency: bool,
+pub enum ProbedCodec {
+    Aac,
+    /// AAC whose configuration signals SBR, or whose first packet holds it, by which its decoder
+    /// settles whether the stream has it.
+    HeAac,
+    Alac,
+    Flac,
+    Mp3,
+    Opus,
+    Other,
+}
+
+/// A file's audio as its decoder takes it, which its container may not give: HE-AAC at the rate
+/// and channels it decodes to, where its container gives its AAC LC's, and AAC with the channels a
+/// program config element in the stream gives, where its container gives none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbedAudio {
+    pub codec: ProbedCodec,
     pub sample_rate_hz: u32,
     pub channels: u32,
 }
 
-/// The audio of the file at `input`, where it is AAC, as its decoder settles it from the first
-/// packets: HE-AAC where its configuration signals SBR or its first packet holds it.
-pub fn aac_audio(input: &Path) -> Result<Option<AacAudio>> {
+/// The audio of the file at `input`, as its decoder opens it.
+pub fn probe_audio(input: &Path) -> Result<ProbedAudio> {
     let source = Source::open(input)?;
-    Ok((source.codec == SourceCodec::Aac).then(|| AacAudio {
-        high_efficiency: source.high_efficiency,
+    let codec = match source.codec {
+        SourceCodec::Aac if source.high_efficiency => ProbedCodec::HeAac,
+        SourceCodec::Aac => ProbedCodec::Aac,
+        SourceCodec::Alac => ProbedCodec::Alac,
+        SourceCodec::Flac => ProbedCodec::Flac,
+        SourceCodec::Mp3 => ProbedCodec::Mp3,
+        SourceCodec::Opus => ProbedCodec::Opus,
+        SourceCodec::Other => ProbedCodec::Other,
+    };
+    Ok(ProbedAudio {
+        codec,
         sample_rate_hz: source.sample_rate,
         channels: source.layout().count() as u32,
-    }))
+    })
 }
 
 /// The bytes of a pipe its type is guessed from: past the ID3v2 tags before most MP3 audio,
@@ -782,18 +803,37 @@ mod tests {
                 "{name}"
             );
             assert_eq!(source.high_efficiency, high_efficiency, "{name}");
-            let expected = AacAudio {
-                high_efficiency,
+            let expected = ProbedAudio {
+                codec: if high_efficiency {
+                    ProbedCodec::HeAac
+                } else {
+                    ProbedCodec::Aac
+                },
                 sample_rate_hz: rate,
                 channels: channels as u32,
             };
             assert_eq!(
-                aac_audio(&asset(name)).expect("reads"),
-                Some(expected),
+                probe_audio(&asset(name)).expect("reads"),
+                expected,
                 "{name}"
             );
         }
-        assert_eq!(aac_audio(&asset("mp3-cbr.mp3")).expect("reads"), None);
+    }
+
+    #[test]
+    fn a_probe_names_the_codec_the_decoder_takes() {
+        for (name, codec, channels) in [
+            ("mp3-cbr.mp3", ProbedCodec::Mp3, 2),
+            ("alac-16.m4a", ProbedCodec::Alac, 2),
+            ("flac-16.flac", ProbedCodec::Flac, 2),
+            ("opus-stereo.opus", ProbedCodec::Opus, 2),
+            ("opus.m4a", ProbedCodec::Opus, 2),
+            ("opus-51.m4a", ProbedCodec::Opus, 6),
+            ("vorbis-stereo.ogg", ProbedCodec::Other, 2),
+        ] {
+            let probed = probe_audio(&asset(name)).expect("reads");
+            assert_eq!((probed.codec, probed.channels), (codec, channels), "{name}");
+        }
     }
 
     /// The position of each run of audio the source decodes to, and its frames.

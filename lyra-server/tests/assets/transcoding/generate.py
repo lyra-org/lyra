@@ -164,6 +164,8 @@ FIXTURES = {
     "vorbis-51.ogg": ("sweep", 48000, 6, 24000, "s16", "ffmpeg", ["-c:a", "libvorbis", "-q:a", "2", "-f", "ogg"]),
     "opus-stereo.opus": ("sweep", 48000, 2, 48000, "s16", "ffmpeg", ["-c:a", "libopus", "-b:a", "96k", "-f", "ogg"]),
     "opus-51.opus": ("sweep", 48000, 6, 24000, "s16", "ffmpeg", ["-c:a", "libopus", "-b:a", "192k", "-mapping_family", "1", "-apply_phase_inv", "0", "-f", "ogg"]),
+    "opus.m4a": ("sweep", 48000, 2, 48000, "s16", "ffmpeg", ["-c:a", "libopus", "-b:a", "96k", "-f", "mp4"]),
+    "opus-51.m4a": ("sweep", 48000, 6, 24000, "s16", "ffmpeg", ["-c:a", "libopus", "-b:a", "192k", "-mapping_family", "1", "-apply_phase_inv", "0", "-f", "mp4"]),
     "speex.spx": ("sweep", 16000, 1, 16000, "s16", "speexenc", ["-w"]),
     "melody.flac": ("melody", 11025, 1, 88200, "s16", "flac", []),
     "melody.opus": ("melody", 48000, 2, 624000, "s16", "ffmpeg", ["-c:a", "libopus", "-b:a", "24k", "-f", "ogg"]),
