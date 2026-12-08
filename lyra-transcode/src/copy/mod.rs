@@ -10,9 +10,12 @@
 
 mod silence;
 
-use std::sync::atomic::{
-    AtomicU64,
-    Ordering,
+use std::{
+    path::Path,
+    sync::atomic::{
+        AtomicU64,
+        Ordering,
+    },
 };
 
 use chelys::mp4::Track;
@@ -75,14 +78,26 @@ pub(crate) fn copy_hls(
     let extra_data = source.extra_data().map(<[u8]>::to_vec);
     let refused = |what: &str| Error::InvalidOutputSpec(format!("can't copy {what}"));
     let mp3_frame = if rate >= 32_000 { 1_152 } else { 576 };
-    // The frames of the delay before the start that a copy of AAC from it keeps.
+    // The frames before the start that a copy from it keeps: AAC's encoder delay, which the
+    // segments' edit leaves out, and Opus's pre-skip, which its header does.
     let delay = match source.codec {
-        SourceCodec::Aac if start == 0 => source.priming(),
+        SourceCodec::Aac | SourceCodec::Opus if start == 0 => source.priming(),
         _ => 0,
     };
     if start > 0 {
         source.seek_packet(start)?;
     }
+    // The longest packet FLAC and ALAC declare, which no packet of the copy may run past.
+    let longest = match source.codec {
+        codec @ (SourceCodec::Flac | SourceCodec::Alac) => Some(
+            short_packets(codec, extra_data.as_deref(), rate).ok_or_else(|| {
+                refused(&format!(
+                    "{codec:?} that doesn't declare its packets last under a third of a second"
+                ))
+            })?,
+        ),
+        _ => None,
+    };
     // The first packet, which tells how a FLAC stream numbers its frames, and whether AAC
     // carries a program_config_element() in each.
     let Some(first) = source.next_packet()? else {
@@ -157,6 +172,11 @@ pub(crate) fn copy_hls(
     // The source frame the copy starts at, and the one it continues from.
     let from = start as i64 - delay as i64;
     let mut next = from;
+    // Where on the source's timeline the segments have got to: where their first packet
+    // starts, then on by each packet and each run of silence they take. Gaps too short to fill
+    // alone, and what silence fit in whole frames leaves over, put them behind the source, until
+    // together they make a gap that is filled.
+    let mut reached = from;
     // The last packet taken, held until the next shows whether silence follows it, with its
     // first frame and its frames.
     let mut held: Option<(Packet, i64, u64)> = None;
@@ -179,32 +199,57 @@ pub(crate) fn copy_hls(
         if end.is_some_and(|end| packet_start >= end as i64) {
             break;
         }
+        // AAC and MP3 frames hold a fixed number of samples, and FLAC and ALAC frames the
+        // number their header gives, which a container of another timescale than the rate
+        // times only to the nearest tick.
         let samples = match source.codec {
             SourceCodec::Aac => aac_frame.unwrap_or(1_024),
             SourceCodec::Mp3 => mp3_frame,
-            _ => source.packet_frames(&packet),
+            codec => header_samples(codec, &packet.data, longest)?
+                .map_or_else(|| source.packet_frames(&packet), u64::from),
         };
+        if let Some(longest) = longest
+            && samples > u64::from(longest)
+        {
+            return Err(Error::Decode(format!(
+                "a {:?} packet of {samples} frames at {:.3} s, past the {longest} its stream \
+                 declares",
+                source.codec,
+                packet_start as f64 / f64::from(rate)
+            )));
+        }
         copied.fetch_add(samples, Ordering::Relaxed);
         let packet_end = packet_start + samples as i64;
         if packet_end <= from {
             continue;
         }
-        if let Some((previous, _, frames)) = held.take() {
-            segmenter.push(&previous.data, frames as u32)?;
+        match held.take() {
+            Some((previous, _, frames)) => segmenter.push(&previous.data, frames as u32)?,
+            // Only AAC and Opus keep frames before the start, which their segments leave out:
+            // the segments of other codecs would present them, out of step with their listing.
+            None if packet_start < from && longest.is_some() => {
+                return Err(refused(&format!(
+                    "{:?} whose first packet starts before the copy does",
+                    source.codec
+                )));
+            }
+            None => reached = reached.min(packet_start),
         }
         let gap = (packet_start - next).max(0) as u64;
         check_gap(gap, next.max(0) as u64, rate)?;
-        if fills_gap(gap, rate) {
-            let at = next.max(0) as u64;
-            next += filler.fill(&mut segmenter, at, gap, Fit::Nearest, copied)? as i64;
+        let behind = packet_start - reached;
+        if behind > 0 && fills_gap(behind as u64, rate) {
+            let at = reached.max(0) as u64;
+            reached += filler.fill(&mut segmenter, at, behind as u64, Fit::Nearest, copied)? as i64;
         }
         held = Some((packet, packet_start, samples));
+        reached += samples as i64;
         next = next.max(packet_end);
     }
     let Some((last, last_start, last_frames)) = held else {
         return Err(no_audio());
     };
-    let missing = end.map_or(0, |end| (end as i64 - next).max(0) as u64);
+    let missing = end.map_or(0, |end| (end as i64 - reached).max(0) as u64);
     if let Err(error) = check_tail(missing, rate) {
         let _ = segmenter
             .push(&last.data, last_frames as u32)
@@ -222,7 +267,10 @@ pub(crate) fn copy_hls(
         segmenter.push(&data, frames as u32)?;
         let padded = frames.saturating_sub(last_frames);
         copied.fetch_add(padded, Ordering::Relaxed);
-        let (at, missing) = (next.max(0) as u64 + padded, missing - padded.min(missing));
+        let (at, missing) = (
+            reached.max(0) as u64 + padded,
+            missing - padded.min(missing),
+        );
         if fills_gap(missing, rate) {
             filler.fill(&mut segmenter, at, missing, Fit::End, copied)?;
         }
@@ -376,6 +424,82 @@ fn flac_streaminfo(extra: &[u8]) -> &[u8] {
     }
 }
 
+/// The ALAC magic cookie in `extra`, a codec configuration that may hold it behind the headers
+/// of a format atom and an 'alac' atom, as the earliest encoders wrote it.
+pub(crate) fn alac_cookie(extra: &[u8]) -> &[u8] {
+    let extra = match extra {
+        [_, _, _, _, b'f', b'r', b'm', b'a', rest @ ..] => rest.get(4..).unwrap_or_default(),
+        extra => extra,
+    };
+    match extra {
+        [_, _, _, _, b'a', b'l', b'a', b'c', rest @ ..] => rest.get(4..).unwrap_or_default(),
+        extra => extra,
+    }
+}
+
+/// The frames the longest packet of a stream of FLAC or ALAC, `codec`, holds, as `extra`, its
+/// codec configuration, declares them: STREAMINFO's maximum block size, or the magic cookie's
+/// frameLength. `None` for other codecs, and where it declares none.
+fn declared_packet_frames(codec: SourceCodec, extra: &[u8]) -> Option<u32> {
+    let frames = match codec {
+        SourceCodec::Flac => flac_streaminfo(extra)
+            .get(2..4)
+            .map(|max| u32::from(u16::from_be_bytes([max[0], max[1]]))),
+        SourceCodec::Alac => alac_cookie(extra)
+            .get(..4)
+            .map(|length| u32::from_be_bytes([length[0], length[1], length[2], length[3]])),
+        _ => None,
+    };
+    frames.filter(|&frames| frames > 0)
+}
+
+/// The frames the longest packet of a stream of FLAC or ALAC, `codec`, at `rate` holds, as
+/// `extra`, its codec configuration, declares them, where they last under a third of a second;
+/// `None` where they may last longer.
+///
+/// A copy is cut before the packet whose start lies nearest each multiple of the segment
+/// duration, within half a packet of it, and listed in segments of that duration, the last of
+/// what remains. It ends with the last packet that starts before its length, whole, which a
+/// file longer than the length it is listed to runs on past it. So a segment lasts within a
+/// packet of what it is listed as lasting, and the last within one and a half: under a third
+/// of a second each, under half a second in all, which rounds to no more than the target
+/// duration.
+fn short_packets(codec: SourceCodec, extra: Option<&[u8]>, rate: u32) -> Option<u32> {
+    declared_packet_frames(codec, extra?).filter(|&frames| u64::from(frames) * 3 < u64::from(rate))
+}
+
+/// Whether HLS may copy the audio at `input` into segments, as far as its packets tell: where
+/// it is FLAC or ALAC, whether it declares that they last under a third of a second, which a
+/// copy listed in segments of their nominal duration takes, and its first starts with the
+/// stream, which no edit of a copy's presents later. Packets of other codecs always do.
+pub fn hls_copy_fits(input: &Path) -> Result<bool> {
+    let source = Source::open(input)?;
+    Ok(match source.codec {
+        codec @ (SourceCodec::Flac | SourceCodec::Alac) => {
+            source.priming() == 0
+                && short_packets(codec, source.extra_data(), source.sample_rate).is_some()
+        }
+        _ => true,
+    })
+}
+
+/// The samples a FLAC or ALAC frame, `codec`, holds as its header gives them: a FLAC frame's
+/// block size, and an ALAC frame's count where it gives one and otherwise its stream's
+/// `frame_length`, its longest. `None` for other codecs, and where the header doesn't tell.
+fn header_samples(
+    codec: SourceCodec,
+    frame: &[u8],
+    frame_length: Option<u32>,
+) -> Result<Option<u32>> {
+    Ok(match (codec, frame_length) {
+        (SourceCodec::Flac, _) => crate::input::flac::block_size(frame),
+        (SourceCodec::Alac, Some(frame_length)) => {
+            crate::input::alac::frame_samples(frame)?.map(|count| count.unwrap_or(frame_length))
+        }
+        _ => None,
+    })
+}
+
 /// The magic cookie of a copy of the ALAC stream of `cookie`: its maxFrameBytes, where it gives
 /// one, raised to cover the frames of silence the copy may add, which store their samples whole.
 fn copied_cookie(cookie: &[u8]) -> Vec<u8> {
@@ -398,6 +522,11 @@ mod tests {
         PathBuf,
     };
 
+    use super::{
+        header_samples,
+        silence::Silence,
+    };
+    use crate::input::SourceCodec;
     use crate::{
         AudioCodec,
         Error,
@@ -658,14 +787,15 @@ mod tests {
     fn a_copy_of_part_of_a_stream_gives_no_streaminfo_of_the_whole() {
         let dir = scratch("copy-part");
         let out = dir.join("hls");
-        let source = declared_flac(&dir, 44_100, 10, 10);
+        let source = declared_flac(&dir, 48_000, 10, 10);
         // STREAMINFO, after the marker and its block's header.
         let source_info = std::fs::read(&source).expect("FLAC")[8..42].to_vec();
         assert!(
             source_info[14..34].iter().any(|&byte| byte != 0),
             "the source counts its samples and gives its MD5"
         );
-        for (start_ms, end_ms) in [(None, Some(3_000)), (Some(2_000), None)] {
+        // From 2.048 s, the start of the source's block 24.
+        for (start_ms, end_ms) in [(None, Some(3_000)), (Some(2_048), None)] {
             let _ = std::fs::remove_dir_all(&out);
             std::fs::create_dir_all(&out).expect("HLS directory");
             let output =
@@ -720,6 +850,372 @@ mod tests {
             assert!(copied.len() >= source.len(), "{name}");
             assert!(copied[..source.len()] == source[..], "{name}: the audio");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `samples` of a mono tone at `rate` encoded by `ffmpeg` with `codec` in packets of
+    /// `packet` frames, at `path`.
+    fn packets_of(path: &Path, codec: &str, rate: u32, samples: u64, packet: u32) {
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("sine=f=440:r={rate}:d=60"))
+            .arg("-af")
+            .arg(format!("atrim=end_sample={samples}"))
+            .args(["-c:a", codec, "-frame_size"])
+            .arg(packet.to_string())
+            .arg(path)
+            .status()
+            .expect("ffmpeg runs");
+        assert!(status.success(), "ffmpeg encodes {}", path.display());
+    }
+
+    /// The length each segment in `out` of fMP4 at `rate` presents, decoded on its own after
+    /// the init segment.
+    fn presented(out: &Path, rate: u32) -> Vec<f64> {
+        let init = std::fs::read(out.join(HLS_INIT_SEGMENT)).expect("init segment");
+        segments(out)
+            .iter()
+            .map(|name| {
+                let path = out.with_file_name(format!("lone-{name}.mp4"));
+                let segment = std::fs::read(out.join(name)).expect("segment");
+                std::fs::write(&path, [init.as_slice(), &segment].concat()).expect("segment");
+                let decoded = decode_pcm_s16(&path, None, rate, 1, None).expect("decodes");
+                decoded.len() as f64 / f64::from(rate)
+            })
+            .collect()
+    }
+
+    /// FLAC and ALAC whose packets may last a third of a second or longer, such as FLAC of
+    /// blocks of 32,768 samples or ALAC of frames of 4,096 at 8 kHz, would be cut further from
+    /// where their playlist lists them than the target duration allows, so they aren't copied.
+    #[test]
+    fn flac_and_alac_of_packets_of_a_third_of_a_second_or_longer_are_not_copied() {
+        let dir = scratch("copy-long-packets");
+        for (name, codec, rate, packet, fits) in [
+            ("blocks.flac", "flac", 8_000, 32_768, false),
+            ("long.flac", "flac", 8_000, 3_789, false),
+            ("third.flac", "flac", 8_000, 2_667, false),
+            ("under.flac", "flac", 8_000, 2_666, true),
+            ("frames.m4a", "alac", 8_000, 4_096, false),
+            ("frames-16k.m4a", "alac", 16_000, 4_096, true),
+        ] {
+            let input = dir.join(name);
+            packets_of(&input, codec, rate, 92_000, packet);
+            assert_eq!(crate::hls_copy_fits(&input).expect("reads"), fits, "{name}");
+            let result = copy(&input, &dir.join("hls"));
+            if fits {
+                result.unwrap_or_else(|error| panic!("{name}: {error}"));
+            } else {
+                assert!(
+                    matches!(&result, Err(Error::InvalidOutputSpec(message)) if message.contains("a third of a second")),
+                    "{name}: {result:?}"
+                );
+            }
+        }
+        assert!(crate::hls_copy_fits(&asset("flac-variable.flac")).expect("reads"));
+        assert!(crate::hls_copy_fits(&asset("aac.m4a")).expect("reads"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A copy whose packets last just under a third of a second is cut where every segment,
+    /// the last included, lasts within half a second of its nominal listing and rounds to no
+    /// more than its target duration: of a file as long as its listing, and of one that runs
+    /// on 2 s past it, whose last packet the copy takes whole.
+    #[test]
+    fn a_copy_of_packets_under_a_third_of_a_second_keeps_to_its_target_duration() {
+        let dir = scratch("copy-short-packets");
+        let input = dir.join("blocks.flac");
+        let rate = 8_000;
+        let out = dir.join("hls");
+        let lengths = [
+            6_501, 11_800, 12_000, 12_400, 12_499, 18_000, 18_250, 18_500, 20_000,
+        ];
+        for (end_ms, file_ms) in lengths
+            .into_iter()
+            .flat_map(|end_ms| [(end_ms, end_ms), (end_ms, end_ms + 2_000)])
+        {
+            let label = format!("{end_ms} ms of {file_ms}");
+            packets_of(
+                &input,
+                "flac",
+                rate,
+                file_ms * u64::from(rate) / 1000,
+                2_666,
+            );
+            let _ = std::fs::remove_dir_all(&out);
+            std::fs::create_dir_all(&out).expect("HLS directory");
+            let output =
+                || Output::hls(&out, HlsSegmentType::FragmentedMp4, 6).codec(AudioCodec::Copy);
+            let listed = output()
+                .hls_segments(Some((rate, 1)), None, end_ms)
+                .expect("listed segments");
+            Transcode::new(&input, output())
+                .end_ms(Some(end_ms))
+                .start()
+                .expect("valid output")
+                .wait()
+                .expect("copies");
+            let presented = presented(&out, rate);
+            assert_eq!(presented.len(), listed.seconds.len(), "{label}");
+            for (presented, listed_seconds) in presented.iter().zip(&listed.seconds) {
+                assert!(
+                    (presented - listed_seconds).abs() < 0.5,
+                    "{label}: {presented} s listed as {listed_seconds} s"
+                );
+                assert!(
+                    presented.round() as u64 <= listed.target_seconds(),
+                    "{label}: {presented} s under a target of {}",
+                    listed.target_seconds()
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The segments of a copy of FLAC or ALAC have no edit to leave out frames before the
+    /// copy's start, which a first packet starting before it would hold, out of step with the
+    /// listing: FLAC in MP4 whose edit starts 329 ms into a first frame of 330 ms isn't copied,
+    /// nor is FLAC copied from inside a frame.
+    #[test]
+    fn flac_whose_first_packet_starts_before_the_copy_is_not_copied() {
+        let dir = scratch("copy-early-packet");
+        let input = dir.join("blocks.flac");
+        packets_of(&input, "flac", 8_000, 64_000, 2_640);
+        assert!(crate::hls_copy_fits(&input).expect("reads"));
+        let edited = dir.join("edited.m4a");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-ss", "0.329", "-i"])
+            .arg(&input)
+            .args(["-c", "copy", "-f", "mp4"])
+            .arg(&edited)
+            .status()
+            .expect("ffmpeg runs");
+        assert!(status.success(), "ffmpeg puts it in MP4");
+        assert!(!crate::hls_copy_fits(&edited).expect("reads"));
+
+        let out = dir.join("hls");
+        for (input, start_ms) in [(&edited, None), (&input, Some(1_000))] {
+            let _ = std::fs::remove_dir_all(&out);
+            std::fs::create_dir_all(&out).expect("HLS directory");
+            let output =
+                Output::hls(&out, HlsSegmentType::FragmentedMp4, 6).codec(AudioCodec::Copy);
+            let result = Transcode::new(input, output)
+                .start_ms(start_ms)
+                .start()
+                .expect("valid output")
+                .wait();
+            assert!(
+                matches!(&result, Err(Error::InvalidOutputSpec(message)) if message.contains("starts before")),
+                "{}: {result:?}",
+                input.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A copy of Opus keeps the packets of its pre-skip, which its header still leaves out,
+    /// however many there are: here four of 20 ms, which a pre-skip of 80 ms holds whole, so
+    /// that it decodes to the source's audio from its start.
+    #[test]
+    fn a_copy_of_opus_keeps_the_packets_of_its_pre_skip() {
+        let dir = scratch("copy-pre-skip");
+        let tone = dir.join("tone.opus");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:r=48000:d=2",
+            ])
+            .args(["-c:a", "libopus", "-frame_duration", "20"])
+            .arg(&tone)
+            .status()
+            .expect("ffmpeg runs");
+        assert!(status.success(), "ffmpeg encodes Opus");
+        let mut bytes = std::fs::read(&tone).expect("Opus");
+        let head = bytes
+            .windows(8)
+            .position(|window| window == b"OpusHead")
+            .expect("an identification header");
+        bytes[head + 10..head + 12].copy_from_slice(&3_840u16.to_le_bytes());
+        // The first page, its CRC computed again over the page with the CRC's field zeroed.
+        let segments = usize::from(bytes[26]);
+        let size = 27
+            + segments
+            + bytes[27..27 + segments]
+                .iter()
+                .map(|&len| usize::from(len))
+                .sum::<usize>();
+        bytes[22..26].fill(0);
+        let crc = crate::mux::crc32_from(0, &bytes[..size]);
+        bytes[22..26].copy_from_slice(&crc.to_le_bytes());
+        let input = dir.join("long.opus");
+        std::fs::write(&input, &bytes).expect("Opus");
+
+        let out = dir.join("hls");
+        copy(&input, &out).expect("copies");
+        let source = decode_pcm_s16(&input, None, 48_000, 1, None).expect("decodes");
+        let copied = decode_pcm_s16(&joined(&out), None, 48_000, 1, None).expect("decodes");
+        // The copy keeps the last packet whole, past the end the source's last page gives.
+        assert!(
+            copied.len() >= source.len(),
+            "{} for {}",
+            copied.len(),
+            source.len()
+        );
+        assert!(
+            copied[..source.len()] == source[..],
+            "the copy decodes to the source's audio"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// FLAC and ALAC frames are timed by the samples their headers give, whole, rather than by
+    /// a container whose timescale times them only to the nearest tick: 100 ticks of 3 kHz
+    /// for a frame of 8 kHz audio give 266.67 samples, which rounded down would lose one in
+    /// every three frames to the copy's timeline.
+    #[test]
+    fn flac_and_alac_frames_are_timed_by_their_headers() {
+        let flac = [0xff, 0xf8, 0xc9, 0x18, 0x00];
+        assert_eq!(
+            header_samples(SourceCodec::Flac, &flac, None).expect("whole"),
+            Some(4_096)
+        );
+        let alac = |count: Option<u32>| {
+            let flagged = count.map_or(0, |count| 1 << 44 | u64::from(count) << 9);
+            flagged.to_be_bytes()
+        };
+        let timed = |frame: &[u8]| header_samples(SourceCodec::Alac, frame, Some(4_096));
+        assert_eq!(timed(&alac(Some(267))).expect("whole"), Some(267));
+        assert_eq!(timed(&alac(None)).expect("whole"), Some(4_096));
+        assert_eq!(
+            timed(&[0x80; 8]).expect("whole"),
+            None,
+            "a data stream element"
+        );
+        assert!(timed(&alac(Some(267))[..5]).is_err());
+        assert_eq!(
+            header_samples(SourceCodec::Aac, &flac, Some(1_024)).expect("whole"),
+            None
+        );
+    }
+
+    /// Gaps each too short to fill, between packets of FLAC of variable blocks, are filled once
+    /// together they make one, so that the copy reaches every segment its length lists: here
+    /// 750 frames of 64 samples at 8 kHz, 7 apart, which would make 6 s, and its length 6.656.
+    #[test]
+    fn gaps_too_short_to_fill_are_filled_once_they_add_up() {
+        let dir = scratch("copy-short-gaps");
+        let rate = 8_000;
+        let mut info = vec![0x00, 0x10, 0x00, 0x40, 0, 0, 0, 0, 0, 0];
+        // The rate, u(20), the channels less one, u(3), the bits less one, u(5), and the count
+        // of samples, u(36), left unknown; then the MD5.
+        info.extend((u64::from(rate) << 44 | 15 << 36).to_be_bytes());
+        info.extend([0; 16]);
+        let Ok(Silence::Flac(frames)) = Silence::flac(&info, Some(&[0xff, 0xf9])) else {
+            panic!("FLAC frames of silence");
+        };
+        let mut file = b"fLaC\x80\x00\x00\x22".to_vec();
+        file.extend(&info);
+        for index in 0..750 {
+            file.extend(frames.frame(index * 71, 64));
+        }
+        let input = dir.join("gapped.flac");
+        std::fs::write(&input, &file).expect("FLAC");
+
+        let out = dir.join("hls");
+        std::fs::create_dir_all(&out).expect("HLS directory");
+        let output = || Output::hls(&out, HlsSegmentType::FragmentedMp4, 6).codec(AudioCodec::Copy);
+        let end_ms = 6_656;
+        let listed = output()
+            .hls_segments(Some((rate, 1)), None, end_ms)
+            .expect("listed segments");
+        assert_eq!(listed.seconds.len(), 2);
+        Transcode::new(&input, output())
+            .end_ms(Some(end_ms))
+            .start()
+            .expect("valid output")
+            .wait()
+            .expect("copies");
+        assert_eq!(segments(&out).len(), 2);
+        let decoded = decode_pcm_s16(&joined(&out), None, rate, 1, None).expect("decodes");
+        let length = (end_ms * u64::from(rate) / 1000) as usize;
+        assert!(
+            decoded.len().abs_diff(length) < 64,
+            "{} frames for {length}",
+            decoded.len()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A packet that holds more than the longest its stream declares fails the copy, the
+    /// stream's last as any other, whether its container or its header tells: FLAC in MP4, as
+    /// FLAC's own reader doesn't read such frames, of variable blocks where its STREAMINFO
+    /// declares none over 1,024, and of fixed blocks of 2,048 samples but a last frame of 4,096;
+    /// and ALAC whose last frame's header gives more than its cookie's frame length.
+    #[test]
+    fn a_packet_past_the_longest_its_stream_declares_fails_the_copy() {
+        let dir = scratch("copy-past-longest");
+        let mut variable = std::fs::read(asset("flac-variable.flac")).expect("FLAC");
+        // STREAMINFO's maximum block size, after the marker, its header and the minimum.
+        variable[10..12].copy_from_slice(&1_024u16.to_be_bytes());
+        std::fs::write(dir.join("variable.flac"), &variable).expect("FLAC");
+
+        let rate = 44_100;
+        packets_of(&dir.join("narrow.flac"), "flac", rate, 20_480, 2_048);
+        packets_of(&dir.join("wide.flac"), "flac", rate, 49_152, 4_096);
+        let narrow = std::fs::read(dir.join("narrow.flac")).expect("FLAC");
+        let wide = std::fs::read(dir.join("wide.flac")).expect("FLAC");
+        let (narrow_starts, wide_starts) = (flac_frames(&narrow), flac_frames(&wide));
+        // The narrow stream's first 9 frames, then the wide one's frame 9, numbered the same.
+        let mut spliced = narrow[..narrow_starts[9]].to_vec();
+        spliced.extend(&wide[wide_starts[9]..wide_starts[10]]);
+        std::fs::write(dir.join("spliced.flac"), &spliced).expect("FLAC");
+
+        for (name, longest) in [("variable", 1_024), ("spliced", 2_048)] {
+            let mp4 = dir.join(format!("{name}.m4a"));
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-i"])
+                .arg(dir.join(format!("{name}.flac")))
+                .args(["-c", "copy", "-f", "mp4"])
+                .arg(&mp4)
+                .status()
+                .expect("ffmpeg runs");
+            assert!(status.success(), "{name}: ffmpeg puts it in MP4");
+            let result = copy(&mp4, &dir.join("hls"));
+            assert!(
+                matches!(&result, Err(Error::Decode(message)) if message.contains(&format!("past the {longest}"))),
+                "{name}: {result:?}"
+            );
+        }
+
+        // ALAC whose last frame, of 2,944 samples, says in its header it holds 4,097, past the
+        // 4,096 of its cookie, though its container times it as it holds.
+        let alac = dir.join("partial.m4a");
+        packets_of(&alac, "alac", 16_000, 48_000, 4_096);
+        let mut bytes = std::fs::read(&alac).expect("ALAC");
+        let (last, frames) = probed_packets(&alac).pop().expect("packets");
+        assert_eq!(frames, 2_944);
+        assert_eq!(
+            crate::input::alac::frame_samples(&last).expect("whole"),
+            Some(Some(2_944))
+        );
+        let at = bytes
+            .windows(last.len())
+            .position(|window| window == last)
+            .expect("the last frame");
+        let head = u64::from_be_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+        let head = head & !(u64::from(u32::MAX) << 9) | 4_097 << 9;
+        bytes[at..at + 8].copy_from_slice(&head.to_be_bytes());
+        std::fs::write(&alac, &bytes).expect("ALAC");
+        let result = copy(&alac, &dir.join("hls"));
+        assert!(
+            matches!(&result, Err(Error::Decode(message)) if message.contains("4097 frames")),
+            "ALAC: {result:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -825,14 +1321,14 @@ mod tests {
     #[test]
     fn a_gap_longer_than_silence_fills_fails_the_copy() {
         let dir = scratch("copy-long-gap");
-        let rate = 8_000;
+        let rate = 16_000;
         wav(&dir.join("tone.wav"), rate, &tone(rate, 20 * rate as usize));
         flac(&dir.join("tone.wav"), &dir.join("tone.flac"));
         let whole = std::fs::read(dir.join("tone.flac")).expect("FLAC");
-        // Seven seconds of 4,096-sample frames at 8 kHz go missing.
+        // Over seven seconds of 4,096-sample frames at 16 kHz go missing.
         let starts = flac_frames(&whole);
         let mut gapped = whole[..starts[5]].to_vec();
-        gapped.extend_from_slice(&whole[starts[5 + 14]..]);
+        gapped.extend_from_slice(&whole[starts[5 + 28]..]);
         std::fs::write(dir.join("gapped.flac"), &gapped).expect("gapped FLAC");
 
         let result = copy(&dir.join("gapped.flac"), &dir.join("hls"));

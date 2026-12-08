@@ -1229,6 +1229,46 @@ async fn a_copy_runs_to_the_stored_length_of_its_file() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// FLAC whose blocks last a third of a second or longer, here 32,768 samples at 8 kHz, would be cut
+/// seconds from where a copy's playlist lists its segments, so a request for a copy encodes it
+/// in FLAC again, listed as it is cut.
+#[tokio::test(flavor = "multi_thread")]
+async fn flac_of_long_blocks_is_encoded_again_as_listed() -> anyhow::Result<()> {
+    let source = tempfile::tempdir()?;
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("sine=f=440:r=8000:d=11.5")
+        .args(["-c:a", "flac", "-frame_size", "32768"])
+        .arg(source.path().join("blocks.flac"))
+        .status()?;
+    assert!(status.success(), "ffmpeg encodes blocks.flac");
+    let library = Library::of_file(source.path(), "blocks", "blocks.flac", 11_500).await?;
+    let checked = async {
+        let rendition = library
+            .rendition_of(library.id_of("blocks"), in_codec("copy"))
+            .await?;
+        let init = rendition.init().await?;
+        // A copy's init segment declares the source's blocks; an encode, its own.
+        let at = init
+            .windows(4)
+            .position(|window| window == b"dfLa")
+            .expect("a dfLa box");
+        let max_block = u16::from_be_bytes([init[at + 14], init[at + 15]]);
+        assert!(u32::from(max_block) <= LONGEST_CODEC_FRAME, "{max_block}");
+        let listed: Vec<f64> = rendition
+            .segments
+            .iter()
+            .map(|(_, listed)| *listed)
+            .collect();
+        assert_eq!(listed.len(), 2, "{}", rendition.playlist);
+        check_segments(&library, &rendition, &init, "blocks.flac", true, 0);
+        anyhow::Ok(())
+    }
+    .await;
+    reset_hls_state_for_test().await;
+    checked
+}
+
 /// The packets of the first audio stream `ffprobe` reads from `path`: where each starts and
 /// how many bytes it holds.
 fn packet_spans(path: &Path) -> Vec<(usize, usize)> {

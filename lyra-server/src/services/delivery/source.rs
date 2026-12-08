@@ -165,6 +165,56 @@ async fn pick_source(
     .map_err(|err| anyhow::anyhow!("track source task panicked: {err}").into())
 }
 
+/// Whether `source`'s file declares packets short enough for HLS to copy it, as
+/// [`lyra_transcode::hls_copy_fits`] reads it; off the async threads, since that can wait on a
+/// slow disk. The file is to be the one `source`'s version was read from: one that can't be
+/// read, or that changed before it was, is refused as delivery refuses it at the start.
+pub(super) async fn hls_copy_fits(source: &ValidatedTrackSource) -> Result<bool, DeliveryError> {
+    let (id, path) = (source.source_public_id.clone(), source.full_path.clone());
+    let (fits, version) = tokio::task::spawn_blocking(move || {
+        let fits = lyra_transcode::hls_copy_fits(&path);
+        (fits, SourceVersion::read(id, &path))
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("track source task panicked: {err}"))?;
+    let track_id = &source.track_public_id;
+    match version {
+        Ok(version) if version == source.version => {}
+        Ok(_) => {
+            return Err(DeliveryError::gone(format!(
+                "the track's file changed while it was read: {track_id}"
+            )));
+        }
+        Err(err) => return Err(unreadable_file(track_id, &source.full_path, &err)),
+    }
+    match fits {
+        Err(lyra_transcode::Error::ReadInput(err)) => {
+            Err(unreadable_file(track_id, &source.full_path, &err))
+        }
+        fits => Ok(fits.map_err(|err| {
+            anyhow::Error::new(err).context(format!(
+                "failed to read the packets of {}",
+                source.full_path.display()
+            ))
+        })?),
+    }
+}
+
+/// The refusal of the file of `track_id` at `path`, which `err` kept from being read, logged.
+fn unreadable_file(track_id: &str, path: &std::path::Path, err: &std::io::Error) -> DeliveryError {
+    tracing::warn!(
+        track_id,
+        path = %path.display(),
+        error = %err,
+        "track source file is unreadable"
+    );
+    file_missing(track_id)
+}
+
+fn file_missing(track_id: &str) -> DeliveryError {
+    DeliveryError::gone(format!("the track's file is missing: {track_id}"))
+}
+
 /// Resolves the track's playable source, checking `access` first.
 pub(crate) async fn validate_and_get_track_source(
     track_id: &str,
@@ -177,24 +227,15 @@ pub(crate) async fn validate_and_get_track_source(
         roots,
     } = read_source_lookup(track_id, access).await?;
 
-    let file_missing = || DeliveryError::gone(format!("the track's file is missing: {track_id}"));
     let Some((source, version)) = pick_source(candidates, roots).await? else {
         return Err(if has_sources {
-            file_missing()
+            file_missing(track_id)
         } else {
             DeliveryError::not_found(format!("Playable source not found for track: {track_id}"))
         });
     };
     let source_public_id = source.source_id;
-    let version = version.map_err(|err| {
-        tracing::warn!(
-            track_id,
-            path = %source.full_path.display(),
-            error = %err,
-            "track source file is unreadable"
-        );
-        file_missing()
-    })?;
+    let version = version.map_err(|err| unreadable_file(track_id, &source.full_path, &err))?;
     if let TrackAccess::MediaToken(token) = access
         && token.source != version
     {
@@ -247,6 +288,50 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    /// The packets of a file that can't be read, or that changed since its version was read,
+    /// whether or not it can be read as audio, refuse its delivery as gone, as a file that
+    /// can't be read to start with does; one that is the file read but not audio fails.
+    #[tokio::test]
+    async fn packets_of_a_file_gone_or_changed_refuse_it_as_gone() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("track.flac");
+        std::fs::copy(
+            crate::services::transcoding::testing::assets().join("flac-16.flac"),
+            &path,
+        )
+        .expect("a FLAC file");
+        let mut read = source(None, None, None);
+        read.full_path = path.clone();
+        read.version =
+            SourceVersion::read(read.source_public_id.clone(), &path).expect("its version");
+        assert!(hls_copy_fits(&read).await.expect("reads"));
+
+        let mut rewritten = std::fs::read(&path).expect("the file");
+        rewritten.extend([0; 16]);
+        std::fs::write(&path, rewritten).expect("rewritten");
+        let changed = hls_copy_fits(&read).await.expect_err("the file changed");
+        assert!(matches!(&changed, DeliveryError::Gone(message) if message.contains("changed")));
+
+        // A file that isn't audio, which a version read before it was put there tells apart
+        // from the one read, and one read after it doesn't.
+        std::fs::write(&path, b"not audio").expect("rewritten");
+        let changed = hls_copy_fits(&read).await.expect_err("the file changed");
+        assert!(matches!(&changed, DeliveryError::Gone(message) if message.contains("changed")));
+        read.version =
+            SourceVersion::read(read.source_public_id.clone(), &path).expect("its version");
+        let unreadable = hls_copy_fits(&read)
+            .await
+            .expect_err("the file isn't audio");
+        assert!(
+            matches!(&unreadable, DeliveryError::Internal(_)),
+            "{unreadable:?}"
+        );
+
+        std::fs::remove_file(&path).expect("removed");
+        let missing = hls_copy_fits(&read).await.expect_err("the file is gone");
+        assert!(matches!(&missing, DeliveryError::Gone(message) if message.contains("missing")));
     }
 
     #[test]

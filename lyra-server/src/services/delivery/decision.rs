@@ -2765,8 +2765,8 @@ mod tests {
     /// and parametric stereo headers don't fall on segment boundaries, so a player starting at
     /// a later segment would play AAC-LC alone until the next header. Where a copy would take
     /// it, it is re-encoded in its own codec instead.
-    #[test]
-    fn he_aac_is_converted_and_its_segments_encoded_in_its_own_codec() {
+    #[tokio::test]
+    async fn he_aac_is_converted_and_its_segments_encoded_in_its_own_codec() {
         let source = he_aac_source(SourceContainer::M4a, None);
         let decision = stream_with(&source, Some("flac"), TranscodeKnobs::default());
         assert_eq!(decision.codec, AudioCodec::Flac);
@@ -2776,6 +2776,7 @@ mod tests {
             &validated,
             TranscodeKnobs::default(),
         )
+        .await
         .expect("segments");
         assert!(!hls.profile.is_copy);
         assert_eq!(hls.profile.codec, AudioCodec::HeAac);

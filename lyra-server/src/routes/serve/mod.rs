@@ -2392,6 +2392,75 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// FLAC and ALAC whose packets last a third of a second or longer, here FLAC of blocks of 32,768
+    /// and ALAC of frames of 4,096 at 8 kHz, are encoded again in their own codec rather than
+    /// copied, which the playback URL describes as the playlist it leads to resolves it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playback_url_and_playlist_reencode_flac_and_alac_of_long_packets() -> anyhow::Result<()>
+    {
+        use crate::services::{
+            auth::media_tokens::validate_media_token,
+            delivery::{
+                HlsPlaylistOptions,
+                TrackAccess,
+                resolve_hls,
+            },
+        };
+
+        let _guard = runtime_test_lock().await;
+        for (name, codec, packet) in [
+            ("blocks.flac", "flac", 32_768),
+            ("frames.m4a", "alac", 4_096),
+        ] {
+            let test_dir = initialize_test_runtime().await?;
+            let path = test_dir.join(name);
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=f=440:r=8000:d=11.5",
+                ])
+                .args(["-c:a", codec, "-frame_size", &packet.to_string()])
+                .args(["-metadata", &format!("title={name}")])
+                .args(["-metadata", "artist=Artist", "-metadata", "album=Album"])
+                .arg(&path)
+                .status()?;
+            assert!(status.success(), "ffmpeg encodes {name}");
+            let track_id = prepare_track_from(&test_dir, path.clone(), path).await?;
+            let headers = create_user_with_permissions("long-packet-listener", vec![]).await?;
+
+            let urls = playback_urls(&track_id, &headers, "hls_codec=copy").await?;
+            let described = &urls["hls_delivery"];
+            assert_eq!(described["transcode"], true, "{name}");
+            assert_eq!(described["codec"], codec, "{name}");
+
+            let token = urls["hls_url"]
+                .as_str()
+                .and_then(|url| url.split_once("?media_token="))
+                .map(|(_, token)| token.to_string())
+                .ok_or_else(|| anyhow::anyhow!("hls_url has no token"))?;
+            let access = TrackAccess::MediaToken(Box::new(validate_media_token(
+                &token,
+                TrackPurpose::HlsPlaylist,
+                &track_id,
+            )?));
+            let rendition = resolve_hls(
+                &track_id,
+                &access,
+                HlsPlaylistOptions::default().bound_to(&access)?,
+            )
+            .await?;
+            assert!(!rendition.output.profile.is_copy, "{name}");
+            assert_eq!(rendition.output.profile.codec.as_str(), codec, "{name}");
+            let _ = std::fs::remove_dir_all(test_dir);
+        }
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_media_token_serves_only_the_delivery_it_was_issued_for() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;

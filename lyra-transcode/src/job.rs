@@ -1511,6 +1511,60 @@ pub(crate) mod tests {
         );
     }
 
+    /// A copy of packets that last under a third of a second, cut as a segmenter cuts them,
+    /// keeps every segment, the last included, within half a second of its nominal listing and
+    /// rounded to no more than the target duration, of a file as long as its listing or longer,
+    /// whose last packet starting before the end it takes whole. Packets of 0.4736 s, for one,
+    /// don't, nor do those of 4.096 s.
+    #[test]
+    fn a_copy_of_packets_under_a_third_of_a_second_keeps_to_its_nominal_listing() {
+        let rate = 8_000;
+        // Whether a copy of packets of `packet` frames from a file of at least `end_ms`, listed
+        // to `end_ms`, presents segments past their listing or the target duration rounded.
+        let past = |packet: u32, end_ms: u64, longer: bool| {
+            let listed = Output::hls("", HlsSegmentType::FragmentedMp4, 6)
+                .codec(AudioCodec::Copy)
+                .hls_segments(Some((rate, 1)), None, end_ms)
+                .expect("listed segments");
+            let (packet, end) = (u64::from(packet), frame_at(end_ms, rate));
+            // The copy runs to the end of the packet that holds the last frame listed.
+            let copied = if longer {
+                end.div_ceil(packet) * packet
+            } else {
+                end
+            };
+            let presented = Timeline::of_ts(packet).presented(
+                6 * u64::from(rate),
+                copied,
+                listed.seconds.len() as u64,
+            );
+            assert_eq!(presented.len(), listed.seconds.len());
+            presented
+                .iter()
+                .map(|&frames| frames as f64 / f64::from(rate))
+                .zip(&listed.seconds)
+                .any(|(presented, &listed_seconds)| {
+                    (presented - listed_seconds).abs() >= 0.5
+                        || presented.round() as u64 > listed.target_seconds()
+                })
+        };
+        for packet in (16..rate.div_ceil(3))
+            .step_by(97)
+            .chain([rate.div_ceil(3) - 1])
+        {
+            for end_ms in (1..=40_000).step_by(7) {
+                for longer in [false, true] {
+                    assert!(
+                        !past(packet, end_ms, longer),
+                        "{packet} frames, {end_ms} ms, longer: {longer}"
+                    );
+                }
+            }
+        }
+        assert!(past(3_789, 18_000, true));
+        assert!(past(32_768, 11_500, false));
+    }
+
     /// A FLAC whose STREAMINFO declares `declared_seconds` of the `seconds` of tone it holds.
     pub(crate) fn declared_flac(
         dir: &Path,

@@ -7,6 +7,7 @@
 //! decoder.
 
 pub(crate) mod adts;
+pub(crate) mod alac;
 pub(crate) mod flac;
 mod mpeg;
 pub(crate) mod opus;

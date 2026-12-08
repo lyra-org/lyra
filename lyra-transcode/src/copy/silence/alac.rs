@@ -55,17 +55,7 @@ pub(crate) struct AlacSilence {
 impl AlacSilence {
     /// For the stream whose magic cookie is `cookie`, as its container gives it.
     pub(crate) fn new(cookie: &[u8]) -> std::result::Result<Self, Refused> {
-        // Some containers keep the cookie behind the headers of a format atom and an 'alac'
-        // atom, as the earliest encoders wrote it.
-        let cookie = match cookie {
-            [_, _, _, _, b'f', b'r', b'm', b'a', rest @ ..] => rest.get(4..).unwrap_or_default(),
-            cookie => cookie,
-        };
-        let cookie = match cookie {
-            [_, _, _, _, b'a', b'l', b'a', b'c', rest @ ..] => rest.get(4..).unwrap_or_default(),
-            cookie => cookie,
-        };
-        let config = cookie
+        let config = crate::copy::alac_cookie(cookie)
             .get(..24)
             .ok_or_else(|| "ALAC without its magic cookie".to_string())?;
         let frame_length = u32::from_be_bytes([config[0], config[1], config[2], config[3]]);

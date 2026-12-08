@@ -25,6 +25,7 @@ use super::{
         encoder_bitrate_kbps,
     },
     reject_unbound_options,
+    source::hls_copy_fits,
     validate_and_get_track_source,
     validate_request,
 };
@@ -114,7 +115,7 @@ pub(crate) async fn resolve_hls(
         bit_depth: None,
         prefer_vbr,
     };
-    let output = resolve_hls_output(&source, &validated, knobs)?;
+    let output = resolve_hls_output(&source, &validated, knobs).await?;
     Ok(HlsRendition {
         source,
         duration_ms,
@@ -156,14 +157,31 @@ pub(crate) fn segmentable(source: &ValidatedTrackSource) -> bool {
 /// Picks the HLS output for a request. When its preferences take the source's audio as it is,
 /// [`choose_source_audio`] decides, as for a stream, whether the source is segmented untouched,
 /// re-encoded in its own codec, or converted with the next codec they name; otherwise the first
-/// codec they name that HLS encodes, or AAC, encodes it.
+/// codec they name that HLS encodes, or AAC, encodes it. FLAC and ALAC are segmented untouched
+/// only where their file declares packets short enough, which is read only where they would be.
 ///
 /// `POST /api/tracks/{id}/playback-url` calls this at mint time so an `hls_url`
 /// is only handed out when the same question answers the same way at GET time.
-pub(crate) fn resolve_hls_output(
+pub(crate) async fn resolve_hls_output(
     source: &ValidatedTrackSource,
     validated: &ValidatedRequest,
     knobs: TranscodeKnobs,
+) -> Result<HlsOutputConfig, DeliveryError> {
+    let output = hls_output(source, validated, knobs, true)?;
+    let declares_packets = matches!(output.profile.codec, AudioCodec::Flac | AudioCodec::Alac);
+    if !output.profile.is_copy || !declares_packets || hls_copy_fits(source).await? {
+        return Ok(output);
+    }
+    hls_output(source, validated, knobs, false)
+}
+
+/// The HLS output [`resolve_hls_output`] picks, where the source's packets are `short_packets`
+/// enough to copy.
+fn hls_output(
+    source: &ValidatedTrackSource,
+    validated: &ValidatedRequest,
+    knobs: TranscodeKnobs,
+    short_packets: bool,
 ) -> Result<HlsOutputConfig, DeliveryError> {
     if !segmentable(source) {
         return Err(DeliveryError::bad_request(
@@ -201,7 +219,7 @@ pub(crate) fn resolve_hls_output(
         source,
         Some(source_codec),
         fallback.map(|profile| profile.codec),
-        HlsCodecProfile::for_copy_source(source_codec).is_ok(),
+        short_packets && HlsCodecProfile::for_copy_source(source_codec).is_ok(),
     )? {
         // A copy splits only where the source's packets do, which a playlist built from the
         // stored duration and promising independent segments doesn't account for, and some audio,
@@ -399,7 +417,7 @@ mod tests {
         knobs: TranscodeKnobs,
     ) -> HlsOutputConfig {
         let validated = validate_request(None, Some(codec.to_string()), None).expect("parses");
-        resolve_hls_output(source, &validated, knobs).expect("resolves")
+        hls_output(source, &validated, knobs, true).expect("resolves")
     }
 
     /// The bitrate `output` targets, when it targets one.
@@ -409,6 +427,21 @@ mod tests {
                 Some(bitrate_kbps)
             }
             RateControl::Quality(_) => None,
+        }
+    }
+
+    /// FLAC and ALAC whose packets may last too long to copy are encoded in their own codec
+    /// again, where they would be copied.
+    #[test]
+    fn hls_reencodes_flac_and_alac_of_packets_too_long_to_copy() {
+        for codec in [AudioCodec::Flac, AudioCodec::Alac] {
+            let validated = validate_request(None, Some("copy".to_string()), None).expect("parses");
+            let (source, knobs) = (source(codec, None), TranscodeKnobs::default());
+            let copied = hls_output(&source, &validated, knobs, true).expect("resolves");
+            assert!(copied.profile.is_copy, "{codec:?}");
+            let reencoded = hls_output(&source, &validated, knobs, false).expect("resolves");
+            assert!(!reencoded.profile.is_copy, "{codec:?}");
+            assert_eq!(reencoded.profile.codec, codec);
         }
     }
 
@@ -479,8 +512,13 @@ mod tests {
         assert_eq!(named.channels, Some(1));
 
         let validated = validate_request(None, Some("copy".to_string()), None).expect("parses");
-        let err = resolve_hls_output(&source(AudioCodec::Mp3, Some(1_000)), &validated, downmix)
-            .expect_err("nothing to convert to");
+        let err = hls_output(
+            &source(AudioCodec::Mp3, Some(1_000)),
+            &validated,
+            downmix,
+            true,
+        )
+        .expect_err("nothing to convert to");
         assert!(matches!(err, DeliveryError::BadRequest(_)), "{err:?}");
     }
 
@@ -604,7 +642,7 @@ mod tests {
         let source = he_aac_source(None, 48_000);
         let validated = validate_request(None, None, None).expect("parses");
         let unnamed =
-            resolve_hls_output(&source, &validated, TranscodeKnobs::default()).expect("resolves");
+            hls_output(&source, &validated, TranscodeKnobs::default(), true).expect("resolves");
         for (label, output) in [
             ("no codec", unnamed),
             ("aac", output(&source, "aac")),

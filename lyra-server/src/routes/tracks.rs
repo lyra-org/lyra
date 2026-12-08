@@ -604,7 +604,7 @@ struct PlaybackTransports {
 /// Request-level failures — unparseable or incompatible `format`/`codec`/
 /// `hls_codec`, a codec that cannot produce the requested container — fail the
 /// whole request.
-fn resolve_playback_transports(
+async fn resolve_playback_transports(
     query: &PlaybackUrlQuery,
     source: delivery::ValidatedTrackSource,
 ) -> Result<PlaybackTransports, AppError> {
@@ -632,9 +632,11 @@ fn resolve_playback_transports(
     // resolved as the playlist handler resolves it, so an hls_url is only minted when that
     // handler would answer the same way, and is described by the output it would segment.
     let hls_request = delivery::validate_request(None, query.hls_codec.clone(), None)?;
-    let hls = delivery::segmentable(&source)
-        .then(|| delivery::resolve_hls_output(&source, &hls_request, knobs))
-        .transpose()?;
+    let hls = if delivery::segmentable(&source) {
+        Some(delivery::resolve_hls_output(&source, &hls_request, knobs).await?)
+    } else {
+        None
+    };
 
     Ok(PlaybackTransports {
         stream: stream.describe(&source),
@@ -664,7 +666,7 @@ async fn create_track_playback_url(
     .await?;
     let version = source.version.clone();
     let source = delivery::apply_request_start_offset(source, query.start_offset_ms)?;
-    let transports = resolve_playback_transports(&query, source)?;
+    let transports = resolve_playback_transports(&query, source).await?;
     let issue = |purpose, options| {
         issue_media_token(&id, purpose, holder.clone(), version.clone(), options)
     };
@@ -3640,8 +3642,22 @@ mod tests {
         }
     }
 
+    /// `source` read from the transcoding input `name`, at its version.
+    fn reading(
+        mut source: crate::services::delivery::ValidatedTrackSource,
+        name: &str,
+    ) -> crate::services::delivery::ValidatedTrackSource {
+        source.full_path = crate::services::transcoding::testing::assets().join(name);
+        source.version = crate::services::playback_sources::SourceVersion::read(
+            source.source_public_id.clone(),
+            &source.full_path,
+        )
+        .expect("the input's version");
+        source
+    }
+
     fn flac_playback_source() -> crate::services::delivery::ValidatedTrackSource {
-        crate::services::delivery::ValidatedTrackSource {
+        let source = crate::services::delivery::ValidatedTrackSource {
             source_id: DbId(2),
             source_public_id: "source-pub".to_string(),
             version: crate::services::playback_sources::SourceVersion::fixed("source-pub"),
@@ -3649,7 +3665,7 @@ mod tests {
             input_path: "track.flac".to_string(),
             entry_format: Some(lyra_transcode::AudioFormat::Flac),
             source_codec: Some(lyra_transcode::AudioCodec::Flac),
-            full_path: std::path::PathBuf::from("track.flac"),
+            full_path: std::path::PathBuf::new(),
             start_ms: None,
             end_ms: None,
             format: lyra_db::track_sources::SourceFormat {
@@ -3659,17 +3675,19 @@ mod tests {
                 file_duration_ms: Some(20_000),
                 ..Default::default()
             },
-        }
+        };
+        reading(source, "flac-24-96k.flac")
     }
 
-    #[test]
-    fn resolve_playback_transports_rejects_copy_that_cannot_produce_the_requested_format() {
+    #[tokio::test]
+    async fn resolve_playback_transports_rejects_copy_that_cannot_produce_the_requested_format() {
         // Deliberate widening: this used to pass validation and hand back a stream_url that
         // failed with this exact status and message on the first GET. Fail fast instead.
         let err = resolve_playback_transports(
             &playback_url_query(Some("mp3"), Some("copy"), None),
             flac_playback_source(),
         )
+        .await
         .expect_err("copy cannot produce mp3 from a flac source");
         assert_eq!(
             format!("{err:?}"),
@@ -3678,15 +3696,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolve_playback_transports_streams_an_unchanged_source_in_any_container() {
+    #[tokio::test]
+    async fn resolve_playback_transports_streams_an_unchanged_source_in_any_container() {
         let mut source = flac_playback_source();
         source.entry_format = Some(lyra_transcode::AudioFormat::M4a);
         source.source_codec = Some(lyra_transcode::AudioCodec::Alac);
         source.input_path = "track.m4a".to_string();
-        source.full_path = std::path::PathBuf::from("track.m4a");
+        let source = reading(source, "alac-16.m4a");
 
         let transports = resolve_playback_transports(&playback_url_query(None, None, None), source)
+            .await
             .expect("an m4a source resolves");
         assert!(
             !transports.stream.transcode,
@@ -3694,27 +3713,30 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolve_playback_transports_converts_a_source_outside_the_copy_profiles() {
+    #[tokio::test]
+    async fn resolve_playback_transports_converts_a_source_outside_the_copy_profiles() {
         let mut source = flac_playback_source();
         source.entry_format = Some(lyra_transcode::AudioFormat::M4a);
         source.source_codec = Some(lyra_transcode::AudioCodec::Alac);
         source.format.container = Some(lyra_db::track_sources::SourceContainer::M4a);
         source.format.codec = Some(lyra_db::track_sources::SourceCodec::Alac);
+        let source = reading(source, "alac-16.m4a");
         let query = PlaybackUrlQuery {
             copy_profiles: Some("m4a/aac".to_string()),
             ..playback_url_query(None, Some("copy,aac"), Some("copy"))
         };
 
-        let transports = resolve_playback_transports(&query, source).expect("an alac m4a resolves");
+        let transports = resolve_playback_transports(&query, source)
+            .await
+            .expect("an alac m4a resolves");
         let stream = transports.stream;
         assert!(stream.transcode);
         assert_eq!(stream.codec, Some("aac"));
         assert!(transports.download.transcode);
     }
 
-    #[test]
-    fn resolve_playback_transports_answers_the_question_the_stream_endpoint_asks() {
+    #[tokio::test]
+    async fn resolve_playback_transports_answers_the_question_the_stream_endpoint_asks() {
         // With `codec=copy,<x>` and a surviving knob, the provisional copy container and
         // final transcode container differ. The minted URL must follow the final answer.
         let downmix = |codec: &str| PlaybackUrlQuery {
@@ -3726,6 +3748,7 @@ mod tests {
         m4a.entry_format = Some(lyra_transcode::AudioFormat::M4a);
         m4a.source_codec = Some(lyra_transcode::AudioCodec::Alac);
         let transports = resolve_playback_transports(&downmix("copy,mp3"), m4a)
+            .await
             .expect("the request is fine for download");
         assert_eq!(
             transports.stream.codec,
@@ -3734,14 +3757,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolve_playback_transports_rejects_an_hls_codec_the_playlist_cannot_honor() {
+    #[tokio::test]
+    async fn resolve_playback_transports_rejects_an_hls_codec_the_playlist_cannot_honor() {
         // vorbis parses as a codec name but has no HLS profile, so the minted hls_url would
         // have failed at GET time with this same message.
         let err = resolve_playback_transports(
             &playback_url_query(None, None, Some("vorbis")),
             flac_playback_source(),
         )
+        .await
         .expect_err("vorbis is not an HLS codec");
         assert_eq!(
             format!("{err:?}"),

@@ -36,6 +36,22 @@ fn header_bytes(frame: &[u8]) -> Option<usize> {
     (bytes <= frame.len()).then_some(bytes)
 }
 
+/// The samples `frame` holds, as its header's block size code gives them.
+pub(crate) fn block_size(frame: &[u8]) -> Option<u32> {
+    let code = frame.get(2)? >> 4;
+    let uncommon = fixed_header_bytes(frame)?;
+    match code {
+        1 => Some(192),
+        2..=5 => Some(144 << code),
+        6 => frame.get(uncommon).map(|&size| u32::from(size) + 1),
+        7 => frame
+            .get(uncommon..uncommon + 2)
+            .map(|size| u32::from(u16::from_be_bytes([size[0], size[1]])) + 1),
+        8..=15 => Some(1 << code),
+        _ => None,
+    }
+}
+
 /// Whether `frame` is whole and passes its CRCs: its header's CRC-8 and the frame's CRC-16.
 pub(crate) fn intact(frame: &[u8]) -> bool {
     let Some(header) = header_bytes(frame) else {
@@ -90,5 +106,19 @@ mod tests {
         // RFC 9639's example frame header, of 4,096 samples of 44.1 kHz stereo, 16 bits.
         assert_eq!(crc8(&[0xff, 0xf8, 0x69, 0x18, 0x00, 0x00]), 0xbf);
         assert_eq!(crc16(b"123456789"), 0xfee8);
+    }
+
+    #[test]
+    fn frames_give_their_block_size_in_a_code_or_after_their_number() {
+        assert_eq!(block_size(&[0xff, 0xf8, 0x19, 0x18, 0x00]), Some(192));
+        assert_eq!(block_size(&[0xff, 0xf8, 0x59, 0x18, 0x00]), Some(4_608));
+        assert_eq!(block_size(&[0xff, 0xf8, 0xc9, 0x18, 0x00]), Some(4_096));
+        assert_eq!(block_size(&[0xff, 0xf8, 0xf9, 0x18, 0x00]), Some(32_768));
+        assert_eq!(block_size(&[0xff, 0xf8, 0x69, 0x18, 0x00, 0x0f]), Some(16));
+        assert_eq!(
+            block_size(&[0xff, 0xf9, 0x79, 0x18, 0xc2, 0x80, 0x0f, 0x9e]),
+            Some(3_999)
+        );
+        assert_eq!(block_size(&[0xff, 0xf8, 0x79, 0x18, 0x00, 0x0f]), None);
     }
 }
