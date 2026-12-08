@@ -185,7 +185,11 @@ fn id3v2_lyrics(tag: &Id3v2Tag) -> (Vec<LyricsTag>, bool) {
                 content: TagContent::Text(text.content.to_string()),
             }),
             Frame::Binary(binary) if frame.id_str() == "SYLT" => {
-                match SynchronizedTextFrame::parse(&binary.data, frame.flags()) {
+                match SynchronizedTextFrame::parse(
+                    &binary.data,
+                    ParseOptions::DEFAULT_PARSING_MODE,
+                    frame.flags(),
+                ) {
                     Ok(timed)
                         if timed.content_type == SyncTextContentType::Lyrics
                             && timed.timestamp_format == TimestampFormat::MS =>
@@ -336,7 +340,8 @@ fn read_tagged_file(path: &std::path::Path, read_tags: bool) -> anyhow::Result<R
             by_type,
         ),
     };
-    let format = format::with_aac_audio(format::with_properties(format, file.properties()), path)?;
+    let format = format::with_properties(format, file.properties());
+    let format = format::with_aac_audio(format, path)?;
     Ok(ReadFile {
         file,
         fallbacks,

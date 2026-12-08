@@ -439,4 +439,25 @@ mod tests {
         );
         Ok(())
     }
+
+    /// A file whose container doesn't count its frames is as long as its packets, to the nearest
+    /// millisecond, not as long as its first frames' bitrate makes it.
+    #[test]
+    fn a_file_that_counts_no_frames_is_as_long_as_its_packets() -> anyhow::Result<()> {
+        let transcoding = crate::services::transcoding::testing::assets();
+        // The packets `ffprobe -count_packets` counts in each, and the samples of each.
+        for (name, packets, frame, rate) in [
+            ("mp3-vbr-unindexed.mp3", 78, 1_152, 44_100),
+            ("aac.aac", 45, 1_024, 44_100),
+            ("aac-51.aac", 25, 1_024, 48_000),
+        ] {
+            let path = transcoding.join(name);
+            assert_eq!(
+                read_source_format(&path)?.file_duration_ms,
+                Some((packets * frame * 1000 + rate / 2) / rate),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
 }

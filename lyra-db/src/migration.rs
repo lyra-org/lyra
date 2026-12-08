@@ -38,6 +38,7 @@ mod he_aac_sources;
 mod playlist_revisions;
 mod source_file_lengths;
 mod source_gains;
+mod uncounted_lengths;
 
 /// The release before this version; its databases run every step in `STEPS`.
 pub(crate) const PREVIOUS_RELEASE: Option<&str> = Some("0.0.2");
@@ -52,6 +53,7 @@ pub(crate) const STEPS: &[Step] = &[
     source_gains::run,
     playlist_revisions::run,
     he_aac_sources::run,
+    uncounted_lengths::run,
 ];
 
 const STAMP_ALIAS: &str = "server";

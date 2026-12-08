@@ -360,7 +360,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -441,9 +441,9 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "byteorder-lite"
@@ -1631,9 +1631,8 @@ dependencies = [
 
 [[package]]
 name = "lofty"
-version = "0.25.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35d45c446382e04663705aa8e786157f64ef1fa85755d410121ffbf08f54b0db"
+version = "0.26.0"
+source = "git+https://github.com/StayBlue/lofty-rs?rev=af0114bb121e416b3169d72da1f74ec63f926fab#af0114bb121e416b3169d72da1f74ec63f926fab"
 dependencies = [
  "byteorder",
  "data-encoding",
@@ -1646,9 +1645,8 @@ dependencies = [
 
 [[package]]
 name = "lofty_attr"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fdbca1b60ba7cea959ffc84ac27f3dbdbacd6dfda168c7eabbc00e48654bb9fd"
+version = "0.14.0"
+source = "git+https://github.com/StayBlue/lofty-rs?rev=af0114bb121e416b3169d72da1f74ec63f926fab#af0114bb121e416b3169d72da1f74ec63f926fab"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2075,8 +2073,7 @@ dependencies = [
 [[package]]
 name = "ogg_pager"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "166611b491f939446e64c6be930843a31eb8e6798204ec3e9f57e084c18e7446"
+source = "git+https://github.com/StayBlue/lofty-rs?rev=af0114bb121e416b3169d72da1f74ec63f926fab#af0114bb121e416b3169d72da1f74ec63f926fab"
 dependencies = [
  "byteorder",
 ]

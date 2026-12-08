@@ -10,7 +10,7 @@ aac-decoder-symphonia = { workspace = true }
 alac-encoder = { git = "https://github.com/StayBlue/rust-alac-encoder", rev = "7fb066c5deb9efad7bcf3aaa4f267776df1d0861" }
 chelys = { git = "https://github.com/StayBlue/chelys", rev = "042cbe28025ad14739dded2914f44ea762db353e", default-features = false, features = ["aac", "mp3", "mp4", "ogg", "vorbis"] }
 flac-codec = { workspace = true }
-lofty = "0.25.5"
+lofty = { workspace = true }
 md5 = { workspace = true }
 ropus = { git = "https://github.com/StayBlue/ropus", rev = "58a92d09a2990e0f95e64002a74dab9aef7d47f0" }
 rubato = "5.1.0"
