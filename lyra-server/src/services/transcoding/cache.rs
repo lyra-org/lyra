@@ -8,9 +8,10 @@
 //!
 //! A key names everything that decides a transcode's bytes. At most one encode runs per key:
 //! requests that arrive while it runs read the same file as it grows. An encode writes to a
-//! uniquely named part file and is renamed into place only once it succeeds; a failed or
-//! abandoned encode removes its part file. Because the output is seekable, muxers that finish
-//! their header at the end, such as FLAC's STREAMINFO, leave a complete header in the cached file.
+//! uniquely named part file and is renamed, to a name of its key and encode, only once it
+//! succeeds; a failed or abandoned encode removes its part file. Because the output is seekable,
+//! muxers that finish their header at the end, such as FLAC's STREAMINFO, leave a complete header
+//! in the cached file.
 //!
 //! Finished and running transcodes together stay within the configured size where they can:
 //! running encodes evict finished ones as they grow, and a transcode larger than the size is
@@ -118,6 +119,10 @@ pub(crate) struct EncodeId(pub(crate) [u8; 16]);
 impl EncodeId {
     fn random() -> Self {
         Self(rand::random())
+    }
+
+    fn hex(&self) -> String {
+        self.0.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 }
 
@@ -433,7 +438,9 @@ impl TranscodeCache {
             (job, write_file, reader)
         };
 
-        let final_path = dir.join(format!("{}.{}", key.0, spec.extension));
+        // Named by its encode too, so removing an evicted transcode of the key, which happens
+        // once the entries lock is let go, never removes its re-encode.
+        let final_path = dir.join(format!("{}-{}.{}", key.0, job.encode.hex(), spec.extension));
         let input_unchanged = spec.input_unchanged;
         let input_path = spec.input_path.clone();
         #[cfg(test)]
@@ -1400,6 +1407,30 @@ mod tests {
             again.encode, finished.encode,
             "a re-encode is another encode"
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_an_evicted_transcode_leaves_its_re_encode() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Arc::new(TranscodeCache::with_budget(LARGE, ABANDONED_ENCODE_GRACE));
+        let key = CacheKey::of(&"evicted");
+        encode(&cache, dir.path(), "evicted", mp3_spec(fixture(), 128)).await?;
+
+        // An eviction takes the entry under the lock, and removes its file once it lets go,
+        // after a re-encode of the key may have finished.
+        let Some(Entry::Ready(evicted)) = cache.entries().remove(&key) else {
+            panic!("the finished encode is cached");
+        };
+        cache.ready_bytes.fetch_sub(evicted.size, Ordering::Relaxed);
+        let again = encode(&cache, dir.path(), "evicted", mp3_spec(fixture(), 128)).await?;
+        remove_file(&evicted.path);
+
+        let Some(found) = cache.find_ready(&key)? else {
+            panic!("the re-encode is still cached");
+        };
+        assert_eq!(found.encode, again.encode);
+        assert_eq!(dir_entries(dir.path()).len(), 1);
         Ok(())
     }
 
