@@ -67,6 +67,7 @@ use tokio::{
     io::AsyncReadExt,
     sync::watch,
 };
+use tokio_util::sync::CancellationToken;
 
 use super::capacity::{
     Saturated,
@@ -168,6 +169,8 @@ pub(crate) struct TranscodeCache {
     /// Sources whose last encode stalled, with when it did.
     stalled_sources: Mutex<HashMap<String, Instant>>,
     min_free_bytes: u64,
+    /// `None` follows the server's shutdown.
+    shutdown: Option<CancellationToken>,
 }
 
 impl Default for TranscodeCache {
@@ -182,6 +185,7 @@ impl Default for TranscodeCache {
             stalled_timeout: STALLED_ENCODE_TIMEOUT,
             stalled_sources: Mutex::default(),
             min_free_bytes: MIN_FREE_DISK_BYTES,
+            shutdown: None,
         }
     }
 }
@@ -305,41 +309,52 @@ fn free_bytes(_dir: &Path) -> io::Result<u64> {
 }
 
 impl TranscodeCache {
+    /// A cache that reads no server state: its budget is unbounded and its shutdown its own.
+    #[cfg(test)]
+    fn isolated() -> Self {
+        Self {
+            budget: Some(Budget {
+                ttl: Duration::MAX,
+                max_bytes: u64::MAX,
+            }),
+            shutdown: Some(CancellationToken::new()),
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     fn with_budget(budget: Budget, abandoned_grace: Duration) -> Self {
         Self {
             budget: Some(budget),
             abandoned_grace,
-            ..Self::default()
+            ..Self::isolated()
         }
     }
 
     #[cfg(test)]
     fn with_min_free_bytes(min_free_bytes: u64) -> Self {
         Self {
-            budget: Some(Budget {
-                ttl: Duration::MAX,
-                max_bytes: u64::MAX,
-            }),
             min_free_bytes,
-            ..Self::default()
+            ..Self::isolated()
         }
     }
 
     #[cfg(all(test, unix, not(target_vendor = "apple")))]
     fn with_stalled_timeout(stalled_timeout: Duration) -> Self {
         Self {
-            budget: Some(Budget {
-                ttl: Duration::MAX,
-                max_bytes: u64::MAX,
-            }),
             stalled_timeout,
-            ..Self::default()
+            ..Self::isolated()
         }
     }
 
     fn budget(&self) -> Budget {
         self.budget.unwrap_or_else(Budget::configured)
+    }
+
+    fn shutdown(&self) -> CancellationToken {
+        self.shutdown
+            .clone()
+            .unwrap_or_else(crate::services::shutdown::token)
     }
 
     fn entries(&self) -> MutexGuard<'_, HashMap<CacheKey, Entry>> {
@@ -433,6 +448,7 @@ impl TranscodeCache {
             settled: false,
         };
         let stalled_timeout = self.stalled_timeout;
+        let shutdown = self.shutdown();
         tokio::task::spawn_blocking(move || {
             run_encode(
                 outcome,
@@ -440,6 +456,7 @@ impl TranscodeCache {
                 final_path,
                 input_unchanged,
                 stalled_timeout,
+                shutdown,
                 input_path,
             )
         });
@@ -905,10 +922,10 @@ fn run_encode(
     final_path: PathBuf,
     input_unchanged: Box<dyn Fn() -> bool + Send>,
     stalled_timeout: Duration,
+    shutdown: CancellationToken,
     input_path: String,
 ) {
     let job = Arc::clone(&outcome.job);
-    let shutdown = crate::services::shutdown::token();
     let mut progress = (written(&job), Instant::now());
     let result = match context.start() {
         Ok(mut handle) => loop {
