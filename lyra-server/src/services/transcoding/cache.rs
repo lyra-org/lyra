@@ -41,6 +41,7 @@ use std::{
     },
     sync::{
         Arc,
+        Condvar,
         Mutex,
         MutexGuard,
         RwLock,
@@ -167,6 +168,10 @@ pub(crate) struct TranscodeCache {
     budget: Option<Budget>,
     abandoned_grace: Duration,
     stalled_timeout: Duration,
+    /// How long a stopped encode's thread gets to exit: an abort waits this long before the
+    /// encode fails anyway, and a caller at its own limit this long for the permit of the
+    /// encode it stopped.
+    abort_timeout: Duration,
     /// Sources whose last encode stalled, with when it did.
     stalled_sources: Mutex<HashMap<String, Instant>>,
     min_free_bytes: u64,
@@ -184,6 +189,7 @@ impl Default for TranscodeCache {
             budget: None,
             abandoned_grace: ABANDONED_ENCODE_GRACE,
             stalled_timeout: STALLED_ENCODE_TIMEOUT,
+            abort_timeout: crate::services::shutdown::TRANSCODE_ABORT_TIMEOUT,
             stalled_sources: Mutex::default(),
             min_free_bytes: MIN_FREE_DISK_BYTES,
             shutdown: None,
@@ -217,8 +223,11 @@ struct Job {
     readers: Mutex<Readers>,
     abort: AtomicBool,
     accounting: Mutex<Accounting>,
-    /// Held while the encode runs, and given up as soon as it is asked to stop.
+    /// Held until the encode's thread exits, however long it outlives an abort, so an encode
+    /// stuck where it never sees one still counts against the limits.
     permit: Mutex<Option<TranscodePermit>>,
+    /// Notified, under `permit`, when the encode is asked to stop and when its permit goes.
+    permit_changed: Condvar,
     /// Read while a reader reads the part file, and written while the encode rewrites bytes it
     /// wrote before, such as a header, so no reader gets them half rewritten. Only held over
     /// blocking file I/O, never across an await, so a reader that stops polling holds up no one.
@@ -227,10 +236,11 @@ struct Job {
 
 impl Job {
     /// Asks the encode to stop; a new request for its key starts afresh from here on. Its permit
-    /// goes at once, so that new request is not refused while this one winds down.
+    /// goes once its thread exits.
     fn stop(&self) {
         self.abort.store(true, Ordering::Release);
-        self.release_permit();
+        let _permit = self.permit.lock().expect("transcode permit poisoned");
+        self.permit_changed.notify_all();
     }
 
     /// Refuses further writes, and hands back the bytes it counted.
@@ -244,12 +254,28 @@ impl Job {
     }
 
     fn release_permit(&self) {
-        drop(
-            self.permit
-                .lock()
-                .expect("transcode permit poisoned")
-                .take(),
-        );
+        let mut permit = self.permit.lock().expect("transcode permit poisoned");
+        drop(permit.take());
+        self.permit_changed.notify_all();
+    }
+
+    /// Waits up to `timeout` for the encode to give up its permit, and tells whether it has.
+    fn wait_for_permit_release(&self, timeout: Duration) -> bool {
+        let permit = self.permit.lock().expect("transcode permit poisoned");
+        let (permit, _) = self
+            .permit_changed
+            .wait_timeout_while(permit, timeout, |permit| permit.is_some())
+            .expect("transcode permit poisoned");
+        permit.is_none()
+    }
+}
+
+/// Gives up its job's permit when dropped: held by the encode's thread until it exits.
+struct ThreadPermit(Arc<Job>);
+
+impl Drop for ThreadPermit {
+    fn drop(&mut self) {
+        self.0.release_permit();
     }
 }
 
@@ -391,7 +417,8 @@ impl TranscodeCache {
     /// The finished or running transcode for `key`, starting `spec`'s encode into `dir` when
     /// there is neither. Starting needs a permit from `admit`. When it refuses a caller at its own
     /// limit, that caller's encodes nobody reads or waits on are stopped to make room, one at a
-    /// time; any other refusal is the error and nothing starts.
+    /// time, each given a while to exit and free its permit; any other refusal is the error and
+    /// nothing starts.
     pub(crate) fn get_or_start(
         self: &Arc<Self>,
         key: CacheKey,
@@ -399,18 +426,24 @@ impl TranscodeCache {
         spec: EncodeSpec,
         admit: impl Fn() -> Result<TranscodePermit, Saturated>,
     ) -> anyhow::Result<Lookup> {
-        let (job, write_file, reader) = {
+        let (job, write_file, reader) = loop {
             let mut entries = self.entries();
             if let Some(found) = self.open(&mut entries, &key)? {
                 return Ok(found);
             }
-            let permit = loop {
-                match admit() {
-                    Ok(permit) => break permit,
-                    Err(Saturated {
-                        at_own_limit: Some(caller),
-                    }) if stop_unread_encode(&entries, &caller) => {}
-                    Err(refused) => return Err(refused.into()),
+            let permit = match admit() {
+                Ok(permit) => permit,
+                Err(refused) => {
+                    let stopped = (refused.at_own_limit.as_ref())
+                        .and_then(|caller| stop_unread_encode(&entries, caller));
+                    let Some(stopped) = stopped else {
+                        return Err(refused.into());
+                    };
+                    // Its permit comes free once its thread exits. One stuck where it never
+                    // sees the abort keeps it, and the next turn stops another or refuses.
+                    drop(entries);
+                    stopped.wait_for_permit_release(self.abort_timeout);
+                    continue;
                 }
             };
             std::fs::create_dir_all(dir)?;
@@ -429,13 +462,14 @@ impl TranscodeCache {
                 abort: AtomicBool::new(false),
                 accounting: Mutex::default(),
                 permit: Mutex::new(Some(permit)),
+                permit_changed: Condvar::new(),
                 rewrite: RwLock::new(()),
             });
             let reader =
                 EncodingTranscode::attach(self, &job)?.expect("a new encode is not stopping");
             // An entry still here is an encode being stopped; it cleans up after itself.
             entries.insert(key.clone(), Entry::Encoding(Arc::clone(&job)));
-            (job, write_file, reader)
+            break (job, write_file, reader);
         };
 
         // Named by its encode too, so removing an evicted transcode of the key, which happens
@@ -462,16 +496,18 @@ impl TranscodeCache {
             job,
             settled: false,
         };
-        let stalled_timeout = self.stalled_timeout;
-        let shutdown = self.shutdown();
+        let stop = EncodeStop {
+            stalled_timeout: self.stalled_timeout,
+            abort_timeout: self.abort_timeout,
+            shutdown: self.shutdown(),
+        };
         tokio::task::spawn_blocking(move || {
             run_encode(
                 outcome,
                 transcode,
                 final_path,
                 input_unchanged,
-                stalled_timeout,
-                shutdown,
+                stop,
                 input_path,
             )
         });
@@ -557,12 +593,11 @@ impl TranscodeCache {
         }
     }
 
-    /// Settles `job` and releases what it held while it ran: its transcoding permit, and its
-    /// bytes in the running encodes' count.
+    /// Settles `job` and releases its bytes in the running encodes' count. Its permit is its
+    /// thread's to release.
     fn release(&self, job: &Job) {
         self.encoding_bytes
             .fetch_sub(job.settle(), Ordering::AcqRel);
-        job.release_permit();
     }
 
     /// Hands the finished file to `job`'s readers, and keeps it when it fits the cache.
@@ -744,9 +779,9 @@ impl TranscodeCache {
 }
 
 /// Stops one of `caller`'s running encodes that nobody reads or waits on, the one with the least
-/// written, giving up its permit. Readers attach only under the entries lock, so none can reach it
-/// meanwhile.
-fn stop_unread_encode(entries: &HashMap<CacheKey, Entry>, caller: &Caller) -> bool {
+/// written, and returns it; its permit goes once its thread exits. Readers attach only under the
+/// entries lock, so none can reach it meanwhile.
+fn stop_unread_encode(entries: &HashMap<CacheKey, Entry>, caller: &Caller) -> Option<Arc<Job>> {
     let unread = entries
         .iter()
         .filter_map(|(key, entry)| match entry {
@@ -767,12 +802,10 @@ fn stop_unread_encode(entries: &HashMap<CacheKey, Entry>, caller: &Caller) -> bo
                     .is_some_and(|permit| permit.is_charged_to(caller))
         })
         .min_by_key(|(key, job)| (written(job), &key.0));
-    let Some((_, job)) = unread else {
-        return false;
-    };
+    let (_, job) = unread?;
     tracing::debug!("stopping an unread transcode to make room for its caller's next one");
     job.stop();
-    true
+    Some(Arc::clone(job))
 }
 
 /// Sweeps `cache` periodically for as long as it lives.
@@ -900,7 +933,6 @@ impl EncodeOutcome {
     fn orphan(&self) {
         // The cache whose count holds the bytes is gone.
         self.job.settle();
-        self.job.release_permit();
         remove_file(&self.job.part_path);
         self.job
             .progress
@@ -934,18 +966,35 @@ fn written(job: &Job) -> u64 {
     }
 }
 
+/// When a running encode is stopped, and how long its stop may take.
+struct EncodeStop {
+    /// How long the encode may go without progress.
+    stalled_timeout: Duration,
+    abort_timeout: Duration,
+    shutdown: CancellationToken,
+}
+
 fn run_encode(
     outcome: EncodeOutcome,
     transcode: Transcode,
     final_path: PathBuf,
     input_unchanged: Box<dyn Fn() -> bool + Send>,
-    stalled_timeout: Duration,
-    shutdown: CancellationToken,
+    stop: EncodeStop,
     input_path: String,
 ) {
+    let EncodeStop {
+        stalled_timeout,
+        abort_timeout,
+        shutdown,
+    } = stop;
     let job = Arc::clone(&outcome.job);
     let mut progress = ((written(&job), 0), Instant::now());
-    let result = match transcode.start() {
+    let started = transcode.start();
+    match &started {
+        Ok(handle) => handle.hold_until_exit(ThreadPermit(Arc::clone(&job))),
+        Err(_) => job.release_permit(),
+    }
+    let result = match started {
         Ok(mut handle) => loop {
             // An MP4 download writes nothing until its encode ends, but decodes all along.
             let now = (written(&job), handle.frames_decoded());
@@ -954,9 +1003,7 @@ fn run_encode(
             }
             let stalled = progress.1.elapsed() >= stalled_timeout;
             if shutdown.is_cancelled() || job.abort.load(Ordering::Acquire) || stalled {
-                if let Err(err) =
-                    handle.abort_with_timeout(crate::services::shutdown::TRANSCODE_ABORT_TIMEOUT)
-                {
+                if let Err(err) = handle.abort_with_timeout(abort_timeout) {
                     tracing::debug!(error = %err, "stopped transcode reported an error");
                 }
                 if stalled && let Some(cache) = outcome.cache.upgrade() {
@@ -1281,6 +1328,7 @@ mod tests {
             abort: AtomicBool::new(false),
             accounting: Mutex::default(),
             permit: Mutex::new(None),
+            permit_changed: Condvar::new(),
             rewrite: RwLock::new(()),
         }))
     }
@@ -1790,11 +1838,7 @@ mod tests {
             )?);
             Ok(job)
         };
-        let stopped = |job: &Job| {
-            let released = job.permit.lock().expect("permit").is_none();
-            assert_eq!(job.abort.load(Ordering::Acquire), released);
-            released
-        };
+        let stopped = |job: &Job| job.abort.load(Ordering::Acquire);
 
         let followed = running("followed")?;
         drop(attached(&cache, &followed));
@@ -2240,27 +2284,64 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_stopped_encode_gives_up_its_permit_at_once() -> anyhow::Result<()> {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_encode_stuck_past_its_abort_keeps_its_permit_until_its_thread_exits()
+    -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
+        let cache = Arc::new(TranscodeCache {
+            abort_timeout: Duration::ZERO,
+            ..TranscodeCache::with_budget(LARGE, ABANDONED_ENCODE_GRACE)
+        });
         let capacity = Arc::new(TranscodeCapacity::default());
         let one = Limits {
             global: 1,
             per_user: 0,
         };
-        let job = test_job(dir.path(), "stopping.part")?;
-        *job.permit.lock().expect("permit") =
-            Some(capacity.try_acquire(one, &Caller::User("listener".to_string()))?);
-        assert!(
-            capacity
-                .try_acquire(one, &Caller::User("listener".to_string()))
-                .is_err()
-        );
+        let acquire = || capacity.try_acquire(one, &user("listener"));
+        // Held after its header, so the encode's thread waits on a read that sees no abort.
+        let (_, wav) = sweep_wav(1);
+        let mut input = gated_input(&dir.path().join("stuck.wav"), wav, held_from(0));
+        let Lookup::Encoding(stuck) = cache.get_or_start(
+            CacheKey::of(&"stuck"),
+            dir.path(),
+            flac_spec(input.path()),
+            acquire,
+        )?
+        else {
+            panic!("a new key starts an encode");
+        };
+        input.opened().await;
+        let job = Arc::clone(&stuck.reader.job);
 
         job.stop();
 
-        drop(capacity.try_acquire(one, &Caller::User("listener".to_string()))?);
+        assert!(
+            stuck.finished().await.is_err(),
+            "its readers learn it failed"
+        );
+        assert!(acquire().is_err(), "its permit still counts");
+        input.release();
+        let exited = tokio::task::spawn_blocking(move || {
+            job.wait_for_permit_release(Duration::from_secs(60))
+        });
+        assert!(exited.await?, "its permit goes once its thread exits");
+        drop(acquire()?);
         Ok(())
+    }
+
+    /// Holds `job`'s permit as its encode's thread would, giving it up once the encode is asked
+    /// to stop.
+    fn exits_once_stopped(job: &Arc<Job>) {
+        let job = Arc::clone(job);
+        std::thread::spawn(move || {
+            let permit = job.permit.lock().expect("permit");
+            let permit = job
+                .permit_changed
+                .wait_while(permit, |_| !job.abort.load(Ordering::Acquire))
+                .expect("permit");
+            drop(permit);
+            job.release_permit();
+        });
     }
 
     /// A running encode of `key` charged to `caller`, with `written` bytes so far, whose waiting
@@ -2300,6 +2381,9 @@ mod tests {
         let further = left_behind(&cache, dir.path(), "further", acquire()?, 200)?;
         let least = left_behind(&cache, dir.path(), "least", acquire()?, 10)?;
         let middle = left_behind(&cache, dir.path(), "middle", acquire()?, 100)?;
+        for job in [&further, &least, &middle] {
+            exits_once_stopped(job);
+        }
 
         let next = cache.get_or_start(
             CacheKey::of(&"next"),
@@ -2318,6 +2402,8 @@ mod tests {
             panic!("a new key starts an encode");
         };
         next.finished().await?;
+        further.stop();
+        middle.stop();
         Ok(())
     }
 
@@ -2393,13 +2479,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stopped_unread_encode_is_cleaned_up_like_an_abandoned_one() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let cache = Arc::new(TranscodeCache::with_budget(LARGE, ABANDONED_ENCODE_GRACE));
+        let cache = Arc::new(TranscodeCache {
+            abort_timeout: Duration::from_secs(60),
+            ..TranscodeCache::with_budget(LARGE, ABANDONED_ENCODE_GRACE)
+        });
         let capacity = Arc::new(TranscodeCapacity::default());
         let limits = Limits {
             global: 0,
             per_user: 1,
         };
-        let acquire = || capacity.try_acquire(limits, &user("amy"));
+        let acquire = move || capacity.try_acquire(limits, &user("amy"));
         let (_, wav) = sweep_wav(10);
         let mut input = gated_input(&dir.path().join("waited.wav"), wav, held_from(7));
         let waiting = start_with(
@@ -2407,25 +2496,31 @@ mod tests {
             dir.path(),
             "waited",
             flac_spec(input.path()),
-            acquire,
+            acquire.clone(),
         );
         let waited = Arc::clone(&waiting.reader.job);
         drop(waiting);
 
-        let next = start_with(
-            &cache,
-            dir.path(),
-            "next",
-            mp3_spec(fixture(), 128),
-            acquire,
-        );
+        let next = tokio::task::spawn_blocking({
+            let (cache, dir) = (Arc::clone(&cache), dir.path().to_path_buf());
+            move || start_with(&cache, &dir, "next", mp3_spec(fixture(), 128), acquire)
+        });
+        let stopping = Arc::clone(&waited);
+        tokio::task::spawn_blocking(move || {
+            let permit = stopping.permit.lock().expect("permit");
+            drop(
+                stopping
+                    .permit_changed
+                    .wait_while(permit, |_| !stopping.abort.load(Ordering::Acquire))
+                    .expect("permit"),
+            );
+        })
+        .await?;
 
-        assert!(
-            waited.abort.load(Ordering::Acquire),
-            "the held encode is stopped for the next one"
-        );
+        // The held encode is stopped for the next one, which starts once it has exited.
+        assert!(!next.is_finished());
         input.release();
-        next.finished().await?;
+        next.await?.finished().await?;
         let mut progress = waited.progress.subscribe();
         tokio::time::timeout(
             Duration::from_secs(10),

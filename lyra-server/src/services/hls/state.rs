@@ -104,22 +104,18 @@ pub(crate) struct HlsJob {
     pub(crate) idle_since: Option<Instant>,
 }
 
-/// How often a running HLS transcode is checked for having stopped, to release its permit.
-const TRANSCODE_PERMIT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How often a running HLS transcode is checked for having stopped.
+const TRANSCODE_STOP_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Holds `permit` until the transcode in `handle` stops or is taken away, so an HLS job that is
-/// only serving finished segments no longer counts against the transcoding limit, then sets
-/// `stopped`.
-/// Waits for the job's transcode to stop, logs how it failed if it did, then frees its permit and
-/// marks the job stopped.
-async fn release_permit_when_stopped(
-    permit: crate::services::transcoding::capacity::TranscodePermit,
+/// Waits for the transcode in `handle` to stop or be taken away, logs how it failed if it did,
+/// then sets `stopped`.
+async fn mark_when_stopped(
     handle: std::sync::Weak<Mutex<Option<TranscodeHandle>>>,
     stopped: Arc<AtomicBool>,
     track_public_id: String,
 ) {
     loop {
-        tokio::time::sleep(TRANSCODE_PERMIT_POLL_INTERVAL).await;
+        tokio::time::sleep(TRANSCODE_STOP_POLL_INTERVAL).await;
         let Some(handle) = handle.upgrade() else {
             break;
         };
@@ -134,7 +130,6 @@ async fn release_permit_when_stopped(
             break;
         }
     }
-    drop(permit);
     stopped.store(true, Ordering::Release);
 }
 
@@ -296,11 +291,13 @@ async fn create_hls_job(input_path: &str, job_key: &HlsJobKey) -> Result<HlsJob,
             return Err(anyhow::Error::from(err).into());
         }
     };
+    // Its thread holds the permit until it exits, so a transcode stuck where it never sees an
+    // abort, once stopped and taken away, keeps counting against the limit.
+    transcode_handle.hold_until_exit(transcode_permit);
 
     let transcode_handle = Arc::new(Mutex::new(Some(transcode_handle)));
     let transcode_stopped = Arc::new(AtomicBool::new(false));
-    tokio::spawn(release_permit_when_stopped(
-        transcode_permit,
+    tokio::spawn(mark_when_stopped(
         Arc::downgrade(&transcode_handle),
         transcode_stopped.clone(),
         job_key.track_public_id.clone(),
