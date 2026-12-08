@@ -49,7 +49,7 @@ See [testing](testing.md) for plugin scenarios and Luau tests, and [commit conve
 For local development, install the build prerequisites above, then install the server from a checkout so the pinned toolchain applies:
 
 ```sh
-cargo install --locked --path lyra-server
+cargo install --locked --path lyra-cli
 lyra serve
 ```
 

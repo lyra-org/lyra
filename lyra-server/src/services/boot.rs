@@ -44,9 +44,9 @@ pub(crate) struct TlsFiles {
 
 /// Identity of the build running the server.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct BuildInfo {
+pub struct BuildInfo {
     /// Short commit hash, or `unknown` when the build could not resolve one.
-    pub(crate) commit_hash: String,
+    pub commit_hash: String,
 }
 
 impl BuildInfo {

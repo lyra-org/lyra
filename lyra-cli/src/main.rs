@@ -13,5 +13,7 @@ fn main() -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(lyra_server::run())
+        .block_on(lyra_server::run(lyra_server::BuildInfo {
+            commit_hash: env!("LYRA_GIT_HASH").to_string(),
+        }))
 }

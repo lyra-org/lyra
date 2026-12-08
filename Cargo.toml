@@ -9,6 +9,7 @@ members = [
 	"harmony-macros",
 	"harmony-repository",
 	"lyra-chromaprint",
+	"lyra-cli",
 	"lyra-db",
 	"lyra-ffmpeg",
 	"lyra-harmony-test",

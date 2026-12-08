@@ -4,8 +4,8 @@
 // www.meshiplaw.com/lyra.
 
 //! The implementation of the `lyra` binary. It promises no API: its public items exist only for
-//! the consumers in this repository, `main.rs` through [`run`], `lyra-docgen` through the `docgen`
-//! feature, and `lyra-harmony-test` through the `testing` feature.
+//! the consumers in this repository, `lyra-cli` through [`run`] and [`BuildInfo`], `lyra-docgen`
+//! through the `docgen` feature, and `lyra-harmony-test` through the `testing` feature.
 #![cfg_attr(all(test, feature = "nightly"), feature(test))]
 
 use std::{
@@ -38,7 +38,7 @@ mod services;
 pub mod testing;
 
 use plugins::bootstrap as plugin_bootstrap;
-use services::boot::BuildInfo;
+pub use services::boot::BuildInfo;
 use services::hls::init as hls_init;
 use services::libraries::LibraryConfig;
 use services::settings::server::{
@@ -46,15 +46,15 @@ use services::settings::server::{
     SettingSource,
 };
 
-/// Runs the command the process arguments name.
-pub async fn run() -> Result<()> {
+/// Runs the command the process arguments name, as the build `build` identifies.
+pub async fn run(build: BuildInfo) -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_command_args(&args)? {
-        Command::Serve { capture } => run_server(build_info(), capture).await,
+        Command::Serve { capture } => run_server(build, capture).await,
         Command::Db(DbCommand::Optimize) => run_db_optimize().await,
         Command::Settings(SettingsCommand::Reset) => run_settings_reset().await,
         Command::Plugins(PluginsCommand::Add { url, git_ref }) => {
-            run_plugins_add(build_info(), &url, git_ref.as_deref()).await
+            run_plugins_add(build, &url, git_ref.as_deref()).await
         }
     }
 }
@@ -133,13 +133,6 @@ fn parse_command_args(args: &[String]) -> Result<Command> {
 
 fn usage() -> &'static str {
     "usage:\n  lyra serve [--capture <output-path> --library <library-dir>]\n  lyra db optimize\n  lyra settings reset\n  lyra plugins add <url> [--ref <ref>]"
-}
-
-/// This build's identity, resolved by `build.rs`.
-fn build_info() -> BuildInfo {
-    BuildInfo {
-        commit_hash: env!("LYRA_GIT_HASH").to_string(),
-    }
 }
 
 async fn run_server(build: BuildInfo, capture: Option<CaptureArgs>) -> Result<()> {

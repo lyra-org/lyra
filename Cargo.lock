@@ -1522,6 +1522,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lyra"
+version = "0.0.3-dev.3"
+dependencies = [
+ "anyhow",
+ "lyra-server",
+ "mimalloc",
+ "tokio",
+]
+
+[[package]]
 name = "lyra-chromaprint"
 version = "0.0.3-dev.3"
 dependencies = [
@@ -1652,7 +1662,6 @@ dependencies = [
  "lyra-metadata",
  "matchit",
  "mdns-sd",
- "mimalloc",
  "percent-encoding",
  "rand 0.10.3",
  "rcgen",

@@ -1,0 +1,15 @@
+[package]
+name = "lyra"
+version.workspace = true
+edition = "2024"
+license-file = "../LICENSE"
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+lyra-server = { path = "../lyra-server" }
+mimalloc = { git = "https://github.com/microsoft/mimalloc", tag = "v3.6.1", features = ["no_thp"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

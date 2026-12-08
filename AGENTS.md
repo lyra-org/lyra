@@ -2,6 +2,7 @@
 
 ## Project Structure & Module Organization
 - `lyra-server/`: main Rust server crate.
+- `lyra-cli/`: the `lyra` binary: process entry point and build identity.
 - `lyra-db/`: database crate and the primary home for database access and query logic; `lyra_db::test_db` is available to dependents' tests through its `testing` feature.
 - `lyra-docgen/`: generates the Luau definitions and the OpenAPI/AsyncAPI documents (`list`, `print`, `generate`, `setup`) from the renderers `lyra-server` exposes under its `docgen` feature.
 - `lyra-server/src/services/`: shared business logic used by both `routes/` and `plugins/`.
@@ -26,7 +27,7 @@
 cargo build
 cargo test
 cargo test -p lyra-server
-cargo run -p lyra-server -- serve
+cargo run -p lyra -- serve
 ```
 ```sh
 luau-lsp analyze --no-flags-enabled --flag=LuauSolverV2=true --platform standard --base-luaurc .luaurc --definitions=.lyra/defs/globals.d.luau <file1.luau> <file2.luau>

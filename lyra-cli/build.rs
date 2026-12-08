@@ -28,7 +28,7 @@ fn main() {
         None => {
             let repo = Path::new(&env::var("CARGO_MANIFEST_DIR").expect("set by cargo"))
                 .parent()
-                .expect("lyra-server lives in the workspace root")
+                .expect("lyra-cli lives in the workspace root")
                 .to_path_buf();
             // A hash without its rerun triggers would go stale silently.
             watch_head(&repo)

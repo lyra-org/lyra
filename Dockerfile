@@ -74,6 +74,7 @@ COPY harmony-net/Cargo.toml harmony-net/Cargo.toml
 COPY harmony-repository/Cargo.toml harmony-repository/Cargo.toml
 COPY harmony-task/Cargo.toml harmony-task/Cargo.toml
 COPY lyra-chromaprint/Cargo.toml lyra-chromaprint/Cargo.toml
+COPY lyra-cli/Cargo.toml lyra-cli/Cargo.toml
 COPY lyra-db/Cargo.toml lyra-db/Cargo.toml
 COPY lyra-ffmpeg/Cargo.toml lyra-ffmpeg/Cargo.toml
 COPY lyra-docgen/Cargo.toml lyra-docgen/Cargo.toml
@@ -86,7 +87,8 @@ RUN for dir in harmony-core harmony-crypt harmony-globals harmony-http harmony-s
       mkdir -p "$dir/src" && echo '' > "$dir/src/lib.rs"; \
     done && \
     mkdir -p lyra-docgen/src && echo 'fn main() {}' > lyra-docgen/src/main.rs && \
-    mkdir -p lyra-server/src && echo 'fn main() {}' > lyra-server/src/main.rs && echo '' > lyra-server/src/lib.rs && \
+    mkdir -p lyra-cli/src && echo 'fn main() {}' > lyra-cli/src/main.rs && \
+    mkdir -p lyra-server/src && echo '' > lyra-server/src/lib.rs && \
     echo 'fn main() {}' > lyra-harmony-test/src/main.rs
 
 # Fetch all dependencies (fails fast on resolution/network errors).
@@ -106,7 +108,7 @@ RUN cargo clippy --locked -p lyra-server -- -D warnings
 FROM build-env AS deps
 
 # Pre-compile dependencies. Stubs cause final link to fail — that's expected.
-RUN cargo build --release -p lyra-server || true
+RUN cargo build --release -p lyra || true
 
 FROM node:24-bookworm-slim AS web
 
@@ -135,7 +137,7 @@ COPY . .
 RUN find harmony-* lyra-* -name '*.rs' -exec touch {} +
 
 ARG LYRA_GIT_HASH=unknown
-RUN cargo build --release --locked -p lyra-server
+RUN cargo build --release --locked -p lyra
 
 FROM debian:trixie-slim
 
