@@ -19,8 +19,10 @@ const SOURCE: Track = whole("flac-16.flac");
 
 /// What a request for an output gets.
 struct Output {
+    source: Track,
     format: &'static str,
     codec: Option<&'static str>,
+    bitrate_bps: Option<u32>,
     target: DeliveryTarget,
     content_type: &'static str,
     container: &'static str,
@@ -28,46 +30,64 @@ struct Output {
     sample_rate: u32,
     /// The bits per sample of integer audio.
     bits: Option<u32>,
+    profile: Option<&'static str>,
     length: Length,
     fidelity: Fidelity,
 }
 
 async fn check(output: Output) -> anyhow::Result<()> {
-    let library = Library::of(&[SOURCE]).await?;
-    let delivered = library
-        .serve(SOURCE, request(output.format, output.codec), output.target)
-        .await?;
+    let source = output.source;
+    let library = Library::of(&[source]).await?;
+    let options = ServeTrackOptions {
+        bitrate_bps: output.bitrate_bps,
+        ..request(output.format, output.codec)
+    };
+    let delivered = library.serve(source, options, output.target).await?;
     delivered.assert_content_type(output.content_type);
-    delivered.assert_stream(output.container, output.probed_codec, output.sample_rate, 2);
+    delivered.assert_stream(
+        output.container,
+        output.probed_codec,
+        output.sample_rate,
+        source.input().clip.channels,
+    );
     if let Some(bits) = output.bits {
         delivered.assert_bits(bits);
     }
-    delivered.assert_audio(SOURCE, output.length, output.fidelity);
+    if let Some(profile) = output.profile {
+        delivered.assert_profile(profile);
+    }
+    delivered.assert_audio(source, output.length, output.fidelity);
     Ok(())
 }
 
 const MP3: Output = Output {
+    source: SOURCE,
     format: "mp3",
     codec: None,
+    bitrate_bps: None,
     target: Download,
     content_type: "audio/mpeg",
     container: "mp3",
     probed_codec: "mp3",
     sample_rate: 44_100,
     bits: None,
+    profile: None,
     length: Length::Exact,
     fidelity: Lossy(25.0),
 };
 
 const FLAC: Output = Output {
+    source: SOURCE,
     format: "flac",
     codec: None,
+    bitrate_bps: None,
     target: Download,
     content_type: "audio/flac",
     container: "flac",
     probed_codec: "flac",
     sample_rate: 44_100,
     bits: Some(16),
+    profile: None,
     length: Length::Exact,
     fidelity: Exact(16),
 };
@@ -106,6 +126,26 @@ const AAC_IN_MP4: Output = Output {
     probed_codec: "aac",
     fidelity: Lossy(38.0),
     ..MP3
+};
+
+const HE_AAC: Output = Output {
+    format: "m4a",
+    codec: Some("he_aac"),
+    profile: Some("HE-AAC"),
+    fidelity: Lossy(40.0),
+    ..AAC_IN_MP4
+};
+
+/// HE-AAC v2 codes its stereo as parametric stereo, which keeps no channel's own waveform, so its
+/// input has the same tune on both. A steady note matches itself a whole number of periods
+/// later, so the input ends where the middle the priming is measured at falls between two notes.
+const HE_AAC_V2: Output = Output {
+    source: part("melody.opus", 0, 6_400),
+    bitrate_bps: Some(32_000),
+    sample_rate: 48_000,
+    profile: Some("HE-AACv2"),
+    fidelity: Lossy(20.0),
+    ..HE_AAC
 };
 
 const ALAC: Output = Output {
@@ -193,4 +233,56 @@ async fn m4a_aac_stream_trims_its_priming() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn m4a_alac_download() -> anyhow::Result<()> {
     check(ALAC).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn he_aac_m4a_download_is_gapless() -> anyhow::Result<()> {
+    check(HE_AAC).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn he_aac_download_as_aac_is_gapless_mp4() -> anyhow::Result<()> {
+    check(Output {
+        format: "aac",
+        ..HE_AAC
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn he_aac_stream_is_adts_with_its_priming() -> anyhow::Result<()> {
+    check(Output {
+        format: "aac",
+        content_type: "audio/aac",
+        container: "aac",
+        length: Length::Padded(MAX_PRIMING),
+        ..streamed(HE_AAC)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn m4a_he_aac_stream_trims_its_priming() -> anyhow::Result<()> {
+    check(Output {
+        length: Length::Padded(0),
+        ..streamed(HE_AAC)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn he_aac_v2_m4a_download_is_gapless() -> anyhow::Result<()> {
+    check(HE_AAC_V2).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn he_aac_v2_stream_is_adts_with_its_priming() -> anyhow::Result<()> {
+    check(Output {
+        format: "aac",
+        content_type: "audio/aac",
+        container: "aac",
+        length: Length::Padded(MAX_PRIMING),
+        ..streamed(HE_AAC_V2)
+    })
+    .await
 }

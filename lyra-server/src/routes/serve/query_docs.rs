@@ -33,6 +33,10 @@ pub(crate) fn format_codecs() -> String {
         .join(", ")
 }
 
+/// What `he_aac` encodes, which its name alone doesn't say.
+pub(crate) const HE_AAC: &str = "`he_aac` is HE-AAC, or HE-AAC v2 for stereo at 32 kbit/s or less, \
+     and targets 64 kbit/s unless a bitrate is set.";
+
 pub(crate) fn codec_names() -> String {
     ticked(lyra_transcode::SUPPORTED_CODECS.iter().copied())
 }

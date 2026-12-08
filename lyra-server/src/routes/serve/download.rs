@@ -56,8 +56,9 @@ struct DownloadQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(description = format!(
-            "Optional ordered audio codec preferences, comma-separated (e.g. opus,aac or pcm_s24be,pcm_s16be), from: {}. An unrecognised name fails with 400, as does a list naming no codec the output format takes.",
-            super::query_docs::codec_names()
+            "Optional ordered audio codec preferences, comma-separated (e.g. opus,aac or pcm_s24be,pcm_s16be), from: {}. {} An unrecognised name fails with 400, as does a list naming no codec the output format takes.",
+            super::query_docs::codec_names(),
+            super::query_docs::HE_AAC
         ))
     )]
     codec: Option<String>,

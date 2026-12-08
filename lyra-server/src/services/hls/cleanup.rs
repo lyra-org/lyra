@@ -442,7 +442,6 @@ pub(crate) async fn ensure_hls_cleanup_worker_started() {
 #[cfg(test)]
 mod tests {
     use super::super::codec::{
-        HLS_AUDIO_BITRATE_KBPS,
         HlsCodecProfile,
         HlsOutputConfig,
     };
@@ -471,9 +470,7 @@ mod tests {
             None,
             HlsOutputConfig::new(
                 profile,
-                Some(RateControl::TargetBitrate {
-                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
-                }),
+                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
                 None,
                 None,
             ),
@@ -485,9 +482,7 @@ mod tests {
             None,
             HlsOutputConfig::new(
                 profile,
-                Some(RateControl::TargetBitrate {
-                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
-                }),
+                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
                 None,
                 None,
             ),
@@ -499,9 +494,7 @@ mod tests {
             None,
             HlsOutputConfig::new(
                 profile,
-                Some(RateControl::TargetBitrate {
-                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
-                }),
+                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
                 None,
                 None,
             ),
@@ -559,9 +552,7 @@ mod tests {
             None,
             HlsOutputConfig::new(
                 profile,
-                Some(RateControl::TargetBitrate {
-                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
-                }),
+                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
                 None,
                 None,
             ),
@@ -636,9 +627,7 @@ mod tests {
             None,
             HlsOutputConfig::new(
                 profile,
-                Some(RateControl::TargetBitrate {
-                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
-                }),
+                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
                 None,
                 None,
             ),
@@ -650,9 +639,7 @@ mod tests {
             None,
             HlsOutputConfig::new(
                 profile,
-                Some(RateControl::TargetBitrate {
-                    bitrate_kbps: HLS_AUDIO_BITRATE_KBPS,
-                }),
+                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
                 None,
                 None,
             ),

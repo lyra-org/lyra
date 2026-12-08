@@ -178,18 +178,25 @@ pub(crate) const INPUTS: &[Input] = &[
     input("flac-24-96k.flac", Sweep, 96_000, 2, 24_000),
     input("flac-24-192k.flac", Sweep, 192_000, 2, 48_000),
     input("flac-51.flac", Sweep, 48_000, 6, 12_000),
+    input("flac-32.flac", Sweep, 22_050, 1, 4_410),
+    input("flac-variable.flac", Sweep, 48_000, 2, 24_000),
     input("noise.flac", Noise, 44_100, 1, 11_025),
     input("sweep-long.flac", Sweep, 22_050, 1, 154_350),
     input("alac-16.m4a", Sweep, 44_100, 2, 22_050),
     input("alac-24.m4a", Sweep, 48_000, 2, 6_000),
+    input("alac-mono.m4a", Sweep, 22_050, 1, 11_025),
+    input("alac-51.m4a", Sweep, 48_000, 6, 4_800),
     input("wavpack.wv", Sweep, 44_100, 2, 22_050),
     input("mp3-cbr.mp3", Sweep, 44_100, 2, 44_100),
     input("mp3-vbr.mp3", Sweep, 44_100, 2, 44_100),
+    input("mp3-vbr-unindexed.mp3", Sweep, 44_100, 2, 88_200),
     input("noise.mp3", Noise, 44_100, 1, 44_100),
     input("aac.aac", Sweep, 44_100, 2, 44_100),
     input("aac.m4a", Sweep, 44_100, 2, 44_100),
     input("aac-51.m4a", Sweep, 48_000, 6, 24_000),
     input("aac-51.aac", Sweep, 48_000, 6, 24_000),
+    input("aac-pce.aac", Sweep, 44_100, 2, 4_410),
+    input("aac-51-pce.aac", Sweep, 48_000, 6, 4_800),
     input("he-aac.m4a", Sweep, 44_100, 2, 44_100),
     input("he-aac.aac", Sweep, 44_100, 2, 44_100),
     input("he-aac-v2.m4a", Melody, 44_100, 2, 308_700),
@@ -250,6 +257,8 @@ pub(crate) struct Probed {
     pub(crate) channels: usize,
     /// The bits per sample of integer audio, when the stream records them.
     pub(crate) bits: Option<u32>,
+    /// The codec's profile, such as `HE-AAC`, where it has one.
+    pub(crate) profile: Option<String>,
 }
 
 /// `path` as the input of one of FFmpeg's programs, read with the demuxer it detects or with
@@ -271,7 +280,7 @@ pub(crate) fn probe(path: &Path, demuxer: Option<&str>) -> Probed {
                 "-select_streams".as_ref(),
                 "a:0".as_ref(),
                 "-show_entries".as_ref(),
-                "format=format_name:stream=codec_name,sample_rate,channels,bits_per_raw_sample,bits_per_sample"
+                "format=format_name:stream=codec_name,profile,sample_rate,channels,bits_per_raw_sample,bits_per_sample"
                     .as_ref(),
                 "-of".as_ref(),
                 "json".as_ref(),
@@ -301,6 +310,7 @@ pub(crate) fn probe(path: &Path, demuxer: Option<&str>) -> Probed {
         bits: number(&stream["bits_per_raw_sample"])
             .or_else(|| number(&stream["bits_per_sample"]))
             .map(|bits| bits as u32),
+        profile: stream["profile"].as_str().map(str::to_string),
     }
 }
 
@@ -421,7 +431,7 @@ pub(crate) fn lag(actual: &[f64], reference: &[f64], max_lag: usize) -> isize {
 
 /// How decoded audio's length relates to the part of an input it was made from. Audio that
 /// doesn't hold exactly that part holds it after its encoder's priming, and then up to
-/// [`MAX_FRAME`] frames of padding: what a container without gapless information keeps.
+/// [`MAX_PADDING`] frames of padding: what a container without gapless information keeps.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Length {
     /// Every frame of the part, and nothing else.
@@ -448,10 +458,14 @@ pub(crate) enum Fidelity {
     Decoded(f64),
 }
 
-/// The most frames a lossy codec's priming shifts audio by in the outputs tested here.
-pub(crate) const MAX_PRIMING: usize = 2_112;
-/// The longest frame of the lossy codecs tested here, which bounds their padding.
+/// The most frames a lossy codec's priming shifts audio by in the outputs tested here: HE-AAC's.
+pub(crate) const MAX_PRIMING: usize = 3_587;
+/// The longest frame of the lossy codecs tested here.
 pub(crate) const MAX_FRAME: usize = 2_048;
+/// The most frames of padding a lossy codec ends its audio with in the outputs tested here:
+/// HE-AAC's encoder ends a stream at least the 962 frames its decoders delay their output by
+/// past its input, and then fills out its last frame.
+pub(crate) const MAX_PADDING: usize = 962 + MAX_FRAME;
 /// The low-frequency channel of 5.1 audio, in file order.
 const LFE: usize = 3;
 
@@ -515,7 +529,7 @@ pub(crate) fn assert_audio(
         Length::Primed(_) | Length::Padded(_) => {
             let tail = decoded.frames() as isize - (lead + expected_frames) as isize;
             assert!(
-                (0..=MAX_FRAME as isize).contains(&tail),
+                (0..=MAX_PADDING as isize).contains(&tail),
                 "{label}: {} frames hold {lead} of priming and {expected_frames} of the part, \
                  leaving {tail}",
                 decoded.frames()

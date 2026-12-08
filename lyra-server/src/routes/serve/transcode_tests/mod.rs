@@ -13,7 +13,10 @@ mod outputs;
 mod ranges;
 mod routers;
 
-use std::path::PathBuf;
+use std::path::{
+    Path,
+    PathBuf,
+};
 
 use axum::http::{
     HeaderMap,
@@ -109,54 +112,89 @@ pub(super) struct Library {
 
 impl Library {
     pub(super) async fn of(tracks: &[Track]) -> anyhow::Result<Self> {
+        let entries = tracks
+            .iter()
+            .map(|track| {
+                let clip = track.input().clip;
+                let mut entry = serde_json::json!({
+                    "key": track.key(),
+                    "title": track.key(),
+                    "release": "release",
+                    "file": track.input,
+                    "duration_ms": (clip.seconds() * 1000.0).round() as u64,
+                });
+                if let Some((start_ms, end_ms)) = track.range_ms {
+                    entry["start_ms"] = start_ms.into();
+                    entry["end_ms"] = end_ms.into();
+                    entry["duration_ms"] = (end_ms - start_ms).into();
+                }
+                entry
+            })
+            .collect();
+        Self::seeded(&assets(), entries).await
+    }
+
+    /// The library in `dir` holding one track, `key`, of the file `name` there, which lasts
+    /// `duration_ms`.
+    pub(super) async fn of_file(
+        dir: &Path,
+        key: &str,
+        name: &str,
+        duration_ms: u64,
+    ) -> anyhow::Result<Self> {
+        Self::seeded(
+            dir,
+            vec![serde_json::json!({
+                "key": key,
+                "title": key,
+                "release": "release",
+                "file": name,
+                "duration_ms": duration_ms,
+            })],
+        )
+        .await
+    }
+
+    /// The library in `dir` holding `tracks`, as a fixture gives them.
+    async fn seeded(dir: &Path, tracks: Vec<serde_json::Value>) -> anyhow::Result<Self> {
         let guard = runtime_test_lock().await;
-        let dir = super::tests::initialize_test_runtime().await?;
+        let scratch = super::tests::initialize_test_runtime().await?;
+        let keys: Vec<String> = tracks
+            .iter()
+            .map(|track| track["key"].as_str().expect("a key").to_string())
+            .collect();
         let fixture: Fixture = serde_json::from_value(serde_json::json!({
             "libraries": [{ "key": "music", "name": "Music" }],
             "releases": [{ "key": "release", "title": "Release", "library": "music" }],
-            "tracks": tracks
-                .iter()
-                .map(|track| {
-                    let clip = track.input().clip;
-                    let mut entry = serde_json::json!({
-                        "key": track.key(),
-                        "title": track.key(),
-                        "release": "release",
-                        "file": track.input,
-                        "duration_ms": (clip.seconds() * 1000.0).round() as u64,
-                    });
-                    if let Some((start_ms, end_ms)) = track.range_ms {
-                        entry["start_ms"] = start_ms.into();
-                        entry["end_ms"] = end_ms.into();
-                        entry["duration_ms"] = (end_ms - start_ms).into();
-                    }
-                    entry
-                })
-                .collect::<Vec<_>>(),
+            "tracks": tracks,
         }))?;
         let (seeded, _) = fixture
-            .in_directory(&assets())
+            .in_directory(dir)
             .seed(&mut *STATE.db.write().await)?;
-        let ids = tracks
-            .iter()
-            .map(|track| {
-                let id = seeded.id(&track.key()).expect("the track is seeded");
-                (track.key(), id.to_string())
+        let ids = keys
+            .into_iter()
+            .map(|key| {
+                let id = seeded.id(&key).expect("the track is seeded");
+                (key, id.to_string())
             })
             .collect();
         Ok(Self {
             _guard: guard,
-            dir,
+            dir: scratch,
             ids,
         })
     }
 
     pub(super) fn id(&self, track: Track) -> &str {
-        let key = track.key();
+        self.id_of(&track.key())
+    }
+
+    /// The id of the track seeded as `key`.
+    pub(super) fn id_of(&self, key: &str) -> &str {
         &self
             .ids
             .iter()
-            .find(|(seeded, _)| *seeded == key)
+            .find(|(seeded, _)| seeded == key)
             .unwrap_or_else(|| panic!("{key} is not in the library"))
             .1
     }
@@ -263,6 +301,16 @@ impl Delivered {
                 probed.channels
             ),
             (container, codec, sample_rate, channels),
+            "{}",
+            self.label
+        );
+    }
+
+    /// Checks the codec profile the stream records.
+    pub(super) fn assert_profile(&self, profile: &str) {
+        assert_eq!(
+            self.probed.profile.as_deref(),
+            Some(profile),
             "{}",
             self.label
         );

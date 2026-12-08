@@ -2309,9 +2309,16 @@ pub(crate) mod tests {
             (
                 "",
                 serde_json::json!({
-                    "transcode": true, "segment_container": "mpegts", "codec": "aac",
+                    "transcode": true, "segment_container": "fmp4", "codec": "aac",
                     "bitrate_bps": 192_000, "sample_rate_hz": 44_100, "channels": 1,
                     "bit_depth": null,
+                }),
+            ),
+            (
+                "hls_codec=mp3",
+                serde_json::json!({
+                    "transcode": true, "segment_container": "mpegts", "codec": "mp3",
+                    "sample_rate_hz": 44_100, "channels": 1, "bit_depth": null,
                 }),
             ),
             (

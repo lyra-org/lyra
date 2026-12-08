@@ -22,6 +22,7 @@ use super::{
         TranscodePolicy,
         choose_source_audio,
         delivered_sample_rate,
+        encoder_bitrate_kbps,
     },
     reject_unbound_options,
     validate_and_get_track_source,
@@ -31,7 +32,6 @@ use crate::services::{
     auth::media_tokens::DeliveryOptions,
     hls::HlsError,
     hls::codec::{
-        HLS_AUDIO_BITRATE_KBPS,
         HlsCodecProfile,
         HlsOutputConfig,
     },
@@ -122,10 +122,6 @@ pub(crate) async fn resolve_hls(
     })
 }
 
-fn bitrate_kbps_from_bps(bitrate_bps: u32) -> u32 {
-    bitrate_bps.saturating_add(999) / 1000
-}
-
 /// Where among HLS codec preferences the one taking a source in `source_codec` as it is sits:
 /// `copy`, or the source's own codec, before any other codec HLS encodes. Without preferences,
 /// HLS encodes AAC.
@@ -187,7 +183,7 @@ pub(crate) fn resolve_hls_output(
 
     let Some((source_codec, preference)) = source
         .source_codec
-        .filter(|&codec| HlsCodecProfile::for_copy_source(codec).is_ok())
+        .filter(|&codec| HlsCodecProfile::from_requested(Some(codec)).is_ok())
         .and_then(|codec| Some((codec, source_audio_preference(preferred_codecs, codec)?)))
     else {
         return converted(
@@ -205,6 +201,7 @@ pub(crate) fn resolve_hls_output(
         source,
         Some(source_codec),
         fallback.map(|profile| profile.codec),
+        HlsCodecProfile::for_copy_source(source_codec).is_ok(),
     )? {
         // A copy splits only where the source's packets do, which a playlist built from the
         // stored duration and promising independent segments doesn't account for, and some audio,
@@ -309,15 +306,12 @@ fn encoded(profile: HlsCodecProfile, policy: &TranscodePolicy) -> HlsOutputConfi
 
 /// The rate control of an encode with `profile` under `policy`. The encoder-side bitrate, not the
 /// constraining cap: a cap dropped for asking at or above the source still targets the source
-/// rather than the HLS default.
+/// rather than the codec's default.
 fn hls_rate_control(profile: HlsCodecProfile, policy: &TranscodePolicy) -> Option<RateControl> {
     (!profile.is_copy && !profile.codec.is_lossless()).then(|| {
         RateControl::resolve(
             profile.codec,
-            policy
-                .encoder_bitrate_bps
-                .map(bitrate_kbps_from_bps)
-                .unwrap_or(HLS_AUDIO_BITRATE_KBPS),
+            encoder_bitrate_kbps(profile.codec, policy.encoder_bitrate_bps),
             policy.encoder_channels.or(policy.channels),
             policy.prefer_vbr,
         )
@@ -327,6 +321,7 @@ fn hls_rate_control(profile: HlsCodecProfile, policy: &TranscodePolicy) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::delivery::decision::default_lossy_bitrate_kbps;
 
     #[test]
     fn hls_transcode_bitrate_follows_the_source_when_a_cap_is_dropped() {
@@ -340,7 +335,7 @@ mod tests {
         };
 
         // A cap at the source is dropped, but the encoder must still target 96 kbps rather
-        // than falling back to the 192 kbps HLS default.
+        // than falling back to the codec's default.
         let policy = apply_transcode_policy(
             TranscodeKnobs {
                 bitrate_bps: Some(96_000),
@@ -366,7 +361,7 @@ mod tests {
         assert_eq!(
             hls_rate_control(profile, &policy),
             Some(RateControl::TargetBitrate {
-                bitrate_kbps: HLS_AUDIO_BITRATE_KBPS
+                bitrate_kbps: default_lossy_bitrate_kbps(AudioCodec::Aac)
             }),
         );
     }
@@ -436,7 +431,10 @@ mod tests {
     fn hls_follows_the_request_for_a_trimmed_source_it_does_not_take_as_it_is() {
         let output = output(&source(AudioCodec::Mp3, Some(1_000)), "aac");
         assert_eq!(output.profile.codec, AudioCodec::Aac);
-        assert_eq!(kbps(&output), Some(HLS_AUDIO_BITRATE_KBPS));
+        assert_eq!(
+            kbps(&output),
+            Some(default_lossy_bitrate_kbps(AudioCodec::Aac))
+        );
     }
 
     #[test]
@@ -454,7 +452,11 @@ mod tests {
             let converted = output(&source(AudioCodec::Mp3, None), codec);
             assert!(!converted.profile.is_copy, "{codec}");
             assert_eq!(converted.profile.codec, AudioCodec::Aac, "{codec}");
-            assert_eq!(kbps(&converted), Some(HLS_AUDIO_BITRATE_KBPS), "{codec}");
+            assert_eq!(
+                kbps(&converted),
+                Some(default_lossy_bitrate_kbps(AudioCodec::Aac)),
+                "{codec}"
+            );
         }
 
         let trimmed = output(&source(AudioCodec::Mp3, Some(1_000)), "copy,aac");
@@ -561,6 +563,92 @@ mod tests {
         assert_eq!(
             output_with(&stereo, "copy", vbr).rate_control,
             Some(RateControl::Abr { bitrate_kbps: 96 })
+        );
+    }
+
+    fn he_aac_source(start_ms: Option<u64>, bitrate_bps: u32) -> ValidatedTrackSource {
+        let mut he_aac = source(AudioCodec::HeAac, start_ms);
+        he_aac.format.codec = Some(lyra_db::track_sources::SourceCodec::HeAac);
+        he_aac.format.bitrate_bps = Some(bitrate_bps);
+        he_aac
+    }
+
+    /// HE-AAC is never copied into segments, which wouldn't each decode on their own: its SBR
+    /// and parametric stereo headers don't fall on segment boundaries, so a player starting at
+    /// a later segment would play AAC-LC alone until the next header. Where HLS would copy it,
+    /// it re-encodes it in its own codec, at its own bitrate, into fMP4.
+    #[test]
+    fn hls_reencodes_he_aac_where_it_would_copy_it() {
+        for start_ms in [None, Some(1_000)] {
+            for codec in ["copy", "he_aac", "copy,aac", "he_aac,aac", "copy,he_aac"] {
+                let output = output(&he_aac_source(start_ms, 48_000), codec);
+                let label = format!("{codec} {start_ms:?}");
+                assert!(!output.profile.is_copy, "{label}");
+                assert_eq!(output.profile.codec, AudioCodec::HeAac, "{label}");
+                assert_eq!(
+                    output.profile.segment_type,
+                    HlsSegmentType::FragmentedMp4,
+                    "{label}"
+                );
+                assert!(output.profile.independent_segments(), "{label}");
+                assert_eq!(kbps(&output), Some(48), "{label}");
+            }
+        }
+        let v2 = output(&he_aac_source(None, 24_000), "copy");
+        assert_eq!(v2.profile.codec, AudioCodec::HeAac);
+        assert_eq!(kbps(&v2), Some(24));
+    }
+
+    #[test]
+    fn hls_encodes_aac_lc_for_he_aac_without_a_codec_or_where_another_comes_first() {
+        let source = he_aac_source(None, 48_000);
+        let validated = validate_request(None, None, None).expect("parses");
+        let unnamed =
+            resolve_hls_output(&source, &validated, TranscodeKnobs::default()).expect("resolves");
+        for (label, output) in [
+            ("no codec", unnamed),
+            ("aac", output(&source, "aac")),
+            ("aac,copy", output(&source, "aac,copy")),
+        ] {
+            assert_eq!(output.profile.codec, AudioCodec::Aac, "{label}");
+            assert_eq!(
+                output.profile.segment_type,
+                HlsSegmentType::FragmentedMp4,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn hls_converts_he_aac_the_knobs_reshape_with_the_next_codec() {
+        let downmix = TranscodeKnobs {
+            channels: Some(1),
+            ..TranscodeKnobs::default()
+        };
+        let next = output_with(&he_aac_source(None, 48_000), "copy,mp3", downmix);
+        assert_eq!(next.profile.codec, AudioCodec::Mp3);
+        let named = output_with(&he_aac_source(None, 48_000), "he_aac", downmix);
+        assert_eq!(named.profile.codec, AudioCodec::HeAac);
+        assert_eq!(named.channels, Some(1));
+    }
+
+    #[test]
+    fn hls_encodes_he_aac_at_its_own_default() {
+        let output = output(&source(AudioCodec::Flac, None), "he_aac");
+        assert_eq!(output.profile.codec, AudioCodec::HeAac);
+        assert_eq!(output.profile.segment_type, HlsSegmentType::FragmentedMp4);
+        assert_eq!(kbps(&output), Some(64));
+        let vbr = output_with(
+            &source(AudioCodec::Flac, None),
+            "he_aac",
+            TranscodeKnobs {
+                prefer_vbr: Some(true),
+                ..TranscodeKnobs::default()
+            },
+        );
+        assert_eq!(
+            vbr.rate_control,
+            Some(RateControl::Abr { bitrate_kbps: 64 })
         );
     }
 

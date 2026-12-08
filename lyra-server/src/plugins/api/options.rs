@@ -46,7 +46,7 @@ pub(crate) enum DeliveryFormat {
 }
 
 #[harmony_macros::string_enum(
-    description = "An audio codec Lyra delivers; \"copy\" keeps the source's audio as it is."
+    description = "An audio codec Lyra delivers; \"copy\" keeps the source's audio as it is, and \"he_aac\" is HE-AAC, or HE-AAC v2 for stereo at 32 kbit/s or less."
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeliveryCodec {
@@ -54,6 +54,8 @@ pub(crate) enum DeliveryCodec {
     Mp3,
     Flac,
     Aac,
+    #[harmony(rename = "he_aac")]
+    HeAac,
     Alac,
     Opus,
     Vorbis,

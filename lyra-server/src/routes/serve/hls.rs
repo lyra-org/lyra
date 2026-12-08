@@ -23,6 +23,7 @@ use axum::{
         header,
     },
 };
+use lyra_transcode::HlsSegments;
 use serde::Deserialize;
 use std::{
     fmt::Write as _,
@@ -51,9 +52,9 @@ use crate::{
     },
     services::hls::{
         codec::{
-            HLS_SEGMENT_TIME_SECONDS,
             HlsCodecProfile,
             hls_media_content_type,
+            hls_segments,
         },
         state::{
             HLS_JOBS,
@@ -88,8 +89,9 @@ struct HlsQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(description = format!(
-            "Optional ordered HLS audio codec preferences, comma-separated (for example: copy,aac or aac,flac), from: {}. Other codec names `/api/stream/{{track_id}}` takes are skipped; an unrecognised name fails with 400, as does a list naming no codec HLS can use for the source.",
-            super::query_docs::hls_codec_names()
+            "Optional ordered HLS audio codec preferences, comma-separated (for example: copy,aac or aac,flac), from: {}. {} Other codec names `/api/stream/{{track_id}}` takes are skipped; an unrecognised name fails with 400, as does a list naming no codec HLS can use for the source.",
+            super::query_docs::hls_codec_names(),
+            super::query_docs::HE_AAC
         ))
     )]
     codec: Option<String>,
@@ -193,24 +195,6 @@ fn hls_playlist_version(profile: HlsCodecProfile) -> u32 {
     }
 }
 
-fn hls_segment_count(duration_ms: u64) -> u64 {
-    lyra_transcode::hls_segment_count(duration_ms, HLS_SEGMENT_TIME_SECONDS)
-}
-
-/// How long each segment of a rendition `duration_ms` long lasts: the segment duration, but for
-/// the last, which takes whatever remains.
-fn hls_segment_durations_ms(duration_ms: u64) -> impl Iterator<Item = u64> {
-    let segment_ms = u64::from(HLS_SEGMENT_TIME_SECONDS) * 1000;
-    let count = hls_segment_count(duration_ms);
-    (0..count).map(move |index| {
-        if index + 1 < count {
-            segment_ms
-        } else {
-            duration_ms.saturating_sub(index * segment_ms)
-        }
-    })
-}
-
 fn parse_hls_segment_index(segment: &str) -> Option<u64> {
     let stem = segment.strip_prefix("segment-")?;
     let digits = stem.split_once('.')?.0;
@@ -241,21 +225,20 @@ fn build_hls_segment_uri(session_id: &str, segment_name: &str) -> String {
     format!("/api/stream/hls/{session_id}/{segment_name}")
 }
 
+/// The media playlist of a session's `segments`.
 fn build_hls_media_playlist(
     session_id: &str,
-    duration_ms: u64,
+    segments: &HlsSegments,
     profile: HlsCodecProfile,
 ) -> String {
-    let segment_count = hls_segment_count(duration_ms);
-    let longest_ms = hls_segment_durations_ms(duration_ms).max().unwrap_or(0);
-    let mut playlist = String::with_capacity(256 + (segment_count as usize * 128));
+    let mut playlist = String::with_capacity(256 + (segments.seconds.len() * 128));
 
     let _ = writeln!(playlist, "#EXTM3U");
     let _ = writeln!(playlist, "#EXT-X-VERSION:{}", hls_playlist_version(profile));
     let _ = writeln!(
         playlist,
         "#EXT-X-TARGETDURATION:{}",
-        longest_ms.max(1).div_ceil(1000)
+        segments.target_seconds()
     );
     let _ = writeln!(playlist, "#EXT-X-MEDIA-SEQUENCE:0");
     let _ = writeln!(playlist, "#EXT-X-PLAYLIST-TYPE:VOD");
@@ -268,14 +251,10 @@ fn build_hls_media_playlist(
         let _ = writeln!(playlist, "#EXT-X-MAP:URI=\"{init_uri}\"");
     }
 
-    for (segment_index, segment_duration_ms) in hls_segment_durations_ms(duration_ms).enumerate() {
+    for (segment_index, seconds) in segments.seconds.iter().enumerate() {
         let segment_index = segment_index as u64;
         let segment_uri = build_hls_segment_uri(session_id, &profile.segment_name(segment_index));
-        let _ = writeln!(
-            playlist,
-            "#EXTINF:{:.6},",
-            segment_duration_ms as f64 / 1000.0
-        );
+        let _ = writeln!(playlist, "#EXTINF:{seconds:.6},");
         let _ = writeln!(playlist, "{segment_uri}");
     }
 
@@ -324,10 +303,11 @@ pub(crate) async fn serve_hls_playlist_for_track(
         output,
     } = resolve_hls(track_id, access, options).await?;
     let profile = output.profile;
+    let segments = hls_segments(output, &source, duration_ms)?;
 
     let session_id = generate_hls_session_id();
     if method == Method::HEAD {
-        return hls_playlist_response(build_hls_media_playlist(&session_id, duration_ms, profile));
+        return hls_playlist_response(build_hls_media_playlist(&session_id, &segments, profile));
     }
     // The rendition ends where its playlist does, whatever length the file turns out to have.
     let job_key = HlsJobKey::new(
@@ -339,7 +319,7 @@ pub(crate) async fn serve_hls_playlist_for_track(
     );
 
     let reused_job = get_or_create_hls_job(&job_key, &source.input_path).await?;
-    let playlist_segment_count = hls_segment_count(duration_ms);
+    let playlist_segment_count = segments.seconds.len() as u64;
     {
         let db = STATE.db.read().await;
         if lyra_db::lookup::find_node_id_by_id(&*db, &source.track_public_id)?.is_none()
@@ -356,7 +336,7 @@ pub(crate) async fn serve_hls_playlist_for_track(
         .await?;
     }
     let response =
-        hls_playlist_response(build_hls_media_playlist(&session_id, duration_ms, profile))?;
+        hls_playlist_response(build_hls_media_playlist(&session_id, &segments, profile))?;
 
     let startup_latency_ms = request_started.elapsed().as_millis() as u64;
     let (active_jobs, active_sessions) = hls_registry_counts().await;
@@ -506,7 +486,7 @@ async fn get_hls_segment(
 fn hls_playlist_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Create HLS playlist")
         .description(&format!(
-            "Generates an HLS VOD media playlist for a finite track and returns M3U8 with segment URLs under `/api/stream/hls/{{session_id}}/...`. Requires either bearer authentication with access to the track or a scoped `media_token` from `POST /api/tracks/{{track_id}}/playback-url`. The optional `codec` query parameter takes ordered preferences among {}, defaulting to `aac`. `copy`, or the source's own codec, takes the source's audio when the source is in one of those codecs and it comes before any other of them. The source is segmented as it is only when the request names no other of those codecs and requires no audio changes; otherwise the other codec named encodes it. A CUE segment or a `start_offset_ms` is never copied, which wouldn't be sample-accurate: it is re-encoded in the source's own codec, a lossy one at the source's bitrate, unless that encode would change the audio further or the encoder can't take the source's audio; the next codec named after the one taking it then encodes it, and `copy` alone fails with 400.",
+            "Generates an HLS VOD media playlist for a finite track and returns M3U8 with segment URLs under `/api/stream/hls/{{session_id}}/...`. Requires either bearer authentication with access to the track or a scoped `media_token` from `POST /api/tracks/{{track_id}}/playback-url`. The optional `codec` query parameter takes ordered preferences among {}, defaulting to `aac`. `copy`, or the source's own codec, takes the source's audio when the source is in one of those codecs and it comes before any other of them. The source is segmented as it is only when the request names no other of those codecs and requires no audio changes; otherwise the other codec named encodes it. A CUE segment or a `start_offset_ms` is never copied, which wouldn't be sample-accurate, nor is an `he_aac` source, whose segments wouldn't each decode on their own: it is re-encoded in the source's own codec, a lossy one at the source's bitrate, unless that encode would change the audio further or the encoder can't take the source's audio; the next codec named after the one taking it then encodes it, and `copy` alone fails with 400. `mp3` segments are MPEG-TS, and the others fragmented MP4, whose init segment's edit list leaves out an `aac` encoder's delay, or that of an `aac` source in MP4 segmented as it is from its start.",
             super::query_docs::hls_codec_names()
         ))
 }
@@ -544,7 +524,10 @@ mod tests {
     use super::*;
     use crate::services::delivery::decision::RateControl;
 
-    use crate::services::hls::codec::HlsOutputConfig;
+    use crate::services::hls::codec::{
+        HLS_SEGMENT_TIME_SECONDS,
+        HlsOutputConfig,
+    };
     use crate::services::hls::state::{
         HlsJobKey,
         HlsSession,
@@ -571,10 +554,22 @@ mod tests {
         assert!(sanitize_segment_name("foo/bar.ts").is_err());
     }
 
+    /// The segments of a rendition `duration_ms` long, each its share of the length.
+    fn shares(duration_ms: u64) -> HlsSegments {
+        lyra_transcode::Output::hls(
+            "",
+            lyra_transcode::HlsSegmentType::MpegTs,
+            HLS_SEGMENT_TIME_SECONDS,
+        )
+        .codec(AudioCodec::Mp3)
+        .hls_segments(None, None, duration_ms)
+        .expect("segments")
+    }
+
     #[test]
     fn build_hls_media_playlist_uses_vod_markers_and_public_segment_urls() {
-        let profile = HlsCodecProfile::from_requested(Some(AudioCodec::Aac)).expect("aac profile");
-        let playlist = build_hls_media_playlist("sess", 21_452, profile);
+        let profile = HlsCodecProfile::from_requested(Some(AudioCodec::Mp3)).expect("mp3 profile");
+        let playlist = build_hls_media_playlist("sess", &shares(21_452), profile);
 
         assert!(playlist.contains("#EXT-X-VERSION:6"));
         assert!(playlist.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
@@ -590,7 +585,7 @@ mod tests {
         let profile =
             HlsCodecProfile::from_requested(Some(AudioCodec::Flac)).expect("flac profile");
         let durations = |duration_ms| {
-            build_hls_media_playlist("sess", duration_ms, profile)
+            build_hls_media_playlist("sess", &shares(duration_ms), profile)
                 .lines()
                 .filter_map(|line| line.strip_prefix("#EXTINF:"))
                 .map(str::to_string)
@@ -599,29 +594,43 @@ mod tests {
         assert_eq!(durations(6_001), ["6.001000,"]);
         assert_eq!(durations(12_500), ["6.000000,", "6.500000,"]);
         assert_eq!(durations(12_501), ["6.000000,", "6.000000,", "0.501000,"]);
-        assert!(
-            build_hls_media_playlist("sess", 6_001, profile).contains("#EXT-X-TARGETDURATION:7")
-        );
+        let target = |duration_ms| {
+            build_hls_media_playlist("sess", &shares(duration_ms), profile)
+                .lines()
+                .find_map(|line| line.strip_prefix("#EXT-X-TARGETDURATION:"))
+                .map(str::to_string)
+        };
+        assert_eq!(target(6_000).as_deref(), Some("6"));
+        // Nominal durations are rounded up.
+        assert_eq!(target(6_001).as_deref(), Some("7"));
+        assert_eq!(target(12_500).as_deref(), Some("7"));
     }
 
     #[test]
     fn a_playlist_of_copied_mp3_does_not_claim_independent_segments() {
         let copied = HlsCodecProfile::for_copy_source(AudioCodec::Mp3).expect("mp3 copy profile");
-        assert!(!build_hls_media_playlist("sess", 21_452, copied).contains("INDEPENDENT"));
+        assert!(!build_hls_media_playlist("sess", &shares(21_452), copied).contains("INDEPENDENT"));
         let encoded = HlsCodecProfile::from_requested(Some(AudioCodec::Mp3)).expect("mp3 profile");
-        assert!(build_hls_media_playlist("sess", 21_452, encoded).contains("INDEPENDENT"));
+        assert!(build_hls_media_playlist("sess", &shares(21_452), encoded).contains("INDEPENDENT"));
     }
 
     #[test]
     fn build_hls_media_playlist_uses_init_map_for_fmp4_profiles() {
-        let profile =
-            HlsCodecProfile::from_requested(Some(AudioCodec::Alac)).expect("alac profile");
-        let playlist = build_hls_media_playlist("sess", 21_452, profile);
+        for codec in [AudioCodec::Aac, AudioCodec::Alac] {
+            let profile = HlsCodecProfile::from_requested(Some(codec)).expect("profile");
+            let playlist = build_hls_media_playlist("sess", &shares(21_452), profile);
 
-        assert!(playlist.contains("#EXT-X-VERSION:7"));
-        assert!(playlist.contains("#EXT-X-MAP:URI=\"/api/stream/hls/sess/init.mp4\""));
-        assert!(playlist.contains("/api/stream/hls/sess/segment-00000.m4s"));
-        assert!(!playlist.contains("?exp="));
+            assert!(playlist.contains("#EXT-X-VERSION:7"), "{codec:?}");
+            assert!(
+                playlist.contains("#EXT-X-MAP:URI=\"/api/stream/hls/sess/init.mp4\""),
+                "{codec:?}"
+            );
+            assert!(
+                playlist.contains("/api/stream/hls/sess/segment-00000.m4s"),
+                "{codec:?}"
+            );
+            assert!(!playlist.contains("?exp="), "{codec:?}");
+        }
     }
 
     #[tokio::test]
@@ -641,7 +650,7 @@ mod tests {
             .await
             .expect("segment created");
 
-        let profile = HlsCodecProfile::from_requested(Some(AudioCodec::Aac)).expect("aac profile");
+        let profile = HlsCodecProfile::from_requested(Some(AudioCodec::Mp3)).expect("mp3 profile");
         let job_key = HlsJobKey::new(
             track_public_id.clone(),
             crate::services::playback_sources::SourceVersion::fixed("source-pub-9991"),
@@ -649,9 +658,7 @@ mod tests {
             None,
             HlsOutputConfig::new(
                 profile,
-                Some(RateControl::TargetBitrate {
-                    bitrate_kbps: crate::services::hls::codec::HLS_AUDIO_BITRATE_KBPS,
-                }),
+                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
                 None,
                 None,
             ),
@@ -784,9 +791,9 @@ mod tests {
         assert!(!is_listed_hls_segment(flac, "segment-00000.ts", 2));
         assert!(!is_listed_hls_segment(flac, "index.m3u8", 2));
 
-        let aac = HlsCodecProfile::from_requested(Some(AudioCodec::Aac)).expect("aac profile");
-        assert!(is_listed_hls_segment(aac, "segment-00000.ts", 1));
-        assert!(!is_listed_hls_segment(aac, "init.mp4", 1));
+        let mp3 = HlsCodecProfile::from_requested(Some(AudioCodec::Mp3)).expect("mp3 profile");
+        assert!(is_listed_hls_segment(mp3, "segment-00000.ts", 1));
+        assert!(!is_listed_hls_segment(mp3, "init.mp4", 1));
     }
 
     /// Registers a public session `session_id` on a job over `dir` with `segment_count` FLAC

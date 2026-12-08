@@ -6,18 +6,22 @@
 use lyra_transcode::{
     AudioCodec,
     HlsSegmentType,
+    HlsSegments,
     Output,
 };
 use std::path::Path as FsPath;
 
 use super::HlsError;
-use crate::services::delivery::decision::RateControl;
+use crate::services::delivery::{
+    ValidatedTrackSource,
+    decision::RateControl,
+};
 
 pub(crate) const HLS_SEGMENT_TIME_SECONDS: u32 = 6;
-pub(crate) const HLS_AUDIO_BITRATE_KBPS: u32 = 192;
 /// The codecs HLS encodes, which [`HlsCodecProfile::from_requested`] takes.
 pub(crate) const HLS_CODECS: &[AudioCodec] = &[
     AudioCodec::Aac,
+    AudioCodec::HeAac,
     AudioCodec::Alac,
     AudioCodec::Flac,
     AudioCodec::Mp3,
@@ -82,10 +86,18 @@ impl HlsCodecProfile {
 
     pub(crate) fn from_requested(codec: Option<AudioCodec>) -> Result<Self, HlsError> {
         match codec.unwrap_or(AudioCodec::Aac) {
+            // The init segment's edit leaves out the encoder's delay, or a copied source's.
             AudioCodec::Aac => Ok(Self {
                 codec: AudioCodec::Aac,
                 is_copy: false,
-                segment_type: HlsSegmentType::MpegTs,
+                segment_type: HlsSegmentType::FragmentedMp4,
+            }),
+            // The init segment's configuration signals its spectral band replication and
+            // parametric stereo, which a decoder would otherwise find in the frames.
+            AudioCodec::HeAac => Ok(Self {
+                codec: AudioCodec::HeAac,
+                is_copy: false,
+                segment_type: HlsSegmentType::FragmentedMp4,
             }),
             AudioCodec::Alac => Ok(Self {
                 codec: AudioCodec::Alac,
@@ -111,7 +123,13 @@ impl HlsCodecProfile {
         }
     }
 
+    /// The profile of a copy of a source in `codec`. HE-AAC isn't copied: its headers of spectral
+    /// band replication and parametric stereo fall where its encoder put them, not on segment
+    /// boundaries, so its segments wouldn't each decode alone.
     pub(crate) fn for_copy_source(codec: AudioCodec) -> Result<Self, HlsError> {
+        if codec == AudioCodec::HeAac {
+            return Err(HlsError::UnsupportedCodec);
+        }
         Ok(Self {
             is_copy: true,
             ..Self::from_requested(Some(codec))?
@@ -163,6 +181,27 @@ pub(crate) fn build_hls_output(dir: &FsPath, config: HlsOutputConfig) -> Output 
     output
 }
 
+/// The segments of an HLS rendition of `source` encoded as `config` asks, as its playlist lists
+/// them: of the `duration_ms` from its start.
+pub(crate) fn hls_segments(
+    config: HlsOutputConfig,
+    source: &ValidatedTrackSource,
+    duration_ms: u64,
+) -> Result<HlsSegments, HlsError> {
+    let audio = source
+        .format
+        .sample_rate_hz
+        .zip(source.format.channel_count);
+    let start_ms = source.start_ms;
+    build_hls_output(FsPath::new(""), config)
+        .hls_segments(audio, start_ms, start_ms.unwrap_or(0) + duration_ms)
+        .map_err(|error| {
+            anyhow::Error::new(error)
+                .context("failed to time the HLS segments")
+                .into()
+        })
+}
+
 pub(crate) fn hls_media_content_type(segment_path: &FsPath) -> &'static str {
     match segment_path.extension().and_then(|ext| ext.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("ts") => "video/mp2t",
@@ -182,9 +221,9 @@ mod tests {
         let profile = HlsCodecProfile::from_requested_codecs(&[]).expect("default codec profile");
         assert!(matches!(profile.codec, AudioCodec::Aac));
         assert!(!profile.is_copy);
-        assert_eq!(profile.segment_type, HlsSegmentType::MpegTs);
-        assert_eq!(profile.segment_type.extension(), "ts");
-        assert!(profile.init_segment().is_none());
+        assert_eq!(profile.segment_type, HlsSegmentType::FragmentedMp4);
+        assert_eq!(profile.segment_type.extension(), "m4s");
+        assert_eq!(profile.init_segment(), Some("init.mp4"));
     }
 
     #[test]
@@ -303,7 +342,11 @@ mod tests {
     fn codec_profile_supports_copy_for_hls_compatible_sources() {
         let aac = HlsCodecProfile::for_copy_source(AudioCodec::Aac).expect("aac copy profile");
         assert!(aac.is_copy);
-        assert_eq!(aac.segment_type.extension(), "ts");
+        assert_eq!(aac.segment_type.extension(), "m4s");
+        assert_eq!(aac.init_segment(), Some("init.mp4"));
+
+        let mp3 = HlsCodecProfile::for_copy_source(AudioCodec::Mp3).expect("mp3 copy profile");
+        assert_eq!(mp3.segment_type.extension(), "ts");
 
         let flac = HlsCodecProfile::for_copy_source(AudioCodec::Flac).expect("flac copy profile");
         assert!(flac.is_copy);

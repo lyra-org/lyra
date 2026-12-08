@@ -22,8 +22,16 @@ use super::{
 };
 use crate::services::playback_sources::SourceDescription;
 
-const DEFAULT_LOSSY_BITRATE_KBPS: u32 = 192;
 const DEFAULT_VBR_CHANNELS: u32 = 2;
+
+/// The bitrate a lossy encode with `codec` targets where nothing sets one, for files and HLS
+/// alike: HE-AAC's is a low one, at which it codes better than AAC-LC.
+pub(crate) fn default_lossy_bitrate_kbps(codec: AudioCodec) -> u32 {
+    match codec {
+        AudioCodec::HeAac => 64,
+        _ => 192,
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct ValidatedRequest {
@@ -654,7 +662,7 @@ impl EncoderSettings {
         let rate_control = rate_controlled.then(|| {
             RateControl::resolve(
                 codec,
-                encoder_bitrate_kbps(policy.encoder_bitrate_bps),
+                encoder_bitrate_kbps(codec, policy.encoder_bitrate_bps),
                 policy.encoder_channels.or(policy.channels),
                 policy.prefer_vbr,
             )
@@ -879,13 +887,13 @@ fn own_encode(
     }))
 }
 
-/// The kilobits per second an encoder targets for `bitrate_bps`, rounded up, or the default
-/// without one.
-fn encoder_bitrate_kbps(bitrate_bps: Option<u32>) -> u32 {
+/// The kilobits per second a `codec` encoder targets for `bitrate_bps`, rounded up, or the
+/// codec's default without one.
+pub(crate) fn encoder_bitrate_kbps(codec: AudioCodec, bitrate_bps: Option<u32>) -> u32 {
     bitrate_bps
         .map(|bps| bps.saturating_add(999) / 1000)
         .filter(|kbps| *kbps > 0)
-        .unwrap_or(DEFAULT_LOSSY_BITRATE_KBPS)
+        .unwrap_or_else(|| default_lossy_bitrate_kbps(codec))
 }
 
 /// How a request whose codec preferences take the source's audio as it is gets it.
@@ -902,16 +910,17 @@ pub(crate) enum SourceAudioChoice {
 
 /// What a request whose preferences take `source`'s audio as it is gets: `own_codec` is the
 /// source's codec where the transcoder can re-encode it, and `fallback` the codec the preferences
-/// name next, where they name one. A trimmed source is never copied, nor is one the knobs reshape
-/// as either `fallback` or the source's codec would encode it. The source's codec then re-encodes
-/// it only when that encode changes nothing but trimming or a bit depth cap asks for, and, for a
-/// lossy codec, a probe found its encoder takes the source's audio. Streams and HLS both decide by
-/// it.
+/// name next, where they name one. A source that isn't `copyable`, or is trimmed, is never
+/// copied, nor is one the knobs reshape as either `fallback` or the source's codec would encode
+/// it. The source's codec then re-encodes it only when that encode changes nothing but trimming
+/// or a bit depth cap asks for, and, for a lossy codec, a probe found its encoder takes the
+/// source's audio. Streams and HLS both decide by it.
 pub(crate) fn choose_source_audio(
     knobs: TranscodeKnobs,
     source: &ValidatedTrackSource,
     own_codec: Option<AudioCodec>,
     fallback: Option<AudioCodec>,
+    copyable: bool,
 ) -> Result<SourceAudioChoice, DeliveryError> {
     let policy_of = |codec: Option<AudioCodec>| {
         codec
@@ -949,7 +958,7 @@ pub(crate) fn choose_source_audio(
         Some((_, policy)) => policy.bit_depth.is_some(),
         None => reference_depth,
     };
-    if !(source.is_trimmed() || reshaping || reducing_depth) {
+    if copyable && !(source.is_trimmed() || reshaping || reducing_depth) {
         return Ok(SourceAudioChoice::Copy);
     }
     let Some((codec, mut policy)) = own else {
@@ -1043,6 +1052,7 @@ pub(crate) fn resolve_delivery(
             source,
             own.map(|(_, codec)| codec),
             fallback.as_ref().ok().map(|(_, codec)| *codec),
+            true,
         )?;
         match choice {
             SourceAudioChoice::Copy => (
@@ -1131,7 +1141,6 @@ pub(crate) fn resolve_delivery(
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_LOSSY_BITRATE_KBPS,
         DeliveryDecision,
         DeliveryTarget,
         EncoderSettings,
@@ -1140,6 +1149,7 @@ mod tests {
         TranscodeKnobs,
         TranscodePolicy,
         apply_transcode_policy,
+        default_lossy_bitrate_kbps,
         encoder_bitrate_kbps,
         resolve_codec,
         resolve_delivery,
@@ -1546,7 +1556,7 @@ mod tests {
             assert_eq!(
                 EncoderSettings::resolve(AudioCodec::Opus, &policy).rate_control,
                 Some(RateControl::TargetBitrate {
-                    bitrate_kbps: DEFAULT_LOSSY_BITRATE_KBPS
+                    bitrate_kbps: default_lossy_bitrate_kbps(AudioCodec::Opus)
                 }),
             );
         }
@@ -2137,7 +2147,7 @@ mod tests {
         assert_eq!(
             decision.encoder.rate_control,
             Some(RateControl::TargetBitrate {
-                bitrate_kbps: DEFAULT_LOSSY_BITRATE_KBPS
+                bitrate_kbps: default_lossy_bitrate_kbps(AudioCodec::Aac)
             })
         );
     }
@@ -2243,7 +2253,7 @@ mod tests {
             assert_eq!(
                 RateControl::resolve(
                     AudioCodec::Mp3,
-                    encoder_bitrate_kbps(policy.encoder_bitrate_bps),
+                    encoder_bitrate_kbps(AudioCodec::Mp3, policy.encoder_bitrate_bps),
                     policy.encoder_channels,
                     true,
                 ),
@@ -2327,7 +2337,7 @@ mod tests {
         assert_eq!(
             decision.encoder.rate_control,
             Some(RateControl::TargetBitrate {
-                bitrate_kbps: DEFAULT_LOSSY_BITRATE_KBPS
+                bitrate_kbps: default_lossy_bitrate_kbps(AudioCodec::Mp3)
             })
         );
     }
@@ -2341,7 +2351,7 @@ mod tests {
         assert_eq!(
             not_copied.encoder.rate_control,
             Some(RateControl::TargetBitrate {
-                bitrate_kbps: DEFAULT_LOSSY_BITRATE_KBPS
+                bitrate_kbps: default_lossy_bitrate_kbps(AudioCodec::Opus)
             })
         );
 
@@ -2372,7 +2382,7 @@ mod tests {
         assert_eq!(
             downmixed.encoder.rate_control,
             Some(RateControl::TargetBitrate {
-                bitrate_kbps: DEFAULT_LOSSY_BITRATE_KBPS
+                bitrate_kbps: default_lossy_bitrate_kbps(AudioCodec::Opus)
             })
         );
     }
@@ -2753,10 +2763,11 @@ mod tests {
 
     /// HE-AAC is never copied into segments, which wouldn't each decode on their own: its SBR
     /// and parametric stereo headers don't fall on segment boundaries, so a player starting at
-    /// a later segment would play AAC-LC alone until the next header.
+    /// a later segment would play AAC-LC alone until the next header. Where a copy would take
+    /// it, it is re-encoded in its own codec instead.
     #[test]
-    fn he_aac_is_converted_and_its_segments_encoded() {
-        let source = m4a_source(Some(SourceCodec::HeAac));
+    fn he_aac_is_converted_and_its_segments_encoded_in_its_own_codec() {
+        let source = he_aac_source(SourceContainer::M4a, None);
         let decision = stream_with(&source, Some("flac"), TranscodeKnobs::default());
         assert_eq!(decision.codec, AudioCodec::Flac);
         let validated = validate_request(None, Some("copy,aac".to_string()), None).expect("parses");
@@ -2767,6 +2778,115 @@ mod tests {
         )
         .expect("segments");
         assert!(!hls.profile.is_copy);
-        assert_eq!(hls.profile.codec, AudioCodec::Aac);
+        assert_eq!(hls.profile.codec, AudioCodec::HeAac);
+    }
+
+    /// An HE-AAC source of 48 kbit/s in `container`, from `start_ms`.
+    fn he_aac_source(container: SourceContainer, start_ms: Option<u64>) -> ValidatedTrackSource {
+        let mut source = flac_source(start_ms, None);
+        source.format.container = Some(container);
+        source.format.codec = Some(SourceCodec::HeAac);
+        source.format.sample_rate_hz = Some(44_100);
+        source.format.bitrate_bps = Some(48_000);
+        source.entry_format = crate::services::playback_sources::transcoder_format(source.format);
+        source.source_codec = Some(AudioCodec::HeAac);
+        source
+    }
+
+    #[test]
+    fn a_whole_he_aac_file_is_sent_as_it_is() {
+        for container in [SourceContainer::M4a, SourceContainer::Aac] {
+            for codec in [None, Some("copy"), Some("copy,aac")] {
+                let decision = stream_with(
+                    &he_aac_source(container, None),
+                    codec,
+                    TranscodeKnobs::default(),
+                );
+                assert!(decision.direct_passthrough, "{container:?} {codec:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_trimmed_he_aac_source_is_reencoded_in_its_own_codec_and_format() {
+        for (container, format) in [
+            (SourceContainer::M4a, AudioFormat::M4a),
+            (SourceContainer::Aac, AudioFormat::Aac),
+        ] {
+            for codec in [None, Some("copy"), Some("copy,mp3")] {
+                let decision = stream_with(
+                    &he_aac_source(container, Some(1_000)),
+                    codec,
+                    TranscodeKnobs::default(),
+                );
+                let label = format!("{container:?} {codec:?}");
+                assert_eq!(decision.output_format, format, "{label}");
+                assert_eq!(decision.codec, AudioCodec::HeAac, "{label}");
+                assert_eq!(decision.reasons.names(), vec!["range"], "{label}");
+                assert_eq!(
+                    decision.encoder.rate_control,
+                    Some(RateControl::TargetBitrate { bitrate_kbps: 48 }),
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_naming_no_codec_encodes_aac_lc() {
+        let he_aac = he_aac_source(SourceContainer::M4a, None);
+        let flac = flac_source(None, None);
+        for (source, format) in [(&he_aac, "aac"), (&flac, "m4a"), (&flac, "aac")] {
+            let decision = stream(source, Some(format), None, TranscodeKnobs::default())
+                .expect("the request resolves");
+            assert_eq!(decision.codec, AudioCodec::Aac, "{format}");
+        }
+    }
+
+    #[test]
+    fn he_aac_encodes_into_m4a_or_adts_at_its_own_default() {
+        let source = flac_source(None, None);
+        for (format, expected, content_type) in [
+            (None, AudioFormat::M4a, "audio/mp4"),
+            (Some("m4a"), AudioFormat::M4a, "audio/mp4"),
+            (Some("aac"), AudioFormat::Aac, "audio/aac"),
+        ] {
+            let decision = stream(&source, format, Some("he_aac"), TranscodeKnobs::default())
+                .expect("the request resolves");
+            assert_eq!(decision.output_format, expected, "{format:?}");
+            assert_eq!(decision.codec, AudioCodec::HeAac, "{format:?}");
+            assert_eq!(decision.content_type, content_type, "{format:?}");
+            assert_eq!(
+                decision.encoder.rate_control,
+                Some(RateControl::TargetBitrate {
+                    bitrate_kbps: default_lossy_bitrate_kbps(AudioCodec::HeAac)
+                }),
+                "{format:?}"
+            );
+        }
+        assert_eq!(default_lossy_bitrate_kbps(AudioCodec::HeAac), 64);
+        let vbr = stream(
+            &source,
+            None,
+            Some("he_aac"),
+            TranscodeKnobs {
+                prefer_vbr: Some(true),
+                bitrate_bps: Some(32_000),
+                ..TranscodeKnobs::default()
+            },
+        )
+        .expect("the request resolves");
+        assert_eq!(
+            vbr.encoder.rate_control,
+            Some(RateControl::Abr { bitrate_kbps: 32 })
+        );
+        let error = stream(
+            &source,
+            Some("mp3"),
+            Some("he_aac"),
+            TranscodeKnobs::default(),
+        )
+        .expect_err("MP3 holds no HE-AAC");
+        assert!(bad_request_message(error).contains("not compatible"));
     }
 }

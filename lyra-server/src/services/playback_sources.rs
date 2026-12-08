@@ -341,6 +341,7 @@ pub(crate) fn transcoder_format(format: SourceFormat) -> Option<AudioFormat> {
 pub(crate) fn transcoder_codec(codec: SourceCodec) -> Option<AudioCodec> {
     match codec {
         SourceCodec::Aac => Some(AudioCodec::Aac),
+        SourceCodec::HeAac => Some(AudioCodec::HeAac),
         SourceCodec::Alac => Some(AudioCodec::Alac),
         SourceCodec::Flac => Some(AudioCodec::Flac),
         SourceCodec::Mp3 => Some(AudioCodec::Mp3),
