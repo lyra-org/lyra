@@ -867,14 +867,14 @@ impl OwnEncode {
 }
 
 /// The encode of `source` in its lossy own codec, `codec`, under `policy`, as a probe of its encoder
-/// sees it. `None` when the source's sample rate or channel count is unknown, or it has more than
-/// two channels, whose layout a probe can't know: the encode then isn't probed, and isn't used.
+/// sees it. `None` when the source's sample rate or channel count is unknown: the encode then isn't
+/// probed, and isn't used.
 fn own_encode(
     codec: AudioCodec,
     policy: &TranscodePolicy,
     source: &ValidatedTrackSource,
 ) -> Result<Option<OwnEncode>, DeliveryError> {
-    let (Some(source_hz), Some(channels @ 1..=2)) =
+    let (Some(source_hz), Some(channels @ 1..)) =
         (source.format.sample_rate_hz, policy.encoder_channels)
     else {
         return Ok(None);
@@ -2234,14 +2234,19 @@ mod tests {
     }
 
     #[test]
-    fn resolve_delivery_converts_a_trimmed_source_of_a_layout_no_probe_knows() {
+    fn resolve_delivery_reencodes_a_trimmed_surround_source_in_its_own_codec() {
         let mut quad = vorbis_source(48_000, 4, Some(256_000));
         quad.entry_format = Some(AudioFormat::Opus);
         quad.source_codec = Some(AudioCodec::Opus);
         quad.format.codec = Some(SourceCodec::Opus);
 
         let decision = stream_with(&quad, Some("copy,aac"), TranscodeKnobs::default());
-        assert_eq!(decision.codec, AudioCodec::Aac);
+        assert_eq!(decision.codec, AudioCodec::Opus);
+        assert_eq!(decision.reasons.names(), vec!["range"]);
+        assert_eq!(
+            decision.encoder.rate_control,
+            Some(RateControl::TargetBitrate { bitrate_kbps: 256 })
+        );
     }
 
     #[test]

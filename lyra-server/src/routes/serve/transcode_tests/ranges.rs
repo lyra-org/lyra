@@ -62,6 +62,23 @@ async fn copying_part_of_an_m4a_opus_reencodes_it_as_opus_in_m4a() -> anyhow::Re
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn copying_part_of_a_5_1_opus_reencodes_it_as_opus() -> anyhow::Result<()> {
+    for (track, container) in [
+        (part("opus-51.m4a", 100, 400), M4A),
+        (part("opus-51.opus", 100, 400), "ogg"),
+    ] {
+        check(
+            track,
+            copy(),
+            Profile(container, "opus", 48_000),
+            &[Lossy(15.0)],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_start_of_a_flac_converts_to_mp3() -> anyhow::Result<()> {
     check(
         part("flac-16.flac", 0, 500),
