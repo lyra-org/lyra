@@ -23,11 +23,23 @@ use super::{
     get_owner_id,
 };
 
-fn saved_alias(user_db_id: DbId, plugin_id: &str, client: &str) -> String {
+/// The alias of the playback the user's `client` of the plugin saves to, by the user's public id,
+/// which outlives the user's `DbId`; `None` once the user is gone.
+fn saved_alias(
+    db: &impl DbAccess,
+    user_db_id: DbId,
+    plugin_id: &str,
+    client: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(crate::lookup::find_id_by_db_id(db, user_db_id)?
+        .map(|user_id| alias(&user_id, plugin_id, client)))
+}
+
+fn alias(user_id: &str, plugin_id: &str, client: &str) -> String {
     format!(
-        "{}:{client}:{}:{plugin_id}:saved-playback",
+        "{}:{client}:{}:{user_id}:{plugin_id}:saved-playback",
         client.len(),
-        user_db_id.0
+        user_id.len()
     )
 }
 
@@ -38,7 +50,9 @@ pub fn get_saved(
     plugin_id: &str,
     client: &str,
 ) -> anyhow::Result<Option<Playback>> {
-    let alias = saved_alias(user_db_id, plugin_id, client);
+    let Some(alias) = saved_alias(db, user_db_id, plugin_id, client)? else {
+        return Ok(None);
+    };
     let result = match db.exec(QueryBuilder::select().ids(alias).query()) {
         Ok(result) => result,
         Err(error) if error.ty == agdb::DbErrorType::NotFound => return Ok(None),
@@ -69,9 +83,11 @@ pub fn claim(
         get_saved(db, user_db_id, plugin_id, client)?.is_none(),
         "saved playback binding already exists"
     );
+    let alias = saved_alias(db, user_db_id, plugin_id, client)?
+        .ok_or_else(|| anyhow::anyhow!("user {} does not exist", user_db_id.0))?;
     db.exec_outside(
         QueryBuilder::insert()
-            .aliases(saved_alias(user_db_id, plugin_id, client))
+            .aliases(alias)
             .ids(playback_db_id)
             .query(),
     )?;
@@ -85,11 +101,9 @@ pub fn unclaim(
     plugin_id: &str,
     client: &str,
 ) -> anyhow::Result<()> {
-    db.exec_outside(
-        QueryBuilder::remove()
-            .aliases(saved_alias(user_db_id, plugin_id, client))
-            .query(),
-    )?;
+    if let Some(alias) = saved_alias(db, user_db_id, plugin_id, client)? {
+        db.exec_outside(QueryBuilder::remove().aliases(alias).query())?;
+    }
     Ok(())
 }
 

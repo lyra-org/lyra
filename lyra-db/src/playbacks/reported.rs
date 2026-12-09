@@ -95,10 +95,22 @@ impl ReportedSource {
     }
 }
 
-fn reported_alias(user_db_id: DbId, plugin_id: &str, session_key: &str) -> String {
+/// The alias of the user's playback the plugin reports for `session_key`, by the user's public
+/// id, which outlives the user's `DbId`; `None` once the user is gone.
+fn reported_alias(
+    db: &impl DbAccess,
+    user_db_id: DbId,
+    plugin_id: &str,
+    session_key: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(crate::lookup::find_id_by_db_id(db, user_db_id)?
+        .map(|user_id| alias(&user_id, plugin_id, session_key)))
+}
+
+fn alias(user_id: &str, plugin_id: &str, session_key: &str) -> String {
     format!(
-        "reported-playback:{}:{}:{plugin_id}:{session_key}",
-        user_db_id.0,
+        "reported-playback:{}:{user_id}:{}:{plugin_id}:{session_key}",
+        user_id.len(),
         plugin_id.len()
     )
 }
@@ -110,7 +122,9 @@ pub fn get_reported(
     session_key: &str,
     now_ms: u64,
 ) -> anyhow::Result<Option<Playback>> {
-    let alias = reported_alias(user_db_id, plugin_id, session_key);
+    let Some(alias) = reported_alias(db, user_db_id, plugin_id, session_key)? else {
+        return Ok(None);
+    };
     let result = match db.exec(QueryBuilder::select().ids(alias).query()) {
         Ok(result) => result,
         Err(error) if error.ty == agdb::DbErrorType::NotFound => return Ok(None),
@@ -178,13 +192,10 @@ pub fn insert_reported(
         updated_at_ms: now_ms,
         created_play_id: None,
     };
+    let alias = reported_alias(db, user_db_id, plugin_id, session_key)?
+        .ok_or_else(|| anyhow::anyhow!("user {} does not exist", user_db_id.0))?;
     let id = insert(db, &playback, user_db_id, current_session_db_id)?;
-    db.exec_outside(
-        QueryBuilder::insert()
-            .aliases(reported_alias(user_db_id, plugin_id, session_key))
-            .ids(id)
-            .query(),
-    )?;
+    db.exec_outside(QueryBuilder::insert().aliases(alias).ids(id).query())?;
     playback.db_id = Some(id);
     Ok(playback)
 }
