@@ -145,7 +145,7 @@ pub(crate) fn copy_hls(
                         .map(Into::into)
                         .map_err(|error| refused(&format!("ALAC: {error}")))?
                 }
-                _ => chelys::mp4::opus::Config::from_id_header(extra)
+                _ => opus_config(extra)
                     .map(Into::into)
                     .map_err(|error| refused(&format!("Opus: {error}")))?,
             };
@@ -566,6 +566,7 @@ mod tests {
             flac_frames,
             scratch,
             segments,
+            short_opus,
             symphonia_packets,
             tone,
             wav,
@@ -1071,6 +1072,23 @@ mod tests {
             copied[..source.len()] == source[..],
             "the copy decodes to the source's audio"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Opus of packets shorter than 20 ms, which the segments' track takes as it does any.
+    #[test]
+    fn opus_of_packets_shorter_than_20_ms_is_copied() {
+        let dir = scratch("copy-short-opus");
+        let input = dir.join("short.opus");
+        short_opus(&input);
+        let out = dir.join("hls");
+        copy(&input, &out).expect("copies");
+        let source: Vec<_> = packets(&input).into_iter().map(|(data, _)| data).collect();
+        let copied: Vec<_> = packets(&joined(&out))
+            .into_iter()
+            .map(|(data, _)| data)
+            .collect();
+        assert_eq!(copied, source);
         let _ = std::fs::remove_dir_all(dir);
     }
 
