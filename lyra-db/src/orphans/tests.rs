@@ -582,16 +582,20 @@ fn a_removed_candidates_reissued_id_is_no_candidate() -> anyhow::Result<()> {
 #[test]
 fn candidates_survive_reopening_the_database() -> anyhow::Result<()> {
     use crate::bootstrap::{
+        DbConfig,
         DbKind,
         initialize,
         open,
     };
 
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("lyra.db");
-    let path = path.to_str().expect("utf-8 path");
+    let config = DbConfig {
+        kind: DbKind::File,
+        path: dir.path().join("lyra.db"),
+        ..DbConfig::default()
+    };
     let (kept, dropped) = {
-        let mut db = open(DbKind::File, path)?;
+        let mut db = open(&config)?;
         initialize(&mut db)?;
         let track = insert_track(&mut db, "Track")?;
         let kept = artists::create(&mut db, "Kept", None)?;
@@ -600,7 +604,7 @@ fn candidates_survive_reopening_the_database() -> anyhow::Result<()> {
         (kept, dropped)
     };
 
-    let mut db = open(DbKind::File, path)?;
+    let mut db = open(&config)?;
     initialize(&mut db)?;
 
     assert!(is_artist_candidate(&db, kept)?);

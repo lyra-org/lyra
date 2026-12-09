@@ -391,6 +391,7 @@ fn memory_boot() -> anyhow::Result<Boot> {
         db: DbConfig {
             kind: DbKind::Memory,
             path: PathBuf::from(unique_db_name),
+            ..DbConfig::default()
         },
         plugins_dir: PathBuf::from("plugins"),
         build: BuildInfo::default(),

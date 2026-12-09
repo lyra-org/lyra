@@ -57,10 +57,33 @@ impl DbKind {
     }
 }
 
+/// How far a commit is synced to disk before it returns. `None` survives a crash of the process
+/// but may lose recent commits on an OS crash or power loss; `Commit` also keeps the file intact
+/// then; `Strict` also keeps every commit.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbSyncMode {
+    #[default]
+    None,
+    Commit,
+    Strict,
+}
+
+impl DbSyncMode {
+    fn agdb(self) -> agdb::SyncMode {
+        match self {
+            Self::None => agdb::SyncMode::None,
+            Self::Commit => agdb::SyncMode::Commit,
+            Self::Strict => agdb::SyncMode::Strict,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DbConfig {
     pub kind: DbKind,
     pub path: PathBuf,
+    pub sync_mode: DbSyncMode,
 }
 
 impl Default for DbConfig {
@@ -68,6 +91,7 @@ impl Default for DbConfig {
         Self {
             kind: DbKind::default(),
             path: PathBuf::from(DEFAULT_DB_FILE_NAME),
+            sync_mode: DbSyncMode::default(),
         }
     }
 }
@@ -129,12 +153,26 @@ const CORE_INDEXES: &[&str] = &[
     "path",
 ];
 
-pub(crate) fn open(kind: DbKind, db_path: &str) -> anyhow::Result<DbAny> {
-    Ok(match kind {
-        DbKind::Memory => DbAny::new_memory(db_path)?,
-        DbKind::File => DbAny::new_file(db_path)?,
-        DbKind::Mmap => DbAny::new(db_path)?,
-    })
+/// Opens the database `config` names with its sync mode. Every open goes through here.
+pub(crate) fn open(config: &DbConfig) -> anyhow::Result<DbAny> {
+    let db_path = config.path.to_string_lossy();
+    let db = match config.kind {
+        DbKind::Memory => DbAny::new_memory(&db_path)?,
+        DbKind::File => DbAny::new_file(&db_path)?,
+        DbKind::Mmap => DbAny::new(&db_path)?,
+    };
+    if let Some(migration) = db.migration() {
+        tracing::info!(
+            from = migration.from,
+            to = migration.to,
+            "converted db to the current agdb format"
+        );
+        for fixed in &migration.fixed {
+            tracing::warn!(fixed = %fixed, "agdb fixed the db while converting it");
+        }
+    }
+    db.set_sync_mode(config.sync_mode.agdb());
+    Ok(db)
 }
 
 pub(crate) fn initialize_root_aliases(
@@ -211,12 +249,11 @@ pub fn create(config: &DbConfig) -> anyhow::Result<Created> {
 
 pub(crate) fn create_with(config: &DbConfig, migration: &Migration) -> anyhow::Result<Created> {
     let Opened { mut db, lock } = open_locked_as(config, LockMode::Blocking, migration.current)?;
-    let db_path = config.path.to_string_lossy();
     let plan = migration.plan(&db)?;
     if let Plan::Migrate { from, steps, .. } = &plan {
         drop(db);
         migration::back_up_stamp(config, from, *steps)?;
-        db = open(config.kind, db_path.as_ref())?;
+        db = open(config)?;
     }
     set_up(&mut db, migration, &plan)?;
     optimize_storage(&mut db, config)?;
@@ -245,22 +282,13 @@ fn open_locked_as(config: &DbConfig, mode: LockMode, version: &str) -> anyhow::R
     tracing::info!(
         path = %config.path.display(),
         kind = config.kind.as_str(),
+        sync_mode = %config.sync_mode.agdb(),
         "opening db"
     );
     if !matches!(config.kind, DbKind::Memory) {
         back_up_other_format(config, version)?;
     }
-    let db = open(config.kind, config.path.to_string_lossy().as_ref())?;
-    if let Some(migration) = db.migration() {
-        tracing::info!(
-            from = migration.from,
-            to = migration.to,
-            "converted db to the current agdb format"
-        );
-        for fixed in &migration.fixed {
-            tracing::warn!(fixed = %fixed, "agdb fixed the db while converting it");
-        }
-    }
+    let db = open(config)?;
     Ok(Opened { db, lock })
 }
 
@@ -353,10 +381,23 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_database_opens_with_the_configured_sync_mode() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = DbConfig {
+            sync_mode: DbSyncMode::Commit,
+            ..file_config(dir.path())
+        };
+        let opened = open_locked(&config, LockMode::Blocking)?;
+        assert_eq!(opened.db.sync_mode(), agdb::SyncMode::Commit);
+        Ok(())
+    }
+
     fn file_config(dir: &Path) -> DbConfig {
         DbConfig {
             kind: DbKind::File,
             path: dir.join("lyra.db"),
+            ..DbConfig::default()
         }
     }
 
@@ -472,6 +513,7 @@ mod tests {
         let config = DbConfig {
             kind: DbKind::Memory,
             path: dir.path().join("lyra.db"),
+            ..DbConfig::default()
         };
         drop(create(&config)?);
         assert!(std::fs::read_dir(dir.path())?.next().is_none());

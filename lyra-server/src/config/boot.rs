@@ -117,6 +117,9 @@ impl BootConfig {
             if let Some(path) = &db.path {
                 boot.db.path = path.clone();
             }
+            if let Some(sync_mode) = db.sync_mode {
+                boot.db.sync_mode = sync_mode;
+            }
         }
         resolve_db_path(&mut boot.db, &boot.data_dir, env.db_dir);
         Ok(boot)
@@ -250,7 +253,10 @@ mod tests {
         ConfigFile,
         temp_dir,
     };
-    use lyra_db::bootstrap::DbKind;
+    use lyra_db::bootstrap::{
+        DbKind,
+        DbSyncMode,
+    };
     use std::{
         ffi::OsString,
         path::PathBuf,
@@ -354,7 +360,9 @@ mod tests {
     #[test]
     fn boot_values_resolve_env_over_file_over_default() -> anyhow::Result<()> {
         let data_dir = temp_dir("data-dir")?;
-        let file = ConfigFile::parse(r#"{"port": 5000, "db": {"kind": "file", "path": "x.db"}}"#)?;
+        let file = ConfigFile::parse(
+            r#"{"port": 5000, "db": {"kind": "file", "path": "x.db", "sync_mode": "strict"}}"#,
+        )?;
 
         let defaults = BootConfig::resolve(
             &ConfigFile::default(),
@@ -365,6 +373,7 @@ mod tests {
         )?;
         assert_eq!(defaults.port, DEFAULT_PORT);
         assert!(matches!(defaults.db.kind, DbKind::Mmap));
+        assert!(matches!(defaults.db.sync_mode, DbSyncMode::None));
         assert_eq!(defaults.db.path, data_dir.path().join("lyra.db"));
 
         let from_file = BootConfig::resolve(
@@ -376,6 +385,7 @@ mod tests {
         )?;
         assert_eq!(from_file.port, 5000);
         assert!(matches!(from_file.db.kind, DbKind::File));
+        assert!(matches!(from_file.db.sync_mode, DbSyncMode::Strict));
         assert_eq!(from_file.db.path, data_dir.path().join("x.db"));
 
         let from_env = BootConfig::resolve(

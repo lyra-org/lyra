@@ -24,7 +24,10 @@ use std::{
     },
 };
 
-use lyra_db::bootstrap::DbKind;
+use lyra_db::bootstrap::{
+    DbKind,
+    DbSyncMode,
+};
 
 const LYRA_CONFIG_PATH_ENV: &str = "LYRA_CONFIG_PATH";
 
@@ -56,6 +59,7 @@ pub(crate) struct LibraryFile {
 pub(crate) struct DbFile {
     pub(crate) kind: Option<DbKind>,
     pub(crate) path: Option<PathBuf>,
+    pub(crate) sync_mode: Option<DbSyncMode>,
 }
 
 /// The PEM files that switch the port to HTTPS. Setting one without the other fails startup.

@@ -68,7 +68,8 @@ What trips up code using agdb in Lyra. For the API, read the
 - The write-ahead log is `.{name}` beside the database file.
 - `SyncMode::None` (agdb's default) survives process crashes but may lose recent commits, or
   corrupt the file on filesystems that reorder writes, after an OS crash or power loss. `Commit`
-  syncs the write-ahead log protocol; `Strict` also keeps every commit through an OS crash.
+  syncs the write-ahead log protocol; `Strict` also keeps every commit through an OS crash. Lyra
+  takes the mode from `db.sync_mode` in `config.json` (`none` by default).
 - agdb compacts nothing on its own; Lyra runs `optimize_storage()` on every open of a file. It
   rebuilds the file into `{name}.rebuild`, needs the free space of a full copy, and blocks writes
   while it runs. A failed rebuild can leave the open database on the rebuild file, so it fails the

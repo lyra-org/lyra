@@ -26,7 +26,8 @@
   "instance_stats": true,
   "db": {
     "kind": "mmap",
-    "path": "lyra.db"
+    "path": "lyra.db",
+    "sync_mode": "none"
   },
   "auth": {
     "enabled": true,

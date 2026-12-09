@@ -505,6 +505,7 @@ fn open_cli_db_at(
         &lyra_db::bootstrap::DbConfig {
             kind: lyra_db::bootstrap::DbKind::File,
             path: path.clone(),
+            sync_mode: config.sync_mode,
         },
         lyra_db::process_lock::LockMode::NonBlocking { command },
     )
@@ -617,6 +618,7 @@ mod tests {
         lyra_db::bootstrap::DbConfig {
             kind: lyra_db::bootstrap::DbKind::File,
             path: dir.join("lyra.db"),
+            ..lyra_db::bootstrap::DbConfig::default()
         }
     }
 

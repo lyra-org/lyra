@@ -844,6 +844,7 @@ mod tests {
         DbConfig {
             kind,
             path: dir.join("lyra.db"),
+            ..DbConfig::default()
         }
     }
 
@@ -879,7 +880,11 @@ mod tests {
                 write_ahead_log(&config.path).is_file()
             );
 
-            let restored = bootstrap::open(kind, backup.to_string_lossy().as_ref())?;
+            let restored = bootstrap::open(&DbConfig {
+                kind,
+                path: backup.clone(),
+                ..DbConfig::default()
+            })?;
             assert_eq!(stamp_of(&restored)?, stamp(PREVIOUS, 0));
             assert!(ran(&restored)?.is_empty());
         }
@@ -964,7 +969,7 @@ mod tests {
         assert_eq!(std::fs::read(backup(""))?, first);
         assert!(!backup(".1").exists());
 
-        let db = bootstrap::open(DbKind::File, config.path.to_string_lossy().as_ref())?;
+        let db = bootstrap::open(&config)?;
         db.exec_mut(QueryBuilder::insert().nodes().count(1).query())?;
         drop(db);
         let used_again = std::fs::read(&config.path)?;

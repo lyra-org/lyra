@@ -137,6 +137,7 @@ mod tests {
         DbConfig {
             kind: DbKind::File,
             path: dir.join("lyra.db"),
+            ..DbConfig::default()
         }
     }
 

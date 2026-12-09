@@ -47,7 +47,11 @@ impl TestDb {
     #[track_caller]
     pub fn new() -> anyhow::Result<Self> {
         let db_name = db_name();
-        let db = super::bootstrap::open(DbKind::Memory, db_name.as_str())?;
+        let db = super::bootstrap::open(&super::bootstrap::DbConfig {
+            kind: DbKind::Memory,
+            path: db_name.into(),
+            ..Default::default()
+        })?;
 
         Ok(Self { db })
     }

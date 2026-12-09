@@ -1495,6 +1495,7 @@ mod tests {
         let created = lyra_db::bootstrap::create(&lyra_db::bootstrap::DbConfig {
             kind: lyra_db::bootstrap::DbKind::Mmap,
             path: dir.path().join("timing.agdb"),
+            ..lyra_db::bootstrap::DbConfig::default()
         })?;
         let db = &created.db;
         let write = |f: &mut dyn FnMut(&mut lyra_db::DbWrite<'_, '_>) -> anyhow::Result<()>| {
