@@ -35,7 +35,7 @@ use crate::services::transcoding::testing::{
 };
 
 const FLAC_SOURCE: Track = whole("flac-16.flac");
-/// For FLAC output, which a FLAC source would be sent as it is.
+/// For FLAC output, which a FLAC source's own would be copied into.
 const WAV_SOURCE: Track = whole("pcm-s16.wav");
 
 fn ranged(range: &'static str) -> HeaderMap {
@@ -88,8 +88,9 @@ const OUTPUTS: &[Output] = &[
         sample_rate: 48_000,
         ..output("opus", None, Container::Ogg, Codec::Opus)
     },
-    output("ogg", None, Container::Ogg, Codec::Vorbis),
+    output("ogg", Some("vorbis"), Container::Ogg, Codec::Vorbis),
     Output {
+        source: WAV_SOURCE,
         rewritten: |_| vec![ogg_flac_first_page()],
         ..output("ogg", Some("flac"), Container::Ogg, Codec::Flac)
     },

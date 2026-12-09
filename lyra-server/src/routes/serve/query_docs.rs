@@ -43,13 +43,29 @@ pub(crate) fn codec_preferences() -> String {
         "from: {}. {} An entry may name the format to encode its codec in as `format/codec`, one of \
          the pairs `format` lists: `copy,m4a/opus,m4a/aac` sends the source as it is, or else Opus \
          in MP4. A bare codec is encoded in `format`, or else in its own format, as `opus` is in \
-         Ogg; a request whose entries name a format passes no `format`. An unrecognised name \
+         Ogg; a request whose entries name a format passes no `format`. `copy`, and a codec that \
+         is the source's own, keep the source's audio as it is: the source file is sent where the \
+         output format writes the file's container, `aac` writing ADTS as a stream and MP4 as a \
+         download, and otherwise its packets are copied into the output format's container where \
+         that holds the codec, as Ogg Opus is into `m4a` and ADTS into a downloaded `aac`; the \
+         source's codec is otherwise encoded anew. An unrecognised name \
          fails with 400, as do a pair `format` doesn't list, `copy` with a format, and a list \
          naming no codec the output format takes.",
         ticked(lyra_transcode::SUPPORTED_CODECS.iter().copied()),
         HE_AAC,
     )
 }
+
+/// What `copy_profiles` gates.
+pub(crate) const COPY_PROFILES: &str = "Optional comma-separated `container/codec` pairs the \
+     client plays as they are (e.g. m4a/aac,ogg/opus,flac/flac), named as `source.container` and \
+     `source.codec` of a delivery description. When given, they narrow `copy` alone: it sends \
+     the source file as it is only if its pair is listed, and otherwise copies its audio into a \
+     listed container of its codec other than its own, the requested `format`'s or else the \
+     first the transcoder writes, before the next codec preference applies. A codec preference \
+     naming the source's codec keeps its audio whatever the list names. With the list, `copy` \
+     keeps no source whose codec is unknown, and for an empty list none at all; without it, \
+     `copy` may send any source as it is.";
 
 /// The codecs HLS encodes, then `copy`.
 pub(crate) fn hls_codec_names() -> String {

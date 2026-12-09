@@ -9,6 +9,7 @@ use agdb::DbId;
 use lyra_transcode::{
     AudioCodec,
     AudioFormat,
+    Container,
 };
 use std::{
     path::{
@@ -336,6 +337,20 @@ pub(crate) fn transcoder_format(format: SourceFormat) -> Option<AudioFormat> {
         (SourceContainer::Ogg, _) => Some(AudioFormat::Ogg),
         (SourceContainer::Wav, _) => Some(AudioFormat::Wav),
         _ => None,
+    }
+}
+
+/// The transcoder's container of a source's container, where it writes that container.
+pub(crate) fn transcoder_container(container: SourceContainer) -> Option<Container> {
+    match container {
+        SourceContainer::Aac => Some(Container::Adts),
+        SourceContainer::Aiff => Some(Container::Aiff),
+        SourceContainer::Flac => Some(Container::Flac),
+        SourceContainer::M4a => Some(Container::Mp4),
+        SourceContainer::Mp3 => Some(Container::Mp3),
+        SourceContainer::Ogg => Some(Container::Ogg),
+        SourceContainer::Wav => Some(Container::Wave),
+        SourceContainer::Ape | SourceContainer::Mpc | SourceContainer::WavPack => None,
     }
 }
 

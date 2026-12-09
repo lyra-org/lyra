@@ -102,6 +102,7 @@ const WAV: Output = Output {
 
 const VORBIS: Output = Output {
     format: "ogg",
+    codec: Some("vorbis"),
     content_type: "audio/ogg",
     container: Container::Ogg,
     probed_codec: Codec::Vorbis,

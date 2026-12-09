@@ -11,6 +11,7 @@ mod inputs;
 mod knobs;
 mod outputs;
 mod ranges;
+mod remux;
 mod routers;
 mod unfinished;
 
@@ -48,6 +49,7 @@ use crate::{
             Input,
             Length,
             MAX_FRAME,
+            MAX_PADDING,
             MAX_PRIMING,
             Probed,
             Profile,

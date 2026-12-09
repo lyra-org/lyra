@@ -809,9 +809,10 @@ struct PlaybackUrlQuery {
     codec: Option<String>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Optional comma-separated `container/codec` pairs the client plays as they are (e.g. m4a/aac,ogg/opus,flac/flac), named as `source.container` and `source.codec` of a delivery description. When given, `copy` sends the source unconverted to `stream_url` and `download_url` only if its pair is listed, so a source whose codec is unknown is always converted, and an empty list copies nothing; otherwise any source may be copied. `hls_url` ignores it."
-        )
+        schemars(description = format!(
+            "{} It applies to `stream_url` and `download_url`; `hls_url` ignores it.",
+            super::serve::query_docs::COPY_PROFILES
+        ))
     )]
     copy_profiles: Option<String>,
     #[cfg_attr(
@@ -843,7 +844,7 @@ struct PlaybackUrlQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Bit depth cap for lossless output of `stream_url` and `download_url`: 16 or 24. A deeper source is re-encoded, in its own lossless codec when it would otherwise be sent as it is; ignored for lossy output and when the source is no deeper. `hls_url` ignores it."
+            description = "Bit depth cap for lossless output of `stream_url` and `download_url`: 16 or 24. A deeper source is re-encoded, in its own lossless codec where its audio would otherwise be kept, in its file or copied into another container; ignored for lossy output and when the source is no deeper. `hls_url` ignores it."
         )
     )]
     bit_depth: Option<u32>,
@@ -936,8 +937,10 @@ fn create_track_playback_url_docs(op: TransformOperation) -> TransformOperation 
          is segmented as it is, the segment container, and the codec, bitrate, sample rate, channels \
          and bit depth of their audio. They describe \
          the URLs as minted: the start offset stays free per request for seeking, and an offset \
-         turns a source served as it is into a transcode of the rest of it, in the source's own \
-         format and codec where they can be encoded, and a lossy one at the source's bitrate.\n\n\
+         turns a source whose audio is kept, in its file or copied into another container, into a \
+         transcode of the rest of it in its own codec, where that can be encoded: in the format it \
+         would have been kept in where that holds the codec, else in its own, and a lossy one at \
+         the source's bitrate.\n\n\
          The request is resolved once against the track's source. A source whose audio Lyra can't \
          decode is only sent whole, as it is, whatever the request asks: `hls_url` is omitted for \
          it. Otherwise HLS delivers any source, segmenting its audio as it is or encoding it, and a \

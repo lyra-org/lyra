@@ -63,9 +63,7 @@ struct DownloadQuery {
     codec: Option<String>,
     #[cfg_attr(
         feature = "docgen",
-        schemars(
-            description = "Optional comma-separated `container/codec` pairs the client plays as they are (e.g. m4a/aac,ogg/opus,flac/flac), named as `source.container` and `source.codec` of a delivery description. When given, `copy` sends the source unconverted only if its pair is listed, so a source whose codec is unknown is always converted, and an empty list copies nothing; otherwise any source may be copied."
-        )
+        schemars(description = super::query_docs::COPY_PROFILES)
     )]
     copy_profiles: Option<String>,
     #[cfg_attr(
@@ -88,7 +86,7 @@ struct DownloadQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Bit depth cap for lossless output: 16 or 24. A deeper source is re-encoded, in its own lossless codec when it would otherwise be sent as it is; ignored for lossy output and when the source is no deeper."
+            description = "Bit depth cap for lossless output: 16 or 24. A deeper source is re-encoded, in its own lossless codec where its audio would otherwise be kept, in its file or copied into another container; ignored for lossy output and when the source is no deeper."
         )
     )]
     bit_depth: Option<u32>,
@@ -146,7 +144,7 @@ async fn get_download(
 fn download_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Download audio")
         .description(&format!(
-            "Downloads audio for the track ID, including cue-derived virtual segments, optionally transcoded to the requested format or codec. A CUE segment or a `start_offset_ms` is never cut from the file as it is, which wouldn't be sample-accurate: a source that would otherwise be sent as it is is re-encoded in its own format and codec, a lossy one at the source's bitrate, unless they can't be encoded, that encode would change the audio further, or its encoder can't take the source's audio at that bitrate; the request's next codec preference then applies, and `copy` alone fails with 400. Requires bearer authentication with download permission or a scoped download `media_token` from `POST /api/tracks/{{track_id}}/playback-url`. Returns a complete file with byte-range support. A transcode is sent once its encode is complete. {}",
+            "Downloads audio for the track ID, including cue-derived virtual segments, optionally transcoded to the requested format or codec. A request that keeps the source's codec in another container has the source's packets copied into it, unchanged, and that remux is served as a transcode is. A CUE segment or a `start_offset_ms` is never cut from the file or its packets, which wouldn't be sample-accurate: a source whose audio would otherwise be kept is re-encoded in its own codec, in the requested format where that holds the codec and else in its own, a lossy one at the source's bitrate, unless they can't be encoded, that encode would change the audio further, or its encoder can't take the source's audio at that bitrate; the request's next codec preference then applies, and `copy` alone fails with 400. Requires bearer authentication with download permission or a scoped download `media_token` from `POST /api/tracks/{{track_id}}/playback-url`. Returns a complete file with byte-range support. A transcode is sent once its encode is complete. {}",
             super::VALIDATION_DOCS
         ))
 }
