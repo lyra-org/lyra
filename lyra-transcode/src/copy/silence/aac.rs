@@ -241,20 +241,9 @@ fn audio_object_type(r: &mut BitReader) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::Write,
-        path::Path,
-        process::{
-            Command,
-            Stdio,
-        },
-    };
+    use std::path::Path;
 
     use aac_decoder_symphonia::AacDecoder;
-    use chelys::mp4::{
-        Writer,
-        aac::Config,
-    };
     use symphonia::core::{
         codecs::audio::{
             AudioCodecParameters,
@@ -287,39 +276,6 @@ mod tests {
         bytes
     }
 
-    /// The MP4 file of `packets`, raw_data_block()s of the stream of `asc`.
-    fn mp4(asc: &[u8], packets: &[Vec<u8>]) -> Vec<u8> {
-        let config = Config::from_audio_specific_config(asc, None).expect("chelys takes it");
-        let mut writer = Writer::new(config);
-        for packet in packets {
-            writer.push(packet).expect("a packet");
-        }
-        let mut file = Vec::new();
-        writer.finish(None, &mut file).expect("writes");
-        file
-    }
-
-    /// What ffmpeg decodes the MP4 file of `packets` to, interleaved, with no warning.
-    fn ffmpeg(asc: &[u8], packets: &[Vec<u8>]) -> Vec<f32> {
-        let file = mp4(asc, packets);
-        let mut child = Command::new("ffmpeg")
-            .args(["-v", "warning", "-i", "pipe:0", "-f", "f32le", "pipe:1"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("ffmpeg runs");
-        let mut stdin = child.stdin.take().expect("stdin");
-        let writer = std::thread::spawn(move || stdin.write_all(&file));
-        let output = child.wait_with_output().expect("ffmpeg finishes");
-        writer.join().expect("joins").expect("writes the file");
-        let log = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success() && log.is_empty(), "ffmpeg: {log}");
-        (output.stdout.chunks_exact(4))
-            .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four bytes")))
-            .collect()
-    }
-
     /// What the crate's Symphonia decoder decodes `packets` to, interleaved, and its channels.
     fn symphonia(asc: &[u8], packets: &[Vec<u8>]) -> (usize, Vec<f32>) {
         let mut params = AudioCodecParameters::new();
@@ -343,24 +299,18 @@ mod tests {
         (channels, samples)
     }
 
-    /// Checks that `frames` of silence of `asc` decode to zeros of `channels` in both decoders.
+    /// Checks that frames of silence of `asc` decode to zeros of `channels`.
     fn decodes_to_zeros(name: &str, asc: &[u8], first_packet: Option<&[u8]>, channels: usize) {
         let (frame, samples) = silent_frame(asc, first_packet).expect("a silent frame");
         let packets = vec![frame; 6];
-        let length = channels * 6 * samples as usize;
-        let decoded = ffmpeg(asc, &packets);
-        assert_eq!(decoded.len(), length, "{name}: ffmpeg's length");
-        assert!(decoded.iter().all(|&s| s == 0.0), "{name}: ffmpeg's zeros");
-        if samples == 960 {
-            return;
-        }
         let (decoded_channels, decoded) = symphonia(asc, &packets);
-        assert_eq!(decoded_channels, channels, "{name}: Symphonia's channels");
-        assert_eq!(decoded.len(), length, "{name}: Symphonia's length");
-        assert!(
-            decoded.iter().all(|&s| s == 0.0),
-            "{name}: Symphonia's zeros"
+        assert_eq!(decoded_channels, channels, "{name}: channels");
+        assert_eq!(
+            decoded.len(),
+            channels * 6 * samples as usize,
+            "{name}: length"
         );
+        assert!(decoded.iter().all(|&s| s == 0.0), "{name}: zeros");
     }
 
     #[test]
@@ -383,14 +333,18 @@ mod tests {
         }
     }
 
+    /// Silence of frames of 960 samples, which the crate's Symphonia decoder doesn't take, is
+    /// that of frames of 1024, which codes no spectral data whatever the frame's length.
     #[test]
     fn silence_of_960_sample_frames_lasts_960() {
-        let asc = asc(3, 2, true, &[]);
-        assert_eq!(silent_frame(&asc, None).expect("a silent frame").1, 960);
-        decodes_to_zeros("960", &asc, None, 2);
-        // The crate's Symphonia decoder takes frames of 1024 alone.
+        let short = asc(3, 2, true, &[]);
+        let (frame, samples) = silent_frame(&short, None).expect("a silent frame");
+        assert_eq!(samples, 960);
+        let long = asc(3, 2, false, &[]);
+        assert_eq!(frame, silent_frame(&long, None).expect("a silent frame").0);
+        decodes_to_zeros("1024", &long, None, 2);
         let mut params = AudioCodecParameters::new();
-        params.for_codec(CODEC_ID_AAC).with_extra_data(asc.into());
+        params.for_codec(CODEC_ID_AAC).with_extra_data(short.into());
         assert!(AacDecoder::try_new(&params, &AudioDecoderOptions::default()).is_err());
     }
 
@@ -487,13 +441,10 @@ mod tests {
             }
             let length = channels * 1024 * packets.len();
             let run = channels * 1024 * 4..channels * 1024 * 7;
-            let decoded = ffmpeg(&asc, &packets);
-            assert_eq!(decoded.len(), length, "{name}: ffmpeg's length");
+            let (_, decoded) = symphonia(&asc, &packets);
+            assert_eq!(decoded.len(), length, "{name}: length");
             assert!(decoded[run.clone()].iter().all(|&s| s == 0.0), "{name}");
             assert!(decoded[..run.start].iter().any(|&s| s != 0.0), "{name}");
-            let (_, decoded) = symphonia(&asc, &packets);
-            assert_eq!(decoded.len(), length, "{name}: Symphonia's length");
-            assert!(decoded[run].iter().all(|&s| s == 0.0), "{name}");
         }
     }
 

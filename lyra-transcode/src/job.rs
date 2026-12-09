@@ -1100,8 +1100,55 @@ pub(crate) mod tests {
         io::Write,
     };
 
+    use symphonia::core::{
+        codecs::{
+            CodecParameters,
+            audio::AudioCodecParameters,
+        },
+        formats::{
+            FormatOptions,
+            TrackType,
+            probe::Hint,
+        },
+        io::MediaSourceStream,
+        meta::MetadataOptions,
+        packet::Packet,
+    };
+
     use super::*;
     use crate::output::HlsFile;
+
+    /// The parameters of the first audio track Symphonia reads from `path`, and its packets: the
+    /// file read back without the crate's own reading of its input.
+    pub(crate) fn symphonia_packets(path: &Path) -> (AudioCodecParameters, Vec<Packet>) {
+        let file = File::open(path).expect("the file");
+        let stream = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut reader = symphonia::default::get_probe()
+            .probe(
+                &Hint::new(),
+                stream,
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
+            .unwrap_or_else(|error| panic!("Symphonia reads {}: {error}", path.display()));
+        let track = reader
+            .default_track(TrackType::Audio)
+            .expect("an audio track");
+        let Some(CodecParameters::Audio(params)) = track.codec_params.clone() else {
+            panic!("{}: an audio track without its parameters", path.display());
+        };
+        let id = track.id;
+        let mut packets = Vec::new();
+        while let Some(packet) = reader
+            .next_packet()
+            .unwrap_or_else(|error| panic!("Symphonia reads {}: {error}", path.display()))
+        {
+            if packet.track_id == id {
+                packets.push(packet);
+            }
+        }
+        (params, packets)
+    }
 
     #[test]
     fn ranges_start_at_the_first_frame_at_or_after_their_time() {

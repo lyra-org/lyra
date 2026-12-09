@@ -138,13 +138,10 @@ impl AlacSilence {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
-
     use alac_encoder::{
         AlacEncoder,
         FormatDescription,
     };
-    use chelys::mp4;
     use symphonia::core::{
         audio::Channels,
         codecs::audio::{
@@ -160,7 +157,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::job::tests::scratch;
+    use crate::bits::BitReader;
 
     const RATE: u32 = 44_100;
 
@@ -203,45 +200,6 @@ mod tests {
             .collect()
     }
 
-    /// The packets, each of its samples, as ffmpeg decodes them from an M4A file: interleaved,
-    /// at 32 bits.
-    fn ffmpeg_decodes(test: &str, cookie: &[u8], packets: &[(Vec<u8>, u32)]) -> Vec<i32> {
-        let config = mp4::alac::Config::from_magic_cookie(cookie).expect("an ALAC configuration");
-        let mut writer = mp4::Writer::new(config);
-        for (packet, samples) in packets {
-            writer
-                .push_with_duration(packet, *samples)
-                .expect("an ALAC packet");
-        }
-        let mut file = Vec::new();
-        writer.finish(None, &mut file).expect("an M4A file");
-        let path = scratch(test).join("silence.m4a");
-        std::fs::write(&path, file).expect("the M4A file written");
-        let output = Command::new("ffmpeg")
-            .args(["-v", "error", "-i"])
-            .arg(&path)
-            .args(["-f", "s32le", "-"])
-            .output()
-            .expect("ffmpeg, which these tests need, on the PATH");
-        let errors = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() && errors.is_empty(),
-            "ffmpeg decodes {test}: {errors}"
-        );
-        output
-            .stdout
-            .chunks_exact(4)
-            .map(|sample| i32::from_le_bytes(sample.try_into().unwrap()))
-            .collect()
-    }
-
-    /// Checks that whole and partial frames of silence for `cookie` decode to as many zeros as
-    /// they stand for, with Symphonia and with ffmpeg.
-    fn decodes_to_silence(test: &str, cookie: &[u8]) {
-        symphonia_decodes_to_silence(test, cookie);
-        ffmpeg_decodes_to_silence(test, cookie);
-    }
-
     /// The frames of silence `decodes_to_silence` checks, and the samples each stands for.
     fn silent_frames(cookie: &[u8]) -> Vec<(Vec<u8>, u32)> {
         let silence = AlacSilence::new(cookie).expect("ALAC silence");
@@ -252,7 +210,9 @@ mod tests {
             .collect()
     }
 
-    fn symphonia_decodes_to_silence(test: &str, cookie: &[u8]) {
+    /// Checks that whole and partial frames of silence for `cookie` decode to as many zeros as
+    /// they stand for.
+    fn decodes_to_silence(test: &str, cookie: &[u8]) {
         let channels = usize::from(cookie[9]);
         let packets = silent_frames(cookie);
         let frames = packets
@@ -266,15 +226,6 @@ mod tests {
                 "{test}: Symphonia"
             );
         }
-    }
-
-    fn ffmpeg_decodes_to_silence(test: &str, cookie: &[u8]) {
-        let channels = usize::from(cookie[9]);
-        let packets = silent_frames(cookie);
-        let samples = ffmpeg_decodes(test, cookie, &packets);
-        let total = packets.iter().map(|(_, len)| *len as usize).sum::<usize>();
-        assert_eq!(samples.len(), total * channels, "{test}: ffmpeg");
-        assert!(samples.iter().all(|&sample| sample == 0), "{test}: ffmpeg");
     }
 
     #[test]
@@ -296,15 +247,49 @@ mod tests {
         decodes_to_silence("alac-silence-32-bits-mono", &cookie(1, 32, 4_096));
     }
 
+    /// Whether each element of the uncompressed frame `frame`, of samples of `bits` bits in a
+    /// stream of frames of `frame_length`, is a pair, and the bytes it says are shifted off.
+    fn shifts(frame: &[u8], bits: u32, frame_length: u32) -> Vec<(bool, u32)> {
+        let mut reader = BitReader::new(frame);
+        let mut read = |bits: u32| reader.read(bits).expect("the frame goes on");
+        let mut elements = Vec::new();
+        loop {
+            let element = read(3);
+            if u64::from(element) == END {
+                return elements;
+            }
+            // The instance tag and 12 unused bits.
+            read(16);
+            let partial = read(1) == 1;
+            let shifted = read(2);
+            assert_eq!(read(1), 1, "an uncompressed element");
+            let len = if partial { read(32) } else { frame_length };
+            let pair = element == Element::Pair as u32;
+            let mut left = u64::from(len) * u64::from(bits) * if pair { 2 } else { 1 };
+            while left > 0 {
+                let chunk = left.min(32);
+                read(chunk as u32);
+                left -= chunk;
+            }
+            elements.push((pair, shifted));
+        }
+    }
+
     /// FFmpeg refuses uncompressed pairs of 32 bits, Apple's encoder's included, unless the
-    /// frame says a byte is shifted off.
+    /// frame says a byte is shifted off, as each pair of silence does.
     #[test]
     fn alac_silence_decodes_to_silence_in_32_bit_pairs() {
         for channels in [2, 6] {
+            let stream = cookie(channels, 32, 4_096);
             decodes_to_silence(
                 &format!("alac-silence-32-bits-{channels}-channels"),
-                &cookie(channels, 32, 4_096),
+                &stream,
             );
+            for (frame, _) in silent_frames(&stream) {
+                for (pair, shifted) in shifts(&frame, 32, 4_096) {
+                    assert_eq!(shifted, u32::from(pair), "{channels} channels");
+                }
+            }
         }
     }
 

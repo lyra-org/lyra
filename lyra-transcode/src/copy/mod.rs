@@ -522,6 +522,16 @@ mod tests {
         PathBuf,
     };
 
+    use aac_decoder_symphonia::AacDecoder;
+    use flac_codec::encode::{
+        FlacSampleWriter,
+        Options,
+    };
+    use symphonia::core::codecs::audio::{
+        AudioDecoder,
+        AudioDecoderOptions,
+    };
+
     use super::{
         header_samples,
         silence::Silence,
@@ -542,6 +552,7 @@ mod tests {
             flac_frames,
             scratch,
             segments,
+            symphonia_packets,
             tone,
             wav,
         },
@@ -572,36 +583,65 @@ mod tests {
             .join(name)
     }
 
-    /// Each packet of the first audio stream `ffprobe` reads from `path`: its bytes and its
+    /// Each packet of the first audio track Symphonia reads from `path`: its bytes and its
     /// duration.
-    fn probed_packets(path: &Path) -> Vec<(Vec<u8>, u64)> {
-        let output = std::process::Command::new("ffprobe")
-            .args(["-v", "error", "-select_streams", "a:0"])
-            .args([
-                "-show_entries",
-                "packet=pos,size,duration",
-                "-of",
-                "compact=p=0",
-            ])
-            .arg(path)
-            .output()
-            .expect("ffprobe runs");
-        assert!(output.status.success(), "ffprobe reads {}", path.display());
-        let bytes = std::fs::read(path).expect("the file");
-        String::from_utf8(output.stdout)
-            .expect("text")
-            .lines()
-            .map(|line| {
-                let field = |name: &str| -> u64 {
-                    line.split('|')
-                        .find_map(|field| field.strip_prefix(&format!("{name}=")))
-                        .and_then(|value| value.parse().ok())
-                        .unwrap_or_else(|| panic!("{name} in {line}"))
-                };
-                let (pos, size) = (field("pos") as usize, field("size") as usize);
-                (bytes[pos..pos + size].to_vec(), field("duration"))
-            })
+    fn packets(path: &Path) -> Vec<(Vec<u8>, u64)> {
+        symphonia_packets(path)
+            .1
+            .into_iter()
+            .map(|packet| (packet.data.to_vec(), packet.block_dur().get()))
             .collect()
+    }
+
+    /// The AAC of `path` as Symphonia reads it and aac-decoder decodes it, interleaved, with
+    /// every packet decoding.
+    fn aac_decoded(path: &Path) -> Vec<f32> {
+        let (params, packets) = symphonia_packets(path);
+        let mut decoder =
+            AacDecoder::try_new(&params, &AudioDecoderOptions::default()).expect("a decoder");
+        let mut samples = Vec::new();
+        for (index, packet) in packets.iter().enumerate() {
+            let buffer = decoder.decode(packet).unwrap_or_else(|error| {
+                panic!("{}: packet {index} decodes: {error}", path.display())
+            });
+            let mut decoded = Vec::new();
+            buffer.copy_to_vec_interleaved::<f32>(&mut decoded);
+            samples.extend(decoded);
+        }
+        samples
+    }
+
+    /// `samples` of a mono tone at `rate` encoded by flac-codec in blocks of `block`, at `path`.
+    fn flac_of_blocks(path: &Path, rate: u32, samples: usize, block: u16) {
+        let options = Options::default()
+            .block_size(block)
+            .expect("a block size")
+            .no_padding()
+            .no_seektable()
+            .overwrite();
+        let mut writer =
+            FlacSampleWriter::create(path, options, rate, 16, 1, None).expect("a FLAC writer");
+        let pcm: Vec<i32> = tone(rate, samples).into_iter().map(i32::from).collect();
+        writer.write(&pcm).expect("FLAC encodes");
+        writer.finalize().expect("FLAC encodes");
+    }
+
+    /// The FLAC frames `frames`, of the stream whose STREAMINFO is `stream_info`, in MP4 at
+    /// `path`.
+    fn flac_in_mp4<'a>(
+        path: &Path,
+        stream_info: &[u8],
+        frames: impl IntoIterator<Item = &'a [u8]>,
+    ) {
+        let config =
+            chelys::mp4::flac::Config::from_streaminfo(stream_info).expect("a FLAC configuration");
+        let mut writer = chelys::mp4::Writer::new(config);
+        for frame in frames {
+            writer.push(frame).expect("a FLAC frame");
+        }
+        let mut file = Vec::new();
+        writer.finish(None, &mut file).expect("an MP4 file");
+        std::fs::write(path, file).expect("MP4");
     }
 
     /// Whether a FLAC frame numbers itself by sample, and its number.
@@ -643,7 +683,7 @@ mod tests {
     /// Checks that the FLAC frames of the copy in `out` hold `block` samples each but the last,
     /// and number themselves one after another from 0.
     fn assert_fixed_frames(out: &Path, block: u64) {
-        let packets = probed_packets(&joined(out));
+        let packets = packets(&joined(out));
         for (index, (frame, duration)) in packets.iter().enumerate() {
             assert_eq!(flac_number(frame), (false, index as u64), "frame {index}");
             if index + 1 < packets.len() {
@@ -745,7 +785,7 @@ mod tests {
         let whole = std::fs::read(asset("flac-variable.flac")).expect("FLAC");
         let original =
             decode_pcm_s16(&asset("flac-variable.flac"), None, rate, 2, None).expect("decodes");
-        let frames = probed_packets(&asset("flac-variable.flac"));
+        let frames = packets(&asset("flac-variable.flac"));
         assert_eq!(
             frames[..6]
                 .iter()
@@ -773,7 +813,7 @@ mod tests {
         assert!(decoded[from..to].iter().all(|&sample| sample == 0));
         assert_eq!(decoded[to..], original[to..]);
         let mut position = 0;
-        for (index, (frame, duration)) in probed_packets(&joined(&out)).iter().enumerate() {
+        for (index, (frame, duration)) in packets(&joined(&out)).iter().enumerate() {
             assert_eq!(flac_number(frame), (true, position), "frame {index}");
             position += duration;
         }
@@ -814,59 +854,27 @@ mod tests {
 
     /// ADTS of channel configuration 0 gives its channels in a program_config_element() of its
     /// first raw_data_block(), which the copy keeps there as well as putting it in the init
-    /// segment's configuration: ffmpeg decodes both, with no complaint, to the source's audio.
+    /// segment's configuration: every packet of both decodes, to the source's audio.
     #[test]
     fn a_copy_of_adts_keeps_the_program_its_first_packet_carries() {
         let dir = scratch("copy-pce");
         let out = dir.join("hls");
         for (name, channels) in [("aac-pce.aac", 2), ("aac-51-pce.aac", 6)] {
             copy(&asset(name), &out).expect("copies");
-            let packets = probed_packets(&joined(&out));
+            let packets = packets(&joined(&out));
             // ID_PCE, the first element's id_syn_ele.
             assert_eq!(
                 packets[0].0[0] >> 5,
                 5,
                 "{name}: the first packet's program"
             );
-            // ffmpeg warns of ADTS that its length is estimated, so only the copy is to decode
-            // without a warning.
-            let decode = |path: &Path, quiet: bool| {
-                let output = std::process::Command::new("ffmpeg")
-                    .args(["-nostdin", "-v", "warning", "-i"])
-                    .arg(path)
-                    .args(["-f", "s32le", "-"])
-                    .output()
-                    .expect("ffmpeg runs");
-                assert!(
-                    output.status.success() && (output.stderr.is_empty() || !quiet),
-                    "{name}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                output.stdout
-            };
-            let copied = decode(&joined(&out), true);
-            let source = decode(&asset(name), false);
-            assert_eq!(copied.len() % (4 * channels), 0, "{name}");
+            let copied = aac_decoded(&joined(&out));
+            let source = aac_decoded(&asset(name));
+            assert_eq!(copied.len() % channels, 0, "{name}");
             assert!(copied.len() >= source.len(), "{name}");
             assert!(copied[..source.len()] == source[..], "{name}: the audio");
         }
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// `samples` of a mono tone at `rate` encoded by `ffmpeg` with `codec` in packets of
-    /// `packet` frames, at `path`.
-    fn packets_of(path: &Path, codec: &str, rate: u32, samples: u64, packet: u32) {
-        let status = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-            .arg(format!("sine=f=440:r={rate}:d=60"))
-            .arg("-af")
-            .arg(format!("atrim=end_sample={samples}"))
-            .args(["-c:a", codec, "-frame_size"])
-            .arg(packet.to_string())
-            .arg(path)
-            .status()
-            .expect("ffmpeg runs");
-        assert!(status.success(), "ffmpeg encodes {}", path.display());
     }
 
     /// The length each segment in `out` of fMP4 at `rate` presents, decoded on its own after
@@ -891,16 +899,20 @@ mod tests {
     #[test]
     fn flac_and_alac_of_packets_of_a_third_of_a_second_or_longer_are_not_copied() {
         let dir = scratch("copy-long-packets");
-        for (name, codec, rate, packet, fits) in [
-            ("blocks.flac", "flac", 8_000, 32_768, false),
-            ("long.flac", "flac", 8_000, 3_789, false),
-            ("third.flac", "flac", 8_000, 2_667, false),
-            ("under.flac", "flac", 8_000, 2_666, true),
-            ("frames.m4a", "alac", 8_000, 4_096, false),
-            ("frames-16k.m4a", "alac", 16_000, 4_096, true),
+        let blocks = |name: &str, block: u16| {
+            let path = dir.join(name);
+            flac_of_blocks(&path, 8_000, 92_000, block);
+            path
+        };
+        for (input, fits) in [
+            (blocks("blocks.flac", 32_768), false),
+            (blocks("long.flac", 3_789), false),
+            (blocks("third.flac", 2_667), false),
+            (blocks("under.flac", 2_666), true),
+            (asset("alac-8k.m4a"), false),
+            (asset("alac-16k.m4a"), true),
         ] {
-            let input = dir.join(name);
-            packets_of(&input, codec, rate, 92_000, packet);
+            let name = input.display();
             assert_eq!(crate::hls_copy_fits(&input).expect("reads"), fits, "{name}");
             let result = copy(&input, &dir.join("hls"));
             if fits {
@@ -935,11 +947,10 @@ mod tests {
             .flat_map(|end_ms| [(end_ms, end_ms), (end_ms, end_ms + 2_000)])
         {
             let label = format!("{end_ms} ms of {file_ms}");
-            packets_of(
+            flac_of_blocks(
                 &input,
-                "flac",
                 rate,
-                file_ms * u64::from(rate) / 1000,
+                (file_ms * u64::from(rate) / 1000) as usize,
                 2_666,
             );
             let _ = std::fs::remove_dir_all(&out);
@@ -980,17 +991,9 @@ mod tests {
     fn flac_whose_first_packet_starts_before_the_copy_is_not_copied() {
         let dir = scratch("copy-early-packet");
         let input = dir.join("blocks.flac");
-        packets_of(&input, "flac", 8_000, 64_000, 2_640);
+        flac_of_blocks(&input, 8_000, 64_000, 2_640);
         assert!(crate::hls_copy_fits(&input).expect("reads"));
-        let edited = dir.join("edited.m4a");
-        let status = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-ss", "0.329", "-i"])
-            .arg(&input)
-            .args(["-c", "copy", "-f", "mp4"])
-            .arg(&edited)
-            .status()
-            .expect("ffmpeg runs");
-        assert!(status.success(), "ffmpeg puts it in MP4");
+        let edited = asset("flac-edited.m4a");
         assert!(!crate::hls_copy_fits(&edited).expect("reads"));
 
         let out = dir.join("hls");
@@ -1019,23 +1022,7 @@ mod tests {
     #[test]
     fn a_copy_of_opus_keeps_the_packets_of_its_pre_skip() {
         let dir = scratch("copy-pre-skip");
-        let tone = dir.join("tone.opus");
-        let status = std::process::Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=f=440:r=48000:d=2",
-            ])
-            .args(["-c:a", "libopus", "-frame_duration", "20"])
-            .arg(&tone)
-            .status()
-            .expect("ffmpeg runs");
-        assert!(status.success(), "ffmpeg encodes Opus");
-        let mut bytes = std::fs::read(&tone).expect("Opus");
+        let mut bytes = std::fs::read(asset("opus-stereo.opus")).expect("Opus");
         let head = bytes
             .windows(8)
             .position(|window| window == b"OpusHead")
@@ -1057,8 +1044,8 @@ mod tests {
 
         let out = dir.join("hls");
         copy(&input, &out).expect("copies");
-        let source = decode_pcm_s16(&input, None, 48_000, 1, None).expect("decodes");
-        let copied = decode_pcm_s16(&joined(&out), None, 48_000, 1, None).expect("decodes");
+        let source = decode_pcm_s16(&input, None, 48_000, 2, None).expect("decodes");
+        let copied = decode_pcm_s16(&joined(&out), None, 48_000, 2, None).expect("decodes");
         // The copy keeps the last packet whole, past the end the source's last page gives.
         assert!(
             copied.len() >= source.len(),
@@ -1159,32 +1146,28 @@ mod tests {
     #[test]
     fn a_packet_past_the_longest_its_stream_declares_fails_the_copy() {
         let dir = scratch("copy-past-longest");
-        let mut variable = std::fs::read(asset("flac-variable.flac")).expect("FLAC");
-        // STREAMINFO's maximum block size, after the marker, its header and the minimum.
-        variable[10..12].copy_from_slice(&1_024u16.to_be_bytes());
-        std::fs::write(dir.join("variable.flac"), &variable).expect("FLAC");
+        let mut info = std::fs::read(asset("flac-variable.flac")).expect("FLAC")[8..42].to_vec();
+        // STREAMINFO's maximum block size, after the minimum.
+        info[2..4].copy_from_slice(&1_024u16.to_be_bytes());
+        let frames = packets(&asset("flac-variable.flac"));
+        let frames = frames.iter().map(|(frame, _)| frame.as_slice());
+        flac_in_mp4(&dir.join("variable.m4a"), &info, frames);
 
         let rate = 44_100;
-        packets_of(&dir.join("narrow.flac"), "flac", rate, 20_480, 2_048);
-        packets_of(&dir.join("wide.flac"), "flac", rate, 49_152, 4_096);
+        flac_of_blocks(&dir.join("narrow.flac"), rate, 20_480, 2_048);
+        flac_of_blocks(&dir.join("wide.flac"), rate, 49_152, 4_096);
         let narrow = std::fs::read(dir.join("narrow.flac")).expect("FLAC");
         let wide = std::fs::read(dir.join("wide.flac")).expect("FLAC");
         let (narrow_starts, wide_starts) = (flac_frames(&narrow), flac_frames(&wide));
         // The narrow stream's first 9 frames, then the wide one's frame 9, numbered the same.
-        let mut spliced = narrow[..narrow_starts[9]].to_vec();
-        spliced.extend(&wide[wide_starts[9]..wide_starts[10]]);
-        std::fs::write(dir.join("spliced.flac"), &spliced).expect("FLAC");
+        let spliced = narrow_starts[..10]
+            .windows(2)
+            .map(|frame| &narrow[frame[0]..frame[1]])
+            .chain([&wide[wide_starts[9]..wide_starts[10]]]);
+        flac_in_mp4(&dir.join("spliced.m4a"), &narrow[8..42], spliced);
 
         for (name, longest) in [("variable", 1_024), ("spliced", 2_048)] {
             let mp4 = dir.join(format!("{name}.m4a"));
-            let status = std::process::Command::new("ffmpeg")
-                .args(["-v", "error", "-y", "-i"])
-                .arg(dir.join(format!("{name}.flac")))
-                .args(["-c", "copy", "-f", "mp4"])
-                .arg(&mp4)
-                .status()
-                .expect("ffmpeg runs");
-            assert!(status.success(), "{name}: ffmpeg puts it in MP4");
             let result = copy(&mp4, &dir.join("hls"));
             assert!(
                 matches!(&result, Err(Error::Decode(message)) if message.contains(&format!("past the {longest}"))),
@@ -1194,10 +1177,8 @@ mod tests {
 
         // ALAC whose last frame, of 2,944 samples, says in its header it holds 4,097, past the
         // 4,096 of its cookie, though its container times it as it holds.
-        let alac = dir.join("partial.m4a");
-        packets_of(&alac, "alac", 16_000, 48_000, 4_096);
-        let mut bytes = std::fs::read(&alac).expect("ALAC");
-        let (last, frames) = probed_packets(&alac).pop().expect("packets");
+        let mut bytes = std::fs::read(asset("alac-16k.m4a")).expect("ALAC");
+        let (last, frames) = packets(&asset("alac-16k.m4a")).pop().expect("packets");
         assert_eq!(frames, 2_944);
         assert_eq!(
             crate::input::alac::frame_samples(&last).expect("whole"),
@@ -1210,6 +1191,7 @@ mod tests {
         let head = u64::from_be_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
         let head = head & !(u64::from(u32::MAX) << 9) | 4_097 << 9;
         bytes[at..at + 8].copy_from_slice(&head.to_be_bytes());
+        let alac = dir.join("partial.m4a");
         std::fs::write(&alac, &bytes).expect("ALAC");
         let result = copy(&alac, &dir.join("hls"));
         assert!(
@@ -1247,7 +1229,7 @@ mod tests {
                 .map(|(at, _)| at)
                 .expect("an 'alac' box");
             let max = u32::from_be_bytes(init[at + 16..at + 20].try_into().expect("4 bytes"));
-            let largest = probed_packets(&joined(&out))
+            let largest = packets(&joined(&out))
                 .iter()
                 .map(|(packet, _)| packet.len())
                 .max()
@@ -1272,14 +1254,11 @@ mod tests {
         let native = std::fs::read(dir.join("tone.flac")).expect("FLAC");
         let starts = flac_frames(&native);
         let third = &native[starts[2]..starts[3]];
-        let status = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-i"])
-            .arg(dir.join("tone.flac"))
-            .args(["-c", "copy", "-f", "mp4"])
-            .arg(dir.join("tone.m4a"))
-            .status()
-            .expect("ffmpeg runs");
-        assert!(status.success());
+        let frames = starts
+            .iter()
+            .zip(starts[1..].iter().copied().chain([native.len()]))
+            .map(|(&start, end)| &native[start..end]);
+        flac_in_mp4(&dir.join("tone.m4a"), &native[8..42], frames);
         let mut mp4 = std::fs::read(dir.join("tone.m4a")).expect("MP4");
         let at = mp4
             .windows(third.len())

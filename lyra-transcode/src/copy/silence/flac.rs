@@ -211,7 +211,13 @@ fn coded_number(number: u64, out: &mut BitWriter) {
 
 #[cfg(test)]
 mod tests {
+    use symphonia::core::codecs::audio::AudioDecoderOptions;
+
     use super::*;
+    use crate::job::tests::{
+        scratch,
+        symphonia_packets,
+    };
 
     fn coded(number: u64) -> Vec<u8> {
         let mut out = BitWriter::new();
@@ -248,32 +254,31 @@ mod tests {
         info.into_bytes()
     }
 
-    /// `frames` after `stream_info` as a FLAC file, as `ffmpeg` decodes it to 32-bit samples.
-    fn ffmpeg_decodes(test: &str, stream_info: &[u8], frames: &[Vec<u8>]) -> Vec<i32> {
+    /// `frames` after `stream_info` as a FLAC file, as Symphonia decodes it to 32-bit samples,
+    /// every frame decoding.
+    fn decodes(test: &str, stream_info: &[u8], frames: &[Vec<u8>]) -> Vec<i32> {
         let mut file = b"fLaC\x80\x00\x00\x22".to_vec();
         file.extend_from_slice(stream_info);
         for frame in frames {
             file.extend_from_slice(frame);
         }
-        let path = std::env::temp_dir().join(format!("lyra-{test}-{}.flac", std::process::id()));
+        let path = scratch(test).join("frames.flac");
         std::fs::write(&path, file).expect("FLAC file");
-        let output = std::process::Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "warning", "-i"])
-            .arg(&path)
-            .args(["-f", "s32le", "-"])
-            .output()
-            .expect("ffmpeg runs");
-        let _ = std::fs::remove_file(&path);
-        assert!(
-            output.status.success() && output.stderr.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output
-            .stdout
-            .chunks_exact(4)
-            .map(|bytes| i32::from_le_bytes(bytes.try_into().expect("4 bytes")))
-            .collect()
+        let (params, packets) = symphonia_packets(&path);
+        let mut decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(&params, &AudioDecoderOptions::default())
+            .expect("a FLAC decoder");
+        let mut samples = Vec::new();
+        for (index, packet) in packets.iter().enumerate() {
+            let buffer = decoder
+                .decode(packet)
+                .unwrap_or_else(|error| panic!("frame {index} decodes: {error}"));
+            let mut decoded = Vec::new();
+            buffer.copy_to_vec_interleaved::<i32>(&mut decoded);
+            samples.extend(decoded);
+        }
+        let _ = std::fs::remove_dir_all(path.parent().expect("its directory"));
+        samples
     }
 
     /// The header codes the rate and the sample size as STREAMINFO's, so that silence and the
@@ -303,7 +308,7 @@ mod tests {
                     "{bits} bits: the sample size code"
                 );
             }
-            let decoded = ffmpeg_decodes("flac-frames", &info, &frames);
+            let decoded = decodes("flac-frames", &info, &frames);
             let label = format!("{rate} Hz, {bits} bits");
             assert_eq!(decoded.len(), (2_048 + 100) * channels, "{label}");
             let scaled: Vec<i32> = samples
