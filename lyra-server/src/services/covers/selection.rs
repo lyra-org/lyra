@@ -252,7 +252,9 @@ fn collect_candidates(
     })
 }
 
-/// The owner's stored covers per source, which one it shows, and the source it pinned.
+/// The owner's stored covers per source, which one it shows, and the source it pinned. A change
+/// answers with these as a read after its write, so looking for the files never holds the turn
+/// to write.
 pub(crate) async fn candidates(
     db: &DbAsync,
     principal: &Principal,
@@ -276,20 +278,19 @@ async fn record_for_owner(
     prepared: PreparedCover,
     select: bool,
 ) -> Result<CoverCandidates, CoverSelectionError> {
-    let candidates = db
-        .write(|db| {
-            if resolve_owner(db, principal, kind, id, Access::Write)? != owner_db_id {
-                return Err(CoverSelectionError::NotFound(format!(
-                    "{} not found: {id}",
-                    kind.label()
-                )));
-            }
-            prepared.record(db, owner_db_id, select)?;
-            Ok(collect_candidates(db, principal, kind, owner_db_id)?)
-        })
-        .await?;
+    db.write(|db| {
+        if resolve_owner(db, principal, kind, id, Access::Write)? != owner_db_id {
+            return Err(CoverSelectionError::NotFound(format!(
+                "{} not found: {id}",
+                kind.label()
+            )));
+        }
+        prepared.record(db, owner_db_id, select)?;
+        Ok(())
+    })
+    .await?;
     prepared.keep();
-    Ok(candidates)
+    candidates(db, principal, kind, id).await
 }
 
 /// Stores `bytes`, which must be at most [`MAX_COVER_BYTES`] and decode as a JPEG, PNG or WebP
@@ -340,20 +341,19 @@ pub(crate) async fn remove_manual(
     kind: CoverOwnerKind,
     id: &str,
 ) -> Result<CoverCandidates, CoverSelectionError> {
-    let candidates = db
-        .write(|db| {
-            let owner_db_id = resolve_owner(db, principal, kind, id, Access::Write)?;
-            let detached = lyra_db::covers::remove(db, owner_db_id, CoverSource::Manual)?;
-            if detached.is_none() {
-                return Err(CoverSelectionError::NotFound(
-                    "no manual cover is stored".to_string(),
-                ));
-            }
-            Ok(collect_candidates(db, principal, kind, owner_db_id)?)
-        })
-        .await?;
+    db.write(|db| {
+        let owner_db_id = resolve_owner(db, principal, kind, id, Access::Write)?;
+        let detached = lyra_db::covers::remove(db, owner_db_id, CoverSource::Manual)?;
+        if detached.is_none() {
+            return Err(CoverSelectionError::NotFound(
+                "no manual cover is stored".to_string(),
+            ));
+        }
+        Ok(())
+    })
+    .await?;
     db.read(|db| super::discard_listed_cover_files(db));
-    Ok(candidates)
+    candidates(db, principal, kind, id).await
 }
 
 /// Downloads `url` as the owner's provider cover and pins it. The URL must be one of the
@@ -429,9 +429,10 @@ pub(crate) async fn select(
                 source.expect("clearing the pin always succeeds"),
             ));
         }
-        Ok(collect_candidates(db, principal, kind, owner_db_id)?)
+        Ok(())
     })
-    .await
+    .await?;
+    candidates(db, principal, kind, id).await
 }
 
 #[cfg(test)]
@@ -531,6 +532,11 @@ mod tests {
             .map(|candidate| candidate.source)
     }
 
+    /// Whether every candidate reports its file there.
+    fn all_available(found: &CoverCandidates) -> bool {
+        found.candidates.iter().all(|candidate| candidate.available)
+    }
+
     fn stored(found: &CoverCandidates, source: CoverSource) -> Option<&Cover> {
         found
             .candidates
@@ -560,6 +566,7 @@ mod tests {
         .await?;
         assert_eq!(found.selection, Some(CoverSource::Provider));
         assert_eq!(active(&found), Some(Some(CoverSource::Provider)));
+        assert!(all_available(&found));
         assert_eq!(
             stored(&found, CoverSource::Provider).map(|cover| cover.provider_id.as_deref()),
             Some(Some("provider"))
@@ -614,6 +621,7 @@ mod tests {
             set_manual(&STATE.db.get(), &admin, CoverOwnerKind::Release, &id, png()).await?;
         assert_eq!(found.selection, Some(CoverSource::Manual));
         assert_eq!(active(&found), Some(Some(CoverSource::Manual)));
+        assert!(all_available(&found));
         let first_manual = stored(&found, CoverSource::Manual)
             .expect("manual cover")
             .path
@@ -636,6 +644,7 @@ mod tests {
         let found = remove_manual(&STATE.db.get(), &admin, CoverOwnerKind::Release, &id).await?;
         assert_eq!(found.selection, None);
         assert!(stored(&found, CoverSource::Manual).is_none());
+        assert!(all_available(&found));
         super::super::discards_settled().await;
         assert!(!Path::new(&second_manual).exists());
         assert_eq!(active(&found), Some(Some(CoverSource::Provider)));
