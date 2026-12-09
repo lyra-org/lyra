@@ -45,8 +45,15 @@ pub(crate) fn lists_fully(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut entries| entries.all(|entry| entry.is_ok()))
 }
 
-fn cover_gone(cover: &Cover) -> bool {
-    confirmed_gone(Path::new(&cover.path))
+/// Whether the cover file at `path`, which [`confirmed_gone`] found gone, is still gone: its
+/// directory is still there and the file has not come back. Two lookups, without listing the
+/// directory, so a write can recheck what it removes.
+fn still_gone(path: &Path) -> bool {
+    path.parent().is_some_and(Path::is_dir)
+        && matches!(
+            std::fs::symlink_metadata(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        )
 }
 
 /// An owner's cover from one source, identified so that it can be acted on after the read
@@ -103,6 +110,12 @@ impl StoredCover {
             lyra_db::covers::get_source(db, self.owner_db_id, self.source)?
                 .filter(|cover| cover.id == self.cover_id && cover.path == self.path),
         )
+    }
+
+    /// Whether the cover, found gone before the write, is [`Self::current`] and its file still
+    /// gone. Run under the write, since a file back by now keeps its record.
+    pub(crate) fn still_gone(&self, db: &impl DbAccess) -> anyhow::Result<bool> {
+        Ok(self.current(db)?.is_some() && still_gone(self.path()))
     }
 }
 
@@ -166,9 +179,10 @@ pub(crate) async fn keep_present<K: Send + 'static>(
     Ok((covers, stale))
 }
 
-/// Removes the `stale` covers whose files are still confirmed gone, and returns how many it
-/// removed. A cover whose owner was removed, or which was removed or
-/// replaced, since it was read is passed over. A pin on a removed source goes with it.
+/// Removes the `stale` covers, which [`confirmed_stale`] or [`keep_present`] found gone, whose
+/// files are still gone, and returns how many it removed. A cover whose owner was removed, or
+/// which was removed or replaced, since it was read is passed over. A pin on a removed source
+/// goes with it.
 pub(crate) fn remove_stale(
     db: &mut impl DbAccessMut,
     stale: &[StoredCover],
@@ -179,11 +193,7 @@ pub(crate) fn remove_stale(
         if !seen.insert((stale.owner_db_id, stale.source, &stale.cover_id)) {
             continue;
         }
-        let Some(cover) = stale.current(db)? else {
-            continue;
-        };
-        // Under the write, since a file back by now keeps its record.
-        if !cover_gone(&cover) {
+        if !stale.still_gone(db)? {
             continue;
         }
         let removed_one = lyra_db::covers::remove(db, stale.owner_db_id, stale.source)?.is_some();
@@ -193,16 +203,18 @@ pub(crate) fn remove_stale(
     Ok(removed)
 }
 
-/// Removes the cover with public id `cover_id` from every owner holding it when its file is
-/// still confirmed gone. A cover removed since it was read is passed over.
-pub(crate) fn remove_stale_cover(db: &mut impl DbAccessMut, cover_id: &str) -> anyhow::Result<()> {
-    let Some(cover) = lyra_db::covers::get_by_public_id(db, cover_id)? else {
+/// Removes `gone`, a cover as read whose file [`confirmed_gone`] found gone, from every owner
+/// holding it when its file is still gone. A cover removed, or pointed at another file, since it
+/// was read is passed over.
+pub(crate) fn remove_stale_cover(db: &mut impl DbAccessMut, gone: &Cover) -> anyhow::Result<()> {
+    let Some(cover) = lyra_db::covers::get_by_public_id(db, &gone.id)? else {
         return Ok(());
     };
     let Some(cover_db_id) = cover.db_id else {
         return Ok(());
     };
-    if !cover_gone(&cover) {
+    // Under the write, since a file back by now keeps its record.
+    if cover.path != gone.path || !still_gone(Path::new(&cover.path)) {
         return Ok(());
     }
     for (owner_db_id, source) in lyra_db::covers::owners(db, cover_db_id)? {
@@ -303,7 +315,7 @@ mod tests {
         let (found, stale) = keep_present(found, candidates).await?;
         assert!(found.is_empty(), "nothing is served without its file");
         assert!(stale.is_empty(), "but nothing is confirmed gone");
-        remove_stale_cover(&mut db, &cover.id)?;
+        remove_stale_cover(&mut db, &cover)?;
         assert!(lyra_db::covers::get(&db, release)?.is_some());
         Ok(())
     }
@@ -351,13 +363,94 @@ mod tests {
         )?;
         lyra_db::covers::adopt_missing(&mut db, second, first)?;
 
-        remove_stale_cover(&mut db, &cover.id)?;
+        remove_stale_cover(&mut db, &cover)?;
         assert!(lyra_db::covers::get(&db, first)?.is_none());
         assert!(lyra_db::covers::get(&db, second)?.is_none());
         assert!(lyra_db::covers::get_by_public_id(&db, &cover.id)?.is_none());
 
         // A second request for the same gone cover finds nothing left to remove.
-        remove_stale_cover(&mut db, &cover.id)?;
+        remove_stale_cover(&mut db, &cover)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cover_found_gone_is_removed_without_listing_its_directory_again()
+    -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let mut db = new_test_db()?;
+        let release = insert_release(&mut db, "Album")?;
+        stored_cover(
+            &mut db,
+            release,
+            CoverSource::Local,
+            &dir.path().join("gone.png"),
+        )?;
+        let stale = confirmed_stale(StoredCover::candidates(&db, release)?).await?;
+        assert_eq!(stale.len(), 1);
+
+        // Searchable but no longer listable: only the confirmation before the write lists it.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o300))?;
+        let listable = std::fs::read_dir(dir.path()).is_ok();
+        let removed = remove_stale(&mut db, &stale);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))?;
+        if listable {
+            // Running as root, every directory lists.
+            return Ok(());
+        }
+        assert_eq!(removed?, 1);
+        assert!(lyra_db::covers::get(&db, release)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cover_whose_file_came_back_keeps_its_record() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("back.png");
+        let mut db = new_test_db()?;
+        let first = insert_release(&mut db, "First")?;
+        let second = insert_release(&mut db, "Second")?;
+        let cover = stored_cover(&mut db, first, CoverSource::Local, &path)?;
+        stored_cover(&mut db, second, CoverSource::Local, &path)?;
+        let stale = confirmed_stale(StoredCover::candidates(&db, second)?).await?;
+        assert_eq!(stale.len(), 1);
+        assert!(confirmed_gone(&path));
+
+        std::fs::write(&path, b"cover")?;
+        assert_eq!(remove_stale(&mut db, &stale)?, 0);
+        remove_stale_cover(&mut db, &cover)?;
+        assert!(lyra_db::covers::get(&db, first)?.is_some());
+        assert!(lyra_db::covers::get(&db, second)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_cover_pointed_at_another_file_since_it_was_found_gone_stays() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = new_test_db()?;
+        let release = insert_release(&mut db, "Album")?;
+        let read = stored_cover(
+            &mut db,
+            release,
+            CoverSource::Local,
+            &dir.path().join("old.png"),
+        )?;
+        assert!(confirmed_gone(Path::new(&read.path)));
+        // Updated in place, the cover keeps its public id but points at another file.
+        let replacement = stored_cover(
+            &mut db,
+            release,
+            CoverSource::Local,
+            &dir.path().join("new.png"),
+        )?;
+        assert_eq!(replacement.id, read.id);
+
+        remove_stale_cover(&mut db, &read)?;
+        assert_eq!(
+            lyra_db::covers::get(&db, release)?.map(|cover| cover.path),
+            Some(replacement.path)
+        );
         Ok(())
     }
 

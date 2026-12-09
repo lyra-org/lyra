@@ -238,7 +238,7 @@ pub(crate) async fn serve_cover(
         if stale::confirmed_gone(&path) {
             STATE
                 .db
-                .write(|db| stale::remove_stale_cover(db, &cover.id))
+                .write(|db| stale::remove_stale_cover(db, &cover))
                 .await?;
         }
         return Err(not_found());

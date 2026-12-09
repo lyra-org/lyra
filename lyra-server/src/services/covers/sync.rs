@@ -1436,10 +1436,7 @@ async fn apply_gone_covers(db: &lyra_db::DbAsync, library_id: DbId, gone: GoneCo
             Ok((stale, cover)) => {
                 db.write(|db| -> Result<()> {
                     // A cover changed, or whose file came back, since the read keeps its record.
-                    let still_gone = stale.current(db)?.is_some_and(|current| {
-                        super::stale::confirmed_gone(Path::new(&current.path))
-                    });
-                    if still_gone && !covers_locked(db, stale.owner_db_id())? {
+                    if stale.still_gone(db)? && !covers_locked(db, stale.owner_db_id())? {
                         lyra_db::covers::upsert(
                             db,
                             stale.owner_db_id(),
