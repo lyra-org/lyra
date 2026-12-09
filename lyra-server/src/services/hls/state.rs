@@ -320,19 +320,20 @@ impl RemovedTrackSweep {
 }
 
 /// Ends the sessions and tears down the jobs whose track or source is gone from the server's
-/// database, as a write that removes tracks leaves them. Call it in that write or while holding
-/// its turn, or after the write: the sweep runs in a task of its own, which reads the database
-/// once the turn is given up, sees every write made with it, and runs to the end whatever
-/// becomes of the caller, so a cancelled caller never leaves a session serving a removed track.
-/// Requests made while a sweep waits to begin or runs share the one sweep that follows it.
-/// Registration checks the same, so no job for a removed track registers after the write. A
-/// write to another database leaves the jobs as they are.
+/// database, as a write that removes tracks leaves them. Call it in that write, while still
+/// holding its turn, or with a read after it: the sweep runs in a task of its own, which reads
+/// the database once the turn to write is free, so it sees the removing write in each case, and
+/// runs to the end whatever becomes of the caller, so a cancelled caller never leaves a session
+/// serving a removed track. Requests made while a sweep waits to begin or runs share the one
+/// sweep that follows it. Registration checks the same, so no job for a removed track registers
+/// after the write. Only a view of the server's database requests a sweep; a view of another
+/// database, such as a test's own, leaves the jobs as they are.
 pub(crate) fn teardown_hls_jobs_of_removed_tracks(
     db: &(impl lyra_db::DbAccess + ?Sized),
 ) -> RemovedTrackSweep {
     if !crate::services::STATE
         .get()
-        .is_some_and(|state| state.db.get().holds(db))
+        .is_some_and(|state| state.db.get().is_database_of(db))
     {
         return RemovedTrackSweep(None);
     }

@@ -91,7 +91,7 @@ pub trait DbAccess: Sync {
         None
     }
 
-    /// The [`DbAsync`] this view is of, as [`DbAsync::holds`] compares it; `None` outside one.
+    /// The [`DbAsync`] this view is of, as [`DbAsync::is_database_of`] compares it; `None` outside one.
     fn shared_serial(&self) -> Option<u64> {
         None
     }
@@ -572,8 +572,8 @@ impl DbAsync {
         self.writer_now()
     }
 
-    /// Whether `db` is a view of this database.
-    pub fn holds(&self, db: &(impl DbAccess + ?Sized)) -> bool {
+    /// Whether `db` is a read or write of this database, whoever holds the turn to write.
+    pub fn is_database_of(&self, db: &(impl DbAccess + ?Sized)) -> bool {
         db.shared_serial() == Some(self.serial)
     }
 
