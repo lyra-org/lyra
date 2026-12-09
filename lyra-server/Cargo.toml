@@ -61,7 +61,6 @@ tracing-appender = { version = "0.2", default-features = false }
 thiserror = { workspace = true }
 time = { version = "0.3", features = ["formatting"] }
 walkdir = "2"
-# async-ffmpeg-sidecar = "0.0"
 blake3 = { workspace = true }
 xxh3 = { workspace = true }
 aide = { git = "https://github.com/StayBlue/aide", rev = "01dcaca928e5850818dafd29933125d3d28b36f0", features = ["axum", "axum-json", "axum-query", "axum-tokio"], optional = true }

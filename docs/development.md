@@ -3,9 +3,7 @@
 Install [rustup](https://rustup.rs/) before working from a checkout. Cargo uses
 [`rust-toolchain.toml`](../rust-toolchain.toml) to select and install the pinned Rust release and Clippy.
 Local builds also require C/C++ build tools; the [Dockerfile](../Dockerfile) records the Linux
-build dependencies. The server's tests also need FFmpeg's `ffmpeg` and `ffprobe` programs on
-`PATH`, which read transcoded audio back, and fail without them. `lyra-ffmpeg`, which no runtime
-code uses, needs FFmpeg 8 development libraries, Clang and pkg-config, so CI leaves it out.
+build dependencies.
 
 Plugin test traces are stored with [Git LFS](https://git-lfs.com/). Run `git lfs install` once
 before cloning, or `git lfs pull` in a checkout made without it; otherwise the traces are pointer
@@ -14,7 +12,7 @@ files and the plugin scenarios fail.
 Before submitting changes, run the lint checks used by CI and the server tests:
 
 ```bash
-cargo clippy --locked --workspace --exclude lyra-ffmpeg --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked -p lyra-server -- -D warnings
 cargo test --locked -p lyra-server
 cargo test --locked -p lyra-server --features docgen
@@ -24,6 +22,17 @@ The second Clippy run lints the server without its `testing` feature, which
 `lyra-harmony-test` turns on in the workspace run. The `docgen` run adds the tests
 that check routes against the generated OpenAPI document, such as the reserved
 plugin ids.
+
+The transcoding tests read the audio they are served back with Symphonia, aac-decoder and ropus.
+Their `ffmpeg` feature reads it with FFmpeg's `ffprobe` and `ffmpeg` programs instead, and checks
+that both readers agree. It needs both programs on `PATH`, from an FFmpeg built with libopus, as
+of n9.1, which wrote the test inputs (see `lyra-server/tests/assets/transcoding/PROVENANCE.md`).
+Run it before a release, and after changing how audio is transcoded:
+
+```bash
+cargo clippy --locked -p lyra-server --features ffmpeg --all-targets -- -D warnings
+cargo test --locked -p lyra-server --features ffmpeg
+```
 
 To run Clippy with the image’s build dependencies:
 
@@ -90,7 +99,8 @@ To release a version:
 1. Set the workspace version and every in-repository `lyra` to it, bump `version` in each plugin
    whose files changed since the previous release, not counting `lyra`, and set `web.rev` to the
    lyra-web commit to ship.
-2. Commit as `release: publish 0.0.2`, and tag that commit `v0.0.2`.
+2. Commit as `release: publish 0.0.2`. Run the Clippy and test runs above, the `ffmpeg` ones
+   included, and tag that commit `v0.0.2` only if they pass.
 3. Add that commit to the top of `versions.json`, and commit as
    `plugins: release the official catalog as 0.0.2`.
 4. Move `main` to the next development version, such as `0.0.3-dev.0`, in the workspace and every

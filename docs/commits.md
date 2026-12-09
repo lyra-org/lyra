@@ -90,7 +90,6 @@ Lyra support crate scopes:
 chromaprint
 db
 docgen
-ffmpeg
 metadata
 transcode
 ```
