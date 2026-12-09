@@ -337,18 +337,24 @@ pub(crate) fn teardown_hls_jobs_of_removed_tracks(
     {
         return RemovedTrackSweep(None);
     }
-    let mut sweeps = REMOVED_TRACK_SWEEPS
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    sweeps.requested += 1;
-    if !std::mem::replace(&mut sweeps.running, true) {
-        HLS_JOB_TASKS.spawn(sweep_removed_tracks());
+    let (request, start) = {
+        let mut sweeps = REMOVED_TRACK_SWEEPS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        sweeps.requested += 1;
+        (
+            sweeps.requested,
+            !std::mem::replace(&mut sweeps.running, true),
+        )
+    };
+    if start {
+        HLS_JOB_TASKS.spawn(sweep_removed_tracks(SweepRunning));
     }
-    RemovedTrackSweep(Some(sweeps.requested))
+    RemovedTrackSweep(Some(request))
 }
 
 /// Lets the next request start a sweep when the sweeping task ends early, by a panic or with
-/// its runtime.
+/// its runtime, including a runtime that drops the task before it first runs.
 struct SweepRunning;
 
 impl Drop for SweepRunning {
@@ -361,8 +367,7 @@ impl Drop for SweepRunning {
 }
 
 /// Sweeps until every request is covered, each sweep covering the requests made before it began.
-async fn sweep_removed_tracks() {
-    let running = SweepRunning;
+async fn sweep_removed_tracks(running: SweepRunning) {
     loop {
         let covered = {
             let mut sweeps = REMOVED_TRACK_SWEEPS
