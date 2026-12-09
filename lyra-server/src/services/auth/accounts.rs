@@ -675,7 +675,7 @@ mod tests {
         let code = require_setup_code().await?.expect("a code is drawn");
         let typed = format!(
             " {}-{}-{}\n",
-            &code[..4].to_lowercase(),
+            code[..4].to_lowercase(),
             &code[4..8],
             &code[8..]
         );

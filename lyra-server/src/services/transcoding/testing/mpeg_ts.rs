@@ -24,7 +24,7 @@ pub(super) fn unwrap(ts: &[u8]) -> (Stream, Vec<u8>) {
     let mut pmt_pid = None;
     let mut audio: Option<(u16, Stream)> = None;
     let mut payload = Vec::new();
-    for packet in ts.chunks_exact(PACKET) {
+    for packet in ts.as_chunks::<PACKET>().0 {
         assert_eq!(packet[0], SYNC, "an MPEG-TS sync byte");
         let start = packet[1] & 0x40 != 0;
         let pid = u16::from_be_bytes([packet[1] & 0x1f, packet[2]]);
@@ -41,7 +41,9 @@ pub(super) fn unwrap(ts: &[u8]) -> (Stream, Vec<u8>) {
             let section = section(data);
             // Program number and PID pairs, the first a program's past the network PID.
             pmt_pid = section[8..]
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .find(|entry| u16::from_be_bytes([entry[0], entry[1]]) != 0)
                 .map(|entry| u16::from_be_bytes([entry[2] & 0x1f, entry[3]]));
         } else if Some(pid) == pmt_pid && start && audio.is_none() {

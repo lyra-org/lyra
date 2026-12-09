@@ -19,3 +19,7 @@ time = { workspace = true }
 
 [build-dependencies]
 cc = { workspace = true }
+
+# Bindings to C, which the workspace's forbidden unsafe code rules out.
+[lints.rust]
+unsafe_code = "allow"

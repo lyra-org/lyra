@@ -786,7 +786,7 @@ async fn execute_single_request(options: &HttpRequestOptions) -> HttpResponse {
 
     let body = match read_body(resp, options.max_body_bytes).await {
         Ok(body) => body,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
 
     let mut response = HttpResponse::success(status_code, status_message, headers, cookies, body);
@@ -797,14 +797,14 @@ async fn execute_single_request(options: &HttpRequestOptions) -> HttpResponse {
 async fn read_body(
     mut resp: reqwest::Response,
     max_bytes: Option<usize>,
-) -> Result<Vec<u8>, HttpResponse> {
+) -> Result<Vec<u8>, Box<HttpResponse>> {
     let status = resp.status().as_u16();
     let too_large = |limit: usize| {
-        HttpResponse::error(
+        Box::new(HttpResponse::error(
             "body",
             Some(status),
             format!("response body exceeds {limit} bytes"),
-        )
+        ))
     };
     if let Some(limit) = max_bytes
         && resp
@@ -825,7 +825,7 @@ async fn read_body(
                 body.extend_from_slice(&chunk);
             }
             Ok(None) => return Ok(body),
-            Err(err) => return Err(HttpResponse::from_reqwest_error(err)),
+            Err(err) => return Err(Box::new(HttpResponse::from_reqwest_error(err))),
         }
     }
 }

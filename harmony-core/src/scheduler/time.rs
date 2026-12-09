@@ -174,7 +174,6 @@ mod tests {
 
     use crate::testing::ManualClock;
 
-    use super::*;
     use crate::scheduler::testing::*;
     use crate::scheduler::*;
 

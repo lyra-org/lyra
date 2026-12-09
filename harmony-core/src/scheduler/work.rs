@@ -240,8 +240,6 @@ fn poll_luau_resume(
 mod tests {
     use std::task::Poll;
 
-    use super::*;
-
     use crate::scheduler::*;
 
     #[test]

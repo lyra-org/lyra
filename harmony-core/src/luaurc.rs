@@ -390,7 +390,7 @@ fn string_len(body: &[u8], delimiter: u8) -> Option<usize> {
 }
 
 fn write_string(out: &mut String, text: &str) -> Result<(), LuaurcError> {
-    for delimiter in [b'"', b'\''] {
+    for delimiter in *b"\"'" {
         let mut quoted = Vec::with_capacity(text.len() + 1);
         quoted.extend_from_slice(text.as_bytes());
         quoted.push(delimiter);
