@@ -170,19 +170,42 @@ fn builtin_from_genre(
     tracks_for_genres(db, &weighted, viewer, limit)
 }
 
+const PLAYLIST_SEED_COUNT: usize = 50;
+
+/// Seeds a playlist from entries spread evenly over it, so a long one is neither read in full
+/// for its genres nor stood for by its start alone.
 fn builtin_from_playlist(
     db: &impl DbAccess,
     playlist_db_id: DbId,
     viewer: &MixViewer,
     limit: usize,
 ) -> anyhow::Result<Vec<Track>> {
-    let playlist_tracks = lyra_db::playlists::get_tracks(db, playlist_db_id)?;
-    if playlist_tracks.is_empty() {
+    let edge_ids: Vec<DbId> = lyra_db::playlists::get_tracks(db, playlist_db_id)?
+        .iter()
+        .map(|t| t.edge_id)
+        .collect();
+    if edge_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let edge_ids: Vec<DbId> = playlist_tracks.iter().map(|t| t.edge_id).collect();
-    let track_ids = lyra_db::playlists::resolve_edge_targets(db, &edge_ids)?;
-    builtin_from_seed_track_ids(db, &track_ids, viewer, limit)
+    let seed_edge_ids = evenly_spaced(&edge_ids, PLAYLIST_SEED_COUNT);
+    let seed_track_ids = lyra_db::playlists::resolve_edge_targets(db, &seed_edge_ids)?;
+    let seed_genres = collect_genres_from_track_ids(db, &seed_track_ids)?;
+    if seed_genres.is_empty() {
+        let track_ids = lyra_db::playlists::resolve_edge_targets(db, &edge_ids)?;
+        return fallback_from_seed_track_ids(db, &track_ids, viewer, limit);
+    }
+    let weighted = expand_and_weight(db, &seed_genres)?;
+    tracks_for_genres(db, &weighted, viewer, limit)
+}
+
+/// At most `count` of `items` in order, evenly spaced from the first.
+fn evenly_spaced<T: Copy>(items: &[T], count: usize) -> Vec<T> {
+    if items.len() <= count {
+        return items.to_vec();
+    }
+    (0..count)
+        .map(|index| items[index * items.len() / count])
+        .collect()
 }
 
 const RECENT_LISTEN_COUNT: usize = 50;
@@ -360,15 +383,24 @@ fn builtin_from_seed_track_ids(
 
     let seed_genres = collect_genres_from_track_ids(db, track_ids)?;
     if seed_genres.is_empty() {
-        let tracks_by_id = lyra_db::tracks::get_by_ids(db, track_ids)?;
-        let tracks = track_ids
-            .iter()
-            .filter_map(|id| tracks_by_id.get(id).cloned())
-            .collect();
-        return fallback_from_seed_tracks(db, tracks, viewer, limit);
+        return fallback_from_seed_track_ids(db, track_ids, viewer, limit);
     }
     let weighted = expand_and_weight(db, &seed_genres)?;
     tracks_for_genres(db, &weighted, viewer, limit)
+}
+
+fn fallback_from_seed_track_ids(
+    db: &impl DbAccess,
+    track_ids: &[DbId],
+    viewer: &MixViewer,
+    limit: usize,
+) -> anyhow::Result<Vec<Track>> {
+    let tracks_by_id = lyra_db::tracks::get_by_ids(db, track_ids)?;
+    let tracks = track_ids
+        .iter()
+        .filter_map(|id| tracks_by_id.get(id).cloned())
+        .collect();
+    fallback_from_seed_tracks(db, tracks, viewer, limit)
 }
 
 fn fallback_from_seed_tracks(
@@ -504,7 +536,10 @@ fn cap_per_artist(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::mix::DEFAULT_LIMIT;
+    use crate::services::mix::{
+        DEFAULT_LIMIT,
+        MAX_LIMIT,
+    };
     use lyra_db::DbAccessMut;
     use lyra_db::{
         fixtures::{
@@ -1189,6 +1224,68 @@ mod tests {
         assert!(titles.contains("Other Rock Track"));
         assert!(titles.contains("Other Jazz Track"));
         assert!(!titles.contains("Pop Track"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn from_playlist_seeds_a_long_playlist_from_entries_spread_over_it() -> anyhow::Result<()> {
+        use lyra_db::playlists::{
+            self,
+            Playlist,
+        };
+
+        let mut db = new_test_db()?;
+        let user_id = insert_user(&mut db)?;
+        let genre_release = |db: &mut _, name: &str| -> anyhow::Result<(DbId, DbId)> {
+            let genre = genres::resolve_by_name(db, name)?;
+            let held = insert_release(db, &format!("Playlist {name}"))?;
+            genres::link_to_release(db, genre, held)?;
+            let other = insert_release(db, &format!("Other {name}"))?;
+            genres::link_to_release(db, genre, other)?;
+            let other_track = insert_track(db, &format!("Other {name} Track"))?;
+            lyra_db::fixtures::link_track(db, other, other_track)?;
+            Ok((genre, held))
+        };
+        let (rock_id, rock) = genre_release(&mut db, "Rock")?;
+        let (jazz_id, jazz) = genre_release(&mut db, "Jazz")?;
+        let (pop_id, pop) = genre_release(&mut db, "Pop")?;
+        assert!(
+            !genres::expand_related(&db, &[rock_id, jazz_id], 2)?
+                .iter()
+                .any(|(id, _)| *id == pop_id),
+            "fixture invariant broken: Pop is reachable from Rock or Jazz at depth 2"
+        );
+
+        let playlist = Playlist {
+            db_id: None,
+            id: lyra_db::nanoid(),
+            name: "Long Mix Seed".to_string(),
+            description: None,
+            is_public: Some(true),
+            created_at_ms: Some(0),
+            updated_at_ms: Some(0),
+            revision: 1,
+            created_request_id: None,
+        };
+        let playlist_db_id = playlists::create(&mut db, &playlist, user_id, &[])?;
+        // Twice the seed count, so every other entry seeds: Pop sits on one that doesn't.
+        for index in 0..PLAYLIST_SEED_COUNT * 2 {
+            let release = match index {
+                1 => pop,
+                _ if index < PLAYLIST_SEED_COUNT => rock,
+                _ => jazz,
+            };
+            let track = insert_track(&mut db, &format!("Entry {index}"))?;
+            lyra_db::fixtures::link_track(&mut db, release, track)?;
+            playlists::add_track(&mut db, playlist_db_id, track)?;
+        }
+
+        let result = builtin_from_playlist(&db, playlist_db_id, &MixViewer::default(), MAX_LIMIT)?;
+        let titles: HashSet<&str> = result.iter().map(|t| t.track_title.as_str()).collect();
+        assert!(titles.contains("Other Rock Track"));
+        assert!(titles.contains("Other Jazz Track"));
+        assert!(!titles.contains("Other Pop Track"));
 
         Ok(())
     }
