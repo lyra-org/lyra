@@ -2,8 +2,8 @@
   "schema_version": 1,
   "id": "jellyfin",
   "name": "Jellyfin Compatibility",
-  "version": "0.0.11",
-  "lyra": "0.0.3-dev.3",
+  "version": "0.0.12",
+  "lyra": "0.0.3-dev.4",
   "description": "Plugin for creating Jellyfin-compatible routes",
   "entrypoint": "init.luau",
   "scopes": [
