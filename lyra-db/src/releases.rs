@@ -443,9 +443,20 @@ pub(crate) fn holding_track(
     db: &impl super::DbAccess,
     track_db_id: DbId,
 ) -> anyhow::Result<Vec<Release>> {
+    let holders = track_holder_ids(db, track_db_id)?;
+    let mut releases = super::graph::bulk_fetch_typed::<Release>(db, holders.clone(), "Release")?;
+    Ok(holders
+        .into_iter()
+        .filter_map(|holder| releases.remove(&holder))
+        .collect())
+}
+
+/// The nodes owning the track, each once: its releases, and any other kind of owner.
+fn track_holder_ids(db: &impl super::DbAccess, track_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
     // Every listen of the track leads to it as well, and telling a release from a listen means
     // reading the node. A release's edge is the owned one, and listens' edges hold nothing.
-    let holders = db
+    let mut seen = HashSet::new();
+    Ok(db
         .exec(
             QueryBuilder::search()
                 .to(track_db_id)
@@ -458,11 +469,7 @@ pub(crate) fn holding_track(
         .elements
         .into_iter()
         .map(|edge| edge.from)
-        .collect::<Vec<_>>();
-    let mut releases = super::graph::bulk_fetch_typed::<Release>(db, holders.clone(), "Release")?;
-    Ok(holders
-        .into_iter()
-        .filter_map(|holder| releases.remove(&holder))
+        .filter(|holder| seen.insert(*holder))
         .collect())
 }
 
@@ -471,91 +478,41 @@ pub fn get_by_tracks(
     db: &impl DbAccess,
     track_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<Release>>> {
-    const SMALL_TRACK_BATCH_THRESHOLD: usize = 32;
-
+    let mut related: HashMap<DbId, Vec<Release>> = HashMap::new();
     let mut unique_track_db_ids = Vec::new();
-    let mut seen_track_db_ids = HashSet::new();
     for track_db_id in track_db_ids {
-        if track_db_id.0 <= 0 {
-            continue;
-        }
-        if seen_track_db_ids.insert(*track_db_id) {
+        if track_db_id.0 > 0 && related.insert(*track_db_id, Vec::new()).is_none() {
             unique_track_db_ids.push(*track_db_id);
         }
     }
 
-    let mut related: HashMap<DbId, Vec<Release>> = unique_track_db_ids
-        .iter()
-        .copied()
-        .map(|track_db_id| (track_db_id, Vec::new()))
-        .collect();
-    let unique_track_db_ids = super::graph::existing_ids(db, &unique_track_db_ids, "Track")?;
-    if unique_track_db_ids.is_empty() {
-        return Ok(related);
+    let mut holders_by_track = Vec::new();
+    let mut holder_ids = Vec::new();
+    let mut seen_holder_ids = HashSet::new();
+    for track_db_id in super::graph::existing_ids(db, &unique_track_db_ids, "Track")? {
+        let holders = track_holder_ids(db, track_db_id)?;
+        holder_ids.extend(
+            holders
+                .iter()
+                .copied()
+                .filter(|holder| seen_holder_ids.insert(*holder)),
+        );
+        holders_by_track.push((track_db_id, holders));
     }
-
-    if unique_track_db_ids.len() <= SMALL_TRACK_BATCH_THRESHOLD {
-        for track_db_id in unique_track_db_ids {
-            let track_releases = holding_track(db, track_db_id)?;
-            let Some(owner_related) = related.get_mut(&track_db_id) else {
-                continue;
-            };
-            let mut seen_release_db_ids = HashSet::new();
-            for release in track_releases {
-                let Some(release_db_id) = release.db_id.clone().map(DbId::from) else {
-                    owner_related.push(release);
-                    continue;
-                };
-                if seen_release_db_ids.insert(release_db_id) {
-                    owner_related.push(release);
-                }
-            }
-        }
-        return Ok(related);
-    }
-
-    let mut related_ids_by_track: HashMap<DbId, Vec<DbId>> = unique_track_db_ids
-        .iter()
-        .copied()
-        .map(|track_db_id| (track_db_id, Vec::new()))
-        .collect();
-    let mut all_related_ids = Vec::new();
-    let mut seen_related_ids = HashSet::new();
-
-    // One traversal from the releases root costs less than a search per track, whose inbound
-    // edges include every listen of it.
-    for edge in roots::member_edges(db, Root::Releases)? {
-        let Some(track_related_ids) = related_ids_by_track.get_mut(&edge.to) else {
-            continue;
-        };
-        if track_related_ids.contains(&edge.from) {
-            continue;
-        }
-        track_related_ids.push(edge.from);
-        if seen_related_ids.insert(edge.from) {
-            all_related_ids.push(edge.from);
-        }
-    }
-
-    if all_related_ids.is_empty() {
+    if holder_ids.is_empty() {
         return Ok(related);
     }
 
     let releases_by_id: HashMap<DbId, Release> =
-        super::graph::bulk_fetch_typed(db, all_related_ids, "Release")?;
-
-    for track_db_id in unique_track_db_ids {
-        let Some(owner_related) = related.get_mut(&track_db_id) else {
-            continue;
-        };
-        let Some(track_related_ids) = related_ids_by_track.remove(&track_db_id) else {
-            continue;
-        };
-        for related_id in track_related_ids {
-            if let Some(release) = releases_by_id.get(&related_id) {
-                owner_related.push(release.clone());
-            }
-        }
+        super::graph::bulk_fetch_typed(db, holder_ids, "Release")?;
+    for (track_db_id, holders) in holders_by_track {
+        related.insert(
+            track_db_id,
+            holders
+                .into_iter()
+                .filter_map(|holder| releases_by_id.get(&holder).cloned())
+                .collect(),
+        );
     }
 
     Ok(related)
@@ -725,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn get_by_tracks_answers_small_and_large_batches_alike() -> anyhow::Result<()> {
+    fn get_by_tracks_answers_batches_of_any_size_alike() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let first = insert_release(&mut db, "First")?;
         let second = insert_release(&mut db, "Second")?;
