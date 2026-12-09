@@ -1,4 +1,5 @@
 [
+  { "commit": "0a2c4d34bf4ef1f1b61abcbb821711530054595f", "lyra": "0.0.3-dev.4" },
   { "commit": "7e16975f7fdfd23b35a6759890076761e3a97d1b", "lyra": "0.0.3-dev.3" },
   { "commit": "61259ff6d93d473d4548681c34b996cf86f264f9", "lyra": "0.0.3-dev.2" },
   { "commit": "483d2c82449e0eac9b311d0c55b4d77086dd3f50", "lyra": "0.0.3-dev.1" },
