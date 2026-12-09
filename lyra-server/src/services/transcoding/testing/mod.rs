@@ -328,6 +328,7 @@ pub(crate) const INPUTS: &[Input] = &[
     input("mp3-cbr.mp3", Sweep, 44_100, 2, 44_100),
     input("mp3-vbr.mp3", Sweep, 44_100, 2, 44_100),
     input("mp3-vbr-unindexed.mp3", Sweep, 44_100, 2, 88_200),
+    input("mp3-untagged.mp3", Sweep, 44_100, 2, 44_100),
     input("noise.mp3", Noise, 44_100, 1, 44_100),
     input("aac.aac", Sweep, 44_100, 2, 44_100),
     input("aac.m4a", Sweep, 44_100, 2, 44_100),

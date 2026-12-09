@@ -192,6 +192,14 @@ sweep, 44100 Hz, 2 channels, 88200 frames, raw s16
 
     lame --quiet -r -s 44.1 --bitwidth 16 --signed --little-endian -m j -V 4 -t mp3-vbr-unindexed.mp3.raw mp3-vbr-unindexed.mp3
 
+### mp3-untagged.mp3
+
+sweep, 44100 Hz, 2 channels, 44100 frames, raw s16
+
+    lame --quiet -r -s 44.1 --bitwidth 16 --signed --little-endian -m j -b 320 --cbr --nores -t --resample 44.1 mp3-untagged.mp3.raw mp3-untagged.mp3.320.mp3
+    lame --quiet -r -s 44.1 --bitwidth 16 --signed --little-endian -m j -b 96 --cbr --nores -t --resample 44.1 mp3-untagged.mp3.raw mp3-untagged.mp3.96.mp3
+    then the first 20 frames of the 320 kbps stream and the rest of the 96 kbps one, by generate.py
+
 ### noise.mp3
 
 noise, 44100 Hz, 1 channels, 44100 frames, raw s16

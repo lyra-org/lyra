@@ -120,9 +120,10 @@ FFMPEG_OUTPUT = ["-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bi
 
 
 # name: (signal, rate, channels, frames, raw format, encoder, encoder arguments). A retimed
-# fixture's arguments name the fixture it copies, which comes before it, and the factor. A
-# FLAC-in-MP4 fixture's are flac's arguments and the time in seconds that FFmpeg's edit starts
-# it from.
+# fixture's arguments name the fixture it copies, which comes before it, and the factor. A spliced
+# fixture's are two constant MP3 bitrates in kbps and how many frames of the first lead it. A
+# FLAC-in-MP4 fixture's are flac's arguments and the time in seconds that FFmpeg's edit starts it
+# from.
 FIXTURES = {
     "pcm-s16.wav": ("sweep", 44100, 2, 4410, "s16", "ffmpeg", ["-c:a", "pcm_s16le"]),
     "pcm-s24.wav": ("sweep", 44100, 2, 4410, "s24", "ffmpeg", ["-c:a", "pcm_s24le"]),
@@ -153,6 +154,9 @@ FIXTURES = {
     "mp3-cbr.mp3": ("sweep", 44100, 2, 44100, "s16", "lame", ["-b", "128", "--cbr"]),
     "mp3-vbr.mp3": ("sweep", 44100, 2, 44100, "s16", "lame", ["-V", "4"]),
     "mp3-vbr-unindexed.mp3": ("sweep", 44100, 2, 88200, "s16", "lame", ["-V", "4", "-t"]),
+
+
+    "mp3-untagged.mp3": ("sweep", 44100, 2, 44100, "s16", "splice", [320, 96, 20]),
     "noise.mp3": ("noise", 44100, 1, 44100, "s16", "lame", ["-b", "96", "--cbr"]),
     "aac.aac": ("sweep", 44100, 2, 44100, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "128k", "-f", "adts"]),
     "aac.m4a": ("sweep", 44100, 2, 44100, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "128k", "-metadata", "title=fixture", "-f", "ipod"]),
@@ -217,11 +221,22 @@ def encode(name, spec, scratch):
             *FFMPEG_OUTPUT, "-c:a", "copy", "-f", "mp4", out,
         ], commands)
     elif encoder == "lame":
-        mode = "m" if channels == 1 else "j"
-        run([
-            "lame", "--quiet", "-r", "-s", str(rate / 1000), "--bitwidth", "16",
-            "--signed", "--little-endian", "-m", mode, *args, raw, out,
-        ], commands)
+        run(lame(raw, rate, channels, args, out), commands)
+    elif encoder == "splice":
+        first, rest, lead = args
+        parts = []
+        for kbps in (first, rest):
+            part = os.path.join(scratch, f"{name}.{kbps}.mp3")
+            # Without the bit reservoir each frame stands alone, and without a resample both
+            # streams keep the input's rate.
+            options = ["-b", str(kbps), "--cbr", "--nores", "-t", "--resample", str(rate / 1000)]
+            run(lame(raw, rate, channels, options, part), commands)
+            with open(part, "rb") as file:
+                parts.append(mp3_frames(file.read()))
+        with open(out, "wb") as file:
+            file.write(b"".join(parts[0][:lead] + parts[1][lead:]))
+        commands.append(f"then the first {lead} frames of the {first} kbps stream and the rest of "
+                        f"the {rest} kbps one, by {os.path.basename(__file__)}")
     elif encoder == "wavpack":
         run([
             "wavpack", "-q", "-y", f"--raw-pcm={rate},16s,{channels},le", raw, "-o", out,
@@ -363,6 +378,28 @@ def flac(raw, rate, channels, sample_format, args, out):
         f"--channels={channels}", f"--bps={bits}", f"--sample-rate={rate}", *args,
         "-o", out, raw,
     ]
+
+
+def lame(raw, rate, channels, args, out):
+    mode = "m" if channels == 1 else "j"
+    return [
+        "lame", "--quiet", "-r", "-s", str(rate / 1000), "--bitwidth", "16",
+        "--signed", "--little-endian", "-m", mode, *args, raw, out,
+    ]
+
+
+def mp3_frames(data):
+    """The frames of an MPEG-1 Layer III stream at 44.1 kHz with no tags."""
+    bitrates = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+    frames = []
+    position = 0
+    while position < len(data):
+        header = struct.unpack(">I", data[position:position + 4])[0]
+        assert header >> 21 == 0x7FF and (header >> 10) & 3 == 0, "a 44.1 kHz MPEG-1 frame"
+        size = 144_000 * bitrates[(header >> 12) & 15] // 44_100 + ((header >> 9) & 1)
+        frames.append(data[position:position + size])
+        position += size
+    return frames
 
 
 def boxes(data, start, end):

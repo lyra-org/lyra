@@ -116,6 +116,13 @@ async fn mp3_cbr_with_a_lame_header() -> anyhow::Result<()> {
     check_lossy("mp3-cbr.mp3", Length::Exact, 22.0).await
 }
 
+/// Without a header counting its frames, an MP3 keeps its encoder's priming and is read to its
+/// end, not to the length its first frames suggest.
+#[tokio::test(flavor = "multi_thread")]
+async fn mp3_without_a_header() -> anyhow::Result<()> {
+    check_lossy("mp3-untagged.mp3", Length::Primed(1_105), 22.0).await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn aac_in_adts_keeps_its_priming() -> anyhow::Result<()> {
     check_lossy("aac.aac", Length::Primed(1_024), 28.0).await
