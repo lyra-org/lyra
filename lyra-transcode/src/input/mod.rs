@@ -210,6 +210,11 @@ impl Source {
                 MediaSourceStream::new(Box::new(source), Default::default()),
             )
         };
+        // lofty takes Ogg FLAC for MPEG audio, whose sync word its frames' resembles.
+        let file_type = match file_type {
+            FileType::Mpeg if head.starts_with(b"OggS") => FileType::Flac,
+            file_type => file_type,
+        };
         // An ADTS stream's first frame, read apart from the reader, which keeps neither its
         // profile nor a program_config_element() in place of a channel configuration.
         let adts_frame = match file_type {
@@ -834,6 +839,24 @@ mod tests {
             let probed = probe_audio(&asset(name)).expect("reads");
             assert_eq!((probed.codec, probed.channels), (codec, channels), "{name}");
         }
+    }
+
+    #[test]
+    fn ogg_flac_reads_as_flac() {
+        let dir = crate::job::tests::scratch("ogg-flac-input");
+        let pcm = dir.join("tone.wav");
+        crate::job::tests::wav(&pcm, 44_100, &crate::job::tests::tone(44_100, 4_410));
+        let ogg = dir.join("tone.oga");
+        let output = crate::Output::seekable(File::create(&ogg).expect("an Ogg file"))
+            .audio_format(crate::AudioFormat::Ogg)
+            .codec(crate::AudioCodec::Flac);
+        crate::Transcode::new(&pcm, output)
+            .start()
+            .expect("valid output")
+            .wait()
+            .expect("Ogg FLAC encodes");
+        let probed = probe_audio(&ogg).expect("reads");
+        assert_eq!((probed.codec, probed.channels), (ProbedCodec::Flac, 1));
     }
 
     /// The position of each run of audio the source decodes to, and its frames.
