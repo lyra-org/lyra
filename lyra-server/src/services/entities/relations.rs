@@ -22,6 +22,7 @@ use lyra_db::{
 };
 
 use super::{
+    CreditInheritance,
     ResolvedCreditedArtist,
     TrackArtistContext,
     TrackCreditedArtistContext,
@@ -160,18 +161,17 @@ pub(crate) fn track_artists_for_release(
     resolve_track_artists_with_context(db, track_ids, &ctx)
 }
 
-pub(crate) fn track_credited_artists_by_track(
+/// The credited artists of each track; a track without credits of its own inherits those of
+/// `release_id` alone.
+pub(crate) fn track_credited_artists_for_release(
     db: &impl DbAccess,
     track_ids: &[DbId],
-    releases_by_track: Option<&HashMap<DbId, Vec<Release>>>,
+    release_id: DbId,
     credited_artists_by_release: Option<&HashMap<DbId, Vec<ResolvedCreditedArtist>>>,
-    scope_release_id: Option<DbId>,
 ) -> anyhow::Result<HashMap<DbId, Vec<ResolvedCreditedArtist>>> {
     let ctx = TrackCreditedArtistContext {
-        releases_by_track,
+        inherit_from: CreditInheritance::Release(release_id),
         credited_artists_by_release,
-        scope_release_id,
-        viewer: None,
     };
     resolve_track_credited_artists_with_context(db, track_ids, &ctx)
 }
@@ -186,10 +186,11 @@ pub(crate) fn visible_track_credited_artists_by_track(
     releases_by_track: Option<&HashMap<DbId, Vec<Release>>>,
 ) -> anyhow::Result<HashMap<DbId, Vec<ResolvedCreditedArtist>>> {
     let ctx = TrackCreditedArtistContext {
-        releases_by_track,
+        inherit_from: match releases_by_track {
+            Some(releases_by_track) => CreditInheritance::Releases(releases_by_track),
+            None => CreditInheritance::Visible(viewer),
+        },
         credited_artists_by_release: None,
-        scope_release_id: None,
-        viewer: Some(viewer),
     };
     resolve_track_credited_artists_with_context(db, track_ids, &ctx)
 }

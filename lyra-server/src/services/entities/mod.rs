@@ -564,16 +564,21 @@ pub(crate) struct TrackArtistContext<'a> {
     pub(crate) scope_release_id: Option<DbId>,
 }
 
-#[derive(Default)]
+/// Where a track without credits of its own inherits them from.
+#[derive(Clone, Copy)]
+pub(crate) enum CreditInheritance<'a> {
+    /// This release alone, so credits of the track's other releases stay out.
+    Release(DbId),
+    /// The releases given for each track.
+    Releases(&'a HashMap<DbId, Vec<Release>>),
+    /// The releases this viewer sees, read from the catalog index; the caller must not call it
+    /// from a write that already wrote.
+    Visible(&'a crate::services::catalog::Viewer),
+}
+
 pub(crate) struct TrackCreditedArtistContext<'a> {
-    pub(crate) releases_by_track: Option<&'a HashMap<DbId, Vec<Release>>>,
+    pub(crate) inherit_from: CreditInheritance<'a>,
     pub(crate) credited_artists_by_release: Option<&'a HashMap<DbId, Vec<ResolvedCreditedArtist>>>,
-    /// When set, the release fallback only considers this specific release,
-    /// preventing credits from other releases bleeding into the response.
-    pub(crate) scope_release_id: Option<DbId>,
-    /// When set and `releases_by_track` is not, tracks inherit only from the releases this
-    /// viewer sees, read from the catalog index; the caller must not call it from a write that already wrote.
-    pub(crate) viewer: Option<&'a crate::services::catalog::Viewer>,
 }
 
 pub(crate) fn resolve_track_artists_with_context(
@@ -721,49 +726,43 @@ pub(crate) fn resolve_track_credited_artists_with_context(
         return normalize_credited_artist_map(db, artists_by_track);
     }
 
-    // Scoped path: fallback artists come from a single known release, so we
-    // skip the per-track release lookup and only fetch that release's artists
-    // (if not already in context).
-    if let Some(scope_id) = ctx.scope_release_id {
-        let fetched;
-        let scope_artists: Option<&Vec<ResolvedCreditedArtist>> = match ctx
-            .credited_artists_by_release
-            .and_then(|pre| pre.get(&scope_id))
-        {
-            Some(artists) => Some(artists),
-            None => {
-                fetched = resolve_release_credited_artists(db, scope_id)?;
-                Some(&fetched)
-            }
-        };
-
-        for track_id in unresolved {
-            let mut artists = artists_by_track.remove(&track_id).unwrap_or_default();
-            if artists.is_empty()
-                && let Some(release_artists) = scope_artists
-            {
-                artists.extend(release_artists.clone());
-            }
-            artists_by_track.insert(track_id, artists);
-        }
-
-        for track_id in track_ids {
-            artists_by_track.entry(track_id).or_default();
-        }
-
-        return normalize_credited_artist_map(db, artists_by_track);
-    }
-
-    // Unscoped path: a track may belong to multiple releases; pull artists from
-    // all of them and dedupe.
     let fetched_releases_by_track;
-    let releases_by_track: &HashMap<DbId, Vec<Release>> = match ctx.releases_by_track {
-        Some(pre) => pre,
-        None => {
-            fetched_releases_by_track = match ctx.viewer {
-                Some(viewer) => relations::visible_releases_by_track(db, viewer, &unresolved)?,
-                None => lyra_db::releases::get_by_tracks(db, &unresolved)?,
+    let releases_by_track: &HashMap<DbId, Vec<Release>> = match ctx.inherit_from {
+        // The release's artists are all that is read; the tracks' other releases are not looked
+        // up.
+        CreditInheritance::Release(scope_id) => {
+            let fetched;
+            let scope_artists: Option<&Vec<ResolvedCreditedArtist>> = match ctx
+                .credited_artists_by_release
+                .and_then(|pre| pre.get(&scope_id))
+            {
+                Some(artists) => Some(artists),
+                None => {
+                    fetched = resolve_release_credited_artists(db, scope_id)?;
+                    Some(&fetched)
+                }
             };
+
+            for track_id in unresolved {
+                let mut artists = artists_by_track.remove(&track_id).unwrap_or_default();
+                if artists.is_empty()
+                    && let Some(release_artists) = scope_artists
+                {
+                    artists.extend(release_artists.clone());
+                }
+                artists_by_track.insert(track_id, artists);
+            }
+
+            for track_id in track_ids {
+                artists_by_track.entry(track_id).or_default();
+            }
+
+            return normalize_credited_artist_map(db, artists_by_track);
+        }
+        CreditInheritance::Releases(releases_by_track) => releases_by_track,
+        CreditInheritance::Visible(viewer) => {
+            fetched_releases_by_track =
+                relations::visible_releases_by_track(db, viewer, &unresolved)?;
             &fetched_releases_by_track
         }
     };
@@ -1143,10 +1142,8 @@ mod benches {
 
         b.iter(|| {
             let ctx = TrackCreditedArtistContext {
-                releases_by_track: None,
+                inherit_from: CreditInheritance::Release(release_id),
                 credited_artists_by_release: None,
-                scope_release_id: Some(release_id),
-                viewer: None,
             };
             resolve_track_credited_artists_with_context(&db, &track_ids, &ctx).unwrap()
         });

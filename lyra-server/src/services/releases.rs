@@ -112,12 +112,11 @@ pub(crate) fn list_details_for_releases(
             .map(|m| m.get(&release_db_id).cloned().unwrap_or_default());
         let track_artists = if includes.track_artists {
             let track_ids = relations::db_ids_from_tracks(&release_tracks);
-            Some(relations::track_credited_artists_by_track(
+            Some(relations::track_credited_artists_for_release(
                 db,
                 &track_ids,
-                None,
+                release_db_id,
                 artists_by_release.as_ref(),
-                Some(release_db_id),
             )?)
         } else {
             None

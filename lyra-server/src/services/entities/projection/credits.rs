@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use agdb::DbId;
 
 use crate::services::entities::{
+    CreditInheritance,
     CreditedArtistProjectionInfo,
     ResolvedCreditedArtist,
     TrackCreditedArtistContext,
@@ -43,7 +44,7 @@ pub(super) fn prefetch_by_owner(
     db: &impl DbAccess,
     release_ids: &[DbId],
     track_ids: &[DbId],
-    releases_by_track: Option<&HashMap<DbId, Vec<Release>>>,
+    releases_by_track: &HashMap<DbId, Vec<Release>>,
 ) -> anyhow::Result<HashMap<DbId, Vec<CreditedArtistProjectionInfo>>> {
     let credit_release_ids = release_ids_for_prefetch(release_ids, releases_by_track);
     let credited_artists_by_release = if credit_release_ids.is_empty() {
@@ -56,10 +57,8 @@ pub(super) fn prefetch_by_owner(
         HashMap::new()
     } else {
         let ctx = TrackCreditedArtistContext {
-            releases_by_track,
+            inherit_from: CreditInheritance::Releases(releases_by_track),
             credited_artists_by_release: Some(&credited_artists_by_release),
-            scope_release_id: None,
-            viewer: None,
         };
         resolve_track_credited_artists_with_context(db, track_ids, &ctx)?
     };
@@ -77,15 +76,13 @@ pub(super) fn prefetch_by_owner(
 
 fn release_ids_for_prefetch(
     release_ids: &[DbId],
-    releases_by_track: Option<&HashMap<DbId, Vec<Release>>>,
+    releases_by_track: &HashMap<DbId, Vec<Release>>,
 ) -> Vec<DbId> {
     let mut ids = release_ids.to_vec();
-    if let Some(releases_by_track) = releases_by_track {
-        for releases in releases_by_track.values() {
-            for release in releases {
-                if let Some(release_id) = release.db_id.clone().map(DbId::from) {
-                    ids.push(release_id);
-                }
+    for releases in releases_by_track.values() {
+        for release in releases {
+            if let Some(release_id) = release.db_id.clone().map(DbId::from) {
+                ids.push(release_id);
             }
         }
     }

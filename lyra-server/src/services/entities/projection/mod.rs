@@ -766,11 +766,13 @@ pub(crate) fn project_entities(
         None
     };
     let credits_by_owner = if has_include(EntityInclude::Credits) {
+        // The releases were looked up unless there are no tracks to hold.
+        let of_no_tracks = HashMap::new();
         Some(credits::prefetch_by_owner(
             db,
             &release_ids,
             &track_ids,
-            releases_by_track.as_ref(),
+            releases_by_track.as_ref().unwrap_or(&of_no_tracks),
         )?)
     } else {
         None
