@@ -29,7 +29,7 @@ async fn a_sample_rate_cap_resamples_flac() -> anyhow::Result<()> {
         },
     )
     .await?;
-    delivered.assert_stream("flac", "flac", 48_000, 2);
+    delivered.assert_stream(Container::Flac, Codec::Flac, 48_000, 2);
     delivered.assert_bits(24);
     delivered.assert_audio(track, Length::Exact, Lossy(80.0));
     Ok(())
@@ -144,7 +144,7 @@ async fn stereo_mixes_down_to_mono() -> anyhow::Result<()> {
         },
     )
     .await?;
-    delivered.assert_stream("flac", "flac", 44_100, 1);
+    delivered.assert_stream(Container::Flac, Codec::Flac, 44_100, 1);
     assert_mix(&delivered, track, &[&[0, 1]], &[], 60.0);
     Ok(())
 }
@@ -160,7 +160,7 @@ async fn surround_mixes_down_to_stereo() -> anyhow::Result<()> {
         },
     )
     .await?;
-    delivered.assert_stream("flac", "flac", 48_000, 2);
+    delivered.assert_stream(Container::Flac, Codec::Flac, 48_000, 2);
     // 5.1 in file order: front left, front right, center, LFE, back left, back right.
     assert_mix(&delivered, track, &[&[0, 2, 4], &[1, 2, 5]], &[3], 60.0);
     Ok(())

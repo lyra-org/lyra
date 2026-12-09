@@ -4,16 +4,18 @@
 // www.meshiplaw.com/lyra.
 
 //! What tests of transcoded audio check it against: the inputs under `tests/assets/transcoding`,
-//! the signals `generate.py` there made them from, and FFmpeg's `ffprobe` and `ffmpeg` programs,
-//! which read outputs back. A test that needs either program fails when it is not on `PATH`.
+//! the signals `generate.py` there made them from, and a reader of the outputs: Symphonia's,
+//! aac-decoder's and ropus's decoders, read directly. Under the `ffmpeg` feature, FFmpeg's
+//! `ffprobe` and `ffmpeg` programs read outputs back instead, and the two readers must agree.
 
-use std::{
-    ffi::OsStr,
-    path::{
-        Path,
-        PathBuf,
-    },
-    process::Command,
+#[cfg(feature = "ffmpeg")]
+mod ffmpeg;
+mod mpeg_ts;
+mod native;
+
+use std::path::{
+    Path,
+    PathBuf,
 };
 
 /// The directory holding the inputs.
@@ -363,96 +365,68 @@ impl Input {
     }
 }
 
-/// Runs one of FFmpeg's programs, failing the test when it is missing or fails.
-fn run_tool(program: &str, args: &[&OsStr]) -> Vec<u8> {
-    let output = match Command::new(program).args(args).output() {
-        Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => panic!(
-            "transcoding tests read audio back with FFmpeg's `{program}` program, which is not \
-             on PATH"
-        ),
-        Err(error) => panic!("`{program}` could not run: {error}"),
-    };
-    assert!(
-        output.status.success(),
-        "`{program} {}` failed: {}",
-        args.iter()
-            .map(|arg| arg.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" "),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output.stdout
+/// The container of an audio file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Container {
+    /// AAC in ADTS frames.
+    Adts,
+    Aiff,
+    Flac,
+    Mp3,
+    /// MP4, fragmented or not.
+    Mp4,
+    MpegTs,
+    Ogg,
+    Wav,
 }
 
-/// An audio file's first audio stream, as `ffprobe` reads it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Probed {
-    /// The demuxer's names, such as `mov,mp4,m4a,3gp,3g2,mj2` or `ogg`.
-    pub(crate) container: String,
-    pub(crate) codec: String,
-    pub(crate) sample_rate: u32,
-    pub(crate) channels: usize,
-    /// The bits per sample of integer audio, when the stream records them.
-    pub(crate) bits: Option<u32>,
-    /// The codec's profile, such as `HE-AAC`, where it has one.
-    pub(crate) profile: Option<String>,
+/// The codec of an audio stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Codec {
+    Aac,
+    Alac,
+    Flac,
+    Mp3,
+    Opus,
+    Vorbis,
+    PcmS16Be,
+    PcmS16Le,
+    PcmS24Le,
 }
 
-/// `path` as the input of one of FFmpeg's programs, read with the demuxer it detects or with
-/// `demuxer`, which a stream too short for detection needs.
-fn input_args<'a>(path: &'a Path, demuxer: Option<&'a str>) -> Vec<&'a OsStr> {
-    let mut args: Vec<&OsStr> =
-        demuxer.map_or_else(Vec::new, |demuxer| vec!["-f".as_ref(), demuxer.as_ref()]);
-    args.extend(["-i".as_ref(), path.as_os_str()]);
-    args
-}
-
-pub(crate) fn probe(path: &Path, demuxer: Option<&str>) -> Probed {
-    let stdout = run_tool(
-        "ffprobe",
-        &[
-            &["-v".as_ref(), "error".as_ref()],
-            input_args(path, demuxer).as_slice(),
-            &[
-                "-select_streams".as_ref(),
-                "a:0".as_ref(),
-                "-show_entries".as_ref(),
-                "format=format_name:stream=codec_name,profile,sample_rate,channels,bits_per_raw_sample,bits_per_sample"
-                    .as_ref(),
-                "-of".as_ref(),
-                "json".as_ref(),
-            ],
-        ]
-        .concat(),
-    );
-    let json: serde_json::Value = serde_json::from_slice(&stdout).expect("ffprobe writes JSON");
-    let stream = &json["streams"][0];
-    let number = |value: &serde_json::Value| -> Option<u64> {
-        value
-            .as_u64()
-            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
-            .filter(|number| *number > 0)
-    };
-    Probed {
-        container: json["format"]["format_name"]
-            .as_str()
-            .expect("a format name")
-            .to_string(),
-        codec: stream["codec_name"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{} has no audio stream", path.display()))
-            .to_string(),
-        sample_rate: number(&stream["sample_rate"]).expect("a sample rate") as u32,
-        channels: number(&stream["channels"]).expect("a channel count") as usize,
-        bits: number(&stream["bits_per_raw_sample"])
-            .or_else(|| number(&stream["bits_per_sample"]))
-            .map(|bits| bits as u32),
-        profile: stream["profile"].as_str().map(str::to_string),
+impl Codec {
+    /// Whether every decoder decodes the stream to the same samples.
+    pub(crate) fn lossless(self) -> bool {
+        matches!(
+            self,
+            Self::Alac | Self::Flac | Self::PcmS16Be | Self::PcmS16Le | Self::PcmS24Le
+        )
     }
 }
 
-/// An audio file's first audio stream decoded by `ffmpeg`, as interleaved 32-bit samples.
+/// The profile of an AAC stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Profile {
+    AacLc,
+    HeAac,
+    HeAacV2,
+}
+
+/// An audio file's first audio stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Probed {
+    pub(crate) container: Container,
+    pub(crate) codec: Codec,
+    /// The rate the stream decodes at.
+    pub(crate) sample_rate: u32,
+    /// The channels the stream decodes to.
+    pub(crate) channels: usize,
+    /// The bits per sample of lossless audio.
+    pub(crate) bits: Option<u32>,
+    pub(crate) profile: Option<Profile>,
+}
+
+/// An audio file's first audio stream decoded, as interleaved 32-bit samples.
 #[derive(Debug, Clone)]
 pub(crate) struct Decoded {
     pub(crate) rate: u32,
@@ -460,34 +434,72 @@ pub(crate) struct Decoded {
     pub(crate) samples: Vec<i32>,
 }
 
-pub(crate) fn decode(path: &Path, demuxer: Option<&str>) -> Decoded {
-    let probed = probe(path, demuxer);
-    let stdout = run_tool(
-        "ffmpeg",
-        &[
-            &["-nostdin".as_ref(), "-v".as_ref(), "error".as_ref()],
-            input_args(path, demuxer).as_slice(),
-            &[
-                "-map".as_ref(),
-                "0:a:0".as_ref(),
-                "-f".as_ref(),
-                "s32le".as_ref(),
-                "-c:a".as_ref(),
-                "pcm_s32le".as_ref(),
-                "-".as_ref(),
-            ],
-        ]
-        .concat(),
+/// How far apart two decoders of the same lossy stream may be, in decibels of the signal above
+/// their difference.
+pub(crate) const DECODERS_AGREE_DB: f64 = 50.0;
+
+/// `path`'s first audio stream and its decode, read as the container `hint` names, which a
+/// stream too short to detect needs, or as the one its reader detects.
+#[cfg(not(feature = "ffmpeg"))]
+pub(crate) fn read(path: &Path, hint: Option<Container>) -> (Probed, Decoded) {
+    native::read(path, hint)
+}
+
+/// `path`'s first audio stream and its decode as FFmpeg reads them, which the native reader
+/// must agree with.
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn read(path: &Path, hint: Option<Container>) -> (Probed, Decoded) {
+    let native = native::read(path, hint);
+    let ffmpeg = ffmpeg::read(path, hint);
+    assert_agree(path, &native, &ffmpeg);
+    ffmpeg
+}
+
+/// `path`'s first audio stream decoded, read as [`read`] reads it.
+pub(crate) fn decode(path: &Path, hint: Option<Container>) -> Decoded {
+    read(path, hint).1
+}
+
+/// The packets of `path`'s first audio stream as the native reader reads them, each as its bytes.
+pub(crate) fn packets(path: &Path) -> Vec<Vec<u8>> {
+    native::packets(path)
+}
+
+/// Checks that the native reader reads `path` as FFmpeg does: its samples exactly where they
+/// are lossless, and otherwise as many frames, within how far decoders differ past the first
+/// [`MAX_FRAME`] frames. Decoders start a lossy stream with no state of what came before it,
+/// which they fill differently: a segment starting part of the way into a stream overlaps
+/// nothing, and SBR has yet to settle.
+#[cfg(feature = "ffmpeg")]
+fn assert_agree(path: &Path, native: &(Probed, Decoded), ffmpeg: &(Probed, Decoded)) {
+    let label = path.display();
+    let ((native_probed, native), (ffmpeg_probed, ffmpeg)) = (native, ffmpeg);
+    assert_eq!(native_probed, ffmpeg_probed, "{label}: the readers' probes");
+    if ffmpeg_probed.codec.lossless() || native.samples == ffmpeg.samples {
+        if let Some(index) = (0..native.samples.len().max(ffmpeg.samples.len()))
+            .find(|&index| native.samples.get(index) != ffmpeg.samples.get(index))
+        {
+            panic!(
+                "{label}: sample {index} reads as {:?}, and as {:?} with FFmpeg",
+                native.samples.get(index),
+                ffmpeg.samples.get(index)
+            );
+        }
+        return;
+    }
+    assert_eq!(
+        native.frames(),
+        ffmpeg.frames(),
+        "{label}: the readers' frames"
     );
-    Decoded {
-        rate: probed.sample_rate,
-        channels: probed.channels,
-        samples: stdout
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|bytes| i32::from_le_bytes(*bytes))
-            .collect(),
+    for channel in 0..native.channels {
+        let (native, ffmpeg) = (native.channel(channel), ffmpeg.channel(channel));
+        let from = MAX_FRAME.min(native.len());
+        let snr = snr_db(&native[from..], &ffmpeg[from..]);
+        assert!(
+            snr >= DECODERS_AGREE_DB,
+            "{label}: channel {channel} reads {snr:.1} dB above its difference from FFmpeg's"
+        );
     }
 }
 
@@ -590,7 +602,7 @@ pub(crate) enum Fidelity {
     /// The input's signal at least this many decibels above the difference from it, on every
     /// channel, over the whole part and over each half second of it.
     Lossy(f64),
-    /// `ffmpeg`'s decode of the input at least this many decibels above the difference from it,
+    /// The decode of the input at least this many decibels above the difference from it,
     /// on every channel: what a lossless encode of a lossy input keeps, within how far decoders
     /// differ.
     Decoded(f64),

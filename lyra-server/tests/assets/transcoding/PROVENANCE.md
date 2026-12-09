@@ -107,6 +107,19 @@ sweep, 48000 Hz, 2 channels, 24000 frames, raw s16
     flac --silent --force -8 --no-padding --no-seektable --force-raw-format --endian=little --sign=signed --channels=2 --bps=16 --sample-rate=48000 --blocksize=4096 -o wide.flac flac-variable.flac.raw
     then each run of 4096 samples taken by turns from the two, starting with the first's frames, and every frame numbered by its first sample, as variable blocking numbers them, by generate.py
 
+### flac-long-blocks.flac
+
+sweep, 8000 Hz, 1 channels, 56000 frames, raw s16
+
+    flac --silent --force -8 --no-padding --no-seektable --force-raw-format --endian=little --sign=signed --channels=1 --bps=16 --sample-rate=8000 --blocksize=32768 --lax -T TITLE=flac-long-blocks -T ARTIST=Artist -T ALBUM=Album -o flac-long-blocks.flac flac-long-blocks.flac.raw
+
+### flac-edited.m4a
+
+sweep, 8000 Hz, 1 channels, 16000 frames, raw s16
+
+    flac --silent --force -8 --no-padding --no-seektable --force-raw-format --endian=little --sign=signed --channels=1 --bps=16 --sample-rate=8000 --blocksize=2640 -o flac-edited.m4a.flac flac-edited.m4a.raw
+    ffmpeg -nostdin -y -v error -ss 0.329 -i flac-edited.m4a.flac -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a copy -f mp4 flac-edited.m4a
+
 ### noise.flac
 
 noise, 44100 Hz, 1 channels, 11025 frames, raw s16
@@ -142,6 +155,18 @@ sweep, 22050 Hz, 1 channels, 11025 frames, raw s16
 sweep, 48000 Hz, 6 channels, 4800 frames, raw s16
 
     ffmpeg -nostdin -y -v error -f s16le -ar 48000 -ch_layout 5.1 -i alac-51.m4a.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a alac -f ipod alac-51.m4a
+
+### alac-8k.m4a
+
+sweep, 8000 Hz, 1 channels, 15232 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 8000 -ch_layout mono -i alac-8k.m4a.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a alac -frame_size 4096 -metadata title=alac-8k -metadata artist=Artist -metadata album=Album -f ipod alac-8k.m4a
+
+### alac-16k.m4a
+
+sweep, 16000 Hz, 1 channels, 15232 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 16000 -ch_layout mono -i alac-16k.m4a.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a alac -frame_size 4096 -f ipod alac-16k.m4a
 
 ### wavpack.wv
 
@@ -209,6 +234,18 @@ sweep, 44100 Hz, 2 channels, 4410 frames, raw s16
 sweep, 48000 Hz, 6 channels, 4800 frames, raw s16
 
     ffmpeg -nostdin -y -v error -f s16le -ar 48000 -ch_layout 5.1 -i aac-51-pce.aac.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a aac -b:a 256k -aac_pce 1 -f adts aac-51-pce.aac
+
+### aac-long.m4a
+
+sweep, 22050 Hz, 1 channels, 143325 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 22050 -ch_layout mono -i aac-long.m4a.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a aac -b:a 48k -f ipod aac-long.m4a
+
+### aac-long.aac
+
+sweep, 22050 Hz, 1 channels, 143325 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 22050 -ch_layout mono -i aac-long.aac.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a aac -b:a 48k -f adts aac-long.aac
 
 ### he-aac.m4a
 

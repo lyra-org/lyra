@@ -2685,28 +2685,13 @@ pub(crate) mod tests {
         };
 
         let _guard = runtime_test_lock().await;
-        for (name, codec, packet) in [
-            ("blocks.flac", "flac", 32_768),
-            ("frames.m4a", "alac", 4_096),
-        ] {
+        for (name, codec) in [("flac-long-blocks.flac", "flac"), ("alac-8k.m4a", "alac")] {
             let test_dir = initialize_test_runtime().await?;
             let path = test_dir.join(name);
-            let status = std::process::Command::new("ffmpeg")
-                .args([
-                    "-v",
-                    "error",
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "sine=f=440:r=8000:d=11.5",
-                ])
-                .args(["-c:a", codec, "-frame_size", &packet.to_string()])
-                .args(["-metadata", &format!("title={name}")])
-                .args(["-metadata", "artist=Artist", "-metadata", "album=Album"])
-                .arg(&path)
-                .status()?;
-            assert!(status.success(), "ffmpeg encodes {name}");
+            std::fs::copy(
+                crate::services::transcoding::testing::assets().join(name),
+                &path,
+            )?;
             let track_id = prepare_track_from(&test_dir, path.clone(), path).await?;
             let headers = create_user_with_permissions("long-packet-listener", vec![]).await?;
 

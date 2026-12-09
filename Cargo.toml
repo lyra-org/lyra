@@ -48,6 +48,7 @@ reqwest = { version = "0.13", default-features = false, features = ["charset", "
 rustix = { version = "1.1", default-features = false, features = ["fs", "process", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 quick-xml = { version = "0.42.0", default-features = false, features = ["serialize"] }
+ropus = { git = "https://github.com/StayBlue/ropus", rev = "58a92d09a2990e0f95e64002a74dab9aef7d47f0" }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

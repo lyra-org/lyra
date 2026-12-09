@@ -37,7 +37,6 @@ use crate::services::transcoding::testing::{
 const FLAC_SOURCE: Track = whole("flac-16.flac");
 /// For FLAC output, which a FLAC source would be sent as it is.
 const WAV_SOURCE: Track = whole("pcm-s16.wav");
-const M4A: &str = "mov,mp4,m4a,3gp,3g2,mj2";
 
 fn ranged(range: &'static str) -> HeaderMap {
     HeaderMap::from_iter([(RANGE, range.parse().expect("a header value"))])
@@ -57,8 +56,8 @@ struct Output {
     format: &'static str,
     codec: Option<&'static str>,
     source: Track,
-    container: &'static str,
-    probed_codec: &'static str,
+    container: Container,
+    probed_codec: Codec,
     sample_rate: u32,
     rewritten: fn(&[u8]) -> Vec<Rewritten>,
 }
@@ -66,8 +65,8 @@ struct Output {
 const fn output(
     format: &'static str,
     codec: Option<&'static str>,
-    container: &'static str,
-    probed_codec: &'static str,
+    container: Container,
+    probed_codec: Codec,
 ) -> Output {
     Output {
         format,
@@ -81,31 +80,31 @@ const fn output(
 }
 
 const OUTPUTS: &[Output] = &[
-    output("m4a", None, M4A, "aac"),
-    output("aac", None, "aac", "aac"),
-    output("m4a", Some("alac"), M4A, "alac"),
-    output("mp3", None, "mp3", "mp3"),
+    output("m4a", None, Container::Mp4, Codec::Aac),
+    output("aac", None, Container::Adts, Codec::Aac),
+    output("m4a", Some("alac"), Container::Mp4, Codec::Alac),
+    output("mp3", None, Container::Mp3, Codec::Mp3),
     Output {
         sample_rate: 48_000,
-        ..output("opus", None, "ogg", "opus")
+        ..output("opus", None, Container::Ogg, Codec::Opus)
     },
-    output("ogg", None, "ogg", "vorbis"),
+    output("ogg", None, Container::Ogg, Codec::Vorbis),
     Output {
         rewritten: |_| vec![ogg_flac_first_page()],
-        ..output("ogg", Some("flac"), "ogg", "flac")
+        ..output("ogg", Some("flac"), Container::Ogg, Codec::Flac)
     },
     Output {
         rewritten: wav_lengths,
-        ..output("wav", None, "wav", "pcm_s16le")
+        ..output("wav", None, Container::Wav, Codec::PcmS16Le)
     },
     Output {
         rewritten: aiff_lengths,
-        ..output("aiff", None, "aiff", "pcm_s16be")
+        ..output("aiff", None, Container::Aiff, Codec::PcmS16Be)
     },
     Output {
         source: WAV_SOURCE,
         rewritten: |_| vec![streaminfo()],
-        ..output("flac", None, "flac", "flac")
+        ..output("flac", None, Container::Flac, Codec::Flac)
     },
 ];
 
@@ -217,15 +216,15 @@ async fn the_first_bytes_of_a_cold_transcode_come_with_its_length() -> anyhow::R
         );
         assert_eq!(partial, body[..2], "{label}");
 
-        let content_type = whole_headers[CONTENT_TYPE].to_str()?.to_string();
-        let delivered = library.delivered(label.clone(), content_type, body);
-        delivered.assert_stream(output.container, output.probed_codec, output.sample_rate, 2);
-        if output.container == M4A {
+        if output.container == Container::Mp4 {
             assert!(
-                delivered.body.windows(4).any(|window| window == b"moof"),
+                body.windows(4).any(|window| window == b"moof"),
                 "{label}: the stream's fragmented MP4, not a download's"
             );
         }
+        let content_type = whole_headers[CONTENT_TYPE].to_str()?.to_string();
+        let delivered = library.delivered(label.clone(), content_type, body);
+        delivered.assert_stream(output.container, output.probed_codec, output.sample_rate, 2);
     }
     Ok(())
 }
@@ -251,7 +250,7 @@ async fn a_request_for_the_whole_of_a_cold_transcode_follows_its_encode() -> any
         assert!(headers.get(ETAG).is_none(), "{label}");
         library
             .delivered(label, "audio/mpeg".to_string(), body)
-            .assert_stream("mp3", "mp3", 44_100, 2);
+            .assert_stream(Container::Mp3, Codec::Mp3, 44_100, 2);
         library.evict_transcodes();
     }
     Ok(())

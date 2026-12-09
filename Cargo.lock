@@ -1766,6 +1766,7 @@ dependencies = [
 name = "lyra-server"
 version = "0.0.3-dev.3"
 dependencies = [
+ "aac-decoder-symphonia",
  "agdb",
  "aide",
  "anyhow",
@@ -1804,12 +1805,15 @@ dependencies = [
  "rand 0.10.3",
  "rcgen",
  "reqwest",
+ "ropus",
  "rustix",
  "rustls",
  "schemars",
  "semver",
  "serde",
  "serde_json",
+ "symphonia",
+ "symphonia-common",
  "tar",
  "tempfile",
  "thiserror",

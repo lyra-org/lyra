@@ -35,12 +35,6 @@ use crate::services::{
     testing::CapturedLogs,
 };
 
-/// A media segment or init segment as the segment route serves it.
-struct Served {
-    content_type: String,
-    body: Vec<u8>,
-}
-
 /// A rendition's playlist and the media it lists, as a client fetches them.
 struct Rendition {
     playlist: String,
@@ -255,6 +249,12 @@ impl Rendition {
         })
     }
 
+    /// The content type its segments are served as.
+    fn media_type(&self) -> String {
+        let (first, _) = self.segments.first().expect("a segment");
+        first.content_type.clone()
+    }
+
     fn target_duration(&self) -> u64 {
         self.playlist
             .lines()
@@ -268,22 +268,20 @@ impl Rendition {
 /// What a rendition's segments are and decode to.
 struct Expected {
     codec: &'static str,
-    /// `mpegts`, or the MP4 demuxer's names for fMP4 segments.
-    container: &'static str,
-    probed_codec: &'static str,
-    profile: Option<&'static str>,
+    /// MPEG-TS, or MP4 for fMP4 segments.
+    container: Container,
+    probed_codec: Codec,
+    profile: Option<Profile>,
     sample_rate: u32,
     length: Length,
     fidelity: Fidelity,
-    /// The frames the track's edit starts after, which `ffmpeg` leaves out of the start of a
+    /// The frames the track's edit starts after, which a reader leaves out of the start of a
     /// segment it decodes after the init segment alone, as out of whatever it decodes first.
     edit: usize,
 }
 
-const MPEG_TS: &str = "mpegts";
 /// The most frames a codec frame of the segments tested here holds: FLAC's and ALAC's.
 const LONGEST_CODEC_FRAME: u32 = 4_096;
-const FMP4: &str = "mov,mp4,m4a,3gp,3g2,mj2";
 
 /// The input for encoded renditions: a 7-second 22.05 kHz mono sweep, which two segments hold.
 const LONG: Track = whole("sweep-long.flac");
@@ -323,7 +321,7 @@ async fn check_rendition_in(
         lyra_transcode::hls_segment_count(length_ms, HLS_SEGMENT_TIME_SECONDS),
         "{codec}: one segment for each {HLS_SEGMENT_TIME_SECONDS} seconds"
     );
-    let fmp4 = expected.container == FMP4;
+    let fmp4 = expected.container == Container::Mp4;
     assert_eq!(
         rendition.init_uri.is_some(),
         fmp4,
@@ -352,7 +350,7 @@ async fn check_rendition_in(
 
     let delivered = library.delivered(
         format!("{codec} segments"),
-        String::new(),
+        rendition.media_type(),
         rendition.joined(init),
     );
     delivered.assert_stream(
@@ -369,7 +367,7 @@ async fn check_rendition_in(
 }
 
 /// Checks that each of `rendition`'s segments is `fmp4` or MPEG-TS and decodes, after `init`,
-/// to the duration its playlist lists, give or take the `edit` frames `ffmpeg` leaves out of
+/// to the duration its playlist lists, give or take the `edit` frames a reader leaves out of
 /// its start. `label` names the rendition in failures.
 fn check_segments(
     library: &Library,
@@ -417,9 +415,9 @@ async fn aac_segments_in_fragmented_mp4_decode_as_the_track() -> anyhow::Result<
         LONG,
         Expected {
             codec: "aac",
-            container: FMP4,
-            probed_codec: "aac",
-            profile: Some("LC"),
+            container: Container::Mp4,
+            probed_codec: Codec::Aac,
+            profile: Some(Profile::AacLc),
             sample_rate: 22_050,
             length: Length::Padded(0),
             fidelity: Fidelity::Lossy(30.0),
@@ -433,7 +431,7 @@ async fn aac_segments_in_fragmented_mp4_decode_as_the_track() -> anyhow::Result<
 const AAC_EDIT: usize = 1_024;
 
 /// A later AAC-LC segment decodes alone, after the init segment, to what the whole rendition
-/// decodes to from where its timeline places it: `ffmpeg` leaves out the edit's frames from its
+/// decodes to from where its timeline places it: [`decode`] leaves out the edit's frames from its
 /// start, the first of which lacks the frame before it to overlap.
 #[tokio::test(flavor = "multi_thread")]
 async fn aac_segments_decode_on_their_own_from_their_start() -> anyhow::Result<()> {
@@ -487,8 +485,8 @@ async fn mp3_segments_in_mpeg_ts_decode_as_the_track() -> anyhow::Result<()> {
         LONG,
         Expected {
             codec: "mp3",
-            container: MPEG_TS,
-            probed_codec: "mp3",
+            container: Container::MpegTs,
+            probed_codec: Codec::Mp3,
             profile: None,
             sample_rate: 22_050,
             length: Length::Padded(MAX_PRIMING),
@@ -505,8 +503,8 @@ async fn opus_segments_in_fragmented_mp4_decode_as_the_track() -> anyhow::Result
         LONG,
         Expected {
             codec: "opus",
-            container: FMP4,
-            probed_codec: "opus",
+            container: Container::Mp4,
+            probed_codec: Codec::Opus,
             profile: None,
             sample_rate: 48_000,
             length: Length::Padded(0),
@@ -520,14 +518,14 @@ async fn opus_segments_in_fragmented_mp4_decode_as_the_track() -> anyhow::Result
 /// The input for HE-AAC renditions: a tune that is the same on both channels, which parametric
 /// stereo keeps the waveform of. A steady note matches itself a whole number of periods later,
 /// so the input ends where the middle the priming is measured at falls between two notes.
-/// `ffmpeg` decodes mono HE-AAC to two channels, as parametric stereo may follow.
+/// Decoders decode mono HE-AAC to two channels, as parametric stereo may follow.
 const TUNE: Track = part("melody.opus", 0, 12_800);
 
 const HE_AAC: Expected = Expected {
     codec: "he_aac",
-    container: FMP4,
-    probed_codec: "aac",
-    profile: Some("HE-AAC"),
+    container: Container::Mp4,
+    probed_codec: Codec::Aac,
+    profile: Some(Profile::HeAac),
     sample_rate: 48_000,
     length: Length::Padded(0),
     fidelity: Fidelity::Lossy(20.0),
@@ -548,7 +546,7 @@ async fn he_aac_v2_segments_in_fragmented_mp4_decode_as_the_track() -> anyhow::R
     check_rendition_at(
         TUNE,
         Expected {
-            profile: Some("HE-AACv2"),
+            profile: Some(Profile::HeAacV2),
             fidelity: Fidelity::Lossy(20.0),
             ..HE_AAC
         },
@@ -646,7 +644,7 @@ fn locate(part: &[f64], whole: &[f64], from: usize, to: usize) -> usize {
 /// band replication codes, and under HE-AAC v2 the balance of its channels, which parametric
 /// stereo codes, from its start as the whole rendition decodes them there: the segment starts
 /// at a frame that carries the headers a decoder needs, and codes nothing from the frames
-/// before it. `ffmpeg` decodes a segment alone from where the track's edit starts, under two
+/// before it. A reader decodes a segment alone from where the track's edit starts, under two
 /// frames in.
 #[tokio::test(flavor = "multi_thread")]
 async fn he_aac_segments_decode_on_their_own_from_their_start() -> anyhow::Result<()> {
@@ -654,7 +652,7 @@ async fn he_aac_segments_decode_on_their_own_from_their_start() -> anyhow::Resul
     let duration_ms = write_stereo_noise(&source.path().join("noise.wav"))?;
     let library = Library::of_file(source.path(), "noise", "noise.wav", duration_ms).await?;
     let checked = async {
-        for (bitrate_bps, profile) in [(None, "HE-AAC"), (Some(32_000), "HE-AACv2")] {
+        for (bitrate_bps, profile) in [(None, Profile::HeAac), (Some(32_000), Profile::HeAacV2)] {
             let rendition = library
                 .rendition_of(
                     library.id_of("noise"),
@@ -666,16 +664,16 @@ async fn he_aac_segments_decode_on_their_own_from_their_start() -> anyhow::Resul
                 .await?;
             let init = rendition.init().await?;
             let whole = library.delivered(
-                format!("{profile} segments"),
-                String::new(),
+                format!("{profile:?} segments"),
+                rendition.media_type(),
                 rendition.joined(init.clone()),
             );
-            whole.assert_stream(FMP4, "aac", 44_100, 2);
+            whole.assert_stream(Container::Mp4, Codec::Aac, 44_100, 2);
             whole.assert_profile(profile);
             let whole = whole.decoded;
             let period = HLS_SEGMENT_TIME_SECONDS as usize * 44_100;
             for (index, (segment, _)) in rendition.segments.iter().enumerate().skip(1) {
-                let label = format!("{profile} segment {index}");
+                let label = format!("{profile:?} segment {index}");
                 let alone = library
                     .delivered(
                         label.clone(),
@@ -744,8 +742,8 @@ async fn he_aac_segments_decode_on_their_own_from_their_start() -> anyhow::Resul
 
 const FLAC: Expected = Expected {
     codec: "flac",
-    container: FMP4,
-    probed_codec: "flac",
+    container: Container::Mp4,
+    probed_codec: Codec::Flac,
     profile: None,
     sample_rate: 22_050,
     length: Length::Exact,
@@ -763,7 +761,7 @@ async fn segments_of_the_start_of_a_file_decode_as_the_track() -> anyhow::Result
     check_rendition(part("sweep-long.flac", 0, 6_500), FLAC).await
 }
 
-/// HE-AAC segments as FLAC, whose decode is the source's as `ffmpeg` decodes it: SBR doubles the
+/// HE-AAC segments as FLAC, whose decode is the source's: SBR doubles the
 /// rate its container times it at, which the segments' lengths follow. The scan reads the file's
 /// length with its priming and padding, which silence fills out.
 #[tokio::test(flavor = "multi_thread")]
@@ -783,10 +781,10 @@ async fn he_aac_segments_decode_as_the_source() -> anyhow::Result<()> {
         check_segments(&library, &rendition, &init, "HE-AAC", true, 0);
         let segmented = library.delivered(
             "HE-AAC segments".to_string(),
-            String::new(),
+            rendition.media_type(),
             rendition.joined(init),
         );
-        segmented.assert_stream(FMP4, "flac", 44_100, 2);
+        segmented.assert_stream(Container::Mp4, Codec::Flac, 44_100, 2);
         let source = decode(&track.input().path(), None);
         let segmented = &segmented.decoded;
         let frames = source.frames();
@@ -799,7 +797,7 @@ async fn he_aac_segments_decode_as_the_source() -> anyhow::Result<()> {
             let (segmented, source) = (segmented.channel(channel), source.channel(channel));
             let snr = snr_db(&segmented[..frames], &source);
             assert!(
-                snr >= 50.0,
+                snr >= DECODERS_AGREE_DB,
                 "channel {channel} is {snr:.1} dB above its difference"
             );
             assert!(segmented[frames..].iter().all(|sample| *sample == 0.0));
@@ -822,10 +820,10 @@ async fn copied_opus_segments_decode_as_the_source() -> anyhow::Result<()> {
         let init = rendition.init().await?;
         let segmented = library.delivered(
             "copied segments".to_string(),
-            String::new(),
+            rendition.media_type(),
             rendition.joined(init),
         );
-        segmented.assert_stream(FMP4, "opus", 48_000, 2);
+        segmented.assert_stream(Container::Mp4, Codec::Opus, 48_000, 2);
         let source = library
             .serve(
                 track,
@@ -873,12 +871,12 @@ const AAC_FRAME: usize = 1_024;
 /// Checks that each of `rendition`'s segments after its first, whose track's edit presents its
 /// media from `edit` frames in, decodes alone after `init` to the samples `joined`, the whole
 /// rendition decoded, has over the interval the edit presents it at, from its decode time to the
-/// next segment's, but for its first `edit` frames: `ffmpeg` leaves those out of the first packet
+/// next segment's, but for its first `edit` frames: [`decode`] leaves those out of the first packet
 /// it reads, whatever its time, as it does at the start of a file. No layout of a single
 /// timeline presents them alone: they are the output of the segment's first frame, which needs
 /// the frame before it, in the segment before, to overlap. Players that apply the edit to every
 /// fragment, as Chromium and AVPlayer do, present the whole interval, that frame wrongly. Without
-/// an edit, `ffmpeg` presents that frame too, and the comparison starts after it. `label` names
+/// an edit, [`decode`] presents that frame too, and the comparison starts after it. `label` names
 /// the rendition in failures.
 fn check_lone_aac_segments(
     library: &Library,
@@ -930,26 +928,16 @@ fn check_lone_aac_segments(
 #[tokio::test(flavor = "multi_thread")]
 async fn copied_aac_segments_decode_as_the_source() -> anyhow::Result<()> {
     const FRAME: usize = AAC_FRAME;
-    // 7 seconds of the long sweep in M4A and in ADTS, which two segments hold.
-    let long = tempfile::tempdir()?;
-    for (name, format) in [("long.m4a", "ipod"), ("long.aac", "adts")] {
-        let status = std::process::Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-i"])
-            .arg(find_input("sweep-long.flac").path())
-            .args(["-c:a", "aac", "-b:a", "64k", "-f", format])
-            .arg(long.path().join(name))
-            .status()?;
-        assert!(status.success(), "ffmpeg encodes {name}");
-    }
     let assets = crate::services::transcoding::testing::assets();
+    // The long ones, of 6.5 s, fill two segments.
     let inputs = [
         (assets.join("aac.m4a"), FRAME),
         (assets.join("aac-51.m4a"), FRAME),
         (assets.join("aac.aac"), 0),
         (assets.join("aac-pce.aac"), 0),
         (assets.join("aac-51-pce.aac"), 0),
-        (long.path().join("long.m4a"), FRAME),
-        (long.path().join("long.aac"), 0),
+        (assets.join("aac-long.m4a"), FRAME),
+        (assets.join("aac-long.aac"), 0),
     ];
     for (path, edit) in inputs {
         let name = path
@@ -972,8 +960,8 @@ async fn copied_aac_segments_decode_as_the_source() -> anyhow::Result<()> {
                 String::new(),
                 rendition.joined(init.clone()),
             );
-            joined.assert_stream(FMP4, "aac", source.rate, channels);
-            joined.assert_profile("LC");
+            joined.assert_stream(Container::Mp4, Codec::Aac, source.rate, channels);
+            joined.assert_profile(Profile::AacLc);
             let (copied, original) = (&joined.decoded.samples, &source.samples);
             assert!(
                 copied.len() >= original.len(),
@@ -1151,24 +1139,104 @@ async fn a_failed_transcode_is_logged_with_its_error() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_runs_to_the_stored_length_of_its_file() -> anyhow::Result<()> {
     for (input, container, codec, fidelity) in [
-        ("mp3-cbr.mp3", MPEG_TS, "mp3", Fidelity::Lossy(18.0)),
-        ("mp3-vbr.mp3", MPEG_TS, "mp3", Fidelity::Lossy(18.0)),
-        ("aac.m4a", FMP4, "aac", Fidelity::Lossy(18.0)),
-        ("aac.aac", FMP4, "aac", Fidelity::Lossy(18.0)),
-        ("aac-51.m4a", FMP4, "aac", Fidelity::Lossy(15.0)),
-        ("aac-pce.aac", FMP4, "aac", Fidelity::Lossy(15.0)),
-        ("aac-51-pce.aac", FMP4, "aac", Fidelity::Lossy(15.0)),
-        ("flac-16.flac", FMP4, "flac", Fidelity::Exact(16)),
-        ("flac-24-96k.flac", FMP4, "flac", Fidelity::Exact(24)),
-        ("flac-32.flac", FMP4, "flac", Fidelity::Exact(32)),
-        ("flac-51.flac", FMP4, "flac", Fidelity::Exact(16)),
-        ("flac-variable.flac", FMP4, "flac", Fidelity::Exact(16)),
-        ("alac-16.m4a", FMP4, "alac", Fidelity::Exact(16)),
-        ("alac-24.m4a", FMP4, "alac", Fidelity::Exact(24)),
-        ("alac-mono.m4a", FMP4, "alac", Fidelity::Exact(16)),
-        ("alac-51.m4a", FMP4, "alac", Fidelity::Exact(16)),
-        ("opus-stereo.opus", FMP4, "opus", Fidelity::Lossy(18.0)),
-        ("opus-51.opus", FMP4, "opus", Fidelity::Lossy(15.0)),
+        (
+            "mp3-cbr.mp3",
+            Container::MpegTs,
+            Codec::Mp3,
+            Fidelity::Lossy(18.0),
+        ),
+        (
+            "mp3-vbr.mp3",
+            Container::MpegTs,
+            Codec::Mp3,
+            Fidelity::Lossy(18.0),
+        ),
+        ("aac.m4a", Container::Mp4, Codec::Aac, Fidelity::Lossy(18.0)),
+        ("aac.aac", Container::Mp4, Codec::Aac, Fidelity::Lossy(18.0)),
+        (
+            "aac-51.m4a",
+            Container::Mp4,
+            Codec::Aac,
+            Fidelity::Lossy(15.0),
+        ),
+        (
+            "aac-pce.aac",
+            Container::Mp4,
+            Codec::Aac,
+            Fidelity::Lossy(15.0),
+        ),
+        (
+            "aac-51-pce.aac",
+            Container::Mp4,
+            Codec::Aac,
+            Fidelity::Lossy(15.0),
+        ),
+        (
+            "flac-16.flac",
+            Container::Mp4,
+            Codec::Flac,
+            Fidelity::Exact(16),
+        ),
+        (
+            "flac-24-96k.flac",
+            Container::Mp4,
+            Codec::Flac,
+            Fidelity::Exact(24),
+        ),
+        (
+            "flac-32.flac",
+            Container::Mp4,
+            Codec::Flac,
+            Fidelity::Exact(32),
+        ),
+        (
+            "flac-51.flac",
+            Container::Mp4,
+            Codec::Flac,
+            Fidelity::Exact(16),
+        ),
+        (
+            "flac-variable.flac",
+            Container::Mp4,
+            Codec::Flac,
+            Fidelity::Exact(16),
+        ),
+        (
+            "alac-16.m4a",
+            Container::Mp4,
+            Codec::Alac,
+            Fidelity::Exact(16),
+        ),
+        (
+            "alac-24.m4a",
+            Container::Mp4,
+            Codec::Alac,
+            Fidelity::Exact(24),
+        ),
+        (
+            "alac-mono.m4a",
+            Container::Mp4,
+            Codec::Alac,
+            Fidelity::Exact(16),
+        ),
+        (
+            "alac-51.m4a",
+            Container::Mp4,
+            Codec::Alac,
+            Fidelity::Exact(16),
+        ),
+        (
+            "opus-stereo.opus",
+            Container::Mp4,
+            Codec::Opus,
+            Fidelity::Lossy(18.0),
+        ),
+        (
+            "opus-51.opus",
+            Container::Mp4,
+            Codec::Opus,
+            Fidelity::Lossy(15.0),
+        ),
     ] {
         let track = whole(input);
         let library = Library::of(&[track]).await?;
@@ -1184,11 +1252,18 @@ async fn a_copy_runs_to_the_stored_length_of_its_file() -> anyhow::Result<()> {
                 rendition.playlist
             );
             let init = rendition.init().await?;
-            check_segments(&library, &rendition, &init, input, container == FMP4, 0);
+            check_segments(
+                &library,
+                &rendition,
+                &init,
+                input,
+                container == Container::Mp4,
+                0,
+            );
 
             let delivered = library.delivered(
                 format!("{input} segments"),
-                String::new(),
+                rendition.media_type(),
                 rendition.joined(init),
             );
             let decoded = &delivered.decoded;
@@ -1223,8 +1298,8 @@ async fn a_copy_runs_to_the_stored_length_of_its_file() -> anyhow::Result<()> {
             // Past the source's frames, its priming, the padding of its last frame and the
             // frame of silence that overlaps it.
             let (silence, peak) = match codec {
-                "flac" | "alac" => (source_frames, 0),
-                "aac" => (source_frames + 3 * 1_024, 0),
+                Codec::Flac | Codec::Alac => (source_frames, 0),
+                Codec::Aac => (source_frames + 3 * 1_024, 0),
                 _ => (source_frames + MAX_PRIMING + 2 * MAX_FRAME, 1 << 16),
             };
             let loudest = decoded.samples[silence * clip.channels..]
@@ -1249,15 +1324,8 @@ async fn a_copy_runs_to_the_stored_length_of_its_file() -> anyhow::Result<()> {
 /// in FLAC again, listed as it is cut.
 #[tokio::test(flavor = "multi_thread")]
 async fn flac_of_long_blocks_is_encoded_again_as_listed() -> anyhow::Result<()> {
-    let source = tempfile::tempdir()?;
-    let status = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg("sine=f=440:r=8000:d=11.5")
-        .args(["-c:a", "flac", "-frame_size", "32768"])
-        .arg(source.path().join("blocks.flac"))
-        .status()?;
-    assert!(status.success(), "ffmpeg encodes blocks.flac");
-    let library = Library::of_file(source.path(), "blocks", "blocks.flac", 11_500).await?;
+    let assets = crate::services::transcoding::testing::assets();
+    let library = Library::of_file(&assets, "blocks", "flac-long-blocks.flac", 7_000).await?;
     let checked = async {
         let rendition = library
             .rendition_of(library.id_of("blocks"), in_codec("copy"))
@@ -1276,7 +1344,14 @@ async fn flac_of_long_blocks_is_encoded_again_as_listed() -> anyhow::Result<()> 
             .map(|(_, listed)| *listed)
             .collect();
         assert_eq!(listed.len(), 2, "{}", rendition.playlist);
-        check_segments(&library, &rendition, &init, "blocks.flac", true, 0);
+        check_segments(
+            &library,
+            &rendition,
+            &init,
+            "flac-long-blocks.flac",
+            true,
+            0,
+        );
         anyhow::Ok(())
     }
     .await;
@@ -1284,25 +1359,20 @@ async fn flac_of_long_blocks_is_encoded_again_as_listed() -> anyhow::Result<()> 
     checked
 }
 
-/// The packets of the first audio stream `ffprobe` reads from `path`: where each starts and
-/// how many bytes it holds.
+/// The packets of `path`, a native FLAC file: where each starts and how many bytes it holds.
 fn packet_spans(path: &Path) -> Vec<(usize, usize)> {
-    let output = std::process::Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "a:0"])
-        .args(["-show_entries", "packet=pos,size", "-of", "compact=p=0"])
-        .arg(path)
-        .output()
-        .expect("ffprobe runs");
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|line| {
-            let field = |name: &str| -> usize {
-                line.split('|')
-                    .find_map(|field| field.strip_prefix(&format!("{name}=")))
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or_else(|| panic!("{name} in {line}"))
-            };
-            (field("pos"), field("size"))
+    let bytes = std::fs::read(path).expect("the file");
+    let mut at = 0;
+    packets(path)
+        .iter()
+        .map(|packet| {
+            at += bytes[at..]
+                .windows(packet.len())
+                .position(|window| window == packet.as_slice())
+                .expect("the packet in the file");
+            let span = (at, packet.len());
+            at += packet.len();
+            span
         })
         .collect()
 }

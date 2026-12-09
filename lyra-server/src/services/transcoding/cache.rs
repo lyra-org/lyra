@@ -1197,6 +1197,8 @@ mod tests {
             TranscodeCapacity,
         },
         testing::{
+            Codec,
+            Container,
             Fidelity,
             Length,
             MAX_PRIMING,
@@ -2065,8 +2067,8 @@ mod tests {
     type StreamedOutput = (
         AudioFormat,
         AudioCodec,
-        &'static str,
-        &'static str,
+        Container,
+        Codec,
         u32,
         Length,
         Fidelity,
@@ -2080,7 +2082,7 @@ mod tests {
         use crate::services::transcoding::testing::{
             assert_audio,
             decode,
-            probe,
+            read,
         };
 
         let dir = tempfile::tempdir()?;
@@ -2129,18 +2131,17 @@ mod tests {
             let kept_path = dir.path().join(format!("{key}-kept"));
             std::fs::write(&kept_path, &kept)?;
 
-            let probed = probe(&kept_path, None);
+            let (probed, kept) = read(&kept_path, None);
             assert_eq!(
                 (
-                    probed.container.as_str(),
-                    probed.codec.as_str(),
+                    probed.container,
+                    probed.codec,
                     probed.sample_rate,
                     probed.channels
                 ),
                 (container, probed_codec, rate, 2),
                 "{key}"
             );
-            let kept = decode(&kept_path, None);
             assert_audio(
                 &key,
                 &kept,
@@ -2164,13 +2165,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn what_a_stream_reads_as_it_is_written_decodes_as_the_kept_transcode()
     -> anyhow::Result<()> {
-        const M4A: &str = "mov,mp4,m4a,3gp,3g2,mj2";
         check_streamed(&[
             (
                 AudioFormat::Mp3,
                 AudioCodec::Mp3,
-                "mp3",
-                "mp3",
+                Container::Mp3,
+                Codec::Mp3,
                 44_100,
                 Length::Padded(MAX_PRIMING),
                 Fidelity::Lossy(25.0),
@@ -2178,8 +2178,8 @@ mod tests {
             (
                 AudioFormat::Flac,
                 AudioCodec::Flac,
-                "flac",
-                "flac",
+                Container::Flac,
+                Codec::Flac,
                 44_100,
                 Length::Exact,
                 Fidelity::Exact(16),
@@ -2187,8 +2187,8 @@ mod tests {
             (
                 AudioFormat::Wav,
                 AudioCodec::PcmS16Le,
-                "wav",
-                "pcm_s16le",
+                Container::Wav,
+                Codec::PcmS16Le,
                 44_100,
                 Length::Exact,
                 Fidelity::Exact(16),
@@ -2196,8 +2196,8 @@ mod tests {
             (
                 AudioFormat::Opus,
                 AudioCodec::Opus,
-                "ogg",
-                "opus",
+                Container::Ogg,
+                Codec::Opus,
                 48_000,
                 Length::Exact,
                 Fidelity::Lossy(30.0),
@@ -2205,8 +2205,8 @@ mod tests {
             (
                 AudioFormat::Aac,
                 AudioCodec::Aac,
-                "aac",
-                "aac",
+                Container::Adts,
+                Codec::Aac,
                 44_100,
                 Length::Padded(MAX_PRIMING),
                 Fidelity::Lossy(30.0),
@@ -2214,8 +2214,8 @@ mod tests {
             (
                 AudioFormat::M4a,
                 AudioCodec::Aac,
-                M4A,
-                "aac",
+                Container::Mp4,
+                Codec::Aac,
                 44_100,
                 Length::Padded(0),
                 Fidelity::Lossy(30.0),
@@ -2223,8 +2223,8 @@ mod tests {
             (
                 AudioFormat::M4a,
                 AudioCodec::Alac,
-                M4A,
-                "alac",
+                Container::Mp4,
+                Codec::Alac,
                 44_100,
                 Length::Exact,
                 Fidelity::Exact(16),
@@ -2238,8 +2238,8 @@ mod tests {
         check_streamed(&[(
             AudioFormat::Ogg,
             AudioCodec::Vorbis,
-            "ogg",
-            "vorbis",
+            Container::Ogg,
+            Codec::Vorbis,
             44_100,
             Length::Exact,
             Fidelity::Lossy(30.0),

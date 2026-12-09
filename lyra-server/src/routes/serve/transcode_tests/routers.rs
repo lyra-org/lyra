@@ -65,7 +65,7 @@ async fn a_stream_query_caps_the_sample_rate() -> anyhow::Result<()> {
         )
         .await?;
     delivered.assert_content_type("audio/mpeg");
-    delivered.assert_stream("mp3", "mp3", 32_000, 2);
+    delivered.assert_stream(Container::Mp3, Codec::Mp3, 32_000, 2);
     delivered.assert_audio(track, Length::Padded(MAX_PRIMING), Lossy(25.0));
     Ok(())
 }
@@ -82,7 +82,7 @@ async fn a_download_query_caps_the_bit_depth() -> anyhow::Result<()> {
         )
         .await?;
     delivered.assert_content_type("audio/wav");
-    delivered.assert_stream("wav", "pcm_s16le", 44_100, 2);
+    delivered.assert_stream(Container::Wav, Codec::PcmS16Le, 44_100, 2);
     delivered.assert_audio(track, Length::Exact, Rounded(16));
     Ok(())
 }
@@ -95,7 +95,7 @@ async fn a_cue_track_downloads_through_the_router() -> anyhow::Result<()> {
         .request(super::super::download_routes(), track, "codec=copy")
         .await?;
     delivered.assert_content_type("audio/flac");
-    delivered.assert_stream("flac", "flac", 44_100, 2);
+    delivered.assert_stream(Container::Flac, Codec::Flac, 44_100, 2);
     delivered.assert_audio(track, Length::Exact, Exact(16));
     Ok(())
 }

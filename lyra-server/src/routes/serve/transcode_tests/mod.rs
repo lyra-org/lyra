@@ -3,8 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-//! What the stream, download and HLS routes deliver for each input and request, read back with
-//! FFmpeg's programs and checked against the signals the inputs were made from.
+//! What the stream, download and HLS routes deliver for each input and request, read back and
+//! checked against the signals the inputs were made from.
 
 mod hls;
 mod inputs;
@@ -40,6 +40,9 @@ use crate::{
             runtime_test_lock,
         },
         transcoding::testing::{
+            Codec,
+            Container,
+            DECODERS_AGREE_DB,
             Decoded,
             Fidelity,
             Input,
@@ -47,11 +50,13 @@ use crate::{
             MAX_FRAME,
             MAX_PRIMING,
             Probed,
+            Profile,
             assert_audio,
             assets,
             decode,
             find_input,
-            probe,
+            packets,
+            read,
             snr_db,
         },
     },
@@ -208,7 +213,8 @@ impl Library {
         dir.join(name)
     }
 
-    /// `track` served to `target` with `options`, as a public plugin route serves it.
+    /// `track` served to `target` with `options`, as a public plugin route serves it, and read
+    /// back.
     pub(super) async fn serve(
         &self,
         track: Track,
@@ -279,7 +285,7 @@ impl Library {
         }
     }
 
-    /// `body`, as FFmpeg reads it.
+    /// `body`, read back.
     pub(super) fn delivered(
         &self,
         label: String,
@@ -291,15 +297,21 @@ impl Library {
             SERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::write(&path, &body).expect("the delivery is written");
-        let demuxer = (content_type == "video/mp2t").then_some("mpegts");
+        let hint = (content_type == "video/mp2t").then_some(Container::MpegTs);
+        let (probed, decoded) = read(&path, hint);
         Delivered {
             label,
-            probed: probe(&path, demuxer),
-            decoded: decode(&path, demuxer),
             content_type,
-            body,
+            probed,
+            decoded,
         }
     }
+}
+
+/// What a route served.
+pub(super) struct Served {
+    pub(super) content_type: String,
+    pub(super) body: Vec<u8>,
 }
 
 static SERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -310,11 +322,10 @@ impl Drop for Library {
     }
 }
 
-/// What a request was served, and how FFmpeg reads it.
+/// What a request was served, read back.
 pub(super) struct Delivered {
     pub(super) label: String,
     pub(super) content_type: String,
-    pub(super) body: Vec<u8>,
     pub(super) probed: Probed,
     pub(super) decoded: Decoded,
 }
@@ -331,16 +342,16 @@ impl Delivered {
     /// Checks the container, codec, sample rate and channel count.
     pub(super) fn assert_stream(
         &self,
-        container: &str,
-        codec: &str,
+        container: Container,
+        codec: Codec,
         sample_rate: u32,
         channels: usize,
     ) {
         let probed = &self.probed;
         assert_eq!(
             (
-                probed.container.as_str(),
-                probed.codec.as_str(),
+                probed.container,
+                probed.codec,
                 probed.sample_rate,
                 probed.channels
             ),
@@ -351,13 +362,8 @@ impl Delivered {
     }
 
     /// Checks the codec profile the stream records.
-    pub(super) fn assert_profile(&self, profile: &str) {
-        assert_eq!(
-            self.probed.profile.as_deref(),
-            Some(profile),
-            "{}",
-            self.label
-        );
+    pub(super) fn assert_profile(&self, profile: Profile) {
+        assert_eq!(self.probed.profile, Some(profile), "{}", self.label);
     }
 
     /// Checks the bits per sample the stream records.

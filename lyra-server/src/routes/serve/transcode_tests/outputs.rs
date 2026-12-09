@@ -25,12 +25,12 @@ struct Output {
     bitrate_bps: Option<u32>,
     target: DeliveryTarget,
     content_type: &'static str,
-    container: &'static str,
-    probed_codec: &'static str,
+    container: Container,
+    probed_codec: Codec,
     sample_rate: u32,
     /// The bits per sample of integer audio.
     bits: Option<u32>,
-    profile: Option<&'static str>,
+    profile: Option<Profile>,
     length: Length,
     fidelity: Fidelity,
 }
@@ -67,8 +67,8 @@ const MP3: Output = Output {
     bitrate_bps: None,
     target: Download,
     content_type: "audio/mpeg",
-    container: "mp3",
-    probed_codec: "mp3",
+    container: Container::Mp3,
+    probed_codec: Codec::Mp3,
     sample_rate: 44_100,
     bits: None,
     profile: None,
@@ -83,8 +83,8 @@ const FLAC: Output = Output {
     bitrate_bps: None,
     target: Download,
     content_type: "audio/flac",
-    container: "flac",
-    probed_codec: "flac",
+    container: Container::Flac,
+    probed_codec: Codec::Flac,
     sample_rate: 44_100,
     bits: Some(16),
     profile: None,
@@ -95,16 +95,16 @@ const FLAC: Output = Output {
 const WAV: Output = Output {
     format: "wav",
     content_type: "audio/wav",
-    container: "wav",
-    probed_codec: "pcm_s16le",
+    container: Container::Wav,
+    probed_codec: Codec::PcmS16Le,
     ..FLAC
 };
 
 const VORBIS: Output = Output {
     format: "ogg",
     content_type: "audio/ogg",
-    container: "ogg",
-    probed_codec: "vorbis",
+    container: Container::Ogg,
+    probed_codec: Codec::Vorbis,
     fidelity: Lossy(35.0),
     ..MP3
 };
@@ -112,8 +112,8 @@ const VORBIS: Output = Output {
 const OPUS: Output = Output {
     format: "opus",
     content_type: "audio/ogg",
-    container: "ogg",
-    probed_codec: "opus",
+    container: Container::Ogg,
+    probed_codec: Codec::Opus,
     sample_rate: 48_000,
     fidelity: Lossy(35.0),
     ..MP3
@@ -122,8 +122,8 @@ const OPUS: Output = Output {
 const AAC_IN_MP4: Output = Output {
     format: "aac",
     content_type: "audio/mp4",
-    container: "mov,mp4,m4a,3gp,3g2,mj2",
-    probed_codec: "aac",
+    container: Container::Mp4,
+    probed_codec: Codec::Aac,
     fidelity: Lossy(38.0),
     ..MP3
 };
@@ -131,7 +131,7 @@ const AAC_IN_MP4: Output = Output {
 const HE_AAC: Output = Output {
     format: "m4a",
     codec: Some("he_aac"),
-    profile: Some("HE-AAC"),
+    profile: Some(Profile::HeAac),
     fidelity: Lossy(40.0),
     ..AAC_IN_MP4
 };
@@ -143,7 +143,7 @@ const HE_AAC_V2: Output = Output {
     source: part("melody.opus", 0, 6_400),
     bitrate_bps: Some(32_000),
     sample_rate: 48_000,
-    profile: Some("HE-AACv2"),
+    profile: Some(Profile::HeAacV2),
     fidelity: Lossy(20.0),
     ..HE_AAC
 };
@@ -152,7 +152,7 @@ const OPUS_IN_MP4: Output = Output {
     format: "m4a",
     codec: Some("opus"),
     content_type: "audio/mp4",
-    container: "mov,mp4,m4a,3gp,3g2,mj2",
+    container: Container::Mp4,
     ..OPUS
 };
 
@@ -160,8 +160,8 @@ const ALAC: Output = Output {
     format: "m4a",
     codec: Some("alac"),
     content_type: "audio/mp4",
-    container: "mov,mp4,m4a,3gp,3g2,mj2",
-    probed_codec: "alac",
+    container: Container::Mp4,
+    probed_codec: Codec::Alac,
     ..FLAC
 };
 
@@ -195,7 +195,7 @@ async fn wav_stream() -> anyhow::Result<()> {
 async fn wav_24_bit_download() -> anyhow::Result<()> {
     check(Output {
         codec: Some("pcm_s24le"),
-        probed_codec: "pcm_s24le",
+        probed_codec: Codec::PcmS24Le,
         bits: Some(24),
         ..WAV
     })
@@ -221,7 +221,7 @@ async fn aac_download_is_gapless_mp4() -> anyhow::Result<()> {
 async fn aac_stream_is_adts_with_its_priming() -> anyhow::Result<()> {
     check(Output {
         content_type: "audio/aac",
-        container: "aac",
+        container: Container::Adts,
         length: Length::Padded(MAX_PRIMING),
         ..streamed(AAC_IN_MP4)
     })
@@ -286,7 +286,7 @@ async fn he_aac_stream_is_adts_with_its_priming() -> anyhow::Result<()> {
     check(Output {
         format: "aac",
         content_type: "audio/aac",
-        container: "aac",
+        container: Container::Adts,
         length: Length::Padded(MAX_PRIMING),
         ..streamed(HE_AAC)
     })
@@ -312,7 +312,7 @@ async fn he_aac_v2_stream_is_adts_with_its_priming() -> anyhow::Result<()> {
     check(Output {
         format: "aac",
         content_type: "audio/aac",
-        container: "aac",
+        container: Container::Adts,
         length: Length::Padded(MAX_PRIMING),
         ..streamed(HE_AAC_V2)
     })

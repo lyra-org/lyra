@@ -120,7 +120,9 @@ FFMPEG_OUTPUT = ["-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bi
 
 
 # name: (signal, rate, channels, frames, raw format, encoder, encoder arguments). A retimed
-# fixture's arguments name the fixture it copies, which comes before it, and the factor.
+# fixture's arguments name the fixture it copies, which comes before it, and the factor. A
+# FLAC-in-MP4 fixture's are flac's arguments and the time in seconds that FFmpeg's edit starts
+# it from.
 FIXTURES = {
     "pcm-s16.wav": ("sweep", 44100, 2, 4410, "s16", "ffmpeg", ["-c:a", "pcm_s16le"]),
     "pcm-s24.wav": ("sweep", 44100, 2, 4410, "s24", "ffmpeg", ["-c:a", "pcm_s24le"]),
@@ -137,12 +139,16 @@ FIXTURES = {
     "flac-51.flac": ("sweep", 48000, 6, 12000, "s16", "flac", []),
     "flac-32.flac": ("sweep", 22050, 1, 4410, "s32", "flac", []),
     "flac-variable.flac": ("sweep", 48000, 2, 24000, "s16", "flac", ["--blocksize=1024"]),
+    "flac-long-blocks.flac": ("sweep", 8000, 1, 56000, "s16", "flac", ["--blocksize=32768", "--lax", "-T", "TITLE=flac-long-blocks", "-T", "ARTIST=Artist", "-T", "ALBUM=Album"]),
+    "flac-edited.m4a": ("sweep", 8000, 1, 16000, "s16", "flac-mp4", [["--blocksize=2640"], "0.329"]),
     "noise.flac": ("noise", 44100, 1, 11025, "s16", "flac", []),
     "sweep-long.flac": ("sweep", 22050, 1, 154350, "s16", "flac", []),
     "alac-16.m4a": ("sweep", 44100, 2, 22050, "s16", "ffmpeg", ["-c:a", "alac", "-f", "ipod"]),
     "alac-24.m4a": ("sweep", 48000, 2, 6000, "s24", "ffmpeg", ["-c:a", "alac", "-sample_fmt", "s32p", "-f", "ipod"]),
     "alac-mono.m4a": ("sweep", 22050, 1, 11025, "s16", "ffmpeg", ["-c:a", "alac", "-f", "ipod"]),
     "alac-51.m4a": ("sweep", 48000, 6, 4800, "s16", "ffmpeg", ["-c:a", "alac", "-f", "ipod"]),
+    "alac-8k.m4a": ("sweep", 8000, 1, 15232, "s16", "ffmpeg", ["-c:a", "alac", "-frame_size", "4096", "-metadata", "title=alac-8k", "-metadata", "artist=Artist", "-metadata", "album=Album", "-f", "ipod"]),
+    "alac-16k.m4a": ("sweep", 16000, 1, 15232, "s16", "ffmpeg", ["-c:a", "alac", "-frame_size", "4096", "-f", "ipod"]),
     "wavpack.wv": ("sweep", 44100, 2, 22050, "s16", "wavpack", []),
     "mp3-cbr.mp3": ("sweep", 44100, 2, 44100, "s16", "lame", ["-b", "128", "--cbr"]),
     "mp3-vbr.mp3": ("sweep", 44100, 2, 44100, "s16", "lame", ["-V", "4"]),
@@ -154,6 +160,8 @@ FIXTURES = {
     "aac-51.aac": ("sweep", 48000, 6, 24000, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "256k", "-f", "adts"]),
     "aac-pce.aac": ("sweep", 44100, 2, 4410, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "128k", "-aac_pce", "1", "-f", "adts"]),
     "aac-51-pce.aac": ("sweep", 48000, 6, 4800, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "256k", "-aac_pce", "1", "-f", "adts"]),
+    "aac-long.m4a": ("sweep", 22050, 1, 143325, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "48k", "-f", "ipod"]),
+    "aac-long.aac": ("sweep", 22050, 1, 143325, "s16", "ffmpeg", ["-c:a", "aac", "-b:a", "48k", "-f", "adts"]),
     "he-aac.m4a": ("sweep", 44100, 2, 44100, "s16", "fdkaac", ["-p", "5", "-b", "48000", "-G", "1"]),
     "he-aac-88k.m4a": ("sweep", 44100, 2, 44100, "s16", "retime", ["he-aac.m4a", 4]),
     "he-aac.aac": ("sweep", 44100, 2, 44100, "s16", "fdkaac", ["-p", "5", "-b", "48000", "-f", "2"]),
@@ -199,12 +207,14 @@ def encode(name, spec, scratch):
     if encoder == "ffmpeg":
         run(ffmpeg_input(raw, rate, channels, sample_format) + FFMPEG_OUTPUT + args + [out], commands)
     elif encoder == "flac":
-        bits = {"s16": "16", "s24": "24", "s32": "32"}[sample_format]
+        run(flac(raw, rate, channels, sample_format, args, out), commands)
+    elif encoder == "flac-mp4":
+        flac_args, start = args
+        native = os.path.join(scratch, name + ".flac")
+        run(flac(raw, rate, channels, sample_format, flac_args, native), commands)
         run([
-            "flac", "--silent", "--force", "-8", "--no-padding", "--no-seektable",
-            "--force-raw-format", "--endian=little", "--sign=signed",
-            f"--channels={channels}", f"--bps={bits}", f"--sample-rate={rate}", *args,
-            "-o", out, raw,
+            "ffmpeg", "-nostdin", "-y", "-v", "error", "-ss", start, "-i", native,
+            *FFMPEG_OUTPUT, "-c:a", "copy", "-f", "mp4", out,
         ], commands)
     elif encoder == "lame":
         mode = "m" if channels == 1 else "j"
@@ -234,12 +244,7 @@ def encode(name, spec, scratch):
         commands.append(f"then an iTunSMPB freeform atom, written by {os.path.basename(__file__)}")
     if name == "flac-variable.flac":
         wide = os.path.join(scratch, "wide.flac")
-        run([
-            "flac", "--silent", "--force", "-8", "--no-padding", "--no-seektable",
-            "--force-raw-format", "--endian=little", "--sign=signed",
-            f"--channels={channels}", "--bps=16", f"--sample-rate={rate}", "--blocksize=4096",
-            "-o", wide, raw,
-        ], commands)
+        run(flac(raw, rate, channels, sample_format, ["--blocksize=4096"], wide), commands)
         mix_blocks(out, wide, 4096)
         commands.append(
             f"then each run of 4096 samples taken by turns from the two, starting with the "
@@ -348,6 +353,16 @@ def mix_blocks(path, other, run):
         sample += block
     with open(path, "wb") as file:
         file.write(out)
+
+
+def flac(raw, rate, channels, sample_format, args, out):
+    bits = {"s16": "16", "s24": "24", "s32": "32"}[sample_format]
+    return [
+        "flac", "--silent", "--force", "-8", "--no-padding", "--no-seektable",
+        "--force-raw-format", "--endian=little", "--sign=signed",
+        f"--channels={channels}", f"--bps={bits}", f"--sample-rate={rate}", *args,
+        "-o", out, raw,
+    ]
 
 
 def boxes(data, start, end):

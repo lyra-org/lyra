@@ -16,6 +16,9 @@ docgen = [
 ]
 # Exposes `testing`, the plugin test harness `lyra-harmony-test` runs on.
 testing = []
+# Has the transcoding tests read audio back with FFmpeg's `ffprobe` and `ffmpeg` programs, which
+# must be on `PATH`, and check that their own reader reads it alike.
+ffmpeg = []
 
 [dependencies]
 harmony-core = { path = "../harmony-core" }
@@ -81,11 +84,15 @@ tempfile = { workspace = true }
 rustix = { workspace = true, features = ["system"] }
 
 [dev-dependencies]
+aac-decoder-symphonia = { workspace = true }
 flate2 = { workspace = true }
 harmony-core = { path = "../harmony-core", features = ["testing"] }
 lyra-db = { path = "../lyra-db", features = ["testing"] }
 lyra-transcode = { path = "../lyra-transcode", features = ["testing"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+ropus = { workspace = true }
+symphonia = { workspace = true }
+symphonia-common = { workspace = true }
 tar = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

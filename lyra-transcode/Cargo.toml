@@ -12,7 +12,7 @@ chelys = { git = "https://github.com/StayBlue/chelys", rev = "042cbe28025ad14739
 flac-codec = { workspace = true }
 lofty = { workspace = true }
 md5 = { workspace = true }
-ropus = { git = "https://github.com/StayBlue/ropus", rev = "58a92d09a2990e0f95e64002a74dab9aef7d47f0" }
+ropus = { workspace = true }
 rubato = "5.1.0"
 symphonia = { workspace = true }
 symphonia-common = { workspace = true }

@@ -15,16 +15,15 @@ use Fidelity::{
 
 /// The container, codec and sample rate a delivery has.
 #[derive(Clone, Copy)]
-struct Profile(&'static str, &'static str, u32);
+struct Stream(Container, Codec, u32);
 
-const FLAC_44K: Profile = Profile("flac", "flac", 44_100);
-const MP3_44K: Profile = Profile("mp3", "mp3", 44_100);
-const M4A: &str = "mov,mp4,m4a,3gp,3g2,mj2";
+const FLAC_44K: Stream = Stream(Container::Flac, Codec::Flac, 44_100);
+const MP3_44K: Stream = Stream(Container::Mp3, Codec::Mp3, 44_100);
 
 async fn check(
     track: Track,
     options: ServeTrackOptions,
-    Profile(container, codec, sample_rate): Profile,
+    Stream(container, codec, sample_rate): Stream,
     fidelities: &[Fidelity],
 ) -> anyhow::Result<()> {
     let library = Library::of(&[track]).await?;
@@ -55,7 +54,7 @@ async fn copying_part_of_an_m4a_opus_reencodes_it_as_opus_in_m4a() -> anyhow::Re
     check(
         part("opus.m4a", 200, 700),
         copy(),
-        Profile(M4A, "opus", 48_000),
+        Stream(Container::Mp4, Codec::Opus, 48_000),
         &[Lossy(20.0)],
     )
     .await
@@ -64,13 +63,13 @@ async fn copying_part_of_an_m4a_opus_reencodes_it_as_opus_in_m4a() -> anyhow::Re
 #[tokio::test(flavor = "multi_thread")]
 async fn copying_part_of_a_5_1_opus_reencodes_it_as_opus() -> anyhow::Result<()> {
     for (track, container) in [
-        (part("opus-51.m4a", 100, 400), M4A),
-        (part("opus-51.opus", 100, 400), "ogg"),
+        (part("opus-51.m4a", 100, 400), Container::Mp4),
+        (part("opus-51.opus", 100, 400), Container::Ogg),
     ] {
         check(
             track,
             copy(),
-            Profile(container, "opus", 48_000),
+            Stream(container, Codec::Opus, 48_000),
             &[Lossy(15.0)],
         )
         .await?;
@@ -105,7 +104,7 @@ async fn copying_part_of_a_wav_reencodes_it_exactly() -> anyhow::Result<()> {
     check(
         part("pcm-s16.wav", 20, 80),
         copy(),
-        Profile("wav", "pcm_s16le", 44_100),
+        Stream(Container::Wav, Codec::PcmS16Le, 44_100),
         &[Exact(16)],
     )
     .await
@@ -136,7 +135,7 @@ async fn a_start_offset_trims_a_flac_exactly() -> anyhow::Result<()> {
             DeliveryTarget::Download,
         )
         .await?;
-    delivered.assert_stream("flac", "flac", 44_100, 2);
+    delivered.assert_stream(Container::Flac, Codec::Flac, 44_100, 2);
     delivered.assert_audio(part("flac-16.flac", 300, 1_000), Length::Exact, Exact(16));
     Ok(())
 }
@@ -155,12 +154,12 @@ async fn a_start_offset_into_a_cue_track_trims_from_its_start() -> anyhow::Resul
             DeliveryTarget::Download,
         )
         .await?;
-    delivered.assert_stream("flac", "flac", 44_100, 2);
+    delivered.assert_stream(Container::Flac, Codec::Flac, 44_100, 2);
     delivered.assert_audio(part("flac-16.flac", 300, 700), Length::Exact, Exact(16));
     Ok(())
 }
 
-/// Checks HE-AAC `track` served with `options` as FLAC against `ffmpeg`'s decode of its file, from
+/// Checks HE-AAC `track` served with `options` as FLAC against the decode of its file, from
 /// the frame `from` places: its encoder leaves the SBR decoder's delay out of the priming, so that
 /// the audio lags its signal in both.
 async fn check_he_aac(track: Track, options: ServeTrackOptions, from: Track) -> anyhow::Result<()> {
@@ -168,7 +167,7 @@ async fn check_he_aac(track: Track, options: ServeTrackOptions, from: Track) -> 
     let delivered = library
         .serve(track, options, DeliveryTarget::Download)
         .await?;
-    delivered.assert_stream("flac", "flac", 44_100, 2);
+    delivered.assert_stream(Container::Flac, Codec::Flac, 44_100, 2);
     let source = decode(&track.input().path(), None);
     let decoded = &delivered.decoded;
     let (first, frames) = from.frames();
@@ -177,7 +176,7 @@ async fn check_he_aac(track: Track, options: ServeTrackOptions, from: Track) -> 
         let reference = &source.channel(channel)[first..first + frames];
         let snr = snr_db(&decoded.channel(channel), reference);
         assert!(
-            snr >= 50.0,
+            snr >= DECODERS_AGREE_DB,
             "{}: channel {channel} is {snr:.1} dB above its difference",
             delivered.label
         );

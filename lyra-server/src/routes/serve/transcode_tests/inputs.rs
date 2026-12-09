@@ -20,12 +20,12 @@ async fn check(name: &'static str, length: Length, fidelity: Fidelity) -> anyhow
         .serve(track, request("flac", None), DeliveryTarget::Download)
         .await?;
     let clip = track.input().clip;
-    delivered.assert_stream("flac", "flac", clip.rate, clip.channels);
+    delivered.assert_stream(Container::Flac, Codec::Flac, clip.rate, clip.channels);
     delivered.assert_audio(track, length, fidelity);
     Ok(())
 }
 
-/// Checks a lossy input against its signal, and the FLAC against `ffmpeg`'s decode of the input,
+/// Checks a lossy input against its signal, and the FLAC against the decode of the input,
 /// which a decoder only rounds differently.
 async fn check_lossy(name: &'static str, length: Length, min_snr_db: f64) -> anyhow::Result<()> {
     let track = whole(name);
@@ -34,17 +34,13 @@ async fn check_lossy(name: &'static str, length: Length, min_snr_db: f64) -> any
         .serve(track, request("flac", None), DeliveryTarget::Download)
         .await?;
     let clip = track.input().clip;
-    delivered.assert_stream("flac", "flac", clip.rate, clip.channels);
+    delivered.assert_stream(Container::Flac, Codec::Flac, clip.rate, clip.channels);
     delivered.assert_audio(track, length, Lossy(min_snr_db));
     delivered.assert_audio(track, length, Decoded(DECODERS_AGREE_DB));
     Ok(())
 }
 
-/// How far apart two decoders of the same lossy stream may be, in decibels of the signal above
-/// their difference.
-const DECODERS_AGREE_DB: f64 = 50.0;
-
-/// Checks the FLAC of `name` against `ffmpeg`'s decode of it, frame for frame: HE-AAC, whose
+/// Checks the FLAC of `name` against the decode of it, frame for frame: HE-AAC, whose
 /// encoder leaves the SBR decoder's delay out of the priming it gives, so that the audio lags its
 /// signal in both.
 async fn check_decoded(name: &'static str) -> anyhow::Result<()> {
@@ -54,7 +50,7 @@ async fn check_decoded(name: &'static str) -> anyhow::Result<()> {
         .serve(track, request("flac", None), DeliveryTarget::Download)
         .await?;
     let clip = track.input().clip;
-    delivered.assert_stream("flac", "flac", clip.rate, clip.channels);
+    delivered.assert_stream(Container::Flac, Codec::Flac, clip.rate, clip.channels);
     let source = decode(&track.input().path(), None);
     let decoded = &delivered.decoded;
     assert_eq!(decoded.frames(), source.frames(), "{name}: frames");
@@ -72,12 +68,24 @@ async fn check_decoded(name: &'static str) -> anyhow::Result<()> {
 async fn check_served_as_is(name: &'static str, content_type: &str) -> anyhow::Result<()> {
     let track = whole(name);
     let library = Library::of(&[track]).await?;
-    let delivered = library
-        .serve(track, ServeTrackOptions::default(), DeliveryTarget::Stream)
+    let (_, headers, body) = library
+        .answer(
+            Method::GET,
+            track,
+            ServeTrackOptions::default(),
+            DeliveryTarget::Stream,
+            &HeaderMap::new(),
+        )
         .await?;
-    delivered.assert_content_type(content_type);
+    assert_eq!(
+        headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some(content_type),
+        "{name}"
+    );
     assert!(
-        delivered.body == std::fs::read(track.input().path())?,
+        body == std::fs::read(track.input().path())?,
         "{name} is served as it is"
     );
     Ok(())
