@@ -45,6 +45,20 @@ pub enum AudioCodec {
     PcmS24Be,
 }
 
+/// The container a file is written in, which tells which codecs' packets it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Container {
+    Mp3,
+    /// AAC in ADTS frames.
+    Adts,
+    /// Native FLAC.
+    Flac,
+    Ogg,
+    Mp4,
+    Wave,
+    Aiff,
+}
+
 /// How a lossy codec encodes at a variable bitrate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioVbrMode {
@@ -150,6 +164,35 @@ impl AudioFormat {
 
     pub fn supports_codec(&self, codec: AudioCodec) -> bool {
         self.compatible_codecs().contains(&codec)
+    }
+
+    /// The container an output of this format is written in, read as it is written where
+    /// `streaming`: AAC is in ADTS frames as a stream and in MP4 as a file.
+    pub fn container(self, streaming: bool) -> Container {
+        match self {
+            Self::Mp3 => Container::Mp3,
+            Self::Aac if streaming => Container::Adts,
+            Self::Aac | Self::M4a | Self::Alac => Container::Mp4,
+            Self::Flac => Container::Flac,
+            Self::Ogg | Self::Opus => Container::Ogg,
+            Self::Wav => Container::Wave,
+            Self::Aiff => Container::Aiff,
+        }
+    }
+
+    /// Whether an output of this format, streamed or not, holds a copy of a source's packets of
+    /// `codec` as they are, from whatever container the source has them in.
+    pub fn copies(self, codec: AudioCodec, streaming: bool) -> bool {
+        use AudioCodec as C;
+        self.supports_codec(codec)
+            && matches!(
+                (self.container(streaming), codec),
+                (Container::Mp4, C::Aac | C::HeAac | C::Alac | C::Opus)
+                    | (Container::Adts, C::Aac | C::HeAac)
+                    | (Container::Flac, C::Flac)
+                    | (Container::Mp3, C::Mp3)
+                    | (Container::Ogg, C::Opus | C::Flac)
+            )
     }
 }
 

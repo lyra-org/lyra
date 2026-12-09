@@ -279,7 +279,7 @@ mod tests {
             assert!((16..=BLOCK_SIZE as u16).contains(&info.min_block));
             assert!(info.max_block >= info.min_block);
 
-            let mut flac = flac_header(&info);
+            let mut flac = flac_header(&info.to_bytes());
             for packet in &packets {
                 flac.extend_from_slice(&packet.data);
             }

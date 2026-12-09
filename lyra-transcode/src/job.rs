@@ -85,8 +85,8 @@ use crate::{
             TsSegmenter,
         },
         mp4::{
-            FragmentedMp4Writer,
             Mp4Encoder,
+            Mp4File,
             Mp4Writer,
         },
         ogg,
@@ -513,12 +513,21 @@ fn run(transcode: Transcode, abort: &AtomicBool, frames: &AtomicU64) -> Result<(
         }
     };
     if output.resolved_codec() == AudioCodec::Copy {
-        let Target::Hls(target) = output.target else {
-            return Err(Error::InvalidOutputSpec(
-                "a stream is copied only into HLS segments".to_string(),
-            ));
+        return match output.target {
+            Target::Hls(target) => {
+                crate::copy::copy_hls(source, target, start, end, segments, &stop, frames)
+            }
+            Target::Bytes(_) if start > 0 || end_ms.is_some() => Err(Error::InvalidOutputSpec(
+                "a file is copied from the whole source".to_string(),
+            )),
+            Target::Bytes(destination) => {
+                let format = output.format.ok_or_else(|| {
+                    Error::InvalidOutputSpec("a copied file names its format".to_string())
+                })?;
+                let sink = ByteSink::new(destination, output.streaming);
+                crate::copy::copy_file(source, format, output.streaming, sink, &stop, frames)
+            }
         };
-        return crate::copy::copy_hls(source, target, start, end, segments, &stop, frames);
     }
     let expected = end.map(|end| end.saturating_sub(start));
     let source_bits = source.bits_per_sample;
@@ -842,11 +851,13 @@ fn mp4_writer(
     settings: &Settings,
     sink: ByteSink,
 ) -> Result<Box<dyn AudioWriter>> {
-    Ok(if streaming {
-        Box::new(FragmentedMp4Writer::new(encoder, length, sink)?)
+    let track = encoder.track()?;
+    let file = if streaming {
+        Mp4File::fragmented(track, length, sink)?
     } else {
-        Box::new(Mp4Writer::new(encoder, settings.channels, sink)?)
-    })
+        Mp4File::whole(track, sink)
+    };
+    Ok(Box::new(Mp4Writer::new(encoder, file, settings.channels)))
 }
 
 /// The writer of an HLS rendition of audio as `settings` give it, from a source at
@@ -1116,7 +1127,10 @@ pub(crate) mod tests {
     };
 
     use super::*;
-    use crate::output::HlsFile;
+    use crate::{
+        output::HlsFile,
+        sink::Destination,
+    };
 
     /// The parameters of the first audio track Symphonia reads from `path`, and its packets: the
     /// file read back without the crate's own reading of its input.
@@ -1195,6 +1209,33 @@ pub(crate) mod tests {
                 ((t * 440.0 * std::f64::consts::TAU).sin() * 12_000.0) as i16
             })
             .collect()
+    }
+
+    /// Mono Ogg Opus at `path` of packets of 20, 10 and 2.5 ms in turn.
+    pub(crate) fn short_opus(path: &Path) {
+        let mut encoder =
+            ropus::OpusEncoder::new(48_000, 1, ropus::OPUS_APPLICATION_AUDIO).expect("an encoder");
+        let pre_skip = encoder.get_lookahead() as u16;
+        let mut head = b"OpusHead".to_vec();
+        head.extend_from_slice(&[1, 1]);
+        head.extend_from_slice(&pre_skip.to_le_bytes());
+        head.extend_from_slice(&48_000u32.to_le_bytes());
+        head.extend_from_slice(&[0, 0, 0]);
+        let destination = Destination::Seekable(Box::new(File::create(path).expect("a file")));
+        let mut file = crate::mux::ogg::OggOpusFile::new(&head, ByteSink::new(destination, false))
+            .expect("Ogg");
+        let pcm = tone(48_000, 960);
+        let mut packet = vec![0; 1_275];
+        let mut frames = 0;
+        for samples in [960, 480, 120].repeat(20) {
+            let len = encoder
+                .encode(&pcm[..samples], samples as i32, &mut packet, 1_275)
+                .expect("a packet");
+            file.push(&packet[..len as usize]).expect("written");
+            frames += samples as u64;
+        }
+        file.finish(Some(frames - u64::from(pre_skip)))
+            .expect("finished");
     }
 
     /// `input` encoded as native FLAC at `path`.

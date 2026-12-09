@@ -3,12 +3,15 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-//! HLS renditions of a source's packets as they are. A copy keeps to the rendition's length as
-//! an encode does: where the source's packets leave a gap of a millisecond or more, or end short
-//! of the length, silence in the source's own codec fills it, up to the most an encode fills;
-//! past that the copy fails.
+//! A source's packets as they are, in HLS renditions or in whole files. A copy into HLS keeps to
+//! the rendition's length as an encode does: where the source's packets leave a gap of a
+//! millisecond or more, or end short of the length, silence in the source's own codec fills it,
+//! up to the most an encode fills; past that the copy fails.
 
+mod file;
 mod silence;
+
+pub(crate) use file::copy_file;
 
 use std::{
     path::Path,
@@ -498,6 +501,17 @@ fn header_samples(
         }
         _ => None,
     })
+}
+
+/// The MP4 configuration of copied Opus whose identification header is `head`. It declares the
+/// shortest packet Opus has, 2.5 ms, so that it takes a stream's packets of any length; its
+/// pre-roll, the packets that make 80 ms of the shortest declared, is then more packets than a
+/// stream of longer ones needs.
+pub(crate) fn opus_config(
+    head: &[u8],
+) -> std::result::Result<chelys::mp4::opus::Config, chelys::mp4::opus::ConfigError> {
+    const SHORTEST_PACKET: u32 = 120;
+    chelys::mp4::opus::Config::from_id_header(head)?.shortest_packet(SHORTEST_PACKET)
 }
 
 /// The magic cookie of a copy of the ALAC stream of `cookie`: its maxFrameBytes, where it gives

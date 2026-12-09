@@ -230,7 +230,7 @@ fn program_elements(program: &Program) -> std::result::Result<Vec<Element>, Refu
 }
 
 /// `GetAudioObjectType()` (ISO/IEC 14496-3, Table 1.20).
-fn audio_object_type(r: &mut BitReader) -> Option<u32> {
+pub(crate) fn audio_object_type(r: &mut BitReader) -> Option<u32> {
     let object_type = r.read(5)?;
     Some(if object_type == 31 {
         32 + r.read(6)?

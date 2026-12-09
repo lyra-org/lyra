@@ -318,8 +318,8 @@ impl Output {
             if hls.segment_seconds == 0 {
                 return invalid("HLS segments must last more than zero seconds".to_string());
             }
-        } else if !codec.encodes() {
-            return invalid("only HLS copies its source".to_string());
+        } else if !codec.encodes() && self.format.is_none() {
+            return invalid("a copied file names its format".to_string());
         }
         if let Some(rate) = self.sample_rate_hz
             && !SUPPORTED_SAMPLE_RATES_HZ.contains(&rate)
@@ -368,10 +368,12 @@ mod tests {
             .audio_format(AudioFormat::Mp3)
             .codec(AudioCodec::Flac);
         assert!(output.validate().is_err());
+        let copy = Output::stream(std::io::sink()).codec(AudioCodec::Copy);
+        assert!(copy.validate().is_err(), "a copied file names its format");
         let copy = Output::stream(std::io::sink())
             .audio_format(AudioFormat::Flac)
             .codec(AudioCodec::Copy);
-        assert!(copy.validate().is_err(), "only HLS copies");
+        assert!(copy.validate().is_ok());
         let hls = |segment_type, codec| Output::hls("a", segment_type, 6).codec(codec).validate();
         assert!(hls(HlsSegmentType::MpegTs, AudioCodec::Flac).is_err());
         assert!(hls(HlsSegmentType::MpegTs, AudioCodec::Aac).is_err());

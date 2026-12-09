@@ -28,6 +28,7 @@ pub use format::{
     AudioCodec,
     AudioFormat,
     AudioVbrMode,
+    Container,
     SUPPORTED_CODECS,
     SUPPORTED_FORMATS,
     SUPPORTED_SAMPLE_RATES_HZ,

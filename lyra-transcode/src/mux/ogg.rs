@@ -93,38 +93,63 @@ impl AudioWriter for VorbisWriter {
     }
 }
 
+/// An Ogg Opus stream of packets, from an encoder or copied from a source.
+pub(crate) struct OggOpusFile {
+    writer: ogg::opus::Writer,
+    sink: ByteSink,
+}
+
+impl OggOpusFile {
+    /// The stream of the Opus identification header `id_header`.
+    pub(crate) fn new(id_header: &[u8], mut sink: ByteSink) -> Result<Self> {
+        let config = ogg::opus::Config::from_id_header(id_header)
+            .map_err(|error| refused("Ogg Opus", error))?;
+        let writer = ogg::opus::Writer::new(config, VENDOR, SERIAL);
+        sink.write_all(writer.header_pages())?;
+        Ok(Self { writer, sink })
+    }
+
+    pub(crate) fn push(&mut self, packet: &[u8]) -> Result<()> {
+        let mut pages = Pages::new(&mut self.sink);
+        self.writer
+            .push(packet, &mut |page: &[u8]| pages.page(page))
+            .map_err(|error| Error::Encode(format!("Ogg Opus: {error}")))?;
+        pages.result
+    }
+
+    /// Ends the stream after `length` frames at 48 kHz past the pre-skip, where given, and
+    /// otherwise after every frame its packets decode to.
+    pub(crate) fn finish(mut self, length: Option<u64>) -> Result<()> {
+        let mut pages = Pages::new(&mut self.sink);
+        self.writer
+            .finish(length, &mut |page: &[u8]| pages.page(page))
+            .map_err(|error| Error::Encode(format!("Ogg Opus: {error}")))?;
+        pages.result?;
+        self.sink.finish()
+    }
+}
+
 pub(crate) struct OpusWriter {
     encoder: Opus,
-    writer: Option<ogg::opus::Writer>,
-    sink: ByteSink,
+    file: OggOpusFile,
     packets: Vec<EncodedPacket>,
 }
 
 impl OpusWriter {
-    pub(crate) fn new(encoder: Opus, mut sink: ByteSink) -> Result<Self> {
-        let config = ogg::opus::Config::from_id_header(encoder.id_header())
-            .map_err(|error| refused("Ogg Opus", error))?;
-        let writer = ogg::opus::Writer::new(config, VENDOR, SERIAL);
-        sink.write_all(writer.header_pages())?;
+    pub(crate) fn new(encoder: Opus, sink: ByteSink) -> Result<Self> {
+        let file = OggOpusFile::new(encoder.id_header(), sink)?;
         Ok(Self {
             encoder,
-            writer: Some(writer),
-            sink,
+            file,
             packets: Vec::new(),
         })
     }
 
     fn push(&mut self) -> Result<()> {
-        let Some(writer) = self.writer.as_mut() else {
-            return Ok(());
-        };
-        let mut pages = Pages::new(&mut self.sink);
         for packet in self.packets.drain(..) {
-            writer
-                .push(&packet.data, &mut |page: &[u8]| pages.page(page))
-                .map_err(|error| Error::Encode(format!("Ogg Opus: {error}")))?;
+            self.file.push(&packet.data)?;
         }
-        pages.result
+        Ok(())
     }
 }
 
@@ -137,54 +162,89 @@ impl AudioWriter for OpusWriter {
     fn finish(mut self: Box<Self>) -> Result<()> {
         self.encoder.finish(&mut self.packets)?;
         self.push()?;
-        if let Some(writer) = self.writer.take() {
-            let length = self.encoder.length();
-            let mut pages = Pages::new(&mut self.sink);
-            writer
-                .finish(Some(length), &mut |page: &[u8]| pages.page(page))
-                .map_err(|error| Error::Encode(format!("Ogg Opus: {error}")))?;
-            pages.result?;
-        }
-        self.sink.finish()
+        let length = self.encoder.length();
+        self.file.finish(Some(length))
     }
 }
 
 /// FLAC in Ogg: a first page of the mapping's header, which holds STREAMINFO, then a page of
-/// a VORBIS_COMMENT block, then the frames, a packet each. The first page is written again
-/// once the stream ends, as the native stream's STREAMINFO is.
-pub(crate) struct FlacWriter {
-    encoder: Flac,
+/// a VORBIS_COMMENT block, then the frames, a packet each.
+pub(crate) struct OggFlacFile {
     pager: Pager,
     sink: ByteSink,
-    packets: Vec<EncodedPacket>,
     samples: u64,
 }
 
-impl FlacWriter {
-    pub(crate) fn new(encoder: Flac, mut sink: ByteSink) -> Result<Self> {
+impl OggFlacFile {
+    /// The stream of the STREAMINFO block's data `stream_info`.
+    pub(crate) fn new(stream_info: &[u8], mut sink: ByteSink) -> Result<Self> {
         let mut pager = Pager::new(SERIAL);
         let mut pages = Vec::new();
-        pager.packet(&flac_first_packet(&encoder), 0, &mut pages);
+        pager.packet(&flac_first_packet(stream_info), 0, &mut pages);
         pager.flush(&mut pages, true);
         pager.packet(&vorbis_comment_block(), 0, &mut pages);
         pager.flush(&mut pages, true);
         sink.write_all(&pages)?;
         Ok(Self {
-            encoder,
             pager,
             sink,
-            packets: Vec::new(),
             samples: 0,
         })
     }
 
-    fn push(&mut self) -> Result<()> {
+    /// Writes a frame of `samples` of each channel.
+    pub(crate) fn push(&mut self, frame: &[u8], samples: u32) -> Result<()> {
         let mut pages = Vec::new();
-        for packet in self.packets.drain(..) {
-            self.samples += u64::from(packet.samples);
-            self.pager.packet(&packet.data, self.samples, &mut pages);
-        }
+        self.samples += u64::from(samples);
+        self.pager.packet(frame, self.samples, &mut pages);
         self.sink.write_all(&pages)
+    }
+
+    /// Ends the stream, and writes its first page again of `stream_info` where given, as the
+    /// native stream's STREAMINFO is once its encoder knows its frames.
+    pub(crate) fn finish(mut self, stream_info: Option<&[u8]>) -> Result<()> {
+        let mut pages = Vec::new();
+        self.pager.finish(&mut pages);
+        self.sink.write_all(&pages)?;
+        if let Some(stream_info) = stream_info {
+            let packet = flac_first_packet(stream_info);
+            let mut first = Vec::new();
+            Pager::new(SERIAL).page(
+                &[&packet],
+                &[packet.len() as u8],
+                0,
+                0,
+                PageFlags::FIRST,
+                &mut first,
+            );
+            self.sink.rewrite_at(0, &first)?;
+        }
+        self.sink.finish()
+    }
+}
+
+/// FLAC in Ogg, written as it is encoded, its first page written again once the stream ends.
+pub(crate) struct FlacWriter {
+    encoder: Flac,
+    file: OggFlacFile,
+    packets: Vec<EncodedPacket>,
+}
+
+impl FlacWriter {
+    pub(crate) fn new(encoder: Flac, sink: ByteSink) -> Result<Self> {
+        let file = OggFlacFile::new(&encoder.stream_info().to_bytes(), sink)?;
+        Ok(Self {
+            encoder,
+            file,
+            packets: Vec::new(),
+        })
+    }
+
+    fn push(&mut self) -> Result<()> {
+        for packet in self.packets.drain(..) {
+            self.file.push(&packet.data, packet.samples)?;
+        }
+        Ok(())
     }
 }
 
@@ -197,32 +257,19 @@ impl AudioWriter for FlacWriter {
     fn finish(mut self: Box<Self>) -> Result<()> {
         self.encoder.finish(&mut self.packets)?;
         self.push()?;
-        let mut pages = Vec::new();
-        self.pager.finish(&mut pages);
-        self.sink.write_all(&pages)?;
-        let packet = flac_first_packet(&self.encoder);
-        let mut first = Vec::new();
-        Pager::new(SERIAL).page(
-            &[&packet],
-            &[packet.len() as u8],
-            0,
-            0,
-            PageFlags::FIRST,
-            &mut first,
-        );
-        self.sink.rewrite_at(0, &first)?;
-        self.sink.finish()
+        let stream_info = self.encoder.stream_info().to_bytes();
+        self.file.finish(Some(&stream_info))
     }
 }
 
 /// The first packet of FLAC in Ogg: the mapping's version 1.0, one header packet after it,
 /// the native stream's marker and STREAMINFO.
-fn flac_first_packet(encoder: &Flac) -> Vec<u8> {
+fn flac_first_packet(stream_info: &[u8]) -> Vec<u8> {
     let mut packet = Vec::with_capacity(51);
     packet.extend_from_slice(b"\x7fFLAC\x01\x00");
     packet.extend_from_slice(&1u16.to_be_bytes());
     packet.extend_from_slice(b"fLaC");
-    packet.extend_from_slice(&streaminfo_block(&encoder.stream_info(), false));
+    packet.extend_from_slice(&streaminfo_block(stream_info, false));
     packet
 }
 

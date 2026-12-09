@@ -16,6 +16,7 @@ mod flac;
 
 use std::num::NonZeroU32;
 
+pub(crate) use aac::audio_object_type;
 use alac::AlacSilence;
 use flac::FlacSilence;
 pub(crate) use flac::{
