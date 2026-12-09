@@ -64,7 +64,7 @@ const STEPS_KEY: &str = "lyra_migration_steps";
 
 #[derive(Clone, Copy)]
 pub(crate) struct Migration {
-    current: &'static str,
+    pub(crate) current: &'static str,
     previous: Option<&'static str>,
     steps: &'static [Step],
 }
@@ -218,22 +218,33 @@ impl Migration {
 }
 
 /// Copies the database file and its write-ahead log beside them, named after
-/// the stamp they hold: `<name>.from-<version>.steps-<count>`. An existing
-/// backup of that name with the same contents is kept as it is; one with other
-/// contents gets a numbered sibling. Call only while the database is closed.
-pub(crate) fn back_up(config: &DbConfig, version: &str, steps: Option<u64>) -> anyhow::Result<()> {
-    if matches!(config.kind, DbKind::Memory) {
-        return Ok(());
-    }
+/// the stamp they hold: `<name>.from-<version>.steps-<count>`. Call only while
+/// the database is closed.
+pub(crate) fn back_up_stamp(
+    config: &DbConfig,
+    version: &str,
+    steps: Option<u64>,
+) -> anyhow::Result<()> {
     let mut label = format!("from-{version}");
     if let Some(steps) = steps {
         label.push_str(&format!(".steps-{steps}"));
+    }
+    back_up(config, &label)
+}
+
+/// Copies the database file and its write-ahead log beside them as
+/// `<name>.<label>`. An existing backup of that name with the same contents is
+/// kept as it is; one with other contents gets a numbered sibling. Call only
+/// while the database is closed.
+pub(crate) fn back_up(config: &DbConfig, label: &str) -> anyhow::Result<()> {
+    if matches!(config.kind, DbKind::Memory) {
+        return Ok(());
     }
     let sources = [config.path.clone(), write_ahead_log(&config.path)];
     let mut attempt = 0;
     loop {
         let suffix = match attempt {
-            0 => label.clone(),
+            0 => label.to_string(),
             attempt => format!("{label}.{attempt}"),
         };
         let targets = sources.clone().map(|source| backup_path(&source, &suffix));
@@ -303,7 +314,7 @@ fn copy_all(copies: &[Copy<'_>]) -> anyhow::Result<()> {
         tracing::info!(
             from = %copy.source.display(),
             to = %copy.target.display(),
-            "backing up db before migration"
+            "backing up db"
         );
         copy_durably(copy.source, copy.staged).map_err(|error| failed(copy, error))?;
     }
@@ -439,7 +450,7 @@ fn read_stamp(db: &DbAny) -> anyhow::Result<Found> {
 }
 
 /// agdb keeps its write-ahead log beside the database as `.<name>`.
-fn write_ahead_log(path: &Path) -> PathBuf {
+pub(crate) fn write_ahead_log(path: &Path) -> PathBuf {
     let mut name = std::ffi::OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
     path.with_file_name(name)

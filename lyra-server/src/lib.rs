@@ -499,20 +499,19 @@ fn open_cli_db_at(
         anyhow::bail!("nothing to {verb}: no database file at {}", path.display());
     }
 
-    let lock = lyra_db::process_lock::acquire(
-        config,
+    let opened = lyra_db::bootstrap::open_locked(
+        &lyra_db::bootstrap::DbConfig {
+            kind: lyra_db::bootstrap::DbKind::File,
+            path: path.clone(),
+        },
         lyra_db::process_lock::LockMode::NonBlocking { command },
     )
     .map_err(config::storage::explain_db_open_error)?;
-    let db = lyra_db::bootstrap::open(
-        lyra_db::bootstrap::DbKind::File,
-        path.to_string_lossy().as_ref(),
-    )?;
-    lyra_db::bootstrap::ensure_current(&db)?;
+    lyra_db::bootstrap::ensure_current(&opened.db)?;
     Ok(CliDb {
-        db,
+        db: opened.db,
         path,
-        _lock: lock,
+        _lock: opened.lock,
     })
 }
 
@@ -632,7 +631,8 @@ mod tests {
     fn cli_refuses_a_database_that_is_not_current() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let config = cli_config(dir.path());
-        let mut db = lyra_db::bootstrap::open(config.kind, config.path.to_string_lossy().as_ref())?;
+        let mut db =
+            lyra_db::bootstrap::open_locked(&config, lyra_db::process_lock::LockMode::Blocking)?.db;
         db.exec_mut(
             agdb::QueryBuilder::insert()
                 .nodes()
@@ -652,9 +652,9 @@ mod tests {
 
         let config = cli_config(&dir.path().join("empty"));
         std::fs::create_dir(dir.path().join("empty"))?;
-        drop(lyra_db::bootstrap::open(
-            config.kind,
-            config.path.to_string_lossy().as_ref(),
+        drop(lyra_db::bootstrap::open_locked(
+            &config,
+            lyra_db::process_lock::LockMode::Blocking,
         )?);
         let error = open_cli_db_at(&config, "settings reset", "reset")
             .err()
