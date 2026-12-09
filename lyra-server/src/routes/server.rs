@@ -377,12 +377,12 @@ fn require_permissions(
 }
 
 async fn get_server_info() -> Result<Json<ServerInfoResponse>, AppError> {
-    let db = STATE.db.read().await;
-    let info = lyra_db::server::get(&db)?
+    let info = STATE
+        .db
+        .read(|db| lyra_db::server::get(db))?
         .ok_or_else(|| AppError::not_found("server info not initialized"))?;
 
     let config = STATE.config();
-    drop(db);
     let setup = crate::services::setup::status().await?;
 
     Ok(Json(ServerInfoResponse {
@@ -407,8 +407,12 @@ async fn update_setup(
     Json(request): Json<UpdateSetupRequest>,
 ) -> Result<StatusCode, AppError> {
     require_manage_plugins(bearer_credential(&headers)).await?;
-    let mut db = STATE.db.write().await;
-    lyra_db::server::set_plugin_selection_skipped(&mut *db, request.plugin_selection_skipped)?;
+    STATE
+        .db
+        .write(|db| {
+            lyra_db::server::set_plugin_selection_skipped(db, request.plugin_selection_skipped)
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -422,11 +426,11 @@ async fn update_server_settings(
     Json(request): Json<UpdateServerSettingsRequest>,
 ) -> Result<Json<ServerSettingsResponse>, AppError> {
     let principal = require_manage_server_session(&headers).await?;
-    {
-        let mut db = STATE.db.write().await;
+    let mut writer = STATE.db.writer().await;
+    let republish = writer.write_outside_catalog(|db| -> Result<_, AppError> {
         // The caller may have lost a permission since the request was authorized.
-        let principal = principal.current_with(&db, Permission::ManageServer)?;
-        // Read under the write lock so lock flags reflect the latest republish.
+        let principal = principal.current_with(db, Permission::ManageServer)?;
+        // Read holding the turn so lock flags reflect the latest republish.
         let current = STATE.settings.get();
         let changes = server_settings::validate_updates(&current, &request.values)
             .map_err(map_update_error)?;
@@ -436,9 +440,11 @@ async fn update_server_settings(
                 .iter()
                 .filter_map(|change| server_settings::permission(change.key())),
         )?;
-        server_settings::apply_updates(&mut db, &changes)?;
-        server_settings::republish(&mut db)?;
-    }
+        server_settings::apply_updates(db, &changes)?;
+        Ok(server_settings::republish(db)?)
+    })?;
+    republish.publish();
+    drop(writer);
     server_settings::apply_live().await;
     Ok(Json(settings_response()?))
 }
@@ -447,13 +453,15 @@ async fn delete_server_settings(
     headers: HeaderMap,
 ) -> Result<Json<ServerSettingsResponse>, AppError> {
     let principal = require_manage_server_session(&headers).await?;
-    {
-        let mut db = STATE.db.write().await;
-        let principal = principal.current_with(&db, Permission::ManageServer)?;
-        require_permissions(&principal, server_settings::stored_permissions(&mut db)?)?;
-        server_settings::reset_stored(&mut db)?;
-        server_settings::republish(&mut db)?;
-    }
+    let mut writer = STATE.db.writer().await;
+    let republish = writer.write_outside_catalog(|db| -> Result<_, AppError> {
+        let principal = principal.current_with(db, Permission::ManageServer)?;
+        require_permissions(&principal, server_settings::stored_permissions(db)?)?;
+        server_settings::reset_stored(db)?;
+        Ok(server_settings::republish(db)?)
+    })?;
+    republish.publish();
+    drop(writer);
     server_settings::apply_live().await;
     Ok(Json(settings_response()?))
 }
@@ -563,39 +571,46 @@ mod tests {
                 .map(|(key, value)| ((*key).to_string(), value.clone()))
                 .collect(),
         )?;
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::server::ensure(&mut db)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::server::ensure(db)?;
+                Ok(())
+            })
+            .await?;
         // A file that disables auth resolves every request to the default
         // user, which the server creates at startup.
         crate::services::auth::ensure_default_user(&STATE.config()).await
     }
 
     async fn user_with(permissions: Vec<Permission>) -> anyhow::Result<agdb::DbId> {
-        let mut db = STATE.db.write().await;
-        lyra_db::roles::ensure_builtin_roles(&mut db)?;
-        let user_db_id = lyra_db::users::create(
-            &mut db,
-            &User {
-                db_id: None,
-                id: nanoid(),
-                username: format!("server-route-test-{}", nanoid()),
-                password: "unused".to_string(),
-            },
-        )?;
-        let role_name = format!("server-route-test-{}", nanoid());
-        lyra_db::roles::create(
-            &mut db,
-            &Role {
-                db_id: None,
-                id: nanoid(),
-                name: role_name.clone(),
-                permissions,
-            },
-        )?;
-        lyra_db::roles::ensure_user_has_role(&mut db, user_db_id, &role_name)?;
-        Ok(user_db_id)
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id = lyra_db::users::create(
+                    db,
+                    &User {
+                        db_id: None,
+                        id: nanoid(),
+                        username: format!("server-route-test-{}", nanoid()),
+                        password: "unused".to_string(),
+                    },
+                )?;
+                let role_name = format!("server-route-test-{}", nanoid());
+                lyra_db::roles::create(
+                    db,
+                    &Role {
+                        db_id: None,
+                        id: nanoid(),
+                        name: role_name.clone(),
+                        permissions,
+                    },
+                )?;
+                lyra_db::roles::ensure_user_has_role(db, user_db_id, &role_name)?;
+                Ok(user_db_id)
+            })
+            .await
     }
 
     fn bearer_headers(token: &str) -> HeaderMap {
@@ -659,8 +674,9 @@ mod tests {
     }
 
     async fn stored_keys() -> anyhow::Result<Vec<String>> {
-        let db = STATE.db.read().await;
-        let mut keys: Vec<String> = lyra_db::settings::server::get_all_with(&db)?
+        let mut keys: Vec<String> = STATE
+            .db
+            .read(|db| lyra_db::settings::server::get_all(db))?
             .into_iter()
             .map(|entry| entry.key)
             .collect();
@@ -738,18 +754,22 @@ mod tests {
             error(update_setup(headers, request()).await).await.0,
             StatusCode::FORBIDDEN
         );
-        assert!(!lyra_db::server::plugin_selection_skipped(
-            &*STATE.db.read().await
-        )?);
+        assert!(
+            !STATE
+                .db
+                .read(|db| lyra_db::server::plugin_selection_skipped(db))?
+        );
         let headers = headers_with(vec![Permission::ManagePlugins])
             .await
             .expect("request succeeds");
         update_setup(headers.clone(), request())
             .await
             .expect("request succeeds");
-        assert!(lyra_db::server::plugin_selection_skipped(
-            &*STATE.db.read().await
-        )?);
+        assert!(
+            STATE
+                .db
+                .read(|db| lyra_db::server::plugin_selection_skipped(db))?
+        );
         update_setup(
             headers,
             Json(UpdateSetupRequest {
@@ -758,9 +778,11 @@ mod tests {
         )
         .await
         .expect("request succeeds");
-        assert!(!lyra_db::server::plugin_selection_skipped(
-            &*STATE.db.read().await
-        )?);
+        assert!(
+            !STATE
+                .db
+                .read(|db| lyra_db::server::plugin_selection_skipped(db))?
+        );
         Ok(())
     }
 
@@ -958,14 +980,15 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         initialize_test_state(&[("server_name", Value::Null)]).await?;
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::settings::server::ensure(&mut db)?;
-            db.transaction_mut(|t| {
-                lyra_db::settings::server::upsert_with(t, "server_name".into(), "\"Den\"".into())
-            })?;
-            server_settings::republish(&mut db)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::settings::server::ensure(db)?;
+                lyra_db::settings::server::upsert(db, "server_name".into(), "\"Den\"".into())?;
+                server_settings::republish(db)
+            })
+            .await?
+            .publish();
         let headers = manage_server_headers().await?;
 
         let body = body(get_server_settings(headers).await);

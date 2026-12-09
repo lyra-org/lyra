@@ -3,13 +3,12 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 pub(crate) mod genres;
 pub(crate) mod playlists;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use lyra_db::covers::display::{
     DisplayCoverProfile,
@@ -106,7 +105,7 @@ impl<'a> CoverFilter<'a> {
     /// The cover of `release_db_id` when the filter lets it through.
     fn release_cover(
         &self,
-        db: &DbAny,
+        db: &impl DbAccess,
         release_db_id: DbId,
     ) -> anyhow::Result<Option<ResolvedCover>> {
         if !self.viewer.sees_entity(db, release_db_id)? {
@@ -118,7 +117,7 @@ impl<'a> CoverFilter<'a> {
     /// [`CoverFilter::release_cover`] for a release the caller already knows the viewer sees.
     pub(super) fn visible_release_cover(
         &self,
-        db: &DbAny,
+        db: &impl DbAccess,
         release_db_id: DbId,
     ) -> anyhow::Result<Option<ResolvedCover>> {
         if let Some(library) = self.library
@@ -133,7 +132,7 @@ impl<'a> CoverFilter<'a> {
     /// established that the viewer sees the owner.
     pub(super) fn owned_cover(
         &self,
-        db: &DbAny,
+        db: &impl DbAccess,
         owner_db_id: DbId,
     ) -> anyhow::Result<Option<ResolvedCover>> {
         Ok(
@@ -145,7 +144,7 @@ impl<'a> CoverFilter<'a> {
     /// The first of `release_db_ids` the filter lets through.
     pub(super) fn first_release_cover(
         &self,
-        db: &DbAny,
+        db: &impl DbAccess,
         release_db_ids: impl IntoIterator<Item = DbId>,
     ) -> anyhow::Result<Option<ResolvedCover>> {
         for release_db_id in release_db_ids {

@@ -3,8 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use agdb::{
-    DbAny,
     DbId,
     QueryBuilder,
     QueryId,
@@ -85,7 +86,10 @@ fn merge_includes<T: Serialize>(
     Ok(())
 }
 
-fn custom_fields_value_for_entity(db: &DbAny, entity_id: DbId) -> anyhow::Result<Option<Value>> {
+fn custom_fields_value_for_entity(
+    db: &impl DbAccess,
+    entity_id: DbId,
+) -> anyhow::Result<Option<Value>> {
     let rows = lyra_db::metadata::custom_fields::get_for_entity(db, entity_id)?;
     if rows.is_empty() {
         return Ok(None);
@@ -188,12 +192,12 @@ fn object_entity(object: &Map<String, Value>, ids: &HashMap<String, DbId>) -> Op
 }
 
 fn attach_custom_fields_to_context(
-    db: &DbAny,
+    db: &impl DbAccess,
     context: &mut Value,
     ids: &HashMap<String, DbId>,
 ) -> anyhow::Result<()> {
     fn attach(
-        db: &DbAny,
+        db: &impl DbAccess,
         value: &mut Value,
         ids: &HashMap<String, DbId>,
         cache: &mut HashMap<DbId, Option<Value>>,
@@ -260,7 +264,7 @@ fn flatten_projection_for_provider_context(
 /// Gives each entity in the context its `external_ids` by scheme, and the `unmatched` and
 /// `user_set` schemes, reading each entity's ids once, so every entity carries the same ones.
 fn attach_ids_to_context(
-    db: &DbAny,
+    db: &impl DbAccess,
     context: &mut Value,
     ids: &HashMap<String, DbId>,
     schemes: &IdSchemes,
@@ -268,7 +272,7 @@ fn attach_ids_to_context(
     const ID_KEYS: [&str; 3] = ["external_ids", "unmatched", "user_set"];
 
     fn entity_ids_value(
-        db: &DbAny,
+        db: &impl DbAccess,
         entity_id: DbId,
         schemes: &IdSchemes,
     ) -> anyhow::Result<Map<String, Value>> {
@@ -277,7 +281,7 @@ fn attach_ids_to_context(
     }
 
     fn attach(
-        db: &DbAny,
+        db: &impl DbAccess,
         value: &mut Value,
         ids: &HashMap<String, DbId>,
         schemes: &IdSchemes,
@@ -323,7 +327,7 @@ fn attach_ids_to_context(
 
 /// `projection` flattened for a provider, with each entity's custom fields and ids.
 fn provider_context(
-    db: &DbAny,
+    db: &impl DbAccess,
     projection: EntityProjectionInfo,
     schemes: &IdSchemes,
 ) -> anyhow::Result<Value> {
@@ -335,7 +339,7 @@ fn provider_context(
 }
 
 pub(crate) fn build_release_context(
-    db: &DbAny,
+    db: &impl DbAccess,
     entity_id: DbId,
     library_id: Option<DbId>,
     schemes: &IdSchemes,
@@ -366,7 +370,11 @@ pub(crate) fn build_release_context(
     Ok(context)
 }
 
-fn build_track_context(db: &DbAny, entity_id: DbId, schemes: &IdSchemes) -> anyhow::Result<Value> {
+fn build_track_context(
+    db: &impl DbAccess,
+    entity_id: DbId,
+    schemes: &IdSchemes,
+) -> anyhow::Result<Value> {
     let projection = project_entity(
         db,
         QueryId::Id(entity_id),
@@ -377,7 +385,11 @@ fn build_track_context(db: &DbAny, entity_id: DbId, schemes: &IdSchemes) -> anyh
     provider_context(db, projection, schemes)
 }
 
-fn build_artist_context(db: &DbAny, entity_id: DbId, schemes: &IdSchemes) -> anyhow::Result<Value> {
+fn build_artist_context(
+    db: &impl DbAccess,
+    entity_id: DbId,
+    schemes: &IdSchemes,
+) -> anyhow::Result<Value> {
     let projection = project_entity(
         db,
         QueryId::Id(entity_id),
@@ -389,7 +401,7 @@ fn build_artist_context(db: &DbAny, entity_id: DbId, schemes: &IdSchemes) -> any
 }
 
 pub(crate) fn build_entity_provider_context(
-    db: &DbAny,
+    db: &impl DbAccess,
     entity_id: DbId,
     library_id: Option<DbId>,
     schemes: &IdSchemes,

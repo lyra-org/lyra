@@ -5,6 +5,8 @@
 
 //! Data a Luau test runs against, which the test runner reads from a `<test>.fixture.toml`.
 
+use lyra_db::DbAccessMut;
+
 use std::collections::{
     BTreeMap,
     BTreeSet,
@@ -15,7 +17,6 @@ use std::path::{
 };
 
 use agdb::{
-    DbAny,
     DbId,
     QueryId,
 };
@@ -383,7 +384,7 @@ struct LyricsEntry {
 /// Stores `input` as the `origin` lyrics of the track's primary source, as a library sync reads
 /// them.
 fn seed_local_lyrics(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     track_db_id: DbId,
     origin: lyra_db::lyrics::LocalOrigin,
     input: lyra_db::lyrics::LyricsInput,
@@ -395,9 +396,7 @@ fn seed_local_lyrics(
         .and_then(|source| source.db_id)
         .context("the track has no file")?;
     let language = lyra_db::lyrics::normalize_language(&input.language)?;
-    let rejected = db.transaction_mut(|t| {
-        lyra_db::lyrics::sync_local(t, source, origin, vec![input], true, duration_ms)
-    })?;
+    let rejected = lyra_db::lyrics::sync_local(db, source, origin, vec![input], true, duration_ms)?;
     if let Some(row) = rejected.into_iter().next() {
         return Err(row.error);
     }
@@ -527,7 +526,7 @@ impl Seeded {
 /// Stores `identifiers` on the entity as [`ID_PROVIDER`]'s, recording each scheme with the entity
 /// type it identifies; a scheme identifies one type only.
 fn seed_identifiers(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     seeded: &mut Seeded,
     db_id: DbId,
     entity: services::EntityType,
@@ -643,7 +642,11 @@ struct Folders {
 
 impl Folders {
     /// The library holding files whose track belongs to none.
-    fn loose_library(&mut self, db: &mut DbAny, directory: &Path) -> anyhow::Result<DbId> {
+    fn loose_library(
+        &mut self,
+        db: &mut impl DbAccessMut,
+        directory: &Path,
+    ) -> anyhow::Result<DbId> {
         if let Some(library) = self.loose_library {
             return Ok(library);
         }
@@ -667,7 +670,7 @@ impl Folders {
     /// The directory entry at `folder` under `library`, or the library itself without one.
     fn place(
         &mut self,
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         library: DbId,
         folder: Option<&Path>,
     ) -> anyhow::Result<DbId> {
@@ -726,7 +729,7 @@ impl Fixture {
     /// hash the owner's fixture key.
     fn seed_cover(
         &self,
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         owner_db_id: DbId,
         key: &str,
         cover: &Path,
@@ -743,26 +746,24 @@ impl Fixture {
                 "is not a file"
             }
         );
-        db.transaction_mut(|t| {
-            lyra_db::covers::upsert(
-                t,
-                owner_db_id,
-                seeded.source,
-                lyra_db::Cover {
-                    db_id: None,
-                    id: lyra_db::nanoid(),
-                    mime_type: services::covers::cover_mime_from_path(&path).into(),
-                    path: path.to_string_lossy().into_owned(),
-                    hash: key.to_string(),
-                    blurhash: seeded.blurhash,
-                    provider_id: None,
-                },
-            )?;
-            if seeded.pinned {
-                lyra_db::covers::select(t, owner_db_id, Some(seeded.source))?;
-            }
-            anyhow::Ok(())
-        })
+        lyra_db::covers::upsert(
+            db,
+            owner_db_id,
+            seeded.source,
+            lyra_db::Cover {
+                db_id: None,
+                id: lyra_db::nanoid(),
+                mime_type: services::covers::cover_mime_from_path(&path).into(),
+                path: path.to_string_lossy().into_owned(),
+                hash: key.to_string(),
+                blurhash: seeded.blurhash,
+                provider_id: None,
+            },
+        )?;
+        if seeded.pinned {
+            lyra_db::covers::select(db, owner_db_id, Some(seeded.source))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn auth_disabled(&self) -> bool {
@@ -806,7 +807,7 @@ impl Fixture {
 
     /// Writes the fixture into `db`, returning what the test receives and the user it runs as, if
     /// it names one.
-    pub(crate) fn seed(&self, db: &mut DbAny) -> anyhow::Result<(Seeded, Option<DbId>)> {
+    pub(crate) fn seed(&self, db: &mut impl DbAccessMut) -> anyhow::Result<(Seeded, Option<DbId>)> {
         let mut keys = Keys {
             users: BTreeMap::new(),
             api_keys: BTreeSet::new(),
@@ -995,13 +996,8 @@ impl Fixture {
                     )]),
                     0,
                 );
-                db.transaction_mut(|t| {
-                    lyra_db::metadata::layers::upsert_inside_tx(t, artist_db_id, &layer)?;
-                    services::metadata::merging::apply_merged_metadata_to_entity_inside_tx(
-                        t,
-                        artist_db_id,
-                    )
-                })?;
+                lyra_db::metadata::layers::upsert(db, artist_db_id, &layer)?;
+                services::metadata::merging::apply_merged_metadata_to_entity(db, artist_db_id)?;
             }
             if let Some(cover) = &artist.cover {
                 self.seed_cover(
@@ -1025,7 +1021,7 @@ impl Fixture {
                 let mut stored =
                     lyra_db::releases::get_by_id(db, release_db_id)?.context("release exists")?;
                 stored.file_created_at_ms = release.added;
-                db.transaction_mut(|t| lyra_db::releases::update_in_transaction(t, &stored))?;
+                lyra_db::releases::update(db, &stored)?;
             }
             if let Some(library) = &release.library {
                 lyra_db::graph::ensure_owned_edge(db, keys.library(library)?, release_db_id)?;
@@ -1089,7 +1085,7 @@ impl Fixture {
                     lyra_db::tracks::get_by_id(db, track_db_id)?.context("track exists")?;
                 stored.file_created_at_ms = track.added;
                 stored.duration_ms = track.duration_ms;
-                db.transaction_mut(|t| lyra_db::tracks::update_in_transaction(t, &stored))?;
+                lyra_db::tracks::update(db, &stored)?;
             }
             if let Some(release) = &track.release {
                 let (release_db_id, _) = keys.entity(release)?;
@@ -1190,26 +1186,24 @@ impl Fixture {
                     if track.missing {
                         lyra_db::entries::set_missing(db, &[entry_db_id], 1)?;
                     }
-                    db.transaction_mut(|t| {
-                        lyra_db::track_sources::upsert(
-                            t,
-                            track_db_id,
-                            entry_db_id,
-                            lyra_db::track_sources::TrackSourceUpsert {
-                                source_kind: "embedded_tags".into(),
-                                source_key: format!("{}:{index}", track.key),
-                                is_primary: index == 0,
-                                start_ms: track.start_ms,
-                                end_ms: track.end_ms,
-                                format,
-                                gain: lyra_db::track_sources::SourceGain {
-                                    track_gain_db: track.track_gain_db,
-                                    album_gain_db: track.album_gain_db,
-                                },
+                    lyra_db::track_sources::upsert(
+                        db,
+                        track_db_id,
+                        entry_db_id,
+                        lyra_db::track_sources::TrackSourceUpsert {
+                            source_kind: "embedded_tags".into(),
+                            source_key: format!("{}:{index}", track.key),
+                            is_primary: index == 0,
+                            start_ms: track.start_ms,
+                            end_ms: track.end_ms,
+                            format,
+                            gain: lyra_db::track_sources::SourceGain {
+                                track_gain_db: track.track_gain_db,
+                                album_gain_db: track.album_gain_db,
                             },
-                            None,
-                        )
-                    })?;
+                        },
+                        None,
+                    )?;
                 }
             }
             keys.entities.insert(
@@ -1401,7 +1395,7 @@ impl Fixture {
 impl Fixture {
     fn seed_playback(
         &self,
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         keys: &Keys,
         seeded: &mut Seeded,
         playback: &Playback,
@@ -1504,25 +1498,23 @@ impl Fixture {
             updated_at_ms,
             created_play_id: None,
         };
-        db.transaction_mut(|t| {
-            let session_db_id = crate::services::playback_sessions::insert_session(
-                t,
-                &mut session,
-                current_track_db_id,
+        let session_db_id = crate::services::playback_sessions::insert_session(
+            db,
+            &mut session,
+            current_track_db_id,
+            user_db_id,
+        )?;
+        let playback_db_id = lyra_db::playbacks::insert(db, &stored, user_db_id, session_db_id)?;
+        if let Some(plugin) = &playback.plugin {
+            lyra_db::playbacks::claim_saved(
+                db,
                 user_db_id,
+                plugin,
+                playback.client_name.as_deref().unwrap_or(""),
+                playback_db_id,
             )?;
-            let playback_db_id = lyra_db::playbacks::insert(t, &stored, user_db_id, session_db_id)?;
-            if let Some(plugin) = &playback.plugin {
-                lyra_db::playbacks::claim_saved(
-                    t,
-                    user_db_id,
-                    plugin,
-                    playback.client_name.as_deref().unwrap_or(""),
-                    playback_db_id,
-                )?;
-            }
-            anyhow::Ok(())
-        })?;
+        }
+
         if let Some(key) = &playback.key {
             seeded.ids.insert(key.clone(), stored.id);
         }
@@ -1532,8 +1524,8 @@ impl Fixture {
 
 /// Saves `layer` as the entity's local layer and resolves the entity from it,
 /// as a scan does.
-fn save_local(db: &mut DbAny, node_id: DbId, layer: LocalLayer) -> anyhow::Result<()> {
-    db.transaction_mut(|t| layer.save(t, node_id))
+fn save_local(db: &mut impl DbAccessMut, node_id: DbId, layer: LocalLayer) -> anyhow::Result<()> {
+    layer.save(db, node_id)
 }
 
 /// Supplies an owner's `artists`, then its other `credits`, each role in order.
@@ -1565,10 +1557,12 @@ fn supply_credits(
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccess;
+
     use super::*;
 
     /// The node a fixture key's seeded id names.
-    fn node(db: &agdb::DbAny, seeded: &Seeded, key: &str) -> DbId {
+    fn node(db: &impl DbAccess, seeded: &Seeded, key: &str) -> DbId {
         lyra_db::lookup::find_node_id_by_id(db, &seeded.ids[key])
             .expect("lookup")
             .expect("seeded node")

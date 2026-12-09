@@ -121,13 +121,19 @@ impl RatingsModule {
                     "rating must be an integer from {MIN_VALUE} to {MAX_VALUE}, got {rating}"
                 ))
             })?;
-        let mut db = db.write().await;
-        let viewer = ids::viewer_of(&*db, &principal)?;
-        let Some(target) = ids::visible_db_id(&db, &viewer, &target_id)? else {
-            return Ok(false);
-        };
-        let outcome = rating_service::set_for_principal(&mut db, &principal, target, value)?;
-        Ok(outcome == rating_service::MutationOutcome::Applied)
+        let outcome = db
+            .write(|db| -> anyhow::Result<_> {
+                let viewer = ids::viewer_of(db, &principal)?;
+                let Some(target) = ids::visible_db_id(db, &viewer, &target_id)? else {
+                    return Ok(None);
+                };
+                Ok(Some(rating_service::set_for_principal(
+                    db, &principal, target, value,
+                )?))
+            })
+            .await?;
+        Ok(outcome.map(rating_service::Written::announce)
+            == Some(rating_service::MutationOutcome::Applied))
     }
 
     #[harmony(
@@ -138,13 +144,19 @@ impl RatingsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<bool> {
-        let mut db = db.write().await;
-        crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let Some(target) = ids::db_id(&*db, &target_id)? else {
-            return Ok(false);
-        };
-        let outcome = rating_service::remove_for_principal(&mut db, &principal, target)?;
-        Ok(outcome == rating_service::MutationOutcome::Applied)
+        let outcome = db
+            .write(|db| -> anyhow::Result<_> {
+                crate::plugins::auth::require_user_db_id(&principal, db)?;
+                let Some(target) = ids::db_id(db, &target_id)? else {
+                    return Ok(None);
+                };
+                Ok(Some(rating_service::remove_for_principal(
+                    db, &principal, target,
+                )?))
+            })
+            .await?;
+        Ok(outcome.map(rating_service::Written::announce)
+            == Some(rating_service::MutationOutcome::Applied))
     }
 
     #[harmony(
@@ -156,14 +168,15 @@ impl RatingsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let targets = Resolved::of(&*db, target_ids.0)?;
-        let values = rating_service::values_for_principal(&db, &principal, targets.db_ids())?;
-        Ok(targets.keyed(
-            values
-                .into_iter()
-                .map(|(id, value)| (id, i64::from(value.get()))),
-        ))
+        db.read(|db| {
+            let targets = Resolved::of(db, target_ids.0)?;
+            let values = rating_service::values_for_principal(db, &principal, targets.db_ids())?;
+            Ok(targets.keyed(
+                values
+                    .into_iter()
+                    .map(|(id, value)| (id, i64::from(value.get()))),
+            ))
+        })
     }
 
     #[harmony(
@@ -175,10 +188,12 @@ impl RatingsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let targets = Resolved::of(&*db, target_ids.0)?;
-        let averages = rating_service::averages_for_principal(&db, &principal, targets.db_ids())?;
-        Ok(targets.keyed(averages))
+        db.read(|db| {
+            let targets = Resolved::of(db, target_ids.0)?;
+            let averages =
+                rating_service::averages_for_principal(db, &principal, targets.db_ids())?;
+            Ok(targets.keyed(averages))
+        })
     }
 
     #[harmony(

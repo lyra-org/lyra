@@ -5,12 +5,11 @@
 
 //! What users are playing now, whoever reports it.
 
+use lyra_db::DbAccess;
+
 use std::collections::HashMap;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::{
     PlaybackSession,
     playbacks::PlaybackSource,
@@ -40,7 +39,7 @@ pub(crate) struct ActivePlayback {
 /// With `all_users`, `owners` covers every user the viewer may read for, so every user's playback
 /// is read in one pass rather than owner by owner.
 pub(crate) fn list_active(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Principal,
     owners: &[lyra_db::User],
     all_users: bool,

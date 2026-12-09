@@ -1224,11 +1224,13 @@ mod tests {
     }
 
     async fn session_token() -> String {
-        let user = {
-            let mut db = crate::services::STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("caller").unwrap())
-                .unwrap()
-        };
+        let user = crate::services::STATE
+            .db
+            .write(|db| {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("caller").unwrap())
+            })
+            .await
+            .unwrap();
         crate::services::testing::create_session(user, Default::default())
             .await
             .unwrap()

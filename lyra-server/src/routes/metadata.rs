@@ -118,16 +118,12 @@ async fn get_metadata_mapping(
     headers: HeaderMap,
 ) -> Result<Json<MetadataMappingResponse>, AppError> {
     require_manage_metadata(bearer_credential(&headers)).await?;
-    let config = {
-        let db = STATE.db.read().await;
-        lyra_db::metadata::mapping_config::get(&db)?
-    };
+    let config = STATE
+        .db
+        .read(|db| lyra_db::metadata::mapping_config::get(db))?;
     let config = match config {
         Some(c) => c,
-        None => {
-            let mut db = STATE.db.write().await;
-            mapping::ensure_config(&mut db)?
-        }
+        None => STATE.db.write(|db| mapping::ensure_config(db)).await?,
     };
     Ok(Json(MetadataMappingResponse {
         rules: config

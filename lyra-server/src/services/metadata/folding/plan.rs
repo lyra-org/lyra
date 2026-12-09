@@ -12,6 +12,8 @@
 //! up nowhere declines an automatic merge; a merge a user asks for takes it as a new disc when
 //! every track differs, and keeps the differing tracks of a disc beside the winner's otherwise.
 
+use lyra_db::DbAccessMut;
+
 use std::collections::{
     BTreeMap,
     BTreeSet,
@@ -20,10 +22,7 @@ use std::collections::{
     hash_map::Entry,
 };
 
-use agdb::{
-    DbAnyTransactionMut,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::{
     DbAccess,
     MetadataField,
@@ -68,7 +67,7 @@ impl Tracklist {
             };
             let sources = lyra_db::track_sources::primary::of_track(db, id)?;
             let mut unique_ids = BTreeSet::new();
-            for external_id in lyra_db::external_ids::get_for_entity_inside_tx(db, id)? {
+            for external_id in lyra_db::external_ids::get_for_entity(db, id)? {
                 let pair = (external_id.provider_id, external_id.id_type);
                 let value = external_id.id_value.trim();
                 if !value.is_empty() && unique_pairs.contains(&pair) {
@@ -566,7 +565,7 @@ pub(crate) fn combined(mut winner: Tracklist, loser: Tracklist, plan: &ReleasePl
 /// merges into the winner, and its folded tracks then fold into the winner's as copies. Returns
 /// the merges, for the transaction's owner to record once it has committed.
 pub(crate) fn apply(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     winner: DbId,
     loser: DbId,
     plan: &ReleasePlan,
@@ -591,7 +590,7 @@ pub(crate) fn apply(
     }
     // The release merges first: folding away a loser's last track would leave it empty for
     // orphan collection to take.
-    let mut merges: Vec<Merge> = super::merge_release_into_inside_tx(t, winner, loser)?
+    let mut merges: Vec<Merge> = super::merge_release_into(t, winner, loser)?
         .into_iter()
         .collect();
     for fold in &plan.folds {

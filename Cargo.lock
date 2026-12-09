@@ -26,23 +26,33 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agdb"
-version = "0.16.2"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28fbfcf6d6ba7b1451809af449b703ade9ffdc43098aa6910ca353f97fb17806"
+checksum = "8317194f1a55f20ad2cbd96c7f881893fd306b659d011fb4f044ce322c912847"
 dependencies = [
  "agdb_derive",
+ "agplatform",
  "serde",
 ]
 
 [[package]]
 name = "agdb_derive"
-version = "0.16.2"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7176d88a9c5db1f6fafe84c8e08e72a500364b565bd8db2565a75edc64363a2"
+checksum = "fb5cbeab37186d4aef0fb4037d8135c2d7ca56694196ec7024fe810bf18601c9"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "agplatform"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6c8d650361bbade71e8c24b2213ae72ff4d289406bfb1522e6da9a17be94c77"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

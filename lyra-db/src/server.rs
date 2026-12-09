@@ -3,9 +3,10 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use crate::nanoid;
 use agdb::{
-    DbAny,
     DbElement,
     DbId,
     QueryBuilder,
@@ -35,32 +36,30 @@ pub fn get<A: DbAccess>(db: &A) -> anyhow::Result<Option<ServerInfo>> {
     Ok(infos.pop())
 }
 
-pub fn ensure(db: &mut DbAny) -> anyhow::Result<ServerInfo> {
-    db.transaction_mut(|t| -> anyhow::Result<ServerInfo> {
-        if let Some(info) = get(t)? {
-            return Ok(info);
-        }
+pub fn ensure(db: &mut impl DbAccessMut) -> anyhow::Result<ServerInfo> {
+    if let Some(info) = get(db)? {
+        return Ok(info);
+    }
 
-        let id = nanoid();
-        let info = ServerInfo {
-            db_id: None,
-            id: id.clone(),
-        };
-        let db_id = t
-            .exec_mut(QueryBuilder::insert().element(&info).query())?
-            .ids()[0];
-        t.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from("server")
-                .to(db_id)
-                .query(),
-        )?;
+    let id = nanoid();
+    let info = ServerInfo {
+        db_id: None,
+        id: id.clone(),
+    };
+    let db_id = db
+        .exec_mut(QueryBuilder::insert().element(&info).query())?
+        .ids()[0];
+    db.exec_mut(
+        QueryBuilder::insert()
+            .edges()
+            .from("server")
+            .to(db_id)
+            .query(),
+    )?;
 
-        Ok(ServerInfo {
-            db_id: Some(db_id),
-            id,
-        })
+    Ok(ServerInfo {
+        db_id: Some(db_id),
+        id,
     })
 }
 
@@ -77,7 +76,10 @@ pub fn plugin_selection_skipped(db: &impl DbAccess) -> anyhow::Result<bool> {
     }
 }
 
-pub fn set_plugin_selection_skipped(db: &mut impl DbAccess, skipped: bool) -> anyhow::Result<()> {
+pub fn set_plugin_selection_skipped(
+    db: &mut impl DbAccessMut,
+    skipped: bool,
+) -> anyhow::Result<()> {
     db.exec_mut(
         QueryBuilder::insert()
             .values_uniform([("plugin_selection_skipped", skipped).into()])

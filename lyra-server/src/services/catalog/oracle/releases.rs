@@ -3,11 +3,13 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use super::*;
 
 impl Old for Releases {
     fn old_candidates(
-        db: &DbAny,
+        db: &impl DbAccess,
         viewer: &Viewer,
         filter: &ReleaseFilter,
     ) -> Result<Vec<DbId>, CatalogError> {
@@ -77,7 +79,7 @@ impl Old for Releases {
     }
 
     fn old_rows(
-        db: &DbAny,
+        db: &impl DbAccess,
         viewer: &Viewer,
         filter: &ReleaseFilter,
         ids: Vec<DbId>,

@@ -43,7 +43,7 @@ pub(crate) async fn run(port: u16, shutdown: CancellationToken) {
 
 /// With `loopback_port`, announces on loopback only, over that mDNS port.
 async fn run_on(port: u16, loopback_port: Option<u16>, shutdown: CancellationToken) {
-    let server_id = match lyra_db::server::get(&*STATE.db.read().await) {
+    let server_id = match STATE.db.read(|db| lyra_db::server::get(db)) {
         Ok(Some(server)) => server.id,
         Ok(None) => {
             tracing::warn!("local network discovery is off: the server has no id");
@@ -487,7 +487,7 @@ mod tests {
     async fn the_advert_follows_the_settings_until_shutdown() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
-        let server_id = lyra_db::server::ensure(&mut *STATE.db.write().await)?.id;
+        let server_id = STATE.db.write(|db| lyra_db::server::ensure(db)).await?.id;
         let mdns_port = unused_udp_port();
         let shutdown = CancellationToken::new();
         let announcer = tokio::spawn(run_on(4746, Some(mdns_port), shutdown.clone()));

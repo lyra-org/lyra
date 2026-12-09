@@ -73,22 +73,21 @@ impl harmony_luau::FromCallFrame for ViewerDb {
 }
 
 impl ViewerDb {
-    /// A read guard and the caller's viewer, verified under it.
-    pub(crate) async fn read(
+    /// Runs `f` on a read with the caller's viewer, verified in it.
+    pub(crate) fn read<R>(
         &self,
-    ) -> harmony_luau::runtime::Result<(
-        tokio::sync::OwnedRwLockReadGuard<agdb::DbAny>,
-        crate::services::catalog::Viewer,
-    )> {
-        let db = self.db.clone().read_owned().await;
-        let viewer = self.viewer(&db)?;
-        Ok((db, viewer))
+        f: impl FnOnce(
+            &lyra_db::DbRead<'_, '_>,
+            crate::services::catalog::Viewer,
+        ) -> harmony_luau::runtime::Result<R>,
+    ) -> harmony_luau::runtime::Result<R> {
+        self.db.read(|db| f(db, self.viewer(db)?))
     }
 
-    /// The caller's viewer, verified under the guard `db` was read through.
+    /// The caller's viewer, verified in the read `db` is.
     pub(crate) fn viewer(
         &self,
-        db: &agdb::DbAny,
+        db: &impl lyra_db::DbAccess,
     ) -> harmony_luau::runtime::Result<crate::services::catalog::Viewer> {
         match &self.principal {
             Some(principal) => crate::services::catalog::Viewer::listener(db, principal.clone()),

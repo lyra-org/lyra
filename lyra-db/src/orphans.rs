@@ -14,10 +14,11 @@
 //! and re-adds them across writes, so a write that may leave an artist unreferenced only marks it
 //! a member of [`Root::ArtistCandidates`], and [`collect_artist_candidates`] alone removes artists.
 
+use crate::DbAccessMut;
+
 use std::collections::HashSet;
 
 use agdb::{
-    DbAny,
     DbId,
     QueryBuilder,
 };
@@ -131,7 +132,7 @@ fn unheld(
     Ok(unheld)
 }
 
-fn remove_elements(db: &mut impl DbAccess, ids: &[DbId]) -> anyhow::Result<()> {
+fn remove_elements(db: &mut impl DbAccessMut, ids: &[DbId]) -> anyhow::Result<()> {
     if !ids.is_empty() {
         db.exec_mut(QueryBuilder::remove().ids(ids).query())?;
     }
@@ -142,7 +143,7 @@ fn remove_elements(db: &mut impl DbAccess, ids: &[DbId]) -> anyhow::Result<()> {
 /// release after its last track, a cue sheet after its last cue track. The artists they
 /// referenced become candidates of their own, and the files of the covers no remaining owner
 /// shares are listed for discarding. Runs inside the caller's transaction.
-pub fn collect(db: &mut impl DbAccess, candidates: Candidates) -> anyhow::Result<()> {
+pub fn collect(db: &mut impl DbAccessMut, candidates: Candidates) -> anyhow::Result<()> {
     let Candidates {
         tracks,
         mut releases,
@@ -184,7 +185,7 @@ pub fn collect(db: &mut impl DbAccess, candidates: Candidates) -> anyhow::Result
 
 /// Marks the artists among `ids` as possibly unreferenced, for the next
 /// [`collect_artist_candidates`] to check.
-pub(crate) fn mark_artists(db: &mut impl DbAccess, ids: &[DbId]) -> anyhow::Result<()> {
+pub(crate) fn mark_artists(db: &mut impl DbAccessMut, ids: &[DbId]) -> anyhow::Result<()> {
     let artists = graph::existing_ids(db, &dedup_positive_ids(ids), "Artist")?;
     roots::link_once(db, Root::ArtistCandidates, &artists)
 }
@@ -284,46 +285,47 @@ pub struct ArtistCollection {
 /// behind it than that loses the furthest of them and stays a candidate for the rest, which the
 /// next pass still reaches through it. Reading is not bounded: each candidate's walk covers the
 /// artists referencing it until it finds one something else references.
-pub fn collect_artist_candidates(db: &mut DbAny, limit: usize) -> anyhow::Result<ArtistCollection> {
-    db.transaction_mut(|t| {
-        let mut settled = Vec::new();
-        let mut unreferenced = Vec::new();
-        let mut removing = HashSet::new();
-        let mut referenced = HashSet::new();
-        for (edge, candidate) in roots::newest_member_edges(t, Root::ArtistCandidates, limit)? {
-            if removing.contains(&candidate) {
-                continue;
-            }
-            if unreferenced.len() >= limit {
-                break;
-            }
-            if !graph::is_kind(t, candidate, "Artist")? {
-                settled.push(edge);
-                continue;
-            }
-            let Some(artists) = unreferenced_with(t, candidate, &mut referenced)? else {
-                settled.push(edge);
-                continue;
-            };
-            let artists: Vec<DbId> = artists
-                .into_iter()
-                .filter(|artist| !removing.contains(artist))
-                .collect();
-            let room = limit - unreferenced.len();
-            // Past the room left, the candidate stays with the artists nearest it, each still
-            // referencing one that stays.
-            let kept = artists.len().saturating_sub(room);
-            for &artist in &artists[kept..] {
-                removing.insert(artist);
-                unreferenced.push(artist);
-            }
+pub fn collect_artist_candidates(
+    db: &mut impl DbAccessMut,
+    limit: usize,
+) -> anyhow::Result<ArtistCollection> {
+    let mut settled = Vec::new();
+    let mut unreferenced = Vec::new();
+    let mut removing = HashSet::new();
+    let mut referenced = HashSet::new();
+    for (edge, candidate) in roots::newest_member_edges(db, Root::ArtistCandidates, limit)? {
+        if removing.contains(&candidate) {
+            continue;
         }
-        remove_elements(t, &settled)?;
-        metadata::remove_entities(t, &unreferenced)?;
-        Ok(ArtistCollection {
-            removed: unreferenced.len(),
-            remaining: has_artist_candidates(t)?,
-        })
+        if unreferenced.len() >= limit {
+            break;
+        }
+        if !graph::is_kind(db, candidate, "Artist")? {
+            settled.push(edge);
+            continue;
+        }
+        let Some(artists) = unreferenced_with(db, candidate, &mut referenced)? else {
+            settled.push(edge);
+            continue;
+        };
+        let artists: Vec<DbId> = artists
+            .into_iter()
+            .filter(|artist| !removing.contains(artist))
+            .collect();
+        let room = limit - unreferenced.len();
+        // Past the room left, the candidate stays with the artists nearest it, each still
+        // referencing one that stays.
+        let kept = artists.len().saturating_sub(room);
+        for &artist in &artists[kept..] {
+            removing.insert(artist);
+            unreferenced.push(artist);
+        }
+    }
+    remove_elements(db, &settled)?;
+    metadata::remove_entities(db, &unreferenced)?;
+    Ok(ArtistCollection {
+        removed: unreferenced.len(),
+        remaining: has_artist_candidates(db)?,
     })
 }
 

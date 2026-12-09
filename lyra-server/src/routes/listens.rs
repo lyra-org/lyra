@@ -3,10 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 #[cfg(feature = "docgen")]
 use aide::transform::TransformOperation;
 use axum::{
@@ -259,9 +258,9 @@ async fn merge_track_id_pairs(
 }
 
 /// The track a list is narrowed to and the tracks whose listens count as its own, resolved
-/// under the guard that reads listens with them.
+/// in the read that reads listens with them.
 fn track_filter(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     track_id: &str,
     merge_pairs: Option<&HashSet<(String, String)>>,
@@ -277,7 +276,7 @@ fn track_filter(
 
 /// The summaries of one user's listens that `principal` may list.
 fn user_summaries(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     user_db_id: DbId,
     track_id: Option<&str>,
@@ -297,7 +296,7 @@ fn user_summaries(
 
 /// The summaries the all-users list holds for `query`, with the public id of each user in them.
 fn managed_summaries(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     query: &ListenQuery,
     merge_pairs: Option<&HashSet<(String, String)>>,
@@ -339,7 +338,7 @@ fn managed_summaries(
 
 /// The page's summaries, each with the public id of its track.
 fn with_track_ids(
-    db: &DbAny,
+    db: &impl DbAccess,
     page: PageResponse<Summary>,
 ) -> Result<PageResponse<(Summary, String)>, AppError> {
     page.try_map_items(|summaries| {
@@ -487,11 +486,16 @@ pub(super) async fn submit_me_listens(
         .collect::<Result<Vec<_>, _>>()?;
     let now_ms = playback_service::now_ms()?;
 
-    let mut db = STATE.db.write().await;
-    let user_db_id = principal.require(&db)?;
-    let outcomes =
-        listen_service::record_submitted(&mut db, &principal, user_db_id, plays, now_ms)?;
-    drop(db);
+    let outcomes = STATE
+        .db
+        .write_outside_catalog(|db| -> Result<_, AppError> {
+            let user_db_id = principal.require(db)?;
+            Ok(listen_service::record_submitted(
+                db, &principal, user_db_id, plays, now_ms,
+            )?)
+        })
+        .await?
+        .announce();
 
     Ok(Json(ListenSubmissionResponse {
         outcomes: outcomes
@@ -513,17 +517,18 @@ pub(super) async fn get_me_listens(
     let direction = parse_sort_order(query.sort_order)?;
     let merge_pairs = merge_track_id_pairs(merge_unique_external_ids).await;
 
-    let db = STATE.db.read().await;
-    let user_db_id = principal.require(&db)?;
-    let mut summaries = user_summaries(
-        &db,
-        &principal,
-        user_db_id,
-        query.track_id.as_deref(),
-        merge_pairs.as_ref(),
-    )?;
-    summaries::sort(&mut summaries, &keys, direction, &HashMap::new());
-    let page = with_track_ids(&db, page_request.slice(summaries))?;
+    let page = STATE.db.read(|db| -> Result<_, AppError> {
+        let user_db_id = principal.require(db)?;
+        let mut summaries = user_summaries(
+            db,
+            &principal,
+            user_db_id,
+            query.track_id.as_deref(),
+            merge_pairs.as_ref(),
+        )?;
+        summaries::sort(&mut summaries, &keys, direction, &HashMap::new());
+        with_track_ids(db, page_request.slice(summaries))
+    })?;
     Ok(Json(page.map(|(summary, track_id)| MeListenResponse {
         track_id,
         listen_count: summary.stats.count,
@@ -544,11 +549,12 @@ async fn get_listens(
     let direction = parse_sort_order(query.sort_order.clone())?;
     let merge_pairs = merge_track_id_pairs(merge_unique_external_ids).await;
 
-    let db = STATE.db.read().await;
-    let (mut summaries, user_ids) =
-        managed_summaries(&db, &principal, &query, merge_pairs.as_ref())?;
-    summaries::sort(&mut summaries, &keys, direction, &user_ids);
-    let page = with_track_ids(&db, page_request.slice(summaries))?;
+    let (page, user_ids) = STATE.db.read(|db| -> Result<_, AppError> {
+        let (mut summaries, user_ids) =
+            managed_summaries(db, &principal, &query, merge_pairs.as_ref())?;
+        summaries::sort(&mut summaries, &keys, direction, &user_ids);
+        Ok((with_track_ids(db, page_request.slice(summaries))?, user_ids))
+    })?;
     page.try_map_items(|items| {
         items
             .into_iter()
@@ -603,10 +609,11 @@ pub(crate) fn listen_openapi_routes() -> aide::axum::ApiRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lyra_db::DbAccessMut;
 
     /// A release holding one track, in `library`, with one listen of the track by `user`.
     fn listened_track(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         user: DbId,
         library: DbId,
         title: &str,
@@ -625,28 +632,29 @@ mod tests {
     {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_library_test_state(std::path::PathBuf::from(".")).await?;
-        let (manager, admin, seen, unseen) = {
-            let mut db = STATE.db.write().await;
-            let listener = lyra_db::test_db::insert_user(&mut db, "all-users-listener")?;
-            let caller = lyra_db::test_db::insert_user(&mut db, "all-users-manager")?;
-            let shown = lyra_db::test_db::insert_library(&mut db, "Shown", "/all-listens/shown")?;
-            let hidden =
-                lyra_db::test_db::insert_library(&mut db, "Hidden", "/all-listens/hidden")?;
-            let seen = listened_track(&mut db, listener, shown, "Seen")?;
-            let unseen = listened_track(&mut db, listener, hidden, "Unseen")?;
-            let shown_id = lyra_db::libraries::get_by_id(&db, shown)?
-                .expect("library exists")
-                .id;
-            let principal = |permission, libraries| {
-                Principal::for_user(&*db, caller, vec![permission], libraries)
-            };
-            (
-                principal(Permission::ManageLibraries, HashSet::from([shown_id])),
-                principal(Permission::Admin, HashSet::new()),
-                seen,
-                unseen,
-            )
-        };
+        let (manager, admin, seen, unseen) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let listener = lyra_db::test_db::insert_user(db, "all-users-listener")?;
+                let caller = lyra_db::test_db::insert_user(db, "all-users-manager")?;
+                let shown = lyra_db::test_db::insert_library(db, "Shown", "/all-listens/shown")?;
+                let hidden = lyra_db::test_db::insert_library(db, "Hidden", "/all-listens/hidden")?;
+                let seen = listened_track(db, listener, shown, "Seen")?;
+                let unseen = listened_track(db, listener, hidden, "Unseen")?;
+                let shown_id = lyra_db::libraries::get_by_id(db, shown)?
+                    .expect("library exists")
+                    .id;
+                let principal = |permission, libraries| {
+                    Principal::for_user(&*db, caller, vec![permission], libraries)
+                };
+                Ok((
+                    principal(Permission::ManageLibraries, HashSet::from([shown_id])),
+                    principal(Permission::Admin, HashSet::new()),
+                    seen,
+                    unseen,
+                ))
+            })
+            .await?;
         let listed = async |principal: &Principal, track_id: Option<&String>| {
             let query = ListenQuery {
                 user_id: None,
@@ -656,17 +664,18 @@ mod tests {
                 sort_order: None,
                 merge_unique_external_ids: None,
             };
-            let db = STATE.db.read().await;
-            let (summaries, _) = managed_summaries(&db, principal, &query, None)?;
-            let tracks = summaries
-                .iter()
-                .map(|summary| summary.track_db_id)
-                .collect::<Vec<_>>();
-            Ok::<_, AppError>(
-                lyra_db::lookup::find_ids_by_db_ids(&*db, &tracks)?
-                    .into_values()
-                    .collect::<HashSet<_>>(),
-            )
+            STATE.db.read(|db| {
+                let (summaries, _) = managed_summaries(db, principal, &query, None)?;
+                let tracks = summaries
+                    .iter()
+                    .map(|summary| summary.track_db_id)
+                    .collect::<Vec<_>>();
+                Ok::<_, AppError>(
+                    lyra_db::lookup::find_ids_by_db_ids(db, &tracks)?
+                        .into_values()
+                        .collect::<HashSet<_>>(),
+                )
+            })
         };
         let both = HashSet::from([seen.clone(), unseen.clone()]);
 
@@ -704,34 +713,38 @@ mod tests {
         /// last played at the same time, and another user with one of the first two.
         async fn setup() -> anyhow::Result<Fixture> {
             crate::plugins::testing::init_library_test_state(std::path::PathBuf::from(".")).await?;
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let mut user = |name: &str| -> anyhow::Result<(DbId, String)> {
-                let user = lyra_db::fixtures::test_user(name)?;
-                Ok((lyra_db::users::create(&mut db, &user)?, user.id))
-            };
-            let admin = user("paging-admin")?;
-            let other = user("paging-other")?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                admin.0,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            let mut tracks = Vec::new();
-            for title in ["A", "B", "C", "D", "E"] {
-                let track = lyra_db::fixtures::insert_track(&mut db, title)?;
-                let id = lyra_db::lookup::find_id_by_db_id(&*db, track)?.expect("public id");
-                tracks.push((track, id));
-            }
-            tracks.sort();
-            // Listened to in another order than the ids', so neither order passes for the other.
-            for index in [3, 0, 4, 2, 1, 4] {
-                lyra_db::fixtures::insert_listen(&mut db, admin.0, tracks[index].0, 5_000)?;
-            }
-            for index in [1, 0] {
-                lyra_db::fixtures::insert_listen(&mut db, other.0, tracks[index].0, 5_000)?;
-            }
-            drop(db);
+            let (admin, other, tracks) = STATE
+                .db
+                .write(|db| -> anyhow::Result<_> {
+                    lyra_db::roles::ensure_builtin_roles(db)?;
+                    let mut user = |name: &str| -> anyhow::Result<(DbId, String)> {
+                        let user = lyra_db::fixtures::test_user(name)?;
+                        Ok((lyra_db::users::create(db, &user)?, user.id))
+                    };
+                    let admin = user("paging-admin")?;
+                    let other = user("paging-other")?;
+                    lyra_db::roles::ensure_user_has_role(
+                        db,
+                        admin.0,
+                        lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                    )?;
+                    let mut tracks = Vec::new();
+                    for title in ["A", "B", "C", "D", "E"] {
+                        let track = lyra_db::fixtures::insert_track(db, title)?;
+                        let id = lyra_db::lookup::find_id_by_db_id(db, track)?.expect("public id");
+                        tracks.push((track, id));
+                    }
+                    tracks.sort();
+                    // Listened to in another order than the ids', so neither order passes for the other.
+                    for index in [3, 0, 4, 2, 1, 4] {
+                        lyra_db::fixtures::insert_listen(db, admin.0, tracks[index].0, 5_000)?;
+                    }
+                    for index in [1, 0] {
+                        lyra_db::fixtures::insert_listen(db, other.0, tracks[index].0, 5_000)?;
+                    }
+                    Ok((admin, other, tracks))
+                })
+                .await?;
             let session =
                 crate::services::testing::create_session(admin.0, Default::default()).await?;
             let mut headers = HeaderMap::new();
@@ -906,25 +919,27 @@ mod tests {
         async fn setup() -> anyhow::Result<Fixture> {
             crate::plugins::testing::init_library_test_state(std::path::PathBuf::from(".")).await?;
             crate::services::auth::ensure_default_user(&STATE.config()).await?;
-            let (admin_db_id, admin_id, default_id, track_id) = {
-                let mut db = STATE.db.write().await;
-                let admin = lyra_db::fixtures::test_user("listening-admin")?;
-                let admin_id = admin.id.clone();
-                let admin_db_id = lyra_db::users::create(&mut db, &admin)?;
-                lyra_db::roles::ensure_user_has_role(
-                    &mut db,
-                    admin_db_id,
-                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
-                )?;
-                let default_id = lyra_db::users::get_by_username(&db, DEFAULT_USERNAME)?
-                    .expect("default user exists")
-                    .id;
-                let track_db_id = lyra_db::fixtures::insert_track(&mut db, "Track")?;
-                let track_id = lyra_db::tracks::get_by_id(&db, track_db_id)?
-                    .expect("track exists")
-                    .id;
-                (admin_db_id, admin_id, default_id, track_id)
-            };
+            let (admin_db_id, admin_id, default_id, track_id) = STATE
+                .db
+                .write(|db| -> anyhow::Result<_> {
+                    let admin = lyra_db::fixtures::test_user("listening-admin")?;
+                    let admin_id = admin.id.clone();
+                    let admin_db_id = lyra_db::users::create(db, &admin)?;
+                    lyra_db::roles::ensure_user_has_role(
+                        db,
+                        admin_db_id,
+                        lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                    )?;
+                    let default_id = lyra_db::users::get_by_username(db, DEFAULT_USERNAME)?
+                        .expect("default user exists")
+                        .id;
+                    let track_db_id = lyra_db::fixtures::insert_track(db, "Track")?;
+                    let track_id = lyra_db::tracks::get_by_id(db, track_db_id)?
+                        .expect("track exists")
+                        .id;
+                    Ok((admin_db_id, admin_id, default_id, track_id))
+                })
+                .await?;
             let session =
                 crate::services::testing::create_session(admin_db_id, Default::default()).await?;
             let mut headers = HeaderMap::new();
@@ -1076,6 +1091,7 @@ mod tests {
             },
             response::IntoResponse,
         };
+        use lyra_db::DbAccessMut;
         use lyra_db::nanoid;
 
         use super::*;
@@ -1097,7 +1113,10 @@ mod tests {
             Ok(headers)
         }
 
-        fn insert_track(db: &mut agdb::DbAny, duration_ms: u64) -> anyhow::Result<(DbId, String)> {
+        fn insert_track(
+            db: &mut impl DbAccessMut,
+            duration_ms: u64,
+        ) -> anyhow::Result<(DbId, String)> {
             let track_db_id = lyra_db::fixtures::insert_track(db, "Track")?;
             let mut track = lyra_db::tracks::get_by_id(db, track_db_id)?
                 .ok_or_else(|| anyhow::anyhow!("track missing"))?;
@@ -1108,20 +1127,22 @@ mod tests {
 
         async fn setup(admin: bool) -> anyhow::Result<Fixture> {
             crate::plugins::testing::init_library_test_state(std::path::PathBuf::from(".")).await?;
-            let (user_db_id, long) = {
-                let mut db = STATE.db.write().await;
-                lyra_db::roles::ensure_builtin_roles(&mut db)?;
-                let user = lyra_db::fixtures::test_user(&format!("listener-{}", nanoid()))?;
-                let user_db_id = lyra_db::users::create(&mut db, &user)?;
-                if admin {
-                    lyra_db::roles::ensure_user_has_role(
-                        &mut db,
-                        user_db_id,
-                        lyra_db::roles::BUILTIN_ADMIN_ROLE,
-                    )?;
-                }
-                (user_db_id, insert_track(&mut db, 300_000)?)
-            };
+            let (user_db_id, long) = STATE
+                .db
+                .write(|db| -> anyhow::Result<_> {
+                    lyra_db::roles::ensure_builtin_roles(db)?;
+                    let user = lyra_db::fixtures::test_user(&format!("listener-{}", nanoid()))?;
+                    let user_db_id = lyra_db::users::create(db, &user)?;
+                    if admin {
+                        lyra_db::roles::ensure_user_has_role(
+                            db,
+                            user_db_id,
+                            lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                        )?;
+                    }
+                    Ok((user_db_id, insert_track(db, 300_000)?))
+                })
+                .await?;
             Ok(Fixture {
                 headers: headers_for(user_db_id).await?,
                 user_db_id,
@@ -1155,11 +1176,12 @@ mod tests {
         }
 
         async fn listen_count(fixture: &Fixture) -> anyhow::Result<u64> {
-            let db = STATE.db.read().await;
-            Ok(
-                lyra_db::listens::total(&*db, fixture.user_db_id, fixture.long_track_db_id)?
-                    .map_or(0, |total| total.count),
-            )
+            Ok(STATE
+                .db
+                .read(|db| {
+                    lyra_db::listens::total(db, fixture.user_db_id, fixture.long_track_db_id)
+                })?
+                .map_or(0, |total| total.count))
         }
 
         fn outcomes(pairs: &[(&str, PlayOutcome)]) -> BTreeMap<String, PlayOutcome> {
@@ -1174,12 +1196,11 @@ mod tests {
             let _guard = crate::services::testing::runtime_test_lock().await;
             let fixture = setup(true).await?;
             let long = fixture.long_track_id.as_str();
-            let user_public_id = {
-                let db = STATE.db.read().await;
-                lyra_db::users::get_by_id(&db, fixture.user_db_id)?
-                    .expect("user exists")
-                    .id
-            };
+            let user_public_id = STATE
+                .db
+                .read(|db| lyra_db::users::get_by_id(db, fixture.user_db_id))?
+                .expect("user exists")
+                .id;
 
             let result = submit(
                 &fixture.headers,
@@ -1208,17 +1229,21 @@ mod tests {
                 ])
             );
             assert_eq!(listen_count(&fixture).await?, 1);
-            let db = STATE.db.read().await;
-            let listen_db_id =
-                lyra_db::listens::find_by_play_id(&db, fixture.user_db_id, "recorded-play-0001")?
-                    .expect("recorded listen");
-            let listen = lyra_db::graph::bulk_fetch_typed::<lyra_db::Listen>(
-                &db,
-                vec![listen_db_id],
-                "Listen",
-            )?
-            .remove(&listen_db_id)
-            .expect("listen exists");
+            let listen = STATE.db.read(|db| -> anyhow::Result<_> {
+                let listen_db_id = lyra_db::listens::find_by_play_id(
+                    db,
+                    fixture.user_db_id,
+                    "recorded-play-0001",
+                )?
+                .expect("recorded listen");
+                Ok(lyra_db::graph::bulk_fetch_typed::<lyra_db::Listen>(
+                    db,
+                    vec![listen_db_id],
+                    "Listen",
+                )?
+                .remove(&listen_db_id)
+                .expect("listen exists"))
+            })?;
             assert_eq!(
                 Some(listen.started_at_ms),
                 crate::services::timestamps::rfc3339_to_unix_ms_u64(STARTED_AT)
@@ -1446,46 +1471,46 @@ mod benches {
         }
         // The rows read the catalog index, which only the server's database keeps between
         // requests.
-        *STATE.db.write().await = db;
-        let db = STATE.db.read().await;
-
-        let page = |offset: u64| {
-            let mut summaries = summaries::of_users(&db, &principal, &[user_db_id]).unwrap();
-            summaries::sort(&mut summaries, &[], None, &HashMap::new());
-            let page = routes::PageQuery {
-                limit: Some(LIMIT),
-                offset: Some(offset),
-            }
-            .resolve()
-            .slice(summaries);
-            let page = with_track_ids(&db, page).ok().unwrap();
-            (page.items.len() as u64, page.total)
-        };
-        println!(
-            "{track_count} tracks, one-library user with {listens} listens of {listened} tracks, \
-             pages of {LIMIT}"
-        );
-        for offset in [0, listened as u64 / 2] {
-            let (items, total) = page(offset);
-            assert_eq!(items, LIMIT);
+        STATE.db.replace_with(db);
+        STATE.db.read(|db| {
+            let page = |offset: u64| {
+                let mut summaries = summaries::of_users(db, &principal, &[user_db_id]).unwrap();
+                summaries::sort(&mut summaries, &[], None, &HashMap::new());
+                let page = routes::PageQuery {
+                    limit: Some(LIMIT),
+                    offset: Some(offset),
+                }
+                .resolve()
+                .slice(summaries);
+                let page = with_track_ids(db, page).ok().unwrap();
+                (page.items.len() as u64, page.total)
+            };
             println!(
-                "  listens page at offset {offset} of {total}: {}",
-                ms(median(9, || page(offset).0))
+                "{track_count} tracks, one-library user with {listens} listens of {listened} tracks, \
+                 pages of {LIMIT}"
             );
-        }
-        println!(
-            "    reading the totals and keeping the visible ones: {}",
-            ms(median(9, || {
-                summaries::of_users(&db, &principal, &[user_db_id])
-                    .unwrap()
-                    .len() as u64
-            }))
-        );
-        println!(
-            "    reading the totals: {}",
-            ms(median(9, || {
-                lyra_db::listens::totals(&*db, user_db_id).unwrap().len() as u64
-            }))
-        );
+            for offset in [0, listened as u64 / 2] {
+                let (items, total) = page(offset);
+                assert_eq!(items, LIMIT);
+                println!(
+                    "  listens page at offset {offset} of {total}: {}",
+                    ms(median(9, || page(offset).0))
+                );
+            }
+            println!(
+                "    reading the totals and keeping the visible ones: {}",
+                ms(median(9, || {
+                    summaries::of_users(db, &principal, &[user_db_id])
+                        .unwrap()
+                        .len() as u64
+                }))
+            );
+            println!(
+                "    reading the totals: {}",
+                ms(median(9, || {
+                    lyra_db::listens::totals(db, user_db_id).unwrap().len() as u64
+                }))
+            );
+        });
     }
 }

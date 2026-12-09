@@ -3,10 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 
 use super::{
     CatalogError,
@@ -271,7 +270,7 @@ impl Catalog for Genres {
         })
     }
 
-    fn hydrate(db: &DbAny, ids: &[DbId]) -> anyhow::Result<Vec<super::Listed<Genre>>> {
+    fn hydrate(db: &impl DbAccess, ids: &[DbId]) -> anyhow::Result<Vec<super::Listed<Genre>>> {
         let genres = lyra_db::graph::bulk_fetch_typed(db, ids.to_vec(), "Genre")?;
         super::listed(db, ids, genres, super::index::Snapshot::genre_available)
     }

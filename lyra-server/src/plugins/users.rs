@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 #[cfg(feature = "docgen")]
 use std::collections::HashMap;
 
@@ -42,7 +44,7 @@ struct UserRecord {
 }
 
 impl UserRecord {
-    fn of(db: &agdb::DbAny, user: lyra_db::User) -> Option<Self> {
+    fn of(db: &impl DbAccess, user: lyra_db::User) -> Option<Self> {
         let principal = resolve_principal(db, user.db_id?, user);
         Some(Self {
             permissions: permission_names(&principal.permissions),
@@ -87,18 +89,19 @@ impl UsersModule {
         #[context] db: Db,
     ) -> luau::runtime::Result<luau::Value> {
         let options = options.unwrap_or_default();
-        let db = db.read().await;
-        let users = match options.username {
-            Some(username) => accounts::get_by_username(&*db, &username)?
+        db.read(|db| {
+            let users = match options.username {
+                Some(username) => accounts::get_by_username(db, &username)?
+                    .into_iter()
+                    .collect(),
+                None => accounts::list(db)?,
+            };
+            let users = users
                 .into_iter()
-                .collect(),
-            None => accounts::list(&*db)?,
-        };
-        let users = users
-            .into_iter()
-            .filter_map(|user| UserRecord::of(&db, user))
-            .collect::<Vec<_>>();
-        harmony_luau::serializable_to_luau_owned(users)
+                .filter_map(|user| UserRecord::of(db, user))
+                .collect::<Vec<_>>();
+            harmony_luau::serializable_to_luau_owned(users)
+        })
     }
 
     #[harmony(
@@ -106,17 +109,18 @@ impl UsersModule {
         returns(HashMap<String, UserRecord>)
     )]
     async fn get(ids: UniqueIds, #[context] db: Db) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let mut table = luau::OwnedTable::with_capacity(0, ids.0.len());
-        for id in ids.0 {
-            let Some(user) = accounts::get_by_public_id(&*db, &id)? else {
-                continue;
-            };
-            if let Some(user) = UserRecord::of(&db, user) {
-                table.set_field(id, harmony_luau::serializable_to_luau_owned(user)?);
+        db.read(|db| {
+            let mut table = luau::OwnedTable::with_capacity(0, ids.0.len());
+            for id in ids.0 {
+                let Some(user) = accounts::get_by_public_id(db, &id)? else {
+                    continue;
+                };
+                if let Some(user) = UserRecord::of(db, user) {
+                    table.set_field(id, harmony_luau::serializable_to_luau_owned(user)?);
+                }
             }
-        }
-        Ok(table)
+            Ok(table)
+        })
     }
 }
 

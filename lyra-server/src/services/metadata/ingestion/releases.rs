@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccessMut;
+
 use std::collections::{
     BTreeMap,
     HashMap,
@@ -14,7 +16,6 @@ use std::time::{
 };
 
 use agdb::{
-    DbAnyTransactionMut,
     DbId,
     QueryBuilder,
 };
@@ -129,7 +130,7 @@ fn other_track_ids(
 /// tags and the local layers of its other tracks, so a partial scan of a
 /// compilation keeps what the whole release says.
 fn release_artist_ids(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     other_track_ids: &[DbId],
     release_tracks: &[&TrackMetadata],
     cache: &mut BTreeMap<String, DbId>,
@@ -205,7 +206,7 @@ fn parsed_relation_type_to_db(
 type ScannedRelations = HashMap<DbId, BTreeMap<ArtistRelationType, Vec<LayerRelationInput>>>;
 
 fn collect_scanned_artist_relations(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     relations: &[lyra_metadata::ArtistRelationMetadata],
     cache: &mut BTreeMap<String, DbId>,
     scanned_relations: &mut ScannedRelations,
@@ -399,7 +400,7 @@ fn release_date_from_track(track: &TrackMetadata) -> Option<String> {
 /// as [`fold`] tells; the copies whose primary the batch holds author the release's and their
 /// tracks' scanned metadata, and the others update only their own sources.
 pub(crate) fn persist_release(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     library_db_id: DbId,
     release_title: &str,
     release_tracks: Vec<TrackIngest>,
@@ -492,7 +493,7 @@ pub(crate) fn persist_release(
         if earliest_file_created_at_ms.is_some() {
             release.file_created_at_ms = earliest_file_created_at_ms;
         }
-        lyra_db::releases::update_in_transaction(db, &release)?;
+        lyra_db::releases::update(db, &release)?;
         release_db_id
     } else {
         let release = Release {
@@ -662,7 +663,7 @@ pub(crate) fn persist_release(
             if entry_file_created_at_ms.is_some() {
                 existing.file_created_at_ms = entry_file_created_at_ms;
             }
-            lyra_db::tracks::update_in_transaction(db, &existing)?;
+            lyra_db::tracks::update(db, &existing)?;
             track_db_id
         } else {
             let track_db = Track {
@@ -816,7 +817,7 @@ pub(crate) fn persist_release(
 /// Persists a batch of a release whose every copy a stored primary outranks: only their sources
 /// change.
 fn persist_shared_copies(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     release_db_id: DbId,
     copies: Vec<Copies>,
 ) -> anyhow::Result<ReleaseIngestResult> {
@@ -857,7 +858,7 @@ fn earliest_entry_created_at(
 /// lyrics. The `primary` member's source becomes the track's primary; without one, every member's
 /// source is a secondary copy.
 fn persist_copy_sources(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     track_db_id: DbId,
     members: &[TrackIngest],
     primary: Option<usize>,
@@ -882,7 +883,7 @@ fn persist_copy_sources(
 }
 
 fn persist_source(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     track_db_id: DbId,
     meta: &TrackMetadata,
     is_primary: bool,

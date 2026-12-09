@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::cmp::Ordering;
 use std::collections::{
     HashMap,
@@ -14,11 +19,7 @@ use std::sync::{
     Weak,
 };
 
-use agdb::{
-    DbAny,
-    DbAnyTransactionMut,
-    DbId,
-};
+use agdb::DbId;
 
 use super::id_links::{
     DeclaredIds,
@@ -28,10 +29,7 @@ use super::layers::{
     LOCAL_SOURCE_ID,
     MANUAL_SOURCE_ID,
 };
-use super::merge_journal::{
-    Merge,
-    MergeJournal,
-};
+use super::merge_journal::Merge;
 use lyra_db::graph::RetargetLookup;
 use lyra_db::roots::{
     self,
@@ -44,7 +42,7 @@ use lyra_db::{
 };
 
 /// How many artist candidates one write checks, and at most how many artists it removes;
-/// collecting many holds the write lock a batch at a time. A batch still reads every artist
+/// collecting many takes the turn to write a batch at a time. A batch still reads every artist
 /// behind each candidate it checks.
 const ARTIST_BATCH: usize = 256;
 
@@ -123,29 +121,27 @@ impl ArtistReferences {
     }
 
     /// Removes the artists nothing references any more, among the candidates the writes since
-    /// the last collection left. Takes no write lock when there are none.
+    /// the last collection left. Waits for no turn to write when there are none.
     pub(crate) async fn collect_unreferenced(
         &self,
         db: &DbAsync,
     ) -> anyhow::Result<CollectedArtists> {
         let mut collected = CollectedArtists::default();
-        if !lyra_db::orphans::has_artist_candidates(&*db.read().await)? {
+        if !db.read(|db| lyra_db::orphans::has_artist_candidates(db))? {
             return Ok(collected);
         }
         loop {
             let pass = {
-                let mut db_write = db.write().await;
-                // Taken under the write lock, so a flow that starts now waits for this write
-                // rather than for the lock.
+                let mut writer = db.writer().await;
+                // Taken with the turn to write, so a flow that starts now waits for this write
+                // rather than for the turn.
                 let Some(_no_flow) = self.without_flows(db) else {
                     collected.held_back = true;
                     return Ok(collected);
                 };
-                let pass =
-                    lyra_db::orphans::collect_artist_candidates(&mut db_write, ARTIST_BATCH)?;
-                crate::services::covers::discard_listed_cover_files(&*db_write);
-                pass
+                writer.write(|db| lyra_db::orphans::collect_artist_candidates(db, ARTIST_BATCH))?
             };
+            db.read(|db| crate::services::covers::discard_listed_cover_files(db));
             collected.removed += pass.removed;
             if !pass.remaining {
                 return Ok(collected);
@@ -183,14 +179,14 @@ pub(crate) async fn collect_unreferenced_artists(db: &DbAsync) -> anyhow::Result
 
 /// Merge artists that share the same external ID (e.g. MusicBrainz MBID) but were
 /// created as separate nodes due to different file tag spellings. Only the
-/// `(provider_id, id_type)` pairs declared unique link or keep artists apart.
+/// `(provider_id, id_type)` pairs declared unique link or keep artists apart. Returns the merges,
+/// for the caller to record once its write commits.
 pub(crate) fn deduplicate_artists_by_external_id(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     declared: &DeclaredIds,
-    journal: &MergeJournal,
-) -> anyhow::Result<u32> {
+) -> anyhow::Result<Vec<Merge>> {
     if !declared.has_unique() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     let all_artists: Vec<Artist> = roots::members::<Artist>(db, Root::Artists)?;
@@ -210,7 +206,7 @@ pub(crate) fn deduplicate_artists_by_external_id(
         }
     }
 
-    let mut merged_count: u32 = 0;
+    let mut merges = Vec::new();
     for component in linked.components() {
         let winner = select_merge_winner(db, &artist_lookup, &component.ids)?;
         for &loser in component.ids.iter().filter(|&&id| id != winner) {
@@ -220,25 +216,24 @@ pub(crate) fn deduplicate_artists_by_external_id(
                 external_ids = ?component.keys,
                 "merging duplicate artist"
             );
-            let merge = db.transaction_mut(|t| {
-                migrate_metadata(t, winner, loser)?;
-                lyra_db::external_ids::absorb_inside_tx(t, winner, loser)?;
-                merge_artist_into(t, winner, loser)
-            })?;
-            journal.record([merge]);
-            merged_count += 1;
+            migrate_metadata(db, winner, loser)?;
+            lyra_db::external_ids::absorb(db, winner, loser)?;
+            merges.push(merge_artist_into(db, winner, loser)?);
         }
     }
 
-    if merged_count > 0 {
-        tracing::info!(merged_count, "deduplicated artists by external id");
+    if !merges.is_empty() {
+        tracing::info!(
+            merged_count = merges.len(),
+            "deduplicated artists by external id"
+        );
     }
 
-    Ok(merged_count)
+    Ok(merges)
 }
 
 fn select_merge_winner(
-    db: &DbAny,
+    db: &impl DbAccess,
     artist_lookup: &HashMap<DbId, Artist>,
     artist_ids: &[DbId],
 ) -> anyhow::Result<DbId> {
@@ -295,7 +290,7 @@ fn select_merge_winner(
 }
 
 pub(super) fn merge_artist_into(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     winner: DbId,
     loser: DbId,
 ) -> anyhow::Result<Merge> {
@@ -368,16 +363,12 @@ pub(super) fn merge_artist_into(
     lyra_db::tags::retarget(db, loser, winner, RetargetLookup::Owners)?;
     lyra_db::playbacks::retarget_sources(db, loser, winner)?;
     lyra_db::covers::adopt_missing(db, winner, loser)?;
-    // `merge_artist_into` runs inside `deduplicate_artists_by_external_id`'s outer
-    // `transaction_mut`; use the in-txn variant — agdb does not support reentrant transactions.
-    lyra_db::metadata::cascade_remove_entities_in_txn(db, &[loser])?;
+    lyra_db::metadata::cascade_remove_entities(db, &[loser])?;
     crate::services::covers::discard_listed_cover_files(db);
     for owner_id in reapplied_owners {
-        crate::services::metadata::merging::apply_merged_metadata_to_entity_inside_tx(
-            db, owner_id,
-        )?;
+        crate::services::metadata::merging::apply_merged_metadata_to_entity(db, owner_id)?;
     }
-    crate::services::metadata::merging::apply_merged_metadata_to_entity_inside_tx(db, winner)?;
+    crate::services::metadata::merging::apply_merged_metadata_to_entity(db, winner)?;
     Ok(merge)
 }
 
@@ -391,7 +382,7 @@ fn credits_locked(db: &impl lyra_db::DbAccess, owner_id: DbId) -> anyhow::Result
 }
 
 pub(super) fn migrate_metadata(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     winner: DbId,
     loser: DbId,
 ) -> anyhow::Result<()> {
@@ -403,11 +394,11 @@ pub(super) fn migrate_metadata(
     for layer in &loser_layers {
         if layer.source_id == MANUAL_SOURCE_ID {
             // The winner's manual edits win; the loser's fill what they leave out.
-            lyra_db::metadata::layers::fill_inside_tx(db, loser, winner, MANUAL_SOURCE_ID)?;
+            lyra_db::metadata::layers::fill(db, loser, winner, MANUAL_SOURCE_ID)?;
             continue;
         }
         if !winner_source_ids.contains(layer.source_id.as_str()) {
-            lyra_db::metadata::layers::copy_inside_tx(db, loser, winner, &layer.source_id)?;
+            lyra_db::metadata::layers::copy(db, loser, winner, &layer.source_id)?;
             continue;
         }
         // Both duplicates heard from this source; neither one's relations
@@ -437,7 +428,7 @@ pub(super) fn migrate_metadata(
             continue;
         }
         merged.updated_at_ms = merged.updated_at_ms.max(layer.updated_at_ms);
-        lyra_db::metadata::layers::upsert_inside_tx(db, winner, &merged)?;
+        lyra_db::metadata::layers::upsert(db, winner, &merged)?;
     }
 
     lyra_db::metadata::custom_fields::copy_between_entities(db, loser, winner)?;
@@ -447,7 +438,9 @@ pub(super) fn migrate_metadata(
 
 #[cfg(test)]
 mod tests {
+    use super::super::merge_journal::MergeJournal;
     use super::*;
+    use agdb::DbAny;
     use agdb::QueryBuilder;
     use lyra_db::{
         IdSource,
@@ -455,47 +448,47 @@ mod tests {
     };
 
     fn deduplicate_artists_by_external_id(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         declared: &DeclaredIds,
     ) -> anyhow::Result<u32> {
-        let merged =
-            super::deduplicate_artists_by_external_id(db, declared, &MergeJournal::default())?;
+        let merged = super::deduplicate_artists_by_external_id(db, declared)?;
         lyra_db::orphans::testing::assert_artists_tracked(db)?;
-        Ok(merged)
+        Ok(u32::try_from(merged.len())?)
     }
 
     #[tokio::test]
     async fn collecting_artists_takes_no_write_lock_without_candidates() -> anyhow::Result<()> {
         let db = DbAsync::new(test_db::new_test_db()?);
-        let (credited, unreferenced) = {
-            let mut db = db.write().await;
-            let track = lyra_db::fixtures::insert_track(&mut db, "Track")?;
-            let credited = lyra_db::artists::create(&mut *db, "Credited", None)?;
-            test_db::connect_artist(&mut db, track, credited)?;
-            (
-                credited,
-                lyra_db::artists::create(&mut *db, "Unreferenced", None)?,
-            )
-        };
+        let (credited, unreferenced) = db
+            .write(|db| -> anyhow::Result<_> {
+                let track = lyra_db::fixtures::insert_track(db, "Track")?;
+                let credited = lyra_db::artists::create(db, "Credited", None)?;
+                test_db::connect_artist(db, track, credited)?;
+                Ok((
+                    credited,
+                    lyra_db::artists::create(db, "Unreferenced", None)?,
+                ))
+            })
+            .await?;
 
         let flows = ArtistReferences::default();
         assert_eq!(flows.collect_unreferenced(&db).await?.removed, 1);
-        {
-            let db = db.read().await;
-            assert!(lyra_db::artists::get_by_id(&*db, credited)?.is_some());
-            assert!(lyra_db::artists::get_by_id(&*db, unreferenced)?.is_none());
-        }
+        db.read(|db| -> anyhow::Result<()> {
+            assert!(lyra_db::artists::get_by_id(db, credited)?.is_some());
+            assert!(lyra_db::artists::get_by_id(db, unreferenced)?.is_none());
+            Ok(())
+        })?;
 
-        // A writer would wait for this reader for ever.
-        let reading = db.read().await;
+        // A collection that wanted the turn to write would wait for this one for ever.
+        let writing = db.writer().await;
         let collected = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             flows.collect_unreferenced(&db),
         )
         .await;
-        drop(reading);
+        drop(writing);
         assert_eq!(
-            collected.expect("no write lock is taken")?,
+            collected.expect("no turn to write is taken")?,
             CollectedArtists::default()
         );
         Ok(())
@@ -510,20 +503,22 @@ mod tests {
 
         let db = DbAsync::new(test_db::new_test_db()?);
         let flows = ArtistReferences::default();
-        let (track, kept, abandoned) = {
-            let mut db = db.write().await;
-            let track = lyra_db::fixtures::insert_track(&mut db, "Track")?;
-            let kept = lyra_db::artists::create(&mut *db, "Kept", None)?;
-            test_db::connect_artist(&mut db, track, kept)?;
-            (
-                track,
-                kept,
-                lyra_db::artists::create(&mut *db, "Abandoned", None)?,
-            )
-        };
-        let reader = db.clone();
-        let exists = async |artist: DbId| -> anyhow::Result<bool> {
-            Ok(lyra_db::artists::get_by_id(&*reader.read().await, artist)?.is_some())
+        let (track, kept, abandoned) = db
+            .write(|db| -> anyhow::Result<_> {
+                let track = lyra_db::fixtures::insert_track(db, "Track")?;
+                let kept = lyra_db::artists::create(db, "Kept", None)?;
+                test_db::connect_artist(db, track, kept)?;
+                Ok((
+                    track,
+                    kept,
+                    lyra_db::artists::create(db, "Abandoned", None)?,
+                ))
+            })
+            .await?;
+        let exists = |artist: DbId| -> anyhow::Result<bool> {
+            Ok(db
+                .read(|db| lyra_db::artists::get_by_id(db, artist))?
+                .is_some())
         };
         let credit = |artist_ids: &[DbId]| {
             artist_ids
@@ -538,9 +533,8 @@ mod tests {
 
         // The flow drops the artist's only reference in one write.
         let flow = flows.flow().await;
-        db.write()
-            .await
-            .transaction_mut(|t| replace_for_owner(t, track, &credit(&[])))?;
+        db.write(|db| replace_for_owner(db, track, &credit(&[])))
+            .await?;
 
         let collected = flows.collect_unreferenced(&db).await?;
         assert_eq!(
@@ -550,13 +544,12 @@ mod tests {
                 held_back: true
             }
         );
-        assert!(exists(kept).await?);
-        assert!(exists(abandoned).await?);
+        assert!(exists(kept)?);
+        assert!(exists(abandoned)?);
 
         // And names it again in a later one.
-        db.write()
-            .await
-            .transaction_mut(|t| replace_for_owner(t, track, &credit(&[kept])))?;
+        db.write(|db| replace_for_owner(db, track, &credit(&[kept])))
+            .await?;
         // A second flow still holds: letting go of the first starts the collection again, only
         // for it to be held back once more.
         let second = flows.flow().await;
@@ -564,27 +557,29 @@ mod tests {
         for _ in 0..64 {
             tokio::task::yield_now().await;
         }
-        assert!(exists(abandoned).await?);
+        assert!(exists(abandoned)?);
 
         // The collection held back starts by itself once the last flow lets go.
         drop(second);
         tokio::time::timeout(std::time::Duration::from_secs(60), async {
-            while exists(abandoned).await? {
+            while exists(abandoned)? {
                 tokio::task::yield_now().await;
             }
             anyhow::Ok(())
         })
         .await
         .expect("the held-back collection runs")?;
-        assert!(exists(kept).await?);
+        assert!(exists(kept)?);
 
         // Nothing was held back since, so a flow that ends starts no collection.
-        let unreferenced = lyra_db::artists::create(&mut *db.write().await, "Later", None)?;
+        let unreferenced = db
+            .write(|db| lyra_db::artists::create(db, "Later", None))
+            .await?;
         drop(flows.flow().await);
         for _ in 0..64 {
             tokio::task::yield_now().await;
         }
-        assert!(exists(unreferenced).await?);
+        assert!(exists(unreferenced)?);
         let collected = flows.collect_unreferenced(&db).await?;
         assert_eq!(
             collected,
@@ -593,8 +588,8 @@ mod tests {
                 held_back: false
             }
         );
-        lyra_db::orphans::testing::assert_artists_tracked(&*db.read().await)?;
-        assert!(!lyra_db::orphans::has_artist_candidates(&*db.read().await)?);
+        db.read(|db| lyra_db::orphans::testing::assert_artists_tracked(db))?;
+        assert!(!db.read(|db| lyra_db::orphans::has_artist_candidates(db))?);
         Ok(())
     }
 
@@ -602,7 +597,9 @@ mod tests {
     async fn a_flow_that_outlives_its_generation_starts_no_collection() -> anyhow::Result<()> {
         let db = DbAsync::new(test_db::new_test_db()?);
         let flows = ArtistReferences::default();
-        let unreferenced = lyra_db::artists::create(&mut *db.write().await, "Left", None)?;
+        let unreferenced = db
+            .write(|db| lyra_db::artists::create(db, "Left", None))
+            .await?;
         let flow = flows.flow().await;
         assert!(flows.collect_unreferenced(&db).await?.held_back);
 
@@ -613,19 +610,23 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        assert!(lyra_db::artists::get_by_id(&*db.read().await, unreferenced)?.is_some());
+        assert!(
+            db.read(|db| lyra_db::artists::get_by_id(db, unreferenced))?
+                .is_some()
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn collecting_goes_on_past_one_batch_of_candidates() -> anyhow::Result<()> {
         let db = DbAsync::new(test_db::new_test_db()?);
-        {
-            let mut db = db.write().await;
+        db.write(|db| -> anyhow::Result<()> {
             for index in 0..ARTIST_BATCH + 3 {
-                lyra_db::artists::create(&mut *db, &format!("Artist {index}"), None)?;
+                lyra_db::artists::create(db, &format!("Artist {index}"), None)?;
             }
-        }
+            Ok(())
+        })
+        .await?;
 
         let collected = ArtistReferences::default()
             .collect_unreferenced(&db)
@@ -633,18 +634,18 @@ mod tests {
         assert_eq!(collected.removed, ARTIST_BATCH + 3);
         assert!(!collected.held_back);
 
-        lyra_db::orphans::testing::assert_drained(&*db.read().await)
+        db.read(|db| lyra_db::orphans::testing::assert_drained(db))
     }
 
-    #[test]
-    fn merges_committed_before_a_later_failure_stay_recorded() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn a_failed_artist_deduplication_merges_none() -> anyhow::Result<()> {
         let mut db = test_db::new_test_db()?;
         let winner = lyra_db::fixtures::insert_artist(&mut db, "Radiohead")?;
         for _ in 0..3 {
             let release = lyra_db::fixtures::insert_release(&mut db, "Release")?;
             test_db::connect_artist(&mut db, release, winner)?;
         }
-        // Merged in id order, so the broken one fails after the first has committed.
+        // Merged in id order, so the broken one fails after the first has merged.
         let merged = lyra_db::fixtures::insert_artist(&mut db, "Radiohead")?;
         let broken = lyra_db::fixtures::insert_artist(&mut db, "Radiohead")?;
         let mut public_ids = Vec::new();
@@ -674,20 +675,22 @@ mod tests {
                 .to(malformed_layer)
                 .query(),
         )?;
-        let journal = MergeJournal::default();
+        let db = DbAsync::new(db);
 
-        let result =
-            super::deduplicate_artists_by_external_id(&mut db, &unique_artist_ids(), &journal);
+        let result = db
+            .write(|db| super::deduplicate_artists_by_external_id(db, &unique_artist_ids()))
+            .await;
 
         assert!(result.is_err(), "the broken artist's merge fails");
-        assert_eq!(
-            journal.resolve(&public_ids[1]).as_deref(),
-            Some(public_ids[0].as_str()),
-            "the merge before it stays recorded"
-        );
-        assert_eq!(journal.resolve(&public_ids[2]), None);
-        assert!(lyra_db::artists::get_by_id(&db, broken)?.is_some());
-        Ok(())
+        db.read(|db| -> anyhow::Result<()> {
+            for id in &public_ids {
+                assert!(
+                    lyra_db::lookup::find_node_id_by_id(db, id)?.is_some(),
+                    "the merge before it rolls back too"
+                );
+            }
+            Ok(())
+        })
     }
 
     #[test]
@@ -711,7 +714,10 @@ mod tests {
         let (winner_id, loser_id) = (public_id(winner, &mut db)?, public_id(loser, &mut db)?);
         let journal = MergeJournal::default();
 
-        super::deduplicate_artists_by_external_id(&mut db, &unique_artist_ids(), &journal)?;
+        journal.record(super::deduplicate_artists_by_external_id(
+            &mut db,
+            &unique_artist_ids(),
+        )?);
 
         assert_eq!(journal.resolve(&loser_id), Some(winner_id));
         assert_eq!(lyra_db::lookup::find_node_id_by_id(&db, &loser_id)?, None);
@@ -994,7 +1000,7 @@ mod tests {
 
     /// The artist's MusicBrainz ID: its effective value, source and resolved value.
     fn musicbrainz_id(
-        db: &DbAny,
+        db: &impl DbAccess,
         artist: DbId,
     ) -> anyhow::Result<(String, IdSource, Option<String>)> {
         let id = lyra_db::external_ids::get(db, artist, "musicbrainz", "artist_id")?
@@ -1529,7 +1535,7 @@ mod tests {
     /// `releases` gives it and holding the `artist_id`s `ids` lists by index.
     /// MusicBrainz ranks above `provider-a`, which ranks above `provider-b`.
     fn insert_linked_artists(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         releases: [usize; 3],
         ids: &[(usize, &str, &str)],
     ) -> anyhow::Result<[DbId; 3]> {
@@ -1568,7 +1574,7 @@ mod tests {
         Ok(artists)
     }
 
-    fn remaining_artists(db: &DbAny, artists: [DbId; 3]) -> anyhow::Result<Vec<DbId>> {
+    fn remaining_artists(db: &impl DbAccess, artists: [DbId; 3]) -> anyhow::Result<Vec<DbId>> {
         let mut remaining = Vec::new();
         for artist in artists {
             if lyra_db::artists::get_by_id(db, artist)?.is_some() {

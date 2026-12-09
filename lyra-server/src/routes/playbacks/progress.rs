@@ -56,55 +56,59 @@ pub(super) async fn report_progress(
             "connection_session_key is required with handoff_token",
         ));
     }
-    let mut db = STATE.db.write_outside_catalog().await;
-    let user_db_id = principal.require(&db)?;
-    let record = resolve_visible_playback(&db, principal, &id, current_ms)?;
-    require_revision(
-        request.queue_revision,
-        require_queue_revision(&record.playback)?,
-    )?;
-    if request.handoff_token.is_some()
-        && request
-            .state
-            .or_else(|| {
-                record
-                    .current_session
-                    .as_ref()
-                    .map(|current| current.playback.state)
-            })
-            .unwrap_or(PlaybackState::Playing)
-            .is_terminal()
-    {
-        return Err(AppError::bad_request(
-            "handoff progress must leave the current track session active",
-        ));
-    }
+    // Held from the reads through the write, so nothing commits while the handoff is claimed.
+    let mut writer = STATE.db.writer().await;
+    let (user_db_id, record, current_track_db_id) = STATE.db.read(|db| -> Result<_, AppError> {
+        let user_db_id = principal.require(db)?;
+        let record = resolve_visible_playback(db, principal, &id, current_ms)?;
+        require_revision(
+            request.queue_revision,
+            require_queue_revision(&record.playback)?,
+        )?;
+        if request.handoff_token.is_some()
+            && request
+                .state
+                .or_else(|| {
+                    record
+                        .current_session
+                        .as_ref()
+                        .map(|current| current.playback.state)
+                })
+                .unwrap_or(PlaybackState::Playing)
+                .is_terminal()
+        {
+            return Err(AppError::bad_request(
+                "handoff progress must leave the current track session active",
+            ));
+        }
 
-    let queue = playbacks::queue_from_playback(&record.playback).map_err(map_playback_error)?;
-    let current_track_public_id = queue.current_track_id();
-    if let Some(track_id) = request.track_id.as_deref()
-        && track_id != current_track_public_id
-    {
-        return Err(AppError::bad_request(format!(
-            "track_id {track_id} does not match queue current track {current_track_public_id}"
-        )));
-    }
-    let current_track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, current_track_public_id)?
-        .filter(|db_id| {
-            lyra_db::tracks::get_by_id(&*db, *db_id)
-                .ok()
-                .flatten()
-                .is_some()
-        })
-        .ok_or_else(|| {
-            AppError::not_found(format!("track not found: {current_track_public_id}"))
-        })?;
-    crate::services::auth::access::require_entity_accessible(
-        &*db,
-        principal,
-        current_track_db_id,
-        || AppError::not_found(format!("track not found: {current_track_public_id}")),
-    )?;
+        let queue = playbacks::queue_from_playback(&record.playback).map_err(map_playback_error)?;
+        let current_track_public_id = queue.current_track_id();
+        if let Some(track_id) = request.track_id.as_deref()
+            && track_id != current_track_public_id
+        {
+            return Err(AppError::bad_request(format!(
+                "track_id {track_id} does not match queue current track {current_track_public_id}"
+            )));
+        }
+        let current_track_db_id = lyra_db::lookup::find_node_id_by_id(db, current_track_public_id)?
+            .filter(|db_id| {
+                lyra_db::tracks::get_by_id(db, *db_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+            .ok_or_else(|| {
+                AppError::not_found(format!("track not found: {current_track_public_id}"))
+            })?;
+        crate::services::auth::access::require_entity_accessible(
+            db,
+            principal,
+            current_track_db_id,
+            || AppError::not_found(format!("track not found: {current_track_public_id}")),
+        )?;
+        Ok((user_db_id, record, current_track_db_id))
+    })?;
 
     let progress_claim = if let Some(handoff_token) = request.handoff_token.as_deref() {
         Some(
@@ -131,31 +135,35 @@ pub(super) async fn report_progress(
         rate_permille,
         counts_as_listen: request.counts_as_listen,
     };
-    let update = playbacks::report_progress(
-        &mut db,
-        playbacks::ReportProgressRequest {
-            playback_db_id: record.playback_db_id,
-            play_id: request.play_id,
-            user_db_id,
-            client_name: auth.client_name,
-            queue_revision: request.queue_revision,
-            current_track_db_id,
-            mutation,
-            now_ms: current_ms,
-            require_full_queue_access: request.handoff_token.is_some(),
-            // A handoff binds its target only once the handoff completes.
-            reporting_connection: if progress_claim.is_none() {
-                reporting_connection(principal, connection_session_key.as_deref())
-            } else {
-                None
-            },
-        },
-    )
-    .map_err(map_playback_error);
+    let update = writer
+        .write_outside_catalog(|db| {
+            playbacks::report_progress(
+                db,
+                playbacks::ReportProgressRequest {
+                    playback_db_id: record.playback_db_id,
+                    play_id: request.play_id,
+                    user_db_id,
+                    client_name: auth.client_name,
+                    queue_revision: request.queue_revision,
+                    current_track_db_id,
+                    mutation,
+                    now_ms: current_ms,
+                    require_full_queue_access: request.handoff_token.is_some(),
+                    // A handoff binds its target only once the handoff completes.
+                    reporting_connection: if progress_claim.is_none() {
+                        reporting_connection(principal, connection_session_key.as_deref())
+                    } else {
+                        None
+                    },
+                },
+            )
+            .map_err(map_playback_error)
+        })
+        .map(|report| report.finish(&mut writer));
+    drop(writer);
     let update = match update {
         Ok(update) => update,
         Err(error) => {
-            drop(db);
             if let Some(progress_claim) = progress_claim {
                 progress_claim.abort("handoff progress update failed").await;
             }
@@ -181,7 +189,6 @@ pub(super) async fn report_progress(
         PlaybackInc::default(),
         &[],
     );
-    drop(db);
     if let Some(displaced) = update
         .displaced_session
         .and_then(|displaced| displaced.update)

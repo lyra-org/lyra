@@ -4,8 +4,8 @@
 // www.meshiplaw.com/lyra.
 
 //! Where merged artists and releases went, for provider writes that began before the merge.
-//! Merges enter it once committed, under the database write guard, so no writer sees a loser
-//! missing without its entry here.
+//! Merges enter it once committed, while their write still holds the turn to write, so no writer
+//! sees a loser missing without its entry here.
 
 use std::{
     collections::HashMap,
@@ -42,7 +42,8 @@ pub(crate) struct MergeJournal {
 }
 
 impl MergeJournal {
-    /// Records committed merges. The caller must still hold the database write guard.
+    /// Records committed merges. The caller must still hold the [`lyra_db::Writer`] that committed
+    /// them.
     pub(crate) fn record(&self, merges: impl IntoIterator<Item = Merge>) {
         let mut winners = self.winners.lock().expect("merge journal poisoned");
         winners.extend(merges.into_iter().map(|merge| (merge.loser, merge.winner)));

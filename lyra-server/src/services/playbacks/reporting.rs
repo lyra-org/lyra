@@ -6,12 +6,11 @@
 //! The steps every playback report shares, whether one of Lyra's own clients or a plugin makes
 //! it, and what follows when a reporter goes away.
 
+use lyra_db::Writer;
+
 use std::collections::HashSet;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::PlaybackSession;
 
 use super::{
@@ -38,78 +37,105 @@ pub(super) struct Transition {
     pub(super) displaced_session: Option<DetachedSession>,
 }
 
-/// Finishes a committed report: announces the listens it recorded, moves the live window of the
-/// connections bound to its play, binds the reporting connection, unbinds the sessions it ended
-/// or displaced, and evicts stale sessions.
-pub(super) fn finish(
-    db: &mut DbAny,
+/// A report written in its caller's transaction, finished once that commits.
+#[must_use = "a written report is finished once its transaction commits"]
+pub(crate) struct WrittenReport {
     transition: Transition,
-    reporting_connection: Option<&ReportingConnection>,
+    reporting_connection: Option<ReportingConnection>,
     now_ms: u64,
-) -> PlaybackUpdate {
-    let Transition {
-        playback,
-        session,
-        displaced_session,
-    } = transition;
-    session.announce_recorded_listen();
-    if let Some(displaced) = &displaced_session {
-        displaced.announce_recorded_listen();
+}
+
+impl WrittenReport {
+    pub(super) fn new(
+        transition: Transition,
+        reporting_connection: Option<ReportingConnection>,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            transition,
+            reporting_connection,
+            now_ms,
+        }
     }
 
-    // Whichever connection reported, those bound to the play follow its live window.
-    bindings::follow_live_window(
-        session.playback.playback_session_id,
-        &session.playback.playback,
-    );
-    let ended = session.playback.playback.state.is_terminal();
-    // Bound before the displaced session is cleared, so the reporter moves straight from the
-    // replaced track session to its successor.
-    if let Some(connection) = reporting_connection
-        && !ended
-    {
-        connection.bind(&playback.id, &session.playback, now_ms);
-    }
-    if ended {
-        bindings::clear_session(
+    /// Finishes the committed report while still holding the turn that wrote it: announces the
+    /// listens it recorded, moves the live window of the connections bound to its play, binds the
+    /// reporting connection, unbinds the sessions it ended or displaced, and then evicts stale
+    /// sessions with the turn.
+    pub(crate) fn finish(self, writer: &mut Writer) -> PlaybackUpdate {
+        let Self {
+            transition:
+                Transition {
+                    playback,
+                    session,
+                    displaced_session,
+                },
+            reporting_connection,
+            now_ms,
+        } = self;
+        session.announce_recorded_listen();
+        if let Some(displaced) = &displaced_session {
+            displaced.announce_recorded_listen();
+        }
+
+        // Whichever connection reported, those bound to the play follow its live window.
+        bindings::follow_live_window(
             session.playback.playback_session_id,
-            &session.playback.playback_session_public_id,
+            &session.playback.playback,
         );
-    }
-    if let Some(displaced) = &displaced_session {
-        bindings::clear_session(
-            displaced.playback_session_id,
-            &displaced.playback_session_public_id,
-        );
-    }
-    let evicted_playbacks = cleanup_after_commit(db, now_ms);
-    PlaybackUpdate {
-        playback,
-        event: session.event,
-        session: session.playback,
-        displaced_session,
-        evicted_playbacks,
+        let ended = session.playback.playback.state.is_terminal();
+        // Bound before the displaced session is cleared, so the reporter moves straight from the
+        // replaced track session to its successor.
+        if let Some(connection) = &reporting_connection
+            && !ended
+        {
+            connection.bind(&playback.id, &session.playback, now_ms);
+        }
+        if ended {
+            bindings::clear_session(
+                session.playback.playback_session_id,
+                &session.playback.playback_session_public_id,
+            );
+        }
+        if let Some(displaced) = &displaced_session {
+            bindings::clear_session(
+                displaced.playback_session_id,
+                &displaced.playback_session_public_id,
+            );
+        }
+        let evicted_playbacks = cleanup_after_commit(writer, now_ms);
+        PlaybackUpdate {
+            playback,
+            event: session.event,
+            session: session.playback,
+            displaced_session,
+            evicted_playbacks,
+        }
     }
 }
 
 /// Removes stale track sessions nothing holds: no playback, as its current or recent previous
 /// session, and no connection whose bound play is still live.
 pub(crate) fn cleanup_evicted_playbacks(
-    db: &mut DbAny,
+    writer: &mut Writer,
     now_ms: u64,
 ) -> Result<Vec<EvictedPlaybackRecord>, PlaybackError> {
     bindings::cleanup_stale(now_ms);
-    let evicted = lyra_db::playback_sessions::evict_stale(db, now_ms, |playback_session_id| {
-        bindings::holds_session(playback_session_id, now_ms)
+    let (evicted, records) = writer.write_outside_catalog(|db| {
+        let evicted = lyra_db::playback_sessions::evict_stale(db, now_ms, |playback_session_id| {
+            bindings::holds_session(playback_session_id, now_ms)
+        })?;
+        let records = playback_sessions::evicted_records(db, evicted.clone())?;
+        Ok::<_, PlaybackError>((evicted, records))
     })?;
     bindings::clear_sessions(&evicted);
-    Ok(playback_sessions::evicted_records(db, evicted)?)
+    Ok(records)
 }
 
 /// [`cleanup_evicted_playbacks`] after a mutation already committed: a failure is logged and only
 /// delays eviction to the next cleanup, rather than failing the committed mutation.
-pub(crate) fn cleanup_after_commit(db: &mut DbAny, now_ms: u64) -> Vec<EvictedPlaybackRecord> {
-    cleanup_evicted_playbacks(db, now_ms).unwrap_or_else(|error| {
+pub(crate) fn cleanup_after_commit(writer: &mut Writer, now_ms: u64) -> Vec<EvictedPlaybackRecord> {
+    cleanup_evicted_playbacks(writer, now_ms).unwrap_or_else(|error| {
         tracing::error!(%error, "playback cleanup failed after durable mutation committed");
         Vec::new()
     })
@@ -132,20 +158,13 @@ pub(super) fn stored_session(
 /// Pauses each playing or buffering session where it had reached at its time, as a reporter that
 /// went away leaves it, crediting nothing since its last report; returns the sessions it paused.
 pub(super) fn pause_left_sessions(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     user_db_id: DbId,
     sessions: impl IntoIterator<Item = (PlaybackSession, u64)>,
 ) -> Result<Vec<PlaybackRecord>, PlaybackError> {
     let mut paused = Vec::new();
     for (session, pause_at_ms) in sessions {
-        let update = db.transaction_mut(|t| {
-            playback_sessions::pause_left_playback_in_transaction(
-                t,
-                session,
-                user_db_id,
-                pause_at_ms,
-            )
-        })?;
+        let update = playback_sessions::pause_left_playback(db, session, user_db_id, pause_at_ms)?;
         paused.extend(update.map(|update| update.playback));
     }
     Ok(paused)
@@ -158,21 +177,24 @@ pub(super) fn pause_left_sessions(
 /// the session key are left alone. Does nothing once the user is gone;
 /// deleting a user clears its bindings.
 pub(crate) fn pause_disconnected_connection(
-    db: &mut DbAny,
+    writer: &mut Writer,
     user_public_id: &str,
     session_key: &str,
     binding_epoch_at_close: Option<u64>,
     open_session_keys: &HashSet<String>,
     now_ms: u64,
 ) -> Result<(Vec<PlaybackRecord>, Vec<EvictedPlaybackRecord>), PlaybackError> {
-    let Some(user_db_id) = lyra_db::users::find_db_id_by_public_id(db, user_public_id)? else {
-        return Ok((Vec::new(), Vec::new()));
-    };
     let key = ConnectionKey::new(user_public_id, session_key);
-    let mut paused = Vec::new();
-    if let Some(binding) = bindings::get(&key)
-        .filter(|binding| Some(binding.current_binding_epoch) == binding_epoch_at_close)
-    {
+    // `None` once the user is gone, and `Some(None)` once a report rebound the key.
+    let paused = writer.write_outside_catalog(|db| {
+        let Some(user_db_id) = lyra_db::users::find_db_id_by_public_id(db, user_public_id)? else {
+            return Ok(None);
+        };
+        let Some(binding) = bindings::get(&key)
+            .filter(|binding| Some(binding.current_binding_epoch) == binding_epoch_at_close)
+        else {
+            return Ok(Some(None));
+        };
         let bound = |id: Option<DbId>, public_id: Option<&str>| -> anyhow::Result<_> {
             let Some(id) = id else {
                 return Ok(None);
@@ -196,11 +218,16 @@ pub(crate) fn pause_disconnected_connection(
         let left = current.map(|session| (session, now_ms)).into_iter().chain(
             previous.map(|session| (session, binding.previous_demoted_at_ms.unwrap_or(now_ms))),
         );
-        paused = pause_left_sessions(db, user_db_id, left)?;
+        Ok::<_, PlaybackError>(Some(Some(pause_left_sessions(db, user_db_id, left)?)))
+    })?;
+    let Some(paused) = paused else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    if paused.is_some() {
         bindings::clear(&key);
     }
-    let evicted_playbacks = cleanup_after_commit(db, now_ms);
-    Ok((paused, evicted_playbacks))
+    let evicted_playbacks = cleanup_after_commit(writer, now_ms);
+    Ok((paused.unwrap_or_default(), evicted_playbacks))
 }
 
 #[cfg(test)]
@@ -223,6 +250,8 @@ mod tests {
         ReportedPlaybackRequest,
         create_playback,
         report_reported_playback,
+        reported::WrittenReportedPlayback,
+        tests::SharedTestDb,
     };
 
     fn playing(position_ms: u64) -> PlaybackMutation {
@@ -234,9 +263,30 @@ mod tests {
         }
     }
 
+    fn create(
+        db: &SharedTestDb,
+        principal: &crate::services::auth::Principal,
+        request: CreatePlaybackRequest,
+    ) -> Result<PlaybackUpdate, PlaybackError> {
+        db.write_then(
+            |db| create_playback(db, principal, request),
+            WrittenReport::finish,
+        )
+    }
+
+    fn report_progress(
+        db: &SharedTestDb,
+        request: crate::services::playbacks::ReportProgressRequest,
+    ) -> Result<PlaybackUpdate, PlaybackError> {
+        db.write_then(
+            |db| crate::services::playbacks::report_progress(db, request),
+            WrittenReport::finish,
+        )
+    }
+
     /// Creates a playback of a new track, driven by the user's connection with `session_key`.
     fn drive(
-        db: &mut DbAny,
+        db: &mut SharedTestDb,
         user_db_id: DbId,
         session_key: &str,
         position_ms: u64,
@@ -245,7 +295,7 @@ mod tests {
         let track_db_id = insert_track(db, "Track")?;
         let user_public_id = lyra_db::lookup::find_id_by_db_id(db, user_db_id)?.expect("user id");
         let principal = crate::services::testing::admin_principal(&*db, user_db_id);
-        Ok(create_playback(
+        Ok(create(
             db,
             &principal,
             CreatePlaybackRequest {
@@ -275,24 +325,29 @@ mod tests {
     fn a_closed_connection_pauses_only_its_own_playback() -> anyhow::Result<()> {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state()?;
-        let mut db = lyra_db::test_db::new_test_db()?;
+        let mut db = SharedTestDb::new()?;
         let user = test_user("alice")?;
         let user_public_id = user.id.clone();
         let user_db_id = lyra_db::users::create(&mut db, &user)?;
         let track_db_id = insert_track(&mut db, "Reported")?;
-        let ReportOutcome::Applied(reported) = report_reported_playback(
-            &mut db,
-            ReportedPlaybackRequest {
-                plugin_id: "demo",
-                user_db_id,
-                session_key: "device:1",
-                track_db_id,
-                play_id: None,
-                client_name: None,
-                mutation: playing(10_000),
-                now_ms: 1_000,
-                active_event: ActiveEvent::Started,
+        let ReportOutcome::Applied(reported) = db.write_then(
+            |db| {
+                report_reported_playback(
+                    db,
+                    ReportedPlaybackRequest {
+                        plugin_id: "demo",
+                        user_db_id,
+                        session_key: "device:1",
+                        track_db_id,
+                        play_id: None,
+                        client_name: None,
+                        mutation: playing(10_000),
+                        now_ms: 1_000,
+                        active_event: ActiveEvent::Started,
+                    },
+                )
             },
+            WrittenReportedPlayback::finish,
         )?
         else {
             anyhow::bail!("the plugin's report is applied");
@@ -301,7 +356,7 @@ mod tests {
         let epoch = binding_epoch(&user_public_id, "device:1");
 
         let (paused, evicted) = pause_disconnected_connection(
-            &mut db,
+            &mut db.writer(),
             &user_public_id,
             "device:1",
             epoch,
@@ -335,7 +390,7 @@ mod tests {
     /// Creates a playback reported under `device:1` and reports its play under `device:2` too,
     /// binding both keys to its track session; returns that session.
     fn drive_from_two_keys(
-        db: &mut DbAny,
+        db: &mut SharedTestDb,
         user_public_id: &str,
         user_db_id: DbId,
     ) -> anyhow::Result<DbId> {
@@ -349,7 +404,7 @@ mod tests {
             })
         };
         let play_id = lyra_db::nanoid();
-        let created = create_playback(
+        let created = create(
             db,
             &principal,
             CreatePlaybackRequest {
@@ -362,7 +417,7 @@ mod tests {
                 reporting_connection: reporting("device:1"),
             },
         )?;
-        crate::services::playbacks::report_progress(
+        report_progress(
             db,
             crate::services::playbacks::ReportProgressRequest {
                 playback_db_id: created.playback.db_id.expect("stored playback"),
@@ -384,7 +439,7 @@ mod tests {
     fn a_closed_connection_leaves_a_play_another_open_connection_drives() -> anyhow::Result<()> {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state()?;
-        let mut db = lyra_db::test_db::new_test_db()?;
+        let mut db = SharedTestDb::new()?;
         let user = test_user("alice")?;
         let user_public_id = user.id.clone();
         let user_db_id = lyra_db::users::create(&mut db, &user)?;
@@ -392,7 +447,7 @@ mod tests {
 
         let epoch = binding_epoch(&user_public_id, "device:1");
         let (paused, _) = pause_disconnected_connection(
-            &mut db,
+            &mut db.writer(),
             &user_public_id,
             "device:1",
             epoch,
@@ -407,7 +462,7 @@ mod tests {
 
         let epoch = binding_epoch(&user_public_id, "device:2");
         let (paused, _) = pause_disconnected_connection(
-            &mut db,
+            &mut db.writer(),
             &user_public_id,
             "device:2",
             epoch,
@@ -423,7 +478,7 @@ mod tests {
     fn a_key_with_no_open_connection_keeps_no_play_from_pausing() -> anyhow::Result<()> {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state()?;
-        let mut db = lyra_db::test_db::new_test_db()?;
+        let mut db = SharedTestDb::new()?;
         let user = test_user("alice")?;
         let user_public_id = user.id.clone();
         let user_db_id = lyra_db::users::create(&mut db, &user)?;
@@ -431,7 +486,7 @@ mod tests {
 
         let epoch = binding_epoch(&user_public_id, "device:1");
         let (paused, _) = pause_disconnected_connection(
-            &mut db,
+            &mut db.writer(),
             &user_public_id,
             "device:1",
             epoch,
@@ -452,7 +507,7 @@ mod tests {
     {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state()?;
-        let mut db = lyra_db::test_db::new_test_db()?;
+        let mut db = SharedTestDb::new()?;
         let user = test_user("alice")?;
         let user_public_id = user.id.clone();
         let user_db_id = lyra_db::users::create(&mut db, &user)?;
@@ -461,7 +516,7 @@ mod tests {
         let epoch = binding_epoch(&user_public_id, "device:1");
 
         let (paused, _) = pause_disconnected_connection(
-            &mut db,
+            &mut db.writer(),
             &user_public_id,
             "device:1",
             epoch,
@@ -504,7 +559,7 @@ mod tests {
     {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state()?;
-        let mut db = lyra_db::test_db::new_test_db()?;
+        let mut db = SharedTestDb::new()?;
         let user = test_user("alice")?;
         let user_public_id = user.id.clone();
         let user_db_id = lyra_db::users::create(&mut db, &user)?;
@@ -512,8 +567,8 @@ mod tests {
         let principal = crate::services::testing::admin_principal(&db, user_db_id);
         let track_db_id = insert_track(&mut db, "Track")?;
         let track_id = lyra_db::lookup::find_id_by_db_id(&db, track_db_id)?.expect("track id");
-        let created = create_playback(
-            &mut db,
+        let created = create(
+            &db,
             &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),
@@ -528,7 +583,7 @@ mod tests {
                 }),
             },
         )?;
-        let active = |db: &DbAny, now_ms| -> anyhow::Result<usize> {
+        let active = |db: &SharedTestDb, now_ms| -> anyhow::Result<usize> {
             Ok(super::super::active::list_active(
                 db,
                 &principal,
@@ -542,7 +597,7 @@ mod tests {
         let epoch = binding_epoch(&user_public_id, "device:1");
 
         let (paused, _) = pause_disconnected_connection(
-            &mut db,
+            &mut db.writer(),
             &user_public_id,
             "device:1",
             epoch,
@@ -566,8 +621,8 @@ mod tests {
         );
 
         let playback_db_id = created.playback.db_id.expect("stored playback");
-        crate::services::playbacks::report_progress(
-            &mut db,
+        report_progress(
+            &db,
             crate::services::playbacks::ReportProgressRequest {
                 playback_db_id,
                 play_id: session.play_id,
@@ -594,7 +649,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state()?;
-        let mut db = lyra_db::test_db::new_test_db()?;
+        let mut db = SharedTestDb::new()?;
         let user = test_user("alice")?;
         let user_public_id = user.id.clone();
         let user_db_id = lyra_db::users::create(&mut db, &user)?;
@@ -603,8 +658,8 @@ mod tests {
         let play_id = lyra_db::nanoid();
         // 190 s into a 200 s track, the binding's window ends 10 s plus the grace later.
         let principal = crate::services::testing::admin_principal(&db, user_db_id);
-        let created = create_playback(
-            &mut db,
+        let created = create(
+            &db,
             &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),
@@ -621,8 +676,8 @@ mod tests {
         )?;
         let first_window = created.session.playback.live_until_ms;
         // A seek back to the start, reported without the connection.
-        let seeked = crate::services::playbacks::report_progress(
-            &mut db,
+        let seeked = report_progress(
+            &db,
             crate::services::playbacks::ReportProgressRequest {
                 playback_db_id: created.playback.db_id.expect("stored playback"),
                 play_id,
@@ -639,12 +694,12 @@ mod tests {
         assert!(seeked.session.playback.live_until_ms > first_window + 1);
 
         let after_first_window = first_window + 1;
-        cleanup_evicted_playbacks(&mut db, after_first_window)?;
+        cleanup_evicted_playbacks(&mut db.writer(), after_first_window)?;
         let epoch = binding_epoch(&user_public_id, "device:1");
         assert!(epoch.is_some(), "the binding follows the play's window");
 
         let (paused, _) = pause_disconnected_connection(
-            &mut db,
+            &mut db.writer(),
             &user_public_id,
             "device:1",
             epoch,

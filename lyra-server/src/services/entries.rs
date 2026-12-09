@@ -3,15 +3,14 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::{
     HashMap,
     HashSet,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use crate::services::catalog::{
     CatalogError,
@@ -47,7 +46,7 @@ pub(crate) enum EntryServiceError {
     Internal(#[from] anyhow::Error),
 }
 
-fn collect_releases(db: &DbAny, tracks: &[Track]) -> anyhow::Result<Vec<Release>> {
+fn collect_releases(db: &impl DbAccess, tracks: &[Track]) -> anyhow::Result<Vec<Release>> {
     let mut releases = Vec::new();
     let mut seen = HashSet::new();
 
@@ -70,7 +69,7 @@ fn collect_releases(db: &DbAny, tracks: &[Track]) -> anyhow::Result<Vec<Release>
     Ok(releases)
 }
 
-fn collect_artists(db: &DbAny, releases: &[Release]) -> anyhow::Result<Vec<Artist>> {
+fn collect_artists(db: &impl DbAccess, releases: &[Release]) -> anyhow::Result<Vec<Artist>> {
     let mut artists = Vec::new();
     let mut seen = HashSet::new();
 
@@ -94,7 +93,7 @@ fn collect_artists(db: &DbAny, releases: &[Release]) -> anyhow::Result<Vec<Artis
 }
 
 fn build_entry_details(
-    db: &DbAny,
+    db: &impl DbAccess,
     entry: Entry,
     include: EntryIncludes,
 ) -> anyhow::Result<EntryDetails> {
@@ -150,7 +149,7 @@ impl PlacedEntry {
 
 /// The entry `entry_db_id` names, if it exists and the viewer can see it.
 pub(crate) fn visible_entry(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     entry_db_id: DbId,
 ) -> anyhow::Result<Option<Entry>> {
@@ -164,7 +163,11 @@ pub(crate) fn visible_entry(
 /// Whether a viewer limited to `libraries`, or unlimited when `None`, sees the entry
 /// `entry_db_id`. An entry is seen through the library or directory holding it, never through
 /// the tracks sourced from it.
-fn sees_held(db: &DbAny, libraries: Option<&[DbId]>, entry_db_id: DbId) -> anyhow::Result<bool> {
+fn sees_held(
+    db: &impl DbAccess,
+    libraries: Option<&[DbId]>,
+    entry_db_id: DbId,
+) -> anyhow::Result<bool> {
     if libraries.is_none() {
         return Ok(true);
     }
@@ -176,7 +179,11 @@ fn sees_held(db: &DbAny, libraries: Option<&[DbId]>, entry_db_id: DbId) -> anyho
 
 /// Whether a viewer limited to `libraries` sees what `parent`, a library or a directory entry,
 /// holds.
-fn sees_children(db: &DbAny, libraries: Option<&[DbId]>, parent: DbId) -> anyhow::Result<bool> {
+fn sees_children(
+    db: &impl DbAccess,
+    libraries: Option<&[DbId]>,
+    parent: DbId,
+) -> anyhow::Result<bool> {
     if lyra_db::libraries::get_by_id(db, parent)?.is_some() {
         return Ok(libraries.is_none_or(|libraries| libraries.contains(&parent)));
     }
@@ -188,7 +195,11 @@ fn sees_children(db: &DbAny, libraries: Option<&[DbId]>, parent: DbId) -> anyhow
 
 /// The entries among `ids` that the viewer can see, in order. Siblings share one check of what
 /// holds them.
-pub(crate) fn visible_ids(db: &DbAny, viewer: &Viewer, ids: &[DbId]) -> anyhow::Result<Vec<DbId>> {
+pub(crate) fn visible_ids(
+    db: &impl DbAccess,
+    viewer: &Viewer,
+    ids: &[DbId],
+) -> anyhow::Result<Vec<DbId>> {
     let libraries = viewer.visible_libraries(db)?;
     let mut parents: HashMap<DbId, bool> = HashMap::new();
     let mut visible = Vec::new();
@@ -219,7 +230,7 @@ pub(crate) fn visible_ids(db: &DbAny, viewer: &Viewer, ids: &[DbId]) -> anyhow::
 
 /// `entries` without those the viewer can't see, in order.
 pub(crate) fn visible(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     entries: Vec<Entry>,
 ) -> anyhow::Result<Vec<Entry>> {
@@ -241,7 +252,7 @@ pub(crate) fn visible(
 
 /// The entries with these ids that the viewer can see, keyed by id.
 pub(crate) fn get(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     ids: &[DbId],
 ) -> Result<HashMap<DbId, PlacedEntry>, CatalogError> {
@@ -256,7 +267,7 @@ pub(crate) fn get(
 
 /// The entries directly under each visible library or directory entry, by name.
 pub(crate) fn by_parent(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     parents: &[DbId],
 ) -> Result<HashMap<DbId, Vec<PlacedEntry>>, CatalogError> {
@@ -281,7 +292,7 @@ pub(crate) fn by_parent(
 
 /// The visible entries holding each visible track's audio, by name.
 pub(crate) fn by_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     tracks: &[DbId],
 ) -> Result<HashMap<DbId, Vec<PlacedEntry>>, CatalogError> {
@@ -312,7 +323,7 @@ pub(crate) fn by_track(
 }
 
 /// Every entry in the libraries the viewer can see.
-fn all_visible(db: &DbAny, viewer: &Viewer) -> anyhow::Result<Vec<Entry>> {
+fn all_visible(db: &impl DbAccess, viewer: &Viewer) -> anyhow::Result<Vec<Entry>> {
     let libraries = match viewer.visible_libraries(db)? {
         Some(libraries) => libraries,
         None => lyra_db::libraries::get(db)?
@@ -328,7 +339,7 @@ fn all_visible(db: &DbAny, viewer: &Viewer) -> anyhow::Result<Vec<Entry>> {
 }
 
 pub(crate) fn list_details(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     include: EntryIncludes,
 ) -> Result<Vec<EntryDetails>, EntryServiceError> {
@@ -341,7 +352,7 @@ pub(crate) fn list_details(
 }
 
 pub(crate) fn get_details(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     id: &str,
     include: EntryIncludes,
@@ -355,6 +366,7 @@ pub(crate) fn get_details(
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccessMut;
     use std::{
         collections::HashSet,
         path::PathBuf,
@@ -379,7 +391,7 @@ mod tests {
     };
 
     fn insert_entry(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         parent: DbId,
         name: &str,
         kind: EntryKind,

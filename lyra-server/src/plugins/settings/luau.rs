@@ -71,9 +71,10 @@ async fn load_stored_values(
     let Some(db) = db else {
         return Ok(HashMap::new());
     };
-    let db = db.read().await;
-    plugin_settings_service::load_stored_values(&db, plugin_id.as_str())
-        .map_err(crate::plugins::runtime_error)
+    db.read(|db| {
+        plugin_settings_service::load_stored_values(db, plugin_id.as_str())
+            .map_err(crate::plugins::runtime_error)
+    })
 }
 
 async fn load_user_stored_values(
@@ -84,16 +85,17 @@ async fn load_user_stored_values(
 ) -> luau::runtime::Result<HashMap<String, serde_json::Value>> {
     let db =
         db.ok_or_else(|| luau::Error::Runtime("plugin settings database is unavailable".into()))?;
-    let db = db.read().await;
-    let user_db_id = lyra_db::users::find_db_id_by_public_id(&*db, user_public_id)?
-        .ok_or_else(|| crate::plugins::runtime_error("user not found"))?;
-    plugin_settings_service::load_validated_user_stored_values(
-        &db,
-        user_db_id,
-        plugin_id.as_str(),
-        schema,
-    )
-    .map_err(crate::plugins::runtime_error)
+    db.read(|db| {
+        let user_db_id = lyra_db::users::find_db_id_by_public_id(db, user_public_id)?
+            .ok_or_else(|| crate::plugins::runtime_error("user not found"))?;
+        plugin_settings_service::load_validated_user_stored_values(
+            db,
+            user_db_id,
+            plugin_id.as_str(),
+            schema,
+        )
+        .map_err(crate::plugins::runtime_error)
+    })
 }
 
 /// The plugin declaring settings, which must be the current run, and its database.

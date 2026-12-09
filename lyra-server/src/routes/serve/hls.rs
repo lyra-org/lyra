@@ -945,9 +945,9 @@ mod tests {
         .await;
 
         let request = waiting_request("torn-down-session", "segment-00000.m4s").await;
-        crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(
-            &*crate::services::STATE.db.write().await,
-        );
+        crate::services::STATE
+            .db
+            .read(|db| crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(db));
         assert_eq!(
             status_of(request.await.expect("request ended")).await,
             StatusCode::NOT_FOUND

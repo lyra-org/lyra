@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccessMut;
+
 use std::{
     collections::{
         BTreeMap,
@@ -92,14 +94,14 @@ pub(crate) fn resolve_item_key(name: &str) -> Option<ItemKey> {
 }
 
 /// The stored rules, seeding [`default_config`] when none exist yet.
-pub(crate) fn ensure_config(db: &mut agdb::DbAny) -> anyhow::Result<MetadataMappingConfig> {
+pub(crate) fn ensure_config(db: &mut impl DbAccessMut) -> anyhow::Result<MetadataMappingConfig> {
     mapping_config::ensure(db, default_config)
 }
 
 /// Replaces the stored rules. Unknown `source_key`s are rejected here so
 /// no caller can bypass validation.
 pub(crate) fn update_config(
-    db: &mut agdb::DbAny,
+    db: &mut impl DbAccessMut,
     config: &MetadataMappingConfig,
 ) -> anyhow::Result<()> {
     for rule in &config.rules {

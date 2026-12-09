@@ -3,13 +3,17 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::collections::{
     BTreeMap,
     HashMap,
 };
 
 use agdb::{
-    DbAny,
     DbId,
     QueryBuilder,
 };
@@ -23,7 +27,7 @@ use lyra_db::fixtures::{
 };
 use lyra_db::test_db::new_test_db;
 
-fn enable(db: &mut DbAny, providers: &[&str]) -> anyhow::Result<()> {
+fn enable(db: &mut impl DbAccessMut, providers: &[&str]) -> anyhow::Result<()> {
     for (position, provider_id) in providers.iter().enumerate() {
         lyra_db::providers::upsert(
             db,
@@ -87,7 +91,7 @@ fn relations(types: &[(ArtistRelationType, &[DbId])]) -> ProviderValues {
     }
 }
 
-fn save(db: &mut DbAny, node_id: DbId, provider_id: &str, values: &ProviderValues) {
+fn save(db: &mut impl DbAccessMut, node_id: DbId, provider_id: &str, values: &ProviderValues) {
     save_provider_layer(
         db,
         node_id,
@@ -99,7 +103,7 @@ fn save(db: &mut DbAny, node_id: DbId, provider_id: &str, values: &ProviderValue
     .expect("layer saves");
 }
 
-fn replace(db: &mut DbAny, node_id: DbId, provider_id: &str, values: &ProviderValues) {
+fn replace(db: &mut impl DbAccessMut, node_id: DbId, provider_id: &str, values: &ProviderValues) {
     replace_provider_layer(
         db,
         node_id,
@@ -111,13 +115,13 @@ fn replace(db: &mut DbAny, node_id: DbId, provider_id: &str, values: &ProviderVa
     .expect("layer replaces");
 }
 
-fn release(db: &DbAny, release_id: DbId) -> lyra_db::Release {
+fn release(db: &impl DbAccess, release_id: DbId) -> lyra_db::Release {
     lyra_db::releases::get_by_id(db, release_id)
         .expect("release reads")
         .expect("release exists")
 }
 
-fn credited(db: &DbAny, owner: DbId, role: CreditType) -> anyhow::Result<Vec<DbId>> {
+fn credited(db: &impl DbAccess, owner: DbId, role: CreditType) -> anyhow::Result<Vec<DbId>> {
     let mut links = lyra_db::credits::links_for_owner(db, owner)?;
     links.sort_by_key(|link| link.credit.artist_order);
     Ok(links
@@ -128,7 +132,7 @@ fn credited(db: &DbAny, owner: DbId, role: CreditType) -> anyhow::Result<Vec<DbI
 }
 
 fn related_into(
-    db: &DbAny,
+    db: &impl DbAccess,
     artist_id: DbId,
     relation_type: ArtistRelationType,
 ) -> anyhow::Result<Vec<DbId>> {
@@ -140,7 +144,7 @@ fn related_into(
     )
 }
 
-fn source_ids(db: &DbAny, node_id: DbId) -> anyhow::Result<Vec<String>> {
+fn source_ids(db: &impl DbAccess, node_id: DbId) -> anyhow::Result<Vec<String>> {
     let mut ids: Vec<String> = lyra_db::metadata::layers::get_for_entity(db, node_id)?
         .into_iter()
         .map(|layer| layer.source_id)
@@ -149,7 +153,7 @@ fn source_ids(db: &DbAny, node_id: DbId) -> anyhow::Result<Vec<String>> {
     Ok(ids)
 }
 
-fn exists(db: &DbAny, id: DbId) -> bool {
+fn exists(db: &impl DbAccess, id: DbId) -> bool {
     db.exec(QueryBuilder::select().ids(id).query()).is_ok()
 }
 

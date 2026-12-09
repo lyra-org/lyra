@@ -104,8 +104,14 @@ pub(crate) async fn look_up_identity(bearer_hash: &str) -> Option<CredentialHold
 }
 
 async fn bearer_identity(hash: &str) -> anyhow::Result<Option<CredentialHolder>> {
-    let db = STATE.db.read().await;
-    if let Some((user, session, _)) = lyra_db::users::find_by_session_token_hash(&*db, hash)? {
+    STATE.db.read(|db| bearer_identity_in(db, hash))
+}
+
+fn bearer_identity_in(
+    db: &impl lyra_db::DbAccess,
+    hash: &str,
+) -> anyhow::Result<Option<CredentialHolder>> {
+    if let Some((user, session, _)) = lyra_db::users::find_by_session_token_hash(db, hash)? {
         let expired = super::sessions::is_expired(&session);
         return Ok((!expired).then(|| {
             CredentialHolder::new(
@@ -116,16 +122,16 @@ async fn bearer_identity(hash: &str) -> anyhow::Result<Option<CredentialHolder>>
             )
         }));
     }
-    let Some(key) = lyra_db::api_keys::find_by_key_hash(&*db, hash)? else {
+    let Some(key) = lyra_db::api_keys::find_by_key_hash(db, hash)? else {
         return Ok(None);
     };
     let Some(key_id) = key.db_id else {
         return Ok(None);
     };
-    let Some(owner) = lyra_db::api_keys::get_owner_id(&*db, key_id.into())? else {
+    let Some(owner) = lyra_db::api_keys::get_owner_id(db, key_id.into())? else {
         return Ok(None);
     };
-    Ok(lyra_db::users::get_by_id(&*db, owner)?.map(|user| {
+    Ok(lyra_db::users::get_by_id(db, owner)?.map(|user| {
         CredentialHolder::new(
             user.id,
             AuthCredential::ApiKey {

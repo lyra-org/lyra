@@ -531,10 +531,7 @@ pub(crate) fn sync_openapi_routes() -> aide::axum::ApiRouter {
 
 #[cfg(test)]
 mod tests {
-    use agdb::{
-        DbAny,
-        DbId,
-    };
+    use agdb::DbId;
     use axum::{
         http::{
             StatusCode,
@@ -543,6 +540,7 @@ mod tests {
         response::IntoResponse,
     };
     use futures::StreamExt;
+    use lyra_db::DbAccessMut;
     use lyra_db::Permission;
 
     use super::*;
@@ -576,7 +574,11 @@ mod tests {
         hidden: DbId,
     }
 
-    fn user_with(db: &mut DbAny, name: &str, permissions: Vec<Permission>) -> anyhow::Result<DbId> {
+    fn user_with(
+        db: &mut impl DbAccessMut,
+        name: &str,
+        permissions: Vec<Permission>,
+    ) -> anyhow::Result<DbId> {
         let user = lyra_db::users::create(db, &lyra_db::fixtures::test_user(name)?)?;
         let role = lyra_db::roles::create(
             db,
@@ -594,38 +596,44 @@ mod tests {
     /// A manager and a listener who both see `shown` and not `hidden`.
     async fn setup() -> anyhow::Result<Fixture> {
         init_default_test_state()?;
-        let mut db = STATE.db.write().await;
-        let manager = user_with(&mut db, "manager", vec![Permission::ManageLibraries])?;
-        let listener = user_with(&mut db, "listener", Vec::new())?;
-        let shown = lyra_db::test_db::insert_library(&mut db, "Shown", "/sync/shown")?;
-        let hidden = lyra_db::test_db::insert_library(&mut db, "Hidden", "/sync/hidden")?;
-        for user in [manager, listener] {
-            lyra_db::libraries::grant_access(
-                &mut db,
-                user,
-                shown,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-        }
-        Ok(Fixture {
-            manager,
-            listener,
-            shown,
-            hidden,
-        })
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let manager = user_with(db, "manager", vec![Permission::ManageLibraries])?;
+                let listener = user_with(db, "listener", Vec::new())?;
+                let shown = lyra_db::test_db::insert_library(db, "Shown", "/sync/shown")?;
+                let hidden = lyra_db::test_db::insert_library(db, "Hidden", "/sync/hidden")?;
+                for user in [manager, listener] {
+                    lyra_db::libraries::grant_access(
+                        db,
+                        user,
+                        shown,
+                        lyra_db::libraries::AccessKind::ReadWrite,
+                    )?;
+                }
+                Ok(Fixture {
+                    manager,
+                    listener,
+                    shown,
+                    hidden,
+                })
+            })
+            .await
     }
 
     async fn library_id(library: DbId) -> anyhow::Result<String> {
-        Ok(
-            lyra_db::libraries::get_by_id(&*STATE.db.read().await, library)?
-                .expect("library exists")
-                .id,
-        )
+        Ok(STATE
+            .db
+            .read(|db| lyra_db::libraries::get_by_id(db, library))?
+            .expect("library exists")
+            .id)
     }
 
     /// A run on `library` that failed a unit under [`SECRET`] and is working on it.
     async fn run_on(library: DbId) -> anyhow::Result<SyncRunProgress> {
-        let library = lyra_db::libraries::get_by_id(&*STATE.db.read().await, library)?
+        let library = STATE
+            .db
+            .read(|db| lyra_db::libraries::get_by_id(db, library))?
             .expect("library exists");
         let progress = begin_test_run(&library).await;
         progress
@@ -929,17 +937,20 @@ mod tests {
         let opening = next_where(&mut listened, |_| true).await?;
         assert_eq!(opening.run.error, None);
 
-        {
-            let mut db = STATE.db.write().await;
-            let role = lyra_db::roles::get_role_for_user(&*db, fixture.listener)?.expect("role");
-            lyra_db::roles::update(
-                &mut *db,
-                &lyra_db::roles::Role {
-                    permissions: vec![Permission::ManageLibraries],
-                    ..role
-                },
-            )?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let role = lyra_db::roles::get_role_for_user(db, fixture.listener)?.expect("role");
+                lyra_db::roles::update(
+                    db,
+                    &lyra_db::roles::Role {
+                        permissions: vec![Permission::ManageLibraries],
+                        ..role
+                    },
+                )?;
+                Ok(())
+            })
+            .await?;
         let detailed = next_where(&mut listened, |_| true).await?;
         assert_eq!(detailed.run.library_id, shown_id);
         assert!(
@@ -949,21 +960,25 @@ mod tests {
                 .is_some_and(|error| error.contains(SECRET))
         );
 
-        lyra_db::libraries::grant_access(
-            &mut *STATE.db.write().await,
-            fixture.listener,
-            fixture.hidden,
-            lyra_db::libraries::AccessKind::ReadWrite,
-        )?;
+        STATE
+            .db
+            .write(|db| {
+                lyra_db::libraries::grant_access(
+                    db,
+                    fixture.listener,
+                    fixture.hidden,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )
+            })
+            .await?;
         let gained = next_where(&mut listened, |_| true).await?;
         assert_eq!(gained.run.library_id, hidden_id);
         assert_eq!(gained.run.id.as_deref(), Some(hidden.run_id()));
 
-        lyra_db::libraries::revoke_access(
-            &mut *STATE.db.write().await,
-            fixture.listener,
-            fixture.hidden,
-        )?;
+        STATE
+            .db
+            .write(|db| lyra_db::libraries::revoke_access(db, fixture.listener, fixture.hidden))
+            .await?;
         assert_quiet(&mut listened).await;
         hidden.set_status(SyncRunStatus::Succeeded).await;
         assert_quiet(&mut listened).await;
@@ -982,28 +997,37 @@ mod tests {
         user: DbId,
         permissions: Vec<Permission>,
     ) -> anyhow::Result<()> {
-        let mut db = STATE.db.write().await;
-        let role = lyra_db::roles::get_role_for_user(&*db, user)?.expect("role");
-        lyra_db::roles::update(
-            &mut *db,
-            &lyra_db::roles::Role {
-                permissions,
-                ..role
-            },
-        )?;
-        Ok(())
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let role = lyra_db::roles::get_role_for_user(db, user)?.expect("role");
+                lyra_db::roles::update(
+                    db,
+                    &lyra_db::roles::Role {
+                        permissions,
+                        ..role
+                    },
+                )?;
+                Ok(())
+            })
+            .await
     }
 
     #[tokio::test]
     async fn a_due_recheck_comes_before_anything_queued() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         let fixture = setup().await?;
-        lyra_db::libraries::grant_access(
-            &mut *STATE.db.write().await,
-            fixture.manager,
-            fixture.hidden,
-            lyra_db::libraries::AccessKind::ReadWrite,
-        )?;
+        STATE
+            .db
+            .write(|db| {
+                lyra_db::libraries::grant_access(
+                    db,
+                    fixture.manager,
+                    fixture.hidden,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )
+            })
+            .await?;
         let shown = run_on(fixture.shown).await?;
         let hidden = run_on(fixture.hidden).await?;
 
@@ -1057,7 +1081,9 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         let fixture = setup().await?;
-        let library = lyra_db::libraries::get_by_id(&*STATE.db.read().await, fixture.shown)?
+        let library = STATE
+            .db
+            .read(|db| lyra_db::libraries::get_by_id(db, fixture.shown))?
             .expect("library exists");
         let earlier = begin_test_run(&library).await;
         earlier.set_status(SyncRunStatus::Running).await;

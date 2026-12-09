@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -10,7 +12,6 @@ use std::collections::{
 
 use agdb::{
     CountComparison,
-    DbAny,
     DbElement,
     DbError,
     DbId,
@@ -105,7 +106,7 @@ pub struct ArtistRelation {
 }
 
 pub fn link(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     from_artist_id: DbId,
     to_artist_id: DbId,
     relation_type: ArtistRelationType,
@@ -118,16 +119,17 @@ pub fn link(
     if !edge_ids.is_empty() {
         let result = db.exec(QueryBuilder::select().ids(&edge_ids).query())?;
         for element in result.elements {
-            let Ok(existing) = ArtistRelation::from_db_element(&element) else {
+            let id = element.id;
+            let Ok(existing) = ArtistRelation::from_db_element(element) else {
                 continue;
             };
             if existing.relation_type != relation_type {
                 continue;
             }
             if existing_edge_id.is_some() {
-                duplicate_edge_ids.push(element.id);
+                duplicate_edge_ids.push(id);
             } else {
-                existing_edge_id = Some(element.id);
+                existing_edge_id = Some(id);
             }
         }
     }
@@ -177,7 +179,7 @@ pub fn link(
 /// Removes the `relation_type` relation from one artist to another, if any. The artist it led
 /// to becomes a candidate.
 pub fn unlink(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     from_artist_id: DbId,
     to_artist_id: DbId,
     relation_type: ArtistRelationType,
@@ -191,7 +193,7 @@ pub fn unlink(
         .elements
         .iter()
         .filter(|element| {
-            ArtistRelation::from_db_element(element)
+            ArtistRelation::from_db_element((*element).clone())
                 .is_ok_and(|relation| relation.relation_type == relation_type)
         })
         .map(|element| element.id)
@@ -215,7 +217,7 @@ pub fn exists(
     }
     let result = db.exec(QueryBuilder::select().ids(&edge_ids).query())?;
     Ok(result.elements.iter().any(|element| {
-        ArtistRelation::from_db_element(element)
+        ArtistRelation::from_db_element(element.clone())
             .is_ok_and(|relation| relation.relation_type == relation_type)
     }))
 }
@@ -233,7 +235,7 @@ where
         if element.id.0 >= 0 {
             continue;
         }
-        if let Ok(relation) = ArtistRelation::from_db_element(element) {
+        if let Ok(relation) = ArtistRelation::from_db_element(element.clone()) {
             if let Some(filter_type) = relation_type
                 && relation.relation_type != filter_type
             {
@@ -284,7 +286,7 @@ pub fn get_relations_from(
 }
 
 pub fn get_related_targets_from_many(
-    db: &DbAny,
+    db: &impl DbAccess,
     from_artist_ids: &[DbId],
     candidate_target_ids: &[DbId],
     relation_type: ArtistRelationType,

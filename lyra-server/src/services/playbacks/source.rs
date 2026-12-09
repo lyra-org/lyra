@@ -79,7 +79,7 @@ pub(crate) fn readable(
 /// Whether the entity the source names exists as its kind and the viewer sees it: exactly when
 /// the kind's REST detail endpoint finds it for the viewer. Playlists and releases go through the
 /// same checks as their detail endpoints. Artists, genres and labels read the graph by the rules
-/// the detail endpoints read from the catalog index, which a write guard would have to rebuild: an
+/// the detail endpoints read from the catalog index, which a write would have to rebuild: an
 /// artist credited on a release the viewer sees or on a track of one, and a genre or label on a
 /// release the viewer sees, admins seeing every artist and every genre or label on a release.
 fn visible(
@@ -126,6 +126,7 @@ fn sees_any_release(
 #[cfg(test)]
 mod tests {
     use agdb::DbAny;
+    use lyra_db::DbAccess;
     use lyra_db::{
         fixtures::{
             connect,
@@ -175,7 +176,7 @@ mod tests {
         }
     }
 
-    fn id_of(db: &DbAny, db_id: DbId) -> anyhow::Result<String> {
+    fn id_of(db: &impl DbAccess, db_id: DbId) -> anyhow::Result<String> {
         Ok(lyra_db::lookup::find_id_by_db_id(db, db_id)?.expect("public id"))
     }
 
@@ -226,6 +227,7 @@ mod tests {
                     created_request_id: None,
                 },
                 owner,
+                &[],
             )?;
             let genre = lyra_db::genres::find_by_name(&db, name)?.expect("genre");
             let label = lyra_db::labels::find_by_name(&db, name)?.expect("label");
@@ -248,18 +250,22 @@ mod tests {
         })
     }
 
-    fn principal(db: &DbAny, user: DbId) -> anyhow::Result<Principal> {
+    fn principal(db: &impl DbAccess, user: DbId) -> anyhow::Result<Principal> {
         Ok(Principal::load(db, user)?.expect("user"))
     }
 
-    fn read(db: &DbAny, user: DbId, source: &QueueSource) -> anyhow::Result<Option<QueueSource>> {
+    fn read(
+        db: &impl DbAccess,
+        user: DbId,
+        source: &QueueSource,
+    ) -> anyhow::Result<Option<QueueSource>> {
         readable(db, user, PlaylistView::Role, Some(source.clone()))
     }
 
     /// Whether the kind's REST detail endpoint finds the entity for the principal, by the checks
     /// it makes.
     fn detail_finds(
-        db: &DbAny,
+        db: &impl DbAccess,
         principal: &Principal,
         kind: Kind,
         entity_db_id: DbId,
@@ -384,6 +390,7 @@ mod tests {
                     created_request_id: None,
                 },
                 owner,
+                &[],
             )?;
             entities.push((Kind::Playlist, format!("{owner:?} {public}"), playlist));
         }

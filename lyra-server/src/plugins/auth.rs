@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use harmony_luau as luau;
 #[cfg(feature = "docgen")]
 use harmony_luau::DescribeTypeAlias;
@@ -269,7 +271,7 @@ impl OwnersQuery {
 
 /// The verified principal's database id, and the users `owners` covers whose data it may read.
 pub(crate) fn owned_users(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     principal: &ServicePrincipal,
     owners: Owners<'_>,
 ) -> luau::runtime::Result<(agdb::DbId, Vec<lyra_db::User>)> {
@@ -472,9 +474,9 @@ impl AuthModule {
             Ok(None) | Err(AuthError::SessionExpired) => return Ok(luau::Value::Nil),
             Err(err) => return Err(crate::plugins::errors::auth_error(err)),
         };
-        match resolved
-            .principal
-            .require(&*crate::services::STATE.db.read().await)
+        match crate::services::STATE
+            .db
+            .read(|db| resolved.principal.require(db))
         {
             Ok(_) => {}
             Err(AuthError::InvalidBearerCredential) => return Ok(luau::Value::Nil),
@@ -890,9 +892,9 @@ impl DispatchPrincipal {
         manages_libraries(self.0.as_ref())
     }
 
-    /// [`Self::can_manage_libraries`] as the database has the caller now, under the caller's
-    /// guard. A caller no longer authorized can't.
-    pub(crate) fn manages_libraries_now(&self, db: &agdb::DbAny) -> luau::runtime::Result<bool> {
+    /// [`Self::can_manage_libraries`] as the database has the caller now, in the caller's read or
+    /// write. A caller no longer authorized can't.
+    pub(crate) fn manages_libraries_now(&self, db: &impl DbAccess) -> luau::runtime::Result<bool> {
         let Some(principal) = &self.0 else {
             return Ok(true);
         };

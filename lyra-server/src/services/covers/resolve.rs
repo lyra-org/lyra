@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::{
     collections::HashSet,
     path::{
@@ -12,10 +14,7 @@ use std::{
     sync::Arc,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use anyhow::{
     Context,
     Result,
@@ -226,7 +225,7 @@ impl CoverDirs {
 /// above when all the audio beneath it is, so a folder of several releases gives none of them
 /// its image.
 pub(crate) fn cover_dirs_for_release(
-    db: &DbAny,
+    db: &impl DbAccess,
     folders: &AudioFolders,
     release_id: DbId,
     tracks: &[Track],

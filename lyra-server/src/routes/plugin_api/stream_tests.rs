@@ -443,10 +443,10 @@ async fn a_handler_gets_the_bearer_credential_only_as_the_requests_auth() -> Res
     let server = serve().await?;
     crate::plugins::STATE
         .publish_runtime(&crate::services::STATE.generation(), server.handle.clone());
-    let user = {
-        let mut db = crate::services::STATE.db.write().await;
-        lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("caller")?)?
-    };
+    let user = crate::services::STATE
+        .db
+        .write(|db| lyra_db::users::create(db, &lyra_db::fixtures::test_user("caller")?))
+        .await?;
     let token = crate::services::testing::create_session(user, Default::default())
         .await?
         .token;

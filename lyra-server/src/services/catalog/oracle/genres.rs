@@ -3,11 +3,13 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use super::*;
 
 impl Old for Genres {
     fn old_candidates(
-        db: &DbAny,
+        db: &impl DbAccess,
         viewer: &Viewer,
         filter: &GenreFilter,
     ) -> Result<Vec<DbId>, CatalogError> {
@@ -39,7 +41,7 @@ impl Old for Genres {
     }
 
     fn old_rows(
-        db: &DbAny,
+        db: &impl DbAccess,
         viewer: &Viewer,
         filter: &GenreFilter,
         ids: Vec<DbId>,
@@ -111,7 +113,7 @@ impl Old for Genres {
 /// The releases the viewer can see that the filter's library, availability and nested queries
 /// keep, and the tracks that alone count, when anything narrows them.
 fn genre_scope(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     filter: &GenreFilter,
 ) -> Result<(Vec<DbId>, Option<HashSet<DbId>>), CatalogError> {

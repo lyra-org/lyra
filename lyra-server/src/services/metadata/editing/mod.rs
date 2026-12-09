@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccessMut;
+
 mod apply;
 pub(crate) mod model;
 mod normalize;
@@ -10,14 +12,12 @@ mod plan;
 mod state;
 
 use agdb::{
-    DbAny,
-    DbAnyTransactionMut,
     DbError,
     DbId,
 };
 use lyra_db::DbAccess;
 
-use apply::apply_inside_tx;
+use apply::apply_diff;
 use model::{
     MetadataChangeRequest,
     MetadataFieldDiff,
@@ -55,7 +55,7 @@ impl From<DbError> for MetadataEditingError {
 }
 
 pub(crate) fn get_snapshot(
-    db: &DbAny,
+    db: &impl DbAccess,
     db_id: DbId,
 ) -> Result<MetadataSnapshot, MetadataEditingError> {
     Ok(load_entity_state(db, db_id)?.response())
@@ -78,7 +78,7 @@ pub(crate) fn preview(
 }
 
 pub(crate) fn apply(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     db_id: DbId,
     changes: &[MetadataChangeRequest],
     expected: &[MetadataFieldDiff],
@@ -87,7 +87,7 @@ pub(crate) fn apply(
     let diff = build_diff(t, &state, changes)?;
     check_expected(changes, expected, &diff)?;
     check_inherits_manual(&state, changes)?;
-    apply_inside_tx(t, &state, &diff)?;
+    apply_diff(t, &state, &diff)?;
     Ok(load_entity_state(t, db_id)?.response())
 }
 

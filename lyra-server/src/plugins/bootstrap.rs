@@ -107,12 +107,10 @@ pub(crate) async fn teardown_loaded_plugins() {
 
 async fn deduplicate_artists_after_plugin_init() {
     let declared_artist_ids = services::providers::declared_artist_ids().await;
-    let mut db_write = STATE.db.write().await;
-    if let Err(err) = services::deduplicate_artists_by_external_id(
-        &mut db_write,
-        &declared_artist_ids,
-        &STATE.generation().merge_journal,
-    ) {
-        tracing::warn!(error = %err, "artist deduplication failed after plugin init");
+    let mut writer = STATE.db.writer().await;
+    match writer.write(|db| services::deduplicate_artists_by_external_id(db, &declared_artist_ids))
+    {
+        Ok(merges) => STATE.generation().merge_journal.record(merges),
+        Err(err) => tracing::warn!(error = %err, "artist deduplication failed after plugin init"),
     }
 }

@@ -7,15 +7,14 @@
 //! source, uploading or removing a manual cover, adopting a provider's cover, and pinning a
 //! source.
 
+use lyra_db::DbAccess;
+
 use std::path::{
     Path,
     PathBuf,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::{
     Cover,
     DbAsync,
@@ -123,6 +122,12 @@ pub(crate) enum CoverSelectionError {
     Internal(#[from] anyhow::Error),
 }
 
+impl From<agdb::DbError> for CoverSelectionError {
+    fn from(error: agdb::DbError) -> Self {
+        Self::Internal(error.into())
+    }
+}
+
 impl From<Recheck> for CoverSelectionError {
     fn from(error: Recheck) -> Self {
         match error {
@@ -142,7 +147,7 @@ enum Access {
 /// artists and releases with `ManageMetadata` and visibility, playlists as their owner. A
 /// playlist the principal cannot see is not found rather than forbidden.
 fn resolve_owner(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     kind: CoverOwnerKind,
     id: &str,
@@ -206,7 +211,7 @@ fn cover_file_available(cover: &Cover) -> bool {
 }
 
 fn collect_candidates(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     kind: CoverOwnerKind,
     owner_db_id: DbId,
@@ -254,13 +259,14 @@ pub(crate) async fn candidates(
     kind: CoverOwnerKind,
     id: &str,
 ) -> Result<CoverCandidates, CoverSelectionError> {
-    let db = db.read().await;
-    let owner_db_id = resolve_owner(&db, principal, kind, id, Access::Read)?;
-    Ok(collect_candidates(&db, principal, kind, owner_db_id)?)
+    db.read(|db| {
+        let owner_db_id = resolve_owner(db, principal, kind, id, Access::Read)?;
+        Ok(collect_candidates(db, principal, kind, owner_db_id)?)
+    })
 }
 
-/// Records a prepared cover once the principal is confirmed, under the write guard, to still
-/// be allowed to change the covers of the same entity `id` named when the request began.
+/// Records a prepared cover once the principal is confirmed, in the same write, to still be
+/// allowed to change the covers of the same entity `id` named when the request began.
 async fn record_for_owner(
     db: &DbAsync,
     principal: &Principal,
@@ -270,15 +276,20 @@ async fn record_for_owner(
     prepared: PreparedCover,
     select: bool,
 ) -> Result<CoverCandidates, CoverSelectionError> {
-    let mut db = db.write().await;
-    if resolve_owner(&db, principal, kind, id, Access::Write)? != owner_db_id {
-        return Err(CoverSelectionError::NotFound(format!(
-            "{} not found: {id}",
-            kind.label()
-        )));
-    }
-    prepared.record(&mut db, owner_db_id, select)?;
-    Ok(collect_candidates(&db, principal, kind, owner_db_id)?)
+    let candidates = db
+        .write(|db| {
+            if resolve_owner(db, principal, kind, id, Access::Write)? != owner_db_id {
+                return Err(CoverSelectionError::NotFound(format!(
+                    "{} not found: {id}",
+                    kind.label()
+                )));
+            }
+            prepared.record(db, owner_db_id, select)?;
+            Ok(collect_candidates(db, principal, kind, owner_db_id)?)
+        })
+        .await?;
+    prepared.keep();
+    Ok(candidates)
 }
 
 /// Stores `bytes`, which must be at most [`MAX_COVER_BYTES`] and decode as a JPEG, PNG or WebP
@@ -296,10 +307,7 @@ pub(crate) async fn set_manual(
             bytes.len()
         )));
     }
-    let owner_db_id = {
-        let db = db.read().await;
-        resolve_owner(&db, principal, kind, id, Access::Write)?
-    };
+    let owner_db_id = db.read(|db| resolve_owner(db, principal, kind, id, Access::Write))?;
     let cover = super::image::decode(DecodeClass::Foreground, move || {
         super::image::validate_cover(bytes)
     })
@@ -332,17 +340,20 @@ pub(crate) async fn remove_manual(
     kind: CoverOwnerKind,
     id: &str,
 ) -> Result<CoverCandidates, CoverSelectionError> {
-    let mut db = db.write().await;
-    let owner_db_id = resolve_owner(&db, principal, kind, id, Access::Write)?;
-    let detached =
-        db.transaction_mut(|t| lyra_db::covers::remove(t, owner_db_id, CoverSource::Manual))?;
-    if detached.is_none() {
-        return Err(CoverSelectionError::NotFound(
-            "no manual cover is stored".to_string(),
-        ));
-    }
-    super::discard_listed_cover_files(&*db);
-    Ok(collect_candidates(&db, principal, kind, owner_db_id)?)
+    let candidates = db
+        .write(|db| {
+            let owner_db_id = resolve_owner(db, principal, kind, id, Access::Write)?;
+            let detached = lyra_db::covers::remove(db, owner_db_id, CoverSource::Manual)?;
+            if detached.is_none() {
+                return Err(CoverSelectionError::NotFound(
+                    "no manual cover is stored".to_string(),
+                ));
+            }
+            Ok(collect_candidates(db, principal, kind, owner_db_id)?)
+        })
+        .await?;
+    db.read(|db| super::discard_listed_cover_files(db));
+    Ok(candidates)
 }
 
 /// Downloads `url` as the owner's provider cover and pins it. The URL must be one of the
@@ -356,10 +367,7 @@ pub(crate) async fn set_provider(
     url: &str,
 ) -> Result<CoverCandidates, CoverSelectionError> {
     let entity_type = require_selectable(kind)?;
-    let owner_db_id = {
-        let db = db.read().await;
-        resolve_owner(&db, principal, kind, id, Access::Write)?
-    };
+    let owner_db_id = db.read(|db| resolve_owner(db, principal, kind, id, Access::Write))?;
     if provider_registry()
         .read()
         .await
@@ -413,15 +421,17 @@ pub(crate) async fn select(
     source: Option<CoverSource>,
 ) -> Result<CoverCandidates, CoverSelectionError> {
     require_selectable(kind)?;
-    let mut db = db.write().await;
-    let owner_db_id = resolve_owner(&db, principal, kind, id, Access::Write)?;
-    let selected = db.transaction_mut(|t| lyra_db::covers::select(t, owner_db_id, source))?;
-    if !selected {
-        return Err(CoverSelectionError::SourceMissing(
-            source.expect("clearing the pin always succeeds"),
-        ));
-    }
-    Ok(collect_candidates(&db, principal, kind, owner_db_id)?)
+    db.write(|db| {
+        let owner_db_id = resolve_owner(db, principal, kind, id, Access::Write)?;
+        let selected = lyra_db::covers::select(db, owner_db_id, source)?;
+        if !selected {
+            return Err(CoverSelectionError::SourceMissing(
+                source.expect("clearing the pin always succeeds"),
+            ));
+        }
+        Ok(collect_candidates(db, principal, kind, owner_db_id)?)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -456,26 +466,30 @@ mod tests {
     }
 
     async fn user(name: &str, admin: bool) -> anyhow::Result<Principal> {
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id = lyra_db::users::create(&mut db, &test_user(name)?)?;
-            if admin {
-                lyra_db::roles::ensure_user_has_role(
-                    &mut db,
-                    user_db_id,
-                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
-                )?;
-            }
-            user_db_id
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id = lyra_db::users::create(db, &test_user(name)?)?;
+                if admin {
+                    lyra_db::roles::ensure_user_has_role(
+                        db,
+                        user_db_id,
+                        lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                    )?;
+                }
+                Ok(user_db_id)
+            })
+            .await?;
         user_principal(user_db_id).await
     }
 
     /// A release with a cover beside its audio files in `library`.
     async fn release_with_local_cover(library: &Path) -> anyhow::Result<(DbId, String, PathBuf)> {
-        let release_db_id = insert_release(&mut *STATE.db.write().await, "Release")?;
-        let public_id = lyra_db::releases::get_by_id(&*STATE.db.read().await, release_db_id)?
+        let release_db_id = STATE.db.write(|db| insert_release(db, "Release")).await?;
+        let public_id = STATE
+            .db
+            .read(|db| lyra_db::releases::get_by_id(db, release_db_id))?
             .expect("release exists")
             .id;
         let library_cover = library.join("Release").join("cover.png");
@@ -501,7 +515,12 @@ mod tests {
             Some("provider"),
         )
         .await?;
-        prepared.record(&mut *STATE.db.write().await, release_db_id, false)
+        let cover = STATE
+            .db
+            .write(|db| prepared.record(db, release_db_id, false))
+            .await?;
+        prepared.keep();
+        Ok(cover)
     }
 
     fn active(found: &CoverCandidates) -> Option<Option<CoverSource>> {
@@ -566,7 +585,10 @@ mod tests {
         assert_eq!(std::fs::read(&library_cover)?, png());
         assert!(Path::new(&provider.path).is_file());
         assert_eq!(
-            lyra_db::covers::get(&*STATE.db.read().await, release_db_id)?.map(|cover| cover.path),
+            STATE
+                .db
+                .read(|db| lyra_db::covers::get(db, release_db_id))?
+                .map(|cover| cover.path),
             Some(library_cover.to_string_lossy().into_owned()),
             "inc=covers shows the pinned cover"
         );
@@ -713,23 +735,31 @@ mod tests {
         let owner = user("owner", false).await?;
         let admin = user("admin", true).await?;
         let stranger = user("stranger", false).await?;
-        let owner_db_id = owner.require(&*STATE.db.read().await)?;
-        let playlist_db_id = lyra_db::playlists::create(
-            &mut *STATE.db.write().await,
-            &lyra_db::Playlist {
-                db_id: None,
-                id: lyra_db::nanoid(),
-                name: "Mix".to_string(),
-                description: None,
-                is_public: Some(false),
-                created_at_ms: None,
-                updated_at_ms: None,
-                revision: 1,
-                created_request_id: None,
-            },
-            owner_db_id,
-        )?;
-        let id = lyra_db::playlists::get_by_id(&*STATE.db.read().await, playlist_db_id)?
+        let owner_db_id = STATE.db.read(|db| owner.require(db))?;
+        let playlist_db_id = STATE
+            .db
+            .write(|db| {
+                lyra_db::playlists::create(
+                    db,
+                    &lyra_db::Playlist {
+                        db_id: None,
+                        id: lyra_db::nanoid(),
+                        name: "Mix".to_string(),
+                        description: None,
+                        is_public: Some(false),
+                        created_at_ms: None,
+                        updated_at_ms: None,
+                        revision: 1,
+                        created_request_id: None,
+                    },
+                    owner_db_id,
+                    &[],
+                )
+            })
+            .await?;
+        let id = STATE
+            .db
+            .read(|db| lyra_db::playlists::get_by_id(db, playlist_db_id))?
             .expect("playlist exists")
             .id;
 
@@ -751,7 +781,9 @@ mod tests {
             .expect_err("another user's private playlist is hidden");
         assert!(matches!(error, CoverSelectionError::NotFound(_)), "{error}");
         let revision = async || -> anyhow::Result<u64> {
-            lyra_db::playlists::revision(&*STATE.db.read().await, playlist_db_id)
+            STATE
+                .db
+                .read(|db| lyra_db::playlists::revision(db, playlist_db_id))
         };
         assert_eq!(revision().await?, 1, "refused changes change nothing");
 
@@ -794,11 +826,16 @@ mod tests {
             .expect_err("playlists have no provider source to choose from");
         assert!(matches!(error, CoverSelectionError::Invalid(_)), "{error}");
 
-        crate::services::playlists::delete(
-            &mut *STATE.db.write().await,
-            agdb::QueryId::Id(playlist_db_id),
-            None,
-        )?;
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                Ok(crate::services::playlists::delete(
+                    db,
+                    agdb::QueryId::Id(playlist_db_id),
+                    None,
+                )?)
+            })
+            .await?;
         super::super::discards_settled().await;
         assert!(
             !Path::new(&path).exists(),
@@ -839,14 +876,21 @@ mod tests {
             .expect("the local record stays until served");
         assert!(!local.available, "candidates report the missing file");
 
-        let mut db = STATE.db.write().await;
         let filter = CoverFilter::new(&Viewer::System);
-        let served = super::super::lookup::resolve(&db, &filter, &[release_db_id])?;
-        let stored = super::super::stale::candidates_of(&*db, &served)?;
+        let (served, stored) = STATE.db.read(|db| -> anyhow::Result<_> {
+            let served = super::super::lookup::resolve(db, &filter, &[release_db_id])?;
+            let stored = super::super::stale::candidates_of(db, &served)?;
+            Ok((served, stored))
+        })?;
         let (served, stale) = super::super::stale::keep_present(served, stored).await?;
         assert!(served.is_empty(), "the image is not served");
-        super::super::stale::remove_stale(&mut db, &stale)?;
-        let found = super::super::lookup::resolve(&db, &filter, &[release_db_id])?;
+        let found = STATE
+            .db
+            .write(|db| {
+                super::super::stale::remove_stale(db, &stale)?;
+                super::super::lookup::resolve(db, &filter, &[release_db_id])
+            })
+            .await?;
         assert_eq!(
             found
                 .get(&release_db_id)
@@ -854,7 +898,6 @@ mod tests {
             Some(provider.path.clone()),
             "the next source shows"
         );
-        drop(db);
 
         let found = candidates(&STATE.db.get(), &admin, CoverOwnerKind::Release, &id).await?;
         assert_eq!(found.selection, None, "the pin went with the record");
@@ -869,7 +912,7 @@ mod tests {
         let library = tempfile::tempdir()?;
         let admin = user("admin", true).await?;
         let (_, id, _) = release_with_local_cover(library.path()).await?;
-        let other = insert_release(&mut *STATE.db.write().await, "Other")?;
+        let other = STATE.db.write(|db| insert_release(db, "Other")).await?;
         let covers_root = configured_covers_root();
         let dir = configured_cover_dir_for_release(&covers_root, other);
         let prepared = PreparedCover::write(
@@ -898,7 +941,12 @@ mod tests {
             0,
             "the unrecorded file is removed"
         );
-        assert!(lyra_db::covers::sources(&*STATE.db.read().await, other)?.is_empty());
+        assert!(
+            STATE
+                .db
+                .read(|db| lyra_db::covers::sources(db, other))?
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -915,14 +963,17 @@ mod tests {
 
         // Demoted from admin while the upload ran.
         let demoted = user("demoted", true).await?;
-        {
-            let mut db = STATE.db.write().await;
-            let user_db_id = demoted.require(&*db)?;
-            let role = lyra_db::roles::get_by_name(&db, lyra_db::roles::BUILTIN_USER_ROLE)?
-                .and_then(|role| role.db_id)
-                .expect("user role");
-            lyra_db::roles::assign_role_to_user(&mut db, user_db_id, role)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<()> {
+                let user_db_id = demoted.require(db)?;
+                let role = lyra_db::roles::get_by_name(db, lyra_db::roles::BUILTIN_USER_ROLE)?
+                    .and_then(|role| role.db_id)
+                    .expect("user role");
+                lyra_db::roles::assign_role_to_user(db, user_db_id, role)?;
+                Ok(())
+            })
+            .await?;
         let error = record_for_owner(
             &STATE.db.get(),
             &demoted,
@@ -941,11 +992,14 @@ mod tests {
 
         // Deleted while the upload ran.
         let deleted = user("deleted", true).await?;
-        {
-            let mut db = STATE.db.write().await;
-            let user_db_id = deleted.require(&*db)?;
-            db.transaction_mut(|t| lyra_db::users::delete_user(t, user_db_id))?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<()> {
+                let user_db_id = deleted.require(db)?;
+                lyra_db::users::delete_user(db, user_db_id)?;
+                Ok(())
+            })
+            .await?;
         let error = record_for_owner(
             &STATE.db.get(),
             &deleted,
@@ -963,12 +1017,10 @@ mod tests {
         );
 
         assert!(
-            lyra_db::covers::get_source(
-                &*STATE.db.read().await,
-                release_db_id,
-                CoverSource::Manual
-            )?
-            .is_none()
+            STATE
+                .db
+                .read(|db| lyra_db::covers::get_source(db, release_db_id, CoverSource::Manual))?
+                .is_none()
         );
         assert_eq!(
             std::fs::read_dir(&dir)?.count(),
@@ -1003,7 +1055,10 @@ mod tests {
             "candidates": [{ "url": "http://127.0.0.1:9/offered.png" }],
             "selected_index": 1,
         })));
-        lyra_db::providers::register(&mut *STATE.db.write().await, "provider")?;
+        STATE
+            .db
+            .write(|db| lyra_db::providers::register(db, "provider"))
+            .await?;
         {
             let registry = provider_registry();
             let mut registry = registry.write().await;
@@ -1042,12 +1097,10 @@ mod tests {
             "the URL is checked against a fresh search, not the cached one"
         );
         assert!(
-            lyra_db::covers::get_source(
-                &*STATE.db.read().await,
-                release_db_id,
-                CoverSource::Provider
-            )?
-            .is_none()
+            STATE
+                .db
+                .read(|db| lyra_db::covers::get_source(db, release_db_id, CoverSource::Provider))?
+                .is_none()
         );
         Ok(())
     }

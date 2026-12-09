@@ -3,10 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 
 use super::{
     CoverFilter,
@@ -25,7 +24,7 @@ use lyra_db::covers::display::{
 };
 
 fn profile_for_genre(
-    db: &DbAny,
+    db: &impl DbAccess,
     scope: DisplayCoverScope,
     user_public_id: Option<&str>,
     genre_public_id: &str,
@@ -40,7 +39,7 @@ fn profile_for_genre(
 }
 
 fn winner_cover(
-    db: &DbAny,
+    db: &impl DbAccess,
     filter: &CoverFilter<'_>,
     profile: &db_display::DisplayCoverProfile,
     kind: DisplayCoverWinnerKind,
@@ -63,7 +62,7 @@ fn listening_user(viewer: &Viewer, listens: Listens) -> Option<&str> {
 }
 
 pub(crate) fn cover_for_genre(
-    db: &DbAny,
+    db: &impl DbAccess,
     filter: &CoverFilter<'_>,
     genre: &lyra_db::genres::Genre,
 ) -> anyhow::Result<Option<ResolvedCover>> {
@@ -73,7 +72,7 @@ pub(crate) fn cover_for_genre(
 /// Without `instance_stats`, other users' listens neither pick the cover nor raise the bar the
 /// user's own listens must clear; the instance profile only supplies the deterministic fallback.
 fn select_genre_cover(
-    db: &DbAny,
+    db: &impl DbAccess,
     filter: &CoverFilter<'_>,
     genre: &lyra_db::genres::Genre,
     instance_stats: bool,
@@ -132,6 +131,7 @@ fn select_genre_cover(
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccessMut;
     use std::collections::HashSet;
 
     use super::*;
@@ -151,36 +151,34 @@ mod tests {
         },
     };
 
-    fn covered_release(db: &mut DbAny, title: &str) -> anyhow::Result<(DbId, DbId)> {
+    fn covered_release(db: &mut impl DbAccessMut, title: &str) -> anyhow::Result<(DbId, DbId)> {
         let release = insert_release(db, title)?;
         let track = insert_track(db, title)?;
         lyra_db::fixtures::link_track(db, release, track)?;
         lyra_db::genres::sync_release_genres(db, release, &["Rock".to_string()])?;
-        db.transaction_mut(|t| {
-            lyra_db::covers::upsert(
-                t,
-                release,
-                lyra_db::covers::CoverSource::Local,
-                lyra_db::Cover {
-                    db_id: None,
-                    id: title.to_string(),
-                    path: crate::services::testing::existing_cover_path(),
-                    mime_type: "image/jpeg".to_string(),
-                    hash: "a".repeat(64),
-                    blurhash: None,
-                    provider_id: None,
-                },
-            )
-        })?;
+        lyra_db::covers::upsert(
+            db,
+            release,
+            lyra_db::covers::CoverSource::Local,
+            lyra_db::Cover {
+                db_id: None,
+                id: title.to_string(),
+                path: crate::services::testing::existing_cover_path(),
+                mime_type: "image/jpeg".to_string(),
+                hash: "a".repeat(64),
+                blurhash: None,
+                provider_id: None,
+            },
+        )?;
         Ok((release, track))
     }
 
-    fn rock(db: &mut DbAny) -> anyhow::Result<lyra_db::genres::Genre> {
+    fn rock(db: &mut impl DbAccessMut) -> anyhow::Result<lyra_db::genres::Genre> {
         let genre_db_id = lyra_db::genres::resolve_by_name(db, "Rock")?;
         Ok(lyra_db::genres::get_by_id(db, genre_db_id)?.expect("genre exists"))
     }
 
-    fn random_winner(db: &DbAny, genre: &lyra_db::genres::Genre) -> anyhow::Result<DbId> {
+    fn random_winner(db: &impl DbAccess, genre: &lyra_db::genres::Genre) -> anyhow::Result<DbId> {
         let (_, profile) = profile_for_genre(db, DisplayCoverScope::Instance, None, &genre.id)?
             .expect("instance profile");
         Ok(
@@ -191,7 +189,7 @@ mod tests {
     }
 
     fn viewer(
-        db: &DbAny,
+        db: &impl DbAccess,
         user_db_id: DbId,
         permissions: Vec<Permission>,
         libraries: &[DbId],
@@ -210,7 +208,7 @@ mod tests {
 
     /// `releases` in the order the genre's random pick ranks them.
     fn by_score(
-        db: &DbAny,
+        db: &impl DbAccess,
         genre: &lyra_db::genres::Genre,
         releases: impl IntoIterator<Item = DbId>,
     ) -> anyhow::Result<Vec<DbId>> {

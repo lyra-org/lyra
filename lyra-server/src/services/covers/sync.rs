@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::{
     path::{
         Path,
@@ -207,12 +212,13 @@ impl PreparedCover {
         })
     }
 
-    /// Records the file as the owner's cover from its source, under the write guard in which the
-    /// caller confirmed the write still applies, and discards the file of the cover it replaces
-    /// once nothing refers to it.
+    /// Records the file as the owner's cover from its source, in the write in which the caller
+    /// confirmed the write still applies, and discards the file of the cover it replaces once
+    /// nothing refers to it. The file stays only once [`Self::keep`] is called after that write
+    /// committed.
     pub(super) fn record(
-        mut self,
-        db: &mut agdb::DbAny,
+        &self,
+        db: &mut impl DbAccessMut,
         owner_id: DbId,
         select: bool,
     ) -> Result<Cover> {
@@ -220,17 +226,17 @@ impl PreparedCover {
             .pending
             .clone()
             .ok_or_else(|| anyhow!("prepared cover already recorded"))?;
-        let source = self.source;
-        let upserted = db.transaction_mut(|t| {
-            let upserted = lyra_db::covers::upsert(t, owner_id, source, cover)?;
-            if select {
-                lyra_db::covers::select(t, owner_id, Some(source))?;
-            }
-            anyhow::Ok(upserted)
-        })?;
-        self.pending = None;
+        let upserted = lyra_db::covers::upsert(db, owner_id, self.source, cover)?;
+        if select {
+            lyra_db::covers::select(db, owner_id, Some(self.source))?;
+        }
         super::discard_listed_cover_files(db);
         Ok(upserted.cover)
+    }
+
+    /// Keeps the file, once the write that recorded it committed.
+    pub(super) fn keep(mut self) {
+        self.pending = None;
     }
 }
 
@@ -242,8 +248,8 @@ impl Drop for PreparedCover {
     }
 }
 
-/// What an automatic provider sync saw when it decided to fetch a cover, checked again under the
-/// write guard before the download is recorded.
+/// What an automatic provider sync saw when it decided to fetch a cover, checked again in the
+/// write before the download is recorded.
 #[derive(Clone)]
 struct ProviderSyncBasis {
     options: CoverSyncOptions,
@@ -284,7 +290,7 @@ impl DiscountedLocal {
         })
     }
 
-    fn still_rejected(&self, db: &agdb::DbAny, owner_id: DbId) -> Result<bool> {
+    fn still_rejected(&self, db: &impl DbAccess, owner_id: DbId) -> Result<bool> {
         let tracks = lyra_db::tracks::get_direct(db, owner_id)?;
         let dirs = cover_dirs_for_release(
             db,
@@ -301,7 +307,7 @@ impl DiscountedLocal {
 /// locked owner or when skipping covers, and otherwise only when it has no cover at all, as
 /// `has_cover` tells from a look at the files, unless the stored provider cover is to be replaced.
 fn provider_sync_basis(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     owner_id: DbId,
     owner_public_id: &str,
     has_cover: bool,
@@ -333,27 +339,27 @@ pub(crate) async fn artist_cover_wanted(
     artist_public_id: &str,
     options: CoverSyncOptions,
 ) -> Result<bool> {
-    let (files, roots) = {
-        let db_read = db.read().await;
-        (
-            stored_cover_files(&*db_read, artist_id, None)?,
-            stored_cover_roots(&*db_read)?,
-        )
-    };
+    let (files, roots) = db.read(|db| -> Result<_> {
+        Ok((
+            stored_cover_files(db, artist_id, None)?,
+            stored_cover_roots(db)?,
+        ))
+    })?;
     let has_cover = search_cover_files(files, roots).await?;
-    let db_read = db.read().await;
-    Ok(provider_sync_basis(&db_read, artist_id, artist_public_id, has_cover, options)?.is_some())
+    Ok(db
+        .read(|db| provider_sync_basis(db, artist_id, artist_public_id, has_cover, options))?
+        .is_some())
 }
 
 /// Whether the basis still holds: the same entity, still unlocked, with no cover arrived
 /// meanwhile unless replacing, and the provider cover as the sync found it.
-fn provider_sync_still_allowed(db: &agdb::DbAny, basis: &ProviderSyncBasis) -> Result<bool> {
+fn provider_sync_still_allowed(db: &impl DbAccess, basis: &ProviderSyncBasis) -> Result<bool> {
     if lyra_db::lookup::find_node_id_by_id(db, &basis.owner_public_id)? != Some(basis.owner_id)
         || covers_locked(db, basis.owner_id)?
     {
         return Ok(false);
     }
-    // Under the write guard, since a cover arriving during the download must win.
+    // In the write, since a cover arriving during the download must win.
     if basis.options.update != CoverUpdate::Replace {
         let rejected_local = match &basis.discounted_local {
             Some(discounted) if discounted.still_rejected(db, basis.owner_id)? => {
@@ -381,11 +387,18 @@ async fn save_provider_cover(
 ) -> Result<Option<PathBuf>> {
     let prepared =
         PreparedCover::write(target_dir, CoverSource::Provider, cover, Some(provider_id)).await?;
-    let mut db_write = db.write().await;
-    if !provider_sync_still_allowed(&db_write, basis)? {
+    let cover = db
+        .write(|db| {
+            if !provider_sync_still_allowed(db, basis)? {
+                return Ok(None);
+            }
+            prepared.record(db, basis.owner_id, false).map(Some)
+        })
+        .await?;
+    let Some(cover) = cover else {
         return Ok(None);
-    }
-    let cover = prepared.record(&mut db_write, basis.owner_id, false)?;
+    };
+    prepared.keep();
     Ok(Some(PathBuf::from(cover.path)))
 }
 
@@ -414,29 +427,26 @@ pub(crate) async fn sync_release_cover_for_tracks<S: CallSource>(
     };
 
     let schemes = registry_for(source).await.read().await.id_schemes();
-    let (dirs, files, rejected_local, roots, stored_roots) = {
-        let db_read = db.read().await;
-        let dirs =
-            cover_dirs_for_release(&db_read, folders, release_id, tracks, paths.library_root)?;
-        let rejected_local = rejected_local_file(&*db_read, release_id, &dirs, folders)?;
-        let files = stored_cover_files(&*db_read, release_id, rejected_local.as_deref())?;
-        (
+    let (dirs, files, rejected_local, roots, stored_roots) = db.read(|db| -> Result<_> {
+        let dirs = cover_dirs_for_release(db, folders, release_id, tracks, paths.library_root)?;
+        let rejected_local = rejected_local_file(db, release_id, &dirs, folders)?;
+        let files = stored_cover_files(db, release_id, rejected_local.as_deref())?;
+        Ok((
             dirs.owned,
             files,
             rejected_local,
-            MediaRoots::for_principal(&*db_read, None)?.for_covers(),
-            stored_cover_roots(&*db_read)?,
-        )
-    };
+            MediaRoots::for_principal(db, None)?.for_covers(),
+            stored_cover_roots(db)?,
+        ))
+    })?;
     let has_cover = search_local_cover(dirs, roots).await?.is_some()
         || search_cover_files(files, stored_roots).await?;
-    let (basis, provider_contexts) = {
-        let db_read = db.read().await;
-        let sorted_providers = active_providers(&db_read)?;
-        let library = library_for_release(&db_read, release_id)?;
-        let external_ids = cover_external_ids(&db_read, release_id, &schemes)?;
-        let basis = provider_sync_basis(&db_read, release_id, &release.id, has_cover, options)?
-            .map(|basis| {
+    let (basis, provider_contexts) = db.read(|db| -> Result<_> {
+        let sorted_providers = active_providers(db)?;
+        let library = library_for_release(db, release_id)?;
+        let external_ids = cover_external_ids(db, release_id, &schemes)?;
+        let basis =
+            provider_sync_basis(db, release_id, &release.id, has_cover, options)?.map(|basis| {
                 basis.discounting_local(DiscountedLocal::of(
                     rejected_local,
                     folders,
@@ -451,8 +461,8 @@ pub(crate) async fn sync_release_cover_for_tracks<S: CallSource>(
             .map(|provider| (provider.provider_id, release_context.clone()))
             .collect::<Vec<_>>();
 
-        (basis, provider_contexts)
-    };
+        Ok((basis, provider_contexts))
+    })?;
 
     let Some(basis) = basis.filter(|_| !provider_contexts.is_empty()) else {
         return Ok(false);
@@ -531,27 +541,25 @@ pub(crate) async fn sync_artist_cover<S: CallSource>(
     };
 
     let schemes = registry_for(source).await.read().await.id_schemes();
-    let (files, roots) = {
-        let db_read = db.read().await;
-        (
-            stored_cover_files(&*db_read, artist_id, None)?,
-            stored_cover_roots(&*db_read)?,
-        )
-    };
+    let (files, roots) = db.read(|db| -> Result<_> {
+        Ok((
+            stored_cover_files(db, artist_id, None)?,
+            stored_cover_roots(db)?,
+        ))
+    })?;
     let has_cover = search_cover_files(files, roots).await?;
-    let (basis, provider_contexts) = {
-        let db_read = db.read().await;
-        let sorted_providers = active_providers(&db_read)?.only(provider_filter);
-        let basis = provider_sync_basis(&db_read, artist_id, &artist.id, has_cover, options)?;
+    let (basis, provider_contexts) = db.read(|db| -> Result<_> {
+        let sorted_providers = active_providers(db)?.only(provider_filter);
+        let basis = provider_sync_basis(db, artist_id, &artist.id, has_cover, options)?;
         let artist_context =
-            artist_context_value(artist, &cover_external_ids(&db_read, artist_id, &schemes)?)?;
+            artist_context_value(artist, &cover_external_ids(db, artist_id, &schemes)?)?;
         let provider_contexts = sorted_providers
             .into_iter()
             .map(|provider| (provider.provider_id, artist_context.clone()))
             .collect::<Vec<_>>();
 
-        (basis, provider_contexts)
-    };
+        Ok((basis, provider_contexts))
+    })?;
 
     let Some(basis) = basis.filter(|_| !provider_contexts.is_empty()) else {
         return Ok(false);
@@ -704,8 +712,8 @@ enum LocalCoverScope {
     Rejected,
 }
 
-/// How many releases a library's local cover pass judges under one read guard, so that writers
-/// get in between.
+/// How many releases a library's local cover pass judges in one read, so each read stays
+/// short.
 const LOCAL_COVER_BATCH: usize = 64;
 
 /// What searching a library's releases for local covers came to.
@@ -764,10 +772,10 @@ impl RejectedLocalCover {
 
     /// The release's folders as they are now, if the record may still be acted on: the same
     /// cover, an unlocked release, still rejected, and resting on no folder that wasn't listed.
-    /// To be called under the write guard.
+    /// To be called in the write.
     fn still_stands(
         &self,
-        db: &agdb::DbAny,
+        db: &impl DbAccess,
         folders: &AudioFolders,
         library_root: Option<&Path>,
     ) -> Result<Option<CoverDirs>> {
@@ -807,41 +815,41 @@ async fn resolve_local_covers_for_library(
     scope: LocalCoverScope,
 ) -> Result<ResolvedCovers> {
     let (mut searches, mut failed) = (Vec::new(), Vec::new());
-    let (releases, folders, roots) = {
-        let db_read = db.read().await;
-        (
-            lyra_db::releases::get(&db_read, library_id)?,
-            AudioFolders::of_library(&*db_read, library_id)?,
-            MediaRoots::for_principal(&*db_read, None)?.for_covers(),
-        )
-    };
+    let (releases, folders, roots) = db.read(|db| -> Result<_> {
+        Ok((
+            lyra_db::releases::get(db, library_id)?,
+            AudioFolders::of_library(db, library_id)?,
+            MediaRoots::for_principal(db, None)?.for_covers(),
+        ))
+    })?;
     for batch in releases.chunks(LOCAL_COVER_BATCH) {
-        let db_read = db.read().await;
-        for release in batch {
-            let Some(release_id) = release.db_id.clone().map(Into::<DbId>::into) else {
-                continue;
-            };
-            if release.locked.unwrap_or(false)
-                || lyra_db::lookup::find_id_by_db_id(&*db_read, release_id)?.as_deref()
-                    != Some(release.id.as_str())
-                || (scope == LocalCoverScope::Rejected
-                    && lyra_db::covers::get_source(&*db_read, release_id, CoverSource::Local)?
-                        .is_none())
-            {
-                continue;
-            }
-            let tracks = lyra_db::tracks::get_direct(&db_read, release_id)?;
-            match cover_dirs_for_release(&db_read, &folders, release_id, &tracks, library_root) {
-                Ok(dirs) => {
-                    let rejected =
-                        RejectedLocalCover::find(&*db_read, release_id, &dirs, &folders)?;
-                    if scope == LocalCoverScope::Every || rejected.is_some() {
-                        searches.push(((release_id, release.id.clone(), rejected), dirs.owned));
-                    }
+        db.read(|db| -> Result<()> {
+            for release in batch {
+                let Some(release_id) = release.db_id.clone().map(Into::<DbId>::into) else {
+                    continue;
+                };
+                if release.locked.unwrap_or(false)
+                    || lyra_db::lookup::find_id_by_db_id(db, release_id)?.as_deref()
+                        != Some(release.id.as_str())
+                    || (scope == LocalCoverScope::Rejected
+                        && lyra_db::covers::get_source(db, release_id, CoverSource::Local)?
+                            .is_none())
+                {
+                    continue;
                 }
-                Err(err) => failed.push(err),
+                let tracks = lyra_db::tracks::get_direct(db, release_id)?;
+                match cover_dirs_for_release(db, &folders, release_id, &tracks, library_root) {
+                    Ok(dirs) => {
+                        let rejected = RejectedLocalCover::find(db, release_id, &dirs, &folders)?;
+                        if scope == LocalCoverScope::Every || rejected.is_some() {
+                            searches.push(((release_id, release.id.clone(), rejected), dirs.owned));
+                        }
+                    }
+                    Err(err) => failed.push(err),
+                }
             }
-        }
+            Ok(())
+        })?;
     }
     let mut resolved = ResolvedCovers {
         found: Vec::new(),
@@ -942,21 +950,21 @@ async fn drop_rejected_local_covers(
     .await
     .context("cover folder listing task panicked")?;
 
-    let mut db_write = db.write().await;
-    let mut removed = 0;
-    for rejected in listed.into_iter().flatten() {
-        if rejected
-            .still_stands(&db_write, folders, library_root)?
-            .is_none()
-        {
-            continue;
-        }
-        let owner_id = rejected.stored.owner_db_id();
-        let detached = db_write
-            .transaction_mut(|t| lyra_db::covers::remove(t, owner_id, CoverSource::Local))?;
-        removed += usize::from(detached.is_some());
-    }
-    super::discard_listed_cover_files(&*db_write);
+    let removed = db
+        .write(|db| -> Result<usize> {
+            let mut removed = 0;
+            for rejected in listed.into_iter().flatten() {
+                if rejected.still_stands(db, folders, library_root)?.is_none() {
+                    continue;
+                }
+                let owner_id = rejected.stored.owner_db_id();
+                let detached = lyra_db::covers::remove(db, owner_id, CoverSource::Local)?;
+                removed += usize::from(detached.is_some());
+            }
+            Ok(removed)
+        })
+        .await?;
+    db.read(|db| super::discard_listed_cover_files(db));
     Ok(removed)
 }
 
@@ -970,34 +978,36 @@ pub(crate) async fn sync_release_covers_for_library(
     cancel: &CancellationToken,
 ) -> Result<usize> {
     let schemes = id_schemes().await;
-    let (sorted_providers, searches, roots, folders) = {
-        let db_read = db.read().await;
-        let sorted_providers = active_providers(&db_read)?.only(provider_filter);
+    let read = db.read(|db| -> Result<_> {
+        let sorted_providers = active_providers(db)?.only(provider_filter);
         if sorted_providers.is_empty() {
-            return Ok(0);
+            return Ok(None);
         }
 
-        let folders = Arc::new(AudioFolders::of_library(&*db_read, library_id)?);
+        let folders = Arc::new(AudioFolders::of_library(db, library_id)?);
         let mut searches = Vec::new();
-        for release in lyra_db::releases::get(&db_read, library_id)? {
+        for release in lyra_db::releases::get(db, library_id)? {
             let Some(release_id) = release.db_id.map(Into::<DbId>::into) else {
                 continue;
             };
 
-            let tracks = lyra_db::tracks::get_direct(&db_read, release_id)?;
+            let tracks = lyra_db::tracks::get_direct(db, release_id)?;
             // The metadata pass after this one reports a cover search that fails.
             let Ok(dirs) =
-                cover_dirs_for_release(&db_read, &folders, release_id, &tracks, paths.library_root)
+                cover_dirs_for_release(db, &folders, release_id, &tracks, paths.library_root)
             else {
                 continue;
             };
-            let rejected_local = rejected_local_file(&*db_read, release_id, &dirs, &folders)?;
-            let stored = stored_cover_files(&*db_read, release_id, rejected_local.as_deref())?;
+            let rejected_local = rejected_local_file(db, release_id, &dirs, &folders)?;
+            let stored = stored_cover_files(db, release_id, rejected_local.as_deref())?;
             searches.push(((release_id, release.id, stored, rejected_local), dirs.owned));
         }
 
-        let roots = stored_cover_roots(&*db_read)?;
-        (sorted_providers, searches, roots, folders)
+        let roots = stored_cover_roots(db)?;
+        Ok(Some((sorted_providers, searches, roots, folders)))
+    })?;
+    let Some((sorted_providers, searches, roots, folders)) = read else {
+        return Ok(0);
     };
     let roots = Arc::new(roots);
     let searched = file_work::map(
@@ -1011,34 +1021,31 @@ pub(crate) async fn sync_release_covers_for_library(
     .await
     .context("cover file search task panicked")?;
 
-    let resolve_contexts = {
-        let db_read = db.read().await;
+    let resolve_contexts = db.read(|db| -> Result<_> {
         let mut contexts = Vec::new();
         for (release_id, public_id, has_cover, rejected_local) in searched.into_iter().flatten() {
-            let Some(release) = lyra_db::releases::get_by_id(&db_read, release_id)?
+            let Some(release) = lyra_db::releases::get_by_id(db, release_id)?
                 .filter(|release| release.id == public_id)
             else {
                 continue;
             };
-            let Some(basis) =
-                provider_sync_basis(&db_read, release_id, &release.id, has_cover, options)?.map(
-                    |basis| {
-                        basis.discounting_local(DiscountedLocal::of(
-                            rejected_local,
-                            &folders,
-                            paths.library_root,
-                        ))
-                    },
-                )
+            let Some(basis) = provider_sync_basis(db, release_id, &release.id, has_cover, options)?
+                .map(|basis| {
+                    basis.discounting_local(DiscountedLocal::of(
+                        rejected_local,
+                        &folders,
+                        paths.library_root,
+                    ))
+                })
             else {
                 continue;
             };
 
-            let tracks = lyra_db::tracks::get_direct(&db_read, release_id)?;
-            let artists = lyra_db::artists::get(&db_read, release_id)?;
-            let library = library_for_release(&db_read, release_id)?;
+            let tracks = lyra_db::tracks::get_direct(db, release_id)?;
+            let artists = lyra_db::artists::get(db, release_id)?;
+            let library = library_for_release(db, release_id)?;
             let target_dir = configured_cover_dir_for_release(paths.covers_root, release_id);
-            let external_ids = cover_external_ids(&db_read, release_id, &schemes)?;
+            let external_ids = cover_external_ids(db, release_id, &schemes)?;
             let ctx = release_context_value(
                 &release,
                 &tracks,
@@ -1059,8 +1066,8 @@ pub(crate) async fn sync_release_covers_for_library(
             });
         }
 
-        contexts
-    };
+        Ok(contexts)
+    })?;
 
     if resolve_contexts.is_empty() {
         return Ok(0);
@@ -1166,30 +1173,36 @@ pub(super) async fn upsert_local_cover_metadata(
 
     let (hash, blurhash, mime_type) = cover_file_metadata(cover_path).await?;
     let path_str = cover_path.to_string_lossy().into_owned();
-    let mut db_write = db.write().await;
-    if !local_cover_writable(&*db_write, owner_id, owner_public_id)? {
+    let applies = |db: &dyn DbAccess| -> Result<bool> {
+        if !local_cover_writable(&db, owner_id, owner_public_id)? {
+            return Ok(false);
+        }
+        Ok(
+            !lyra_db::covers::get_source(&db, owner_id, CoverSource::Local)?
+                .is_some_and(|existing| existing.hash == hash && existing.path == path_str),
+        )
+    };
+    // An unchanged cover takes no write, which would count as a catalog change.
+    if !db.read(|db| applies(db))? {
         return Ok(false);
     }
-    // An unchanged cover needs no mutable access, which would count as a catalog change.
-    if let Some(existing) = lyra_db::covers::get_source(&*db_write, owner_id, CoverSource::Local)?
-        && existing.hash == hash
-        && existing.path == path_str
-    {
-        return Ok(false);
-    }
-    db_write.transaction_mut(|t| {
+    db.write(|db| {
+        if !applies(db)? {
+            return Ok(false);
+        }
         let cover = Cover {
             db_id: None,
             id: nanoid(),
-            path: path_str,
+            path: path_str.clone(),
             mime_type,
-            hash,
+            hash: hash.clone(),
             blurhash,
             provider_id: None,
         };
-        lyra_db::covers::upsert(t, owner_id, CoverSource::Local, cover)?;
+        lyra_db::covers::upsert(db, owner_id, CoverSource::Local, cover)?;
         Ok(true)
     })
+    .await
 }
 
 /// Records the release's library cover as its local cover, leaving a locked release alone. With
@@ -1203,19 +1216,21 @@ pub(crate) async fn record_local_release_cover(
     release_id: DbId,
     library_root: Option<&Path>,
 ) -> Result<Option<(PathBuf, bool)>> {
-    let (public_id, dirs, rejected, roots) = {
-        let db_read = db.read().await;
-        let Some(release) = lyra_db::releases::get_by_id(&db_read, release_id)? else {
+    let read = db.read(|db| -> Result<_> {
+        let Some(release) = lyra_db::releases::get_by_id(db, release_id)? else {
             return Ok(None);
         };
         if release.locked.unwrap_or(false) {
             return Ok(None);
         }
-        let tracks = lyra_db::tracks::get_direct(&db_read, release_id)?;
-        let dirs = cover_dirs_for_release(&db_read, folders, release_id, &tracks, library_root)?;
-        let rejected = RejectedLocalCover::find(&*db_read, release_id, &dirs, folders)?;
-        let roots = MediaRoots::for_principal(&*db_read, None)?.for_covers();
-        (release.id, dirs.owned, rejected, roots)
+        let tracks = lyra_db::tracks::get_direct(db, release_id)?;
+        let dirs = cover_dirs_for_release(db, folders, release_id, &tracks, library_root)?;
+        let rejected = RejectedLocalCover::find(db, release_id, &dirs, folders)?;
+        let roots = MediaRoots::for_principal(db, None)?.for_covers();
+        Ok(Some((release.id, dirs.owned, rejected, roots)))
+    })?;
+    let Some((public_id, dirs, rejected, roots)) = read else {
+        return Ok(None);
     };
     let recorded = match search_local_cover(dirs, roots).await? {
         Some(cover_path) => {
@@ -1250,23 +1265,27 @@ pub(crate) async fn record_local_release_cover(
 /// Removes the owner's covers from every source whose file is confirmed gone, unless the owner is
 /// locked, so it shows its next cover. Returns how many were removed.
 pub(crate) async fn forget_gone_covers(db: &lyra_db::DbAsync, owner_id: DbId) -> Result<usize> {
-    let candidates = {
-        let db_read = db.read().await;
-        if covers_locked(&db_read, owner_id)? {
-            return Ok(0);
+    let candidates = db.read(|db| -> Result<_> {
+        if covers_locked(db, owner_id)? {
+            return Ok(None);
         }
-        StoredCover::candidates(&*db_read, owner_id)?
+        Ok(Some(StoredCover::candidates(db, owner_id)?))
+    })?;
+    let Some(candidates) = candidates else {
+        return Ok(0);
     };
     let stale = confirmed_stale(candidates).await?;
     if stale.is_empty() {
         return Ok(0);
     }
-    let mut db_write = db.write().await;
-    // An owner locked since the read keeps its covers.
-    if covers_locked(&db_write, owner_id)? {
-        return Ok(0);
-    }
-    super::stale::remove_stale(&mut db_write, &stale)
+    db.write(|db| {
+        // An owner locked since the read keeps its covers.
+        if covers_locked(db, owner_id)? {
+            return Ok(0);
+        }
+        super::stale::remove_stale(db, &stale)
+    })
+    .await
 }
 
 /// A library's stored covers whose file is confirmed gone, as the sweep found them.
@@ -1295,32 +1314,31 @@ async fn find_gone_covers(
     library_id: DbId,
     library_root: Option<&Path>,
 ) -> Result<GoneCovers> {
-    let (release_covers, artist_covers) = {
-        let db_read = db.read().await;
+    let (release_covers, artist_covers) = db.read(|db| -> Result<_> {
         // A missing release's or artist's cover is as likely gone with its files as replaced.
-        let availability = crate::services::catalog::Availability::of(&db_read)?;
+        let availability = crate::services::catalog::Availability::of(db)?;
         let mut release_covers = Vec::new();
-        for release in lyra_db::releases::get(&db_read, library_id)? {
+        for release in lyra_db::releases::get(db, library_id)? {
             let Some(release_id) = release.db_id.map(DbId::from) else {
                 continue;
             };
             if release.locked.unwrap_or(false) || !availability.release(release_id) {
                 continue;
             }
-            release_covers.extend(StoredCover::candidates(&*db_read, release_id)?);
+            release_covers.extend(StoredCover::candidates(db, release_id)?);
         }
         let mut artist_covers = Vec::new();
-        for artist in lyra_db::artists::get_by_library(&db_read, library_id)? {
+        for artist in lyra_db::artists::get_by_library(db, library_id)? {
             let Some(artist_id) = artist.db_id.map(DbId::from) else {
                 continue;
             };
             if artist.locked.unwrap_or(false) || !availability.artist(artist_id) {
                 continue;
             }
-            artist_covers.extend(StoredCover::candidates(&*db_read, artist_id)?);
+            artist_covers.extend(StoredCover::candidates(db, artist_id)?);
         }
-        (release_covers, artist_covers)
-    };
+        Ok((release_covers, artist_covers))
+    })?;
 
     let mut gone = GoneCovers {
         removed: gone_among(artist_covers).await?,
@@ -1333,26 +1351,25 @@ async fn find_gone_covers(
     gone.removed.extend(other);
 
     let mut searches = Vec::new();
-    let roots = {
-        let db_read = db.read().await;
+    let roots = db.read(|db| -> Result<_> {
         let folders = if local.is_empty() {
             AudioFolders::default()
         } else {
-            AudioFolders::of_library(&*db_read, library_id)?
+            AudioFolders::of_library(db, library_id)?
         };
         for stale in local {
-            if stale.current(&*db_read)?.is_none() {
+            if stale.current(db)?.is_none() {
                 continue;
             }
             let owner_id = stale.owner_db_id();
-            let tracks = lyra_db::tracks::get_direct(&db_read, owner_id)?;
-            match cover_dirs_for_release(&db_read, &folders, owner_id, &tracks, library_root) {
+            let tracks = lyra_db::tracks::get_direct(db, owner_id)?;
+            match cover_dirs_for_release(db, &folders, owner_id, &tracks, library_root) {
                 Ok(dirs) => searches.push((stale, dirs.owned)),
                 Err(err) => gone.failed.push(err),
             }
         }
-        MediaRoots::for_principal(&*db_read, None)?.for_covers()
-    };
+        Ok(MediaRoots::for_principal(db, None)?.for_covers())
+    })?;
     for (stale, found) in search_local_covers(searches, roots).await? {
         match found {
             Ok(Some(path)) => gone.replaced.push((stale, path)),
@@ -1413,38 +1430,48 @@ async fn apply_gone_covers(db: &lyra_db::DbAsync, library_id: DbId, gone: GoneCo
         Err(err) => vec![Err(anyhow!("cover metadata task failed: {err}"))],
     };
 
-    let mut db_write = db.write().await;
+    // A write each, so one that fails leaves the others to apply.
     for replacement in computed {
-        let result = replacement.and_then(|(stale, cover)| {
-            db_write.transaction_mut(|t| -> Result<()> {
-                // A cover changed, or whose file came back, since the read keeps its record.
-                let still_gone = stale
-                    .current(t)?
-                    .is_some_and(|current| super::stale::confirmed_gone(Path::new(&current.path)));
-                if still_gone && !covers_locked(t, stale.owner_db_id())? {
-                    lyra_db::covers::upsert(t, stale.owner_db_id(), CoverSource::Local, cover)?;
-                }
-                Ok(())
-            })
-        });
+        let result = match replacement {
+            Ok((stale, cover)) => {
+                db.write(|db| -> Result<()> {
+                    // A cover changed, or whose file came back, since the read keeps its record.
+                    let still_gone = stale.current(db)?.is_some_and(|current| {
+                        super::stale::confirmed_gone(Path::new(&current.path))
+                    });
+                    if still_gone && !covers_locked(db, stale.owner_db_id())? {
+                        lyra_db::covers::upsert(
+                            db,
+                            stale.owner_db_id(),
+                            CoverSource::Local,
+                            cover,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            Err(err) => Err(err),
+        };
         if let Err(err) = result {
             failed.push(err);
         }
     }
     let mut removed_count = 0;
     for stale in &removed {
-        let result = covers_locked(&db_write, stale.owner_db_id()).and_then(|locked| {
-            if locked {
-                return Ok(0);
-            }
-            super::stale::remove_stale(&mut db_write, std::slice::from_ref(stale))
-        });
+        let result = db
+            .write(|db| {
+                if covers_locked(db, stale.owner_db_id())? {
+                    return Ok(0);
+                }
+                super::stale::remove_stale(db, std::slice::from_ref(stale))
+            })
+            .await;
         match result {
             Ok(count) => removed_count += count,
             Err(err) => failed.push(err),
         }
     }
-    drop(db_write);
 
     if let Some(first) = failed.first() {
         tracing::warn!(
@@ -1489,16 +1516,15 @@ async fn sync_local_cover_metadata_from_resolved(
     folders: &AudioFolders,
     library_root: Option<&Path>,
 ) -> Result<usize> {
-    let pending = {
-        let db_read = db.read().await;
+    let pending = db.read(|db| {
         resolved
             .into_iter()
             .map(|found| {
-                let stored = stored_local_file(&*db_read, found.owner_id)?;
+                let stored = stored_local_file(db, found.owner_id)?;
                 Ok(PendingCover { found, stored })
             })
-            .collect::<Result<Vec<_>>>()?
-    };
+            .collect::<Result<Vec<_>>>()
+    })?;
 
     let checked = file_work::map(pending, |PendingCover { found, stored }| {
         if found
@@ -1552,47 +1578,47 @@ async fn sync_local_cover_metadata_from_resolved(
         return Ok(0);
     }
 
-    let mut db_write = db.write().await;
-    let mut allowed = Vec::with_capacity(computed.len());
-    for c in computed {
-        if let Some(rejected) = &c.replaces {
-            let Some(dirs) = rejected.still_stands(&db_write, folders, library_root)? else {
-                continue;
-            };
-            if !Path::new(&c.path)
-                .parent()
-                .is_some_and(|dir| dirs.owns(dir))
-            {
-                continue;
+    let count = db
+        .write(|db| {
+            let mut allowed = Vec::with_capacity(computed.len());
+            for c in computed {
+                if let Some(rejected) = &c.replaces {
+                    let Some(dirs) = rejected.still_stands(db, folders, library_root)? else {
+                        continue;
+                    };
+                    if !Path::new(&c.path)
+                        .parent()
+                        .is_some_and(|dir| dirs.owns(dir))
+                    {
+                        continue;
+                    }
+                }
+                allowed.push(c);
             }
-        }
-        allowed.push(c);
-    }
-    let count = db_write.transaction_mut(|t| {
-        let mut count = 0;
-        for c in allowed {
-            // A release removed or locked since the scan read it, or whose local cover changed,
-            // keeps what it has.
-            if !local_cover_writable(t, c.owner_id, &c.owner_public_id)?
-                || stored_local_file(t, c.owner_id)? != c.stored
-            {
-                continue;
+            let mut count = 0;
+            for c in allowed {
+                // A release removed or locked since the scan read it, or whose local cover
+                // changed, keeps what it has.
+                if !local_cover_writable(db, c.owner_id, &c.owner_public_id)?
+                    || stored_local_file(db, c.owner_id)? != c.stored
+                {
+                    continue;
+                }
+                let cover = Cover {
+                    db_id: None,
+                    id: nanoid(),
+                    path: c.path,
+                    mime_type: c.mime_type,
+                    hash: c.hash,
+                    blurhash: c.blurhash,
+                    provider_id: None,
+                };
+                lyra_db::covers::upsert(db, c.owner_id, CoverSource::Local, cover)?;
+                count += 1;
             }
-            let cover = Cover {
-                db_id: None,
-                id: nanoid(),
-                path: c.path,
-                mime_type: c.mime_type,
-                hash: c.hash,
-                blurhash: c.blurhash,
-                provider_id: None,
-            };
-            lyra_db::covers::upsert(t, c.owner_id, CoverSource::Local, cover)?;
-            count += 1;
-        }
-        anyhow::Ok(count)
-    })?;
-    drop(db_write);
+            anyhow::Ok(count)
+        })
+        .await?;
 
     tracing::info!(count, "persisted release cover metadata");
     if let Some(first) = unreadable.first() {
@@ -1699,10 +1725,7 @@ mod tests {
     #[tokio::test]
     async fn recording_the_same_local_cover_twice_changes_nothing() -> anyhow::Result<()> {
         let db = lyra_db::DbAsync::new(new_test_db()?);
-        let release_id = {
-            let mut db_write = db.write().await;
-            insert_release(&mut db_write, "Release")?
-        };
+        let release_id = db.write(|db| insert_release(db, "Release")).await?;
         let cover_path = write_test_cover()?;
 
         let public_id = release_public_id(&db, release_id).await?;
@@ -1719,7 +1742,8 @@ mod tests {
     }
 
     async fn release_public_id(db: &lyra_db::DbAsync, release_id: DbId) -> anyhow::Result<String> {
-        Ok(lyra_db::releases::get_by_id(&*db.read().await, release_id)?
+        Ok(db
+            .read(|db| lyra_db::releases::get_by_id(db, release_id))?
             .expect("release exists")
             .id)
     }
@@ -1740,10 +1764,7 @@ mod tests {
     #[tokio::test]
     async fn resolved_covers_are_recorded_only_when_they_changed() -> anyhow::Result<()> {
         let db = lyra_db::DbAsync::new(new_test_db()?);
-        let release_id = {
-            let mut db_write = db.write().await;
-            insert_release(&mut db_write, "Release")?
-        };
+        let release_id = db.write(|db| insert_release(db, "Release")).await?;
         let root = tempfile::tempdir()?;
         let cover_path = root.path().join("cover.png");
         std_fs::write(&cover_path, PNG_1X1)?;
@@ -1759,9 +1780,13 @@ mod tests {
         };
 
         assert_eq!(sync().await?, 1);
-        let changes = db.stamp();
+        let changes = db.read(|db| db.catalog_stamp());
         assert_eq!(sync().await?, 0);
-        assert_eq!(db.stamp(), changes, "an unchanged cover takes no write");
+        assert_eq!(
+            db.read(|db| db.catalog_stamp()),
+            changes,
+            "an unchanged cover takes no write"
+        );
 
         std_fs::write(&cover_path, [PNG_1X1, b"changed"].concat())?;
         assert_eq!(sync().await?, 1);
@@ -1777,25 +1802,20 @@ mod tests {
     #[tokio::test]
     async fn a_local_cover_stays_off_an_id_reused_since_the_read() -> anyhow::Result<()> {
         let db = lyra_db::DbAsync::new(new_test_db()?);
-        let release_id = {
-            let mut db_write = db.write().await;
-            insert_release(&mut db_write, "Release")?
-        };
+        let release_id = db.write(|db| insert_release(db, "Release")).await?;
         let root = tempfile::tempdir()?;
         let cover_path = root.path().join("cover.png");
         std_fs::write(&cover_path, PNG_1X1)?;
         let found = found_cover(&db, release_id, &cover_path).await?;
         let public_id = found.owner_public_id.clone();
 
-        {
-            let mut db_write = db.write().await;
-            db_write.exec_mut(agdb::QueryBuilder::remove().ids(release_id).query())?;
-            let reused = insert_release(&mut db_write, "Reused")?;
-            assert_eq!(
-                reused, release_id,
-                "agdb hands the freed id to the next node"
-            );
-        }
+        db.write(|db| db.exec_mut(agdb::QueryBuilder::remove().ids(release_id).query()))
+            .await?;
+        let reused = db.write(|db| insert_release(db, "Reused")).await?;
+        assert_eq!(
+            reused, release_id,
+            "agdb hands the freed id to the next node"
+        );
 
         assert_eq!(
             sync_local_cover_metadata_from_resolved(
@@ -1809,7 +1829,8 @@ mod tests {
         );
         assert!(!upsert_local_cover_metadata(&db, release_id, &public_id, &cover_path).await?);
         assert!(
-            lyra_db::covers::get(&*db.read().await, release_id)?.is_none(),
+            db.read(|db| lyra_db::covers::get(db, release_id))?
+                .is_none(),
             "the new release took the old one's cover"
         );
         Ok(())
@@ -1818,23 +1839,21 @@ mod tests {
     #[tokio::test]
     async fn a_release_locked_since_the_read_keeps_its_covers() -> anyhow::Result<()> {
         let db = lyra_db::DbAsync::new(new_test_db()?);
-        let release_id = {
-            let mut db_write = db.write().await;
-            insert_release(&mut db_write, "Release")?
-        };
+        let release_id = db.write(|db| insert_release(db, "Release")).await?;
         let root = tempfile::tempdir()?;
         let cover_path = root.path().join("cover.png");
         std_fs::write(&cover_path, PNG_1X1)?;
         let found = found_cover(&db, release_id, &cover_path).await?;
         let public_id = found.owner_public_id.clone();
 
-        {
-            let mut db_write = db.write().await;
+        db.write(|db| -> anyhow::Result<()> {
             let mut release =
-                lyra_db::releases::get_by_id(&*db_write, release_id)?.expect("release exists");
+                lyra_db::releases::get_by_id(db, release_id)?.expect("release exists");
             release.locked = Some(true);
-            db_write.transaction_mut(|t| lyra_db::releases::update_in_transaction(t, &release))?;
-        }
+            lyra_db::releases::update(db, &release)?;
+            Ok(())
+        })
+        .await?;
 
         assert_eq!(
             sync_local_cover_metadata_from_resolved(
@@ -1847,17 +1866,17 @@ mod tests {
             0
         );
         assert!(!upsert_local_cover_metadata(&db, release_id, &public_id, &cover_path).await?);
-        assert!(lyra_db::covers::get(&*db.read().await, release_id)?.is_none());
+        assert!(
+            db.read(|db| lyra_db::covers::get(db, release_id))?
+                .is_none()
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn a_provider_cover_is_kept_beside_the_library_cover() -> anyhow::Result<()> {
         let db = lyra_db::DbAsync::new(new_test_db()?);
-        let release_id = {
-            let mut db_write = db.write().await;
-            insert_release(&mut db_write, "Release")?
-        };
+        let release_id = db.write(|db| insert_release(db, "Release")).await?;
         let root = tempfile::tempdir()?;
         let library_cover = root
             .path()
@@ -1877,14 +1896,14 @@ mod tests {
         };
         let mut saved = Vec::new();
         for _ in 0..2 {
-            let basis = {
-                let db_read = db.read().await;
-                let public_id = lyra_db::releases::get_by_id(&*db_read, release_id)?
-                    .expect("release exists")
-                    .id;
-                provider_sync_basis(&db_read, release_id, &public_id, false, replace)?
-                    .expect("replacing is allowed")
-            };
+            let basis = db
+                .read(|db| -> anyhow::Result<_> {
+                    let public_id = lyra_db::releases::get_by_id(db, release_id)?
+                        .expect("release exists")
+                        .id;
+                    provider_sync_basis(db, release_id, &public_id, false, replace)
+                })?
+                .expect("replacing is allowed");
             saved.push(
                 save_provider_cover(&db, &basis, &target_dir, "provider", &downloaded_cover())
                     .await?
@@ -1901,12 +1920,15 @@ mod tests {
         assert!(library_cover.is_file());
         assert!(!first.exists(), "the replaced provider file is discarded");
         assert!(second.is_file());
-        let db_read = db.read().await;
-        let local = lyra_db::covers::get_source(&*db_read, release_id, CoverSource::Local)?
-            .expect("the local cover stays recorded");
+        let (local, provider) = db.read(|db| -> anyhow::Result<_> {
+            Ok((
+                lyra_db::covers::get_source(db, release_id, CoverSource::Local)?,
+                lyra_db::covers::get_source(db, release_id, CoverSource::Provider)?,
+            ))
+        })?;
+        let local = local.expect("the local cover stays recorded");
         assert_eq!(PathBuf::from(local.path), library_cover);
-        let provider = lyra_db::covers::get_source(&*db_read, release_id, CoverSource::Provider)?
-            .expect("the provider cover is recorded");
+        let provider = provider.expect("the provider cover is recorded");
         assert_eq!(&PathBuf::from(&provider.path), second);
         assert_eq!(provider.provider_id.as_deref(), Some("provider"));
         Ok(())
@@ -1915,31 +1937,35 @@ mod tests {
     #[tokio::test]
     async fn a_locked_release_gets_no_local_cover_recorded() -> anyhow::Result<()> {
         let db = lyra_db::DbAsync::new(new_test_db()?);
-        let release_id = {
-            let mut db_write = db.write().await;
-            let release_id = insert_release(&mut db_write, "Release")?;
-            let mut release =
-                lyra_db::releases::get_by_id(&*db_write, release_id)?.expect("release exists");
-            release.locked = Some(true);
-            lyra_db::releases::update(&mut db_write, &release)?;
-            release_id
-        };
+        let release_id = db
+            .write(|db| -> anyhow::Result<_> {
+                let release_id = insert_release(db, "Release")?;
+                let mut release =
+                    lyra_db::releases::get_by_id(db, release_id)?.expect("release exists");
+                release.locked = Some(true);
+                lyra_db::releases::update(db, &release)?;
+                Ok(release_id)
+            })
+            .await?;
 
         assert!(
             record_local_release_cover(&db, &AudioFolders::default(), release_id, None)
                 .await?
                 .is_none()
         );
-        let db_read = db.read().await;
-        assert!(lyra_db::covers::sources(&*db_read, release_id)?.is_empty());
+        assert!(
+            db.read(|db| lyra_db::covers::sources(db, release_id))?
+                .is_empty()
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn provider_sync_records_only_while_its_basis_holds() -> anyhow::Result<()> {
         let db = lyra_db::DbAsync::new(new_test_db()?);
-        let release_id = insert_release(&mut *db.write().await, "Release")?;
-        let public_id = lyra_db::releases::get_by_id(&*db.read().await, release_id)?
+        let release_id = db.write(|db| insert_release(db, "Release")).await?;
+        let public_id = db
+            .read(|db| lyra_db::releases::get_by_id(db, release_id))?
             .expect("release exists")
             .id;
         let root = tempfile::tempdir()?;
@@ -1953,10 +1979,7 @@ mod tests {
         let basis = |options| {
             let db = db.clone();
             let public_id = public_id.clone();
-            async move {
-                let db_read = db.read().await;
-                provider_sync_basis(&db_read, release_id, &public_id, false, options)
-            }
+            async move { db.read(|db| provider_sync_basis(db, release_id, &public_id, false, options)) }
         };
         let save = |basis: ProviderSyncBasis| {
             let db = db.clone();
@@ -1967,14 +1990,8 @@ mod tests {
         };
 
         assert!(
-            provider_sync_basis(
-                &*db.read().await,
-                release_id,
-                &public_id,
-                true,
-                fetch_missing
-            )?
-            .is_none(),
+            db.read(|db| provider_sync_basis(db, release_id, &public_id, true, fetch_missing))?
+                .is_none(),
             "a local cover means no fetch"
         );
         assert!(
@@ -1996,13 +2013,14 @@ mod tests {
 
         // The release is locked while a replace is under way.
         let unlocked = basis(replace).await?.expect("replacing is allowed");
-        {
-            let mut db_write = db.write().await;
+        db.write(|db| -> anyhow::Result<()> {
             let mut release =
-                lyra_db::releases::get_by_id(&*db_write, release_id)?.expect("release exists");
+                lyra_db::releases::get_by_id(db, release_id)?.expect("release exists");
             release.locked = Some(true);
-            lyra_db::releases::update(&mut db_write, &release)?;
-        }
+            lyra_db::releases::update(db, &release)?;
+            Ok(())
+        })
+        .await?;
         assert!(save(unlocked).await?.is_none());
         assert!(basis(replace).await?.is_none());
         Ok(())
@@ -2010,23 +2028,23 @@ mod tests {
 
     /// A release whose local cover is recorded at `cover` and pinned, with the file removed.
     async fn pinned_local_cover(db: &lyra_db::DbAsync, cover: &Path) -> anyhow::Result<DbId> {
-        let release_id = insert_release(&mut *db.write().await, "Release")?;
+        let release_id = db.write(|db| insert_release(db, "Release")).await?;
         std_fs::create_dir_all(cover.parent().expect("parent"))?;
         std_fs::write(cover, PNG_1X1)?;
         let public_id = release_public_id(db, release_id).await?;
         upsert_local_cover_metadata(db, release_id, &public_id, cover).await?;
-        db.write().await.transaction_mut(|t| {
-            lyra_db::covers::select(t, release_id, Some(CoverSource::Local))
-        })?;
+        db.write(|db| lyra_db::covers::select(db, release_id, Some(CoverSource::Local)))
+            .await?;
         Ok(release_id)
     }
 
     async fn local_pin(db: &lyra_db::DbAsync, release_id: DbId) -> anyhow::Result<bool> {
-        let db_read = db.read().await;
-        Ok(
-            lyra_db::covers::get_source(&*db_read, release_id, CoverSource::Local)?.is_some()
-                && lyra_db::covers::selection(&*db_read, release_id)? == Some(CoverSource::Local),
-        )
+        db.read(|db| {
+            Ok(
+                lyra_db::covers::get_source(db, release_id, CoverSource::Local)?.is_some()
+                    && lyra_db::covers::selection(db, release_id)? == Some(CoverSource::Local),
+            )
+        })
     }
 
     #[tokio::test]
@@ -2084,7 +2102,7 @@ mod tests {
 
     /// A read file at `path` in the library, on a new track of `release`, which is returned.
     fn insert_library_track(
-        db: &mut agdb::DbAny,
+        db: &mut impl DbAccessMut,
         library: DbId,
         release: DbId,
         path: &Path,
@@ -2169,42 +2187,42 @@ mod tests {
             std_fs::create_dir_all(replacement.parent().expect("parent"))?;
             std_fs::write(&wrong, PNG_1X1)?;
             std_fs::write(&replacement, PNG_1X1)?;
-            let (library, release, other, set_a_track) = {
-                let mut db_write = db.write().await;
-                let library = lyra_db::test_db::insert_library(
-                    &mut db_write,
-                    "Music",
-                    root.path().to_str().expect("UTF-8 temp path"),
-                )?;
-                let release = insert_release(&mut db_write, "Release")?;
-                let other = insert_release(&mut db_write, "Other")?;
-                for owner in [release, other] {
-                    lyra_db::fixtures::connect(&mut db_write, library, owner)?;
-                }
-                let set_a_track = insert_library_track(
-                    &mut db_write,
-                    library,
-                    release,
-                    &root.path().join("Set/A/one.flac"),
-                )?;
-                insert_library_track(
-                    &mut db_write,
-                    library,
-                    release,
-                    &root.path().join("Disc/B/two.flac"),
-                )?;
-                insert_library_track(
-                    &mut db_write,
-                    library,
-                    other,
-                    &root.path().join("Set/C/three.flac"),
-                )?;
-                (library, release, other, set_a_track)
-            };
+            let (library, release, other, set_a_track) = db
+                .write(|db| -> anyhow::Result<_> {
+                    let library = lyra_db::test_db::insert_library(
+                        db,
+                        "Music",
+                        root.path().to_str().expect("UTF-8 temp path"),
+                    )?;
+                    let release = insert_release(db, "Release")?;
+                    let other = insert_release(db, "Other")?;
+                    for owner in [release, other] {
+                        lyra_db::fixtures::connect(db, library, owner)?;
+                    }
+                    let set_a_track = insert_library_track(
+                        db,
+                        library,
+                        release,
+                        &root.path().join("Set/A/one.flac"),
+                    )?;
+                    insert_library_track(
+                        db,
+                        library,
+                        release,
+                        &root.path().join("Disc/B/two.flac"),
+                    )?;
+                    insert_library_track(
+                        db,
+                        library,
+                        other,
+                        &root.path().join("Set/C/three.flac"),
+                    )?;
+                    Ok((library, release, other, set_a_track))
+                })
+                .await?;
             stored(&db, release, CoverSource::Local, &wrong).await?;
-            db.write().await.transaction_mut(|t| {
-                lyra_db::covers::select(t, release, Some(CoverSource::Local))
-            })?;
+            db.write(|db| lyra_db::covers::select(db, release, Some(CoverSource::Local)))
+                .await?;
             Ok(Self {
                 db,
                 root,
@@ -2218,12 +2236,10 @@ mod tests {
         }
 
         async fn local_path(&self) -> anyhow::Result<Option<PathBuf>> {
-            Ok(lyra_db::covers::get_source(
-                &*self.db.read().await,
-                self.release,
-                CoverSource::Local,
-            )?
-            .map(|cover| PathBuf::from(cover.path)))
+            Ok(self
+                .db
+                .read(|db| lyra_db::covers::get_source(db, self.release, CoverSource::Local))?
+                .map(|cover| PathBuf::from(cover.path)))
         }
 
         async fn resolve(&self) -> anyhow::Result<ResolvedCovers> {
@@ -2261,10 +2277,9 @@ mod tests {
     #[tokio::test]
     async fn per_release_recording_defers_a_replacement_too() -> anyhow::Result<()> {
         let split = SplitRelease::new().await?;
-        let folders = {
-            let db_read = split.db.read().await;
-            AudioFolders::of_library(&*db_read, split.library)?
-        };
+        let folders = split
+            .db
+            .read(|db| -> anyhow::Result<_> { AudioFolders::of_library(db, split.library) })?;
         let record = || {
             record_local_release_cover(&split.db, &folders, split.release, Some(split.root.path()))
         };
@@ -2288,12 +2303,17 @@ mod tests {
 
         // A merge brings the release a track on a disc that isn't mounted.
         let resolved = split.resolve().await?;
-        insert_library_track(
-            &mut *split.db.write().await,
-            split.library,
-            split.release,
-            &split.root.path().join("Unmounted/four.flac"),
-        )?;
+        split
+            .db
+            .write(|db| {
+                insert_library_track(
+                    db,
+                    split.library,
+                    split.release,
+                    &split.root.path().join("Unmounted/four.flac"),
+                )
+            })
+            .await?;
         split.persist(resolved).await?;
         assert_eq!(split.local_path().await?, Some(split.wrong.clone()));
 
@@ -2301,11 +2321,10 @@ mod tests {
         let split = SplitRelease::new().await?;
         std_fs::create_dir_all(split.root.path().join("Disc/B"))?;
         let resolved = split.resolve().await?;
-        lyra_db::fixtures::link_track(
-            &mut *split.db.write().await,
-            split.other,
-            split.set_a_track,
-        )?;
+        split
+            .db
+            .write(|db| lyra_db::fixtures::link_track(db, split.other, split.set_a_track))
+            .await?;
         split.persist(resolved).await?;
         assert_eq!(split.local_path().await?, Some(split.wrong.clone()));
         Ok(())
@@ -2321,36 +2340,32 @@ mod tests {
         std_fs::create_dir_all(cover.parent().expect("parent"))?;
         std_fs::write(&cover, PNG_1X1)?;
         std_fs::create_dir_all(root.path().join("Elsewhere"))?;
-        let (outer_library, release) = {
-            let mut db_write = db.write().await;
-            let inner_library = lyra_db::test_db::insert_library(
-                &mut db_write,
-                "Inner",
-                inner.to_str().expect("UTF-8 temp path"),
-            )?;
-            let outer_library = lyra_db::test_db::insert_library(
-                &mut db_write,
-                "Outer",
-                root.path().to_str().expect("UTF-8 temp path"),
-            )?;
-            let release = insert_release(&mut db_write, "Release")?;
-            for library in [inner_library, outer_library] {
-                lyra_db::fixtures::connect(&mut db_write, library, release)?;
-            }
-            insert_library_track(
-                &mut db_write,
-                inner_library,
-                release,
-                &inner.join("Album/one.flac"),
-            )?;
-            insert_library_track(
-                &mut db_write,
-                outer_library,
-                release,
-                &root.path().join("Elsewhere/two.flac"),
-            )?;
-            (outer_library, release)
-        };
+        let (outer_library, release) = db
+            .write(|db| -> anyhow::Result<_> {
+                let inner_library = lyra_db::test_db::insert_library(
+                    db,
+                    "Inner",
+                    inner.to_str().expect("UTF-8 temp path"),
+                )?;
+                let outer_library = lyra_db::test_db::insert_library(
+                    db,
+                    "Outer",
+                    root.path().to_str().expect("UTF-8 temp path"),
+                )?;
+                let release = insert_release(db, "Release")?;
+                for library in [inner_library, outer_library] {
+                    lyra_db::fixtures::connect(db, library, release)?;
+                }
+                insert_library_track(db, inner_library, release, &inner.join("Album/one.flac"))?;
+                insert_library_track(
+                    db,
+                    outer_library,
+                    release,
+                    &root.path().join("Elsewhere/two.flac"),
+                )?;
+                Ok((outer_library, release))
+            })
+            .await?;
         stored(&db, release, CoverSource::Local, &cover).await?;
 
         for scope in [LocalCoverScope::Every, LocalCoverScope::Rejected] {
@@ -2359,7 +2374,7 @@ mod tests {
                     .await?;
             persist_resolved_covers(&db, outer_library, Some(root.path()), resolved).await?;
             assert!(
-                lyra_db::covers::get_source(&*db.read().await, release, CoverSource::Local)?
+                db.read(|db| lyra_db::covers::get_source(db, release, CoverSource::Local))?
                     .is_some(),
                 "a folder this library has no entries for is no evidence"
             );
@@ -2385,26 +2400,27 @@ mod tests {
             let cover = root.path().join("Mix/cover.png");
             std_fs::create_dir_all(cover.parent().expect("parent"))?;
             std_fs::write(&cover, PNG_1X1)?;
-            let (library, winner, loser) = {
-                let mut db_write = db.write().await;
-                let library = lyra_db::test_db::insert_library(
-                    &mut db_write,
-                    "Music",
-                    root.path().to_str().expect("UTF-8 temp path"),
-                )?;
-                let winner = insert_release(&mut db_write, "Winner")?;
-                let loser = insert_release(&mut db_write, "Loser")?;
-                for (release, name) in [(winner, "one.flac"), (loser, "two.flac")] {
-                    lyra_db::fixtures::connect(&mut db_write, library, release)?;
-                    insert_library_track(
-                        &mut db_write,
-                        library,
-                        release,
-                        &root.path().join("Mix").join(name),
+            let (library, winner, loser) = db
+                .write(|db| -> anyhow::Result<_> {
+                    let library = lyra_db::test_db::insert_library(
+                        db,
+                        "Music",
+                        root.path().to_str().expect("UTF-8 temp path"),
                     )?;
-                }
-                (library, winner, loser)
-            };
+                    let winner = insert_release(db, "Winner")?;
+                    let loser = insert_release(db, "Loser")?;
+                    for (release, name) in [(winner, "one.flac"), (loser, "two.flac")] {
+                        lyra_db::fixtures::connect(db, library, release)?;
+                        insert_library_track(
+                            db,
+                            library,
+                            release,
+                            &root.path().join("Mix").join(name),
+                        )?;
+                    }
+                    Ok((library, winner, loser))
+                })
+                .await?;
             let public_id = release_public_id(&db, winner).await?;
             upsert_local_cover_metadata(&db, winner, &public_id, &cover).await?;
             Ok(Self {
@@ -2420,22 +2436,23 @@ mod tests {
 
         /// What a sync decides on before downloading, discounting the cover if the folders do.
         async fn basis(&self) -> anyhow::Result<ProviderSyncBasis> {
-            let db_read = self.db.read().await;
-            let folders = Arc::new(AudioFolders::of_library(&*db_read, self.library)?);
-            let tracks = lyra_db::tracks::get_direct(&db_read, self.winner)?;
-            let root = Some(self.root.path());
-            let dirs = cover_dirs_for_release(&db_read, &folders, self.winner, &tracks, root)?;
-            let rejected = rejected_local_file(&*db_read, self.winner, &dirs, &folders)?;
-            assert_eq!(rejected.as_deref(), Some(self.cover.as_path()));
-            Ok(provider_sync_basis(
-                &db_read,
-                self.winner,
-                &self.public_id,
-                false,
-                CoverSyncOptions::default(),
-            )?
-            .expect("no cover seen")
-            .discounting_local(DiscountedLocal::of(rejected, &folders, root)))
+            self.db.read(|db| {
+                let folders = Arc::new(AudioFolders::of_library(db, self.library)?);
+                let tracks = lyra_db::tracks::get_direct(db, self.winner)?;
+                let root = Some(self.root.path());
+                let dirs = cover_dirs_for_release(db, &folders, self.winner, &tracks, root)?;
+                let rejected = rejected_local_file(db, self.winner, &dirs, &folders)?;
+                assert_eq!(rejected.as_deref(), Some(self.cover.as_path()));
+                Ok(provider_sync_basis(
+                    db,
+                    self.winner,
+                    &self.public_id,
+                    false,
+                    CoverSyncOptions::default(),
+                )?
+                .expect("no cover seen")
+                .discounting_local(DiscountedLocal::of(rejected, &folders, root)))
+            })
         }
 
         async fn save(&self, basis: &ProviderSyncBasis) -> anyhow::Result<Option<PathBuf>> {
@@ -2451,13 +2468,15 @@ mod tests {
         }
 
         async fn merge(&self) -> anyhow::Result<()> {
-            self.db.write().await.transaction_mut(|t| {
-                crate::services::metadata::folding::merge_release_into_inside_tx(
-                    t,
-                    self.winner,
-                    self.loser,
-                )
-            })?;
+            self.db
+                .write(|db| {
+                    crate::services::metadata::folding::merge_release_into(
+                        db,
+                        self.winner,
+                        self.loser,
+                    )
+                })
+                .await?;
             Ok(())
         }
     }
@@ -2491,12 +2510,12 @@ mod tests {
 
         assert!(saved.is_none(), "the local cover is valid again");
         assert!(
-            lyra_db::covers::get_source(
-                &*disputed.db.read().await,
-                disputed.winner,
-                CoverSource::Provider
-            )?
-            .is_none()
+            disputed
+                .db
+                .read(|db| {
+                    lyra_db::covers::get_source(db, disputed.winner, CoverSource::Provider)
+                })?
+                .is_none()
         );
         Ok(())
     }
@@ -2508,56 +2527,52 @@ mod tests {
         let wrong = root.path().join("Mix/cover.png");
         std_fs::create_dir_all(wrong.parent().expect("parent"))?;
         std_fs::write(&wrong, PNG_1X1)?;
-        let (library, release) = {
-            let mut db_write = db.write().await;
-            let library = lyra_db::test_db::insert_library(
-                &mut db_write,
-                "Music",
-                root.path().to_str().expect("UTF-8 temp path"),
-            )?;
-            let release = insert_release(&mut db_write, "Release")?;
-            let other = insert_release(&mut db_write, "Other")?;
-            lyra_db::fixtures::connect(&mut db_write, library, release)?;
-            lyra_db::fixtures::connect(&mut db_write, library, other)?;
-            insert_library_track(
-                &mut db_write,
-                library,
-                release,
-                &root.path().join("Mix/one.flac"),
-            )?;
-            insert_library_track(
-                &mut db_write,
-                library,
-                other,
-                &root.path().join("Mix/two.flac"),
-            )?;
-            (library, release)
-        };
+        let (library, release) = db
+            .write(|db| -> anyhow::Result<_> {
+                let library = lyra_db::test_db::insert_library(
+                    db,
+                    "Music",
+                    root.path().to_str().expect("UTF-8 temp path"),
+                )?;
+                let release = insert_release(db, "Release")?;
+                let other = insert_release(db, "Other")?;
+                lyra_db::fixtures::connect(db, library, release)?;
+                lyra_db::fixtures::connect(db, library, other)?;
+                insert_library_track(db, library, release, &root.path().join("Mix/one.flac"))?;
+                insert_library_track(db, library, other, &root.path().join("Mix/two.flac"))?;
+                Ok((library, release))
+            })
+            .await?;
         stored(&db, release, CoverSource::Local, &wrong).await?;
         let judged = async || -> anyhow::Result<(AudioFolders, Option<RejectedLocalCover>)> {
-            let db_read = db.read().await;
-            let folders = AudioFolders::of_library(&*db_read, library)?;
-            let tracks = lyra_db::tracks::get_direct(&db_read, release)?;
-            let dirs =
-                cover_dirs_for_release(&db_read, &folders, release, &tracks, Some(root.path()))?;
-            let rejected = RejectedLocalCover::find(&*db_read, release, &dirs, &folders)?;
-            Ok((folders, rejected))
+            db.read(|db| {
+                let folders = AudioFolders::of_library(db, library)?;
+                let tracks = lyra_db::tracks::get_direct(db, release)?;
+                let dirs =
+                    cover_dirs_for_release(db, &folders, release, &tracks, Some(root.path()))?;
+                let rejected = RejectedLocalCover::find(db, release, &dirs, &folders)?;
+                Ok((folders, rejected))
+            })
         };
         let (folders, rejected) = judged().await?;
         let rejected = rejected.expect("the shared folder rejects the record");
 
         // A merge brings the release tracks on a disc that isn't mounted.
-        insert_library_track(
-            &mut *db.write().await,
-            library,
-            release,
-            &root.path().join("Unmounted/three.flac"),
-        )?;
+        db.write(|db| {
+            insert_library_track(
+                db,
+                library,
+                release,
+                &root.path().join("Unmounted/three.flac"),
+            )
+        })
+        .await?;
         let removed =
             drop_rejected_local_covers(&db, vec![rejected], &folders, Some(root.path())).await?;
         assert_eq!(removed, 0, "the new folder was never listed");
         assert!(
-            lyra_db::covers::get_source(&*db.read().await, release, CoverSource::Local)?.is_some()
+            db.read(|db| lyra_db::covers::get_source(db, release, CoverSource::Local))?
+                .is_some()
         );
 
         std_fs::create_dir_all(root.path().join("Unmounted"))?;
@@ -2588,7 +2603,8 @@ mod tests {
             .is_none()
         );
         assert!(
-            lyra_db::covers::sources(&*db.read().await, release_id)?.is_empty(),
+            db.read(|db| lyra_db::covers::sources(db, release_id))?
+                .is_empty(),
             "the record and its pin go"
         );
         Ok(())
@@ -2601,11 +2617,10 @@ mod tests {
         source: CoverSource,
         path: &Path,
     ) -> anyhow::Result<Cover> {
-        let mut db_write = db.write().await;
-        Ok(db_write
-            .transaction_mut(|t| {
+        Ok(db
+            .write(|db| {
                 lyra_db::covers::upsert(
-                    t,
+                    db,
                     owner,
                     source,
                     Cover {
@@ -2618,7 +2633,8 @@ mod tests {
                         provider_id: None,
                     },
                 )
-            })?
+            })
+            .await?
             .cover)
     }
 
@@ -2626,7 +2642,7 @@ mod tests {
         db: &lyra_db::DbAsync,
         owner: DbId,
     ) -> anyhow::Result<Option<CoverSource>> {
-        let sources = lyra_db::covers::sources(&*db.read().await, owner)?;
+        let sources = db.read(|db| lyra_db::covers::sources(db, owner))?;
         Ok(lyra_db::covers::shown(&sources).map(|sourced| sourced.source))
     }
 
@@ -2636,15 +2652,16 @@ mod tests {
         crate::services::testing::init_default_test_state()?;
         let dir = tempfile::tempdir()?;
         let db = lyra_db::DbAsync::new(new_test_db()?);
-        let (release, locked) = {
-            let mut db_write = db.write().await;
-            let release = insert_release(&mut db_write, "Album")?;
-            let locked = lyra_db::fixtures::insert_artist(&mut db_write, "Locked")?;
-            let mut artist = lyra_db::artists::get_by_id(&db_write, locked)?.expect("artist");
-            artist.locked = Some(true);
-            lyra_db::artists::update(&mut db_write, &artist)?;
-            (release, locked)
-        };
+        let (release, locked) = db
+            .write(|db| -> anyhow::Result<_> {
+                let release = insert_release(db, "Album")?;
+                let locked = lyra_db::fixtures::insert_artist(db, "Locked")?;
+                let mut artist = lyra_db::artists::get_by_id(db, locked)?.expect("artist");
+                artist.locked = Some(true);
+                lyra_db::artists::update(db, &artist)?;
+                Ok((release, locked))
+            })
+            .await?;
         let local = write_test_cover()?;
         stored(&db, release, CoverSource::Local, &local).await?;
         stored(
@@ -2690,25 +2707,26 @@ mod tests {
         crate::services::testing::init_default_test_state()?;
         let dir = tempfile::tempdir()?;
         let db = lyra_db::DbAsync::new(new_test_db()?);
-        let (library, release, unmounted, artist) = {
-            let mut db_write = db.write().await;
-            let library = lyra_db::test_db::insert_library(&mut db_write, "Music", "/music")?;
-            let release = insert_release(&mut db_write, "Album")?;
-            let unmounted = insert_release(&mut db_write, "Unmounted")?;
-            for owner in [release, unmounted] {
-                lyra_db::fixtures::connect(&mut db_write, library, owner)?;
-            }
-            let artist = lyra_db::fixtures::insert_artist(&mut db_write, "Artist")?;
-            lyra_db::fixtures::connect_credit(
-                &mut db_write,
-                release,
-                artist,
-                lyra_db::CreditType::Artist,
-                None,
-                0,
-            )?;
-            (library, release, unmounted, artist)
-        };
+        let (library, release, unmounted, artist) = db
+            .write(|db| -> anyhow::Result<_> {
+                let library = lyra_db::test_db::insert_library(db, "Music", "/music")?;
+                let release = insert_release(db, "Album")?;
+                let unmounted = insert_release(db, "Unmounted")?;
+                for owner in [release, unmounted] {
+                    lyra_db::fixtures::connect(db, library, owner)?;
+                }
+                let artist = lyra_db::fixtures::insert_artist(db, "Artist")?;
+                lyra_db::fixtures::connect_credit(
+                    db,
+                    release,
+                    artist,
+                    lyra_db::CreditType::Artist,
+                    None,
+                    0,
+                )?;
+                Ok((library, release, unmounted, artist))
+            })
+            .await?;
         let local = write_test_cover()?;
         stored(&db, release, CoverSource::Local, &local).await?;
         stored(
@@ -2752,10 +2770,9 @@ mod tests {
         dir: &Path,
         title: &str,
     ) -> anyhow::Result<(DbId, StoredCover)> {
-        let release = {
-            let mut db_write = db.write().await;
-            insert_release(&mut db_write, title)?
-        };
+        let release = db
+            .write(|db| -> anyhow::Result<_> { insert_release(db, title) })
+            .await?;
         stored(
             db,
             release,
@@ -2763,7 +2780,7 @@ mod tests {
             &dir.join(format!("{title}.png")),
         )
         .await?;
-        let candidates = StoredCover::candidates(&*db.read().await, release)?;
+        let candidates = db.read(|db| StoredCover::candidates(db, release))?;
         let mut stale = confirmed_stale(candidates).await?;
         assert_eq!(stale.len(), 1);
         Ok((release, stale.remove(0)))
@@ -2786,7 +2803,9 @@ mod tests {
         };
         apply_gone_covers(&db, DbId(0), gone).await;
 
-        let stored = lyra_db::covers::get(&*db.read().await, release)?.map(|cover| cover.path);
+        let stored = db
+            .read(|db| lyra_db::covers::get(db, release))?
+            .map(|cover| cover.path);
         assert_eq!(stored, Some(refreshed.to_string_lossy().into_owned()));
         let _ = std_fs::remove_file(found);
         let _ = std_fs::remove_file(refreshed);
@@ -2810,7 +2829,9 @@ mod tests {
         };
         apply_gone_covers(&db, DbId(0), gone).await;
 
-        let stored = lyra_db::covers::get(&*db.read().await, release)?.map(|cover| cover.path);
+        let stored = db
+            .read(|db| lyra_db::covers::get(db, release))?
+            .map(|cover| cover.path);
         assert_eq!(stored, Some(original.to_string_lossy().into_owned()));
         let _ = std_fs::remove_file(found);
         Ok(())
@@ -2833,10 +2854,15 @@ mod tests {
         };
 
         assert_eq!(apply_gone_covers(&db, DbId(0), gone).await, 1);
-        let db_read = db.read().await;
-        assert!(lyra_db::covers::get(&*db_read, removed)?.is_none());
+        let (removed, unreadable) = db.read(|db| -> anyhow::Result<_> {
+            Ok((
+                lyra_db::covers::get(db, removed)?,
+                lyra_db::covers::get(db, unreadable)?,
+            ))
+        })?;
+        assert!(removed.is_none());
         assert!(
-            lyra_db::covers::get(&*db_read, unreadable)?.is_some(),
+            unreadable.is_some(),
             "the stale cover stays for the next sync"
         );
         Ok(())

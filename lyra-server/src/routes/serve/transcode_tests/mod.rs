@@ -175,9 +175,8 @@ impl Library {
             "releases": [{ "key": "release", "title": "Release", "library": "music" }],
             "tracks": tracks,
         }))?;
-        let (seeded, _) = fixture
-            .in_directory(dir)
-            .seed(&mut *STATE.db.write().await)?;
+        let fixture = fixture.in_directory(dir);
+        let (seeded, _) = STATE.db.write(|db| fixture.seed(db)).await?;
         let ids = keys
             .into_iter()
             .map(|key| {

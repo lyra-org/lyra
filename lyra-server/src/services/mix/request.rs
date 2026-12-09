@@ -3,15 +3,14 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::{
     HashMap,
     HashSet,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use serde::Deserialize;
 
 use super::{
@@ -251,8 +250,8 @@ impl MixRequest {
     }
 }
 
-/// A seed as mixers receive it, resolved under one guard; its `DbId` is valid only under that
-/// guard, so handlers get its public `id`.
+/// A seed as mixers receive it, resolved in one read; its `DbId` is valid only in that
+/// read, so handlers get its public `id`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MixSeed {
     pub(crate) db_id: DbId,
@@ -262,7 +261,7 @@ pub(crate) struct MixSeed {
     pub(crate) exclude: bool,
 }
 
-/// The request's seeds resolved and checked under one guard.
+/// The request's seeds resolved and checked in one read.
 pub(super) struct ResolvedSeeds {
     pub(super) explicit: Vec<MixSeed>,
     /// The viewer's recent listens, most recent first, without the explicit track seeds.
@@ -271,7 +270,7 @@ pub(super) struct ResolvedSeeds {
 
 impl ResolvedSeeds {
     pub(super) fn resolve(
-        db: &DbAny,
+        db: &impl DbAccess,
         request: &MixRequest,
         viewer: &MixViewer,
     ) -> Result<Self, MixError> {
@@ -316,7 +315,7 @@ impl ResolvedSeeds {
     /// `DbId` was recycled since is not mixed from.
     pub(super) fn verify(
         &self,
-        db: &DbAny,
+        db: &impl DbAccess,
         request: &MixRequest,
         viewer: &MixViewer,
     ) -> Result<(), MixError> {
@@ -364,7 +363,7 @@ pub(super) fn requirements(request: &MixRequest, explicit: &[MixSeed]) -> MixReq
 }
 
 fn resolve_visible(
-    db: &DbAny,
+    db: &impl DbAccess,
     seed: &MixSeedRequest,
     viewer: &MixViewer,
 ) -> anyhow::Result<Option<MixSeed>> {

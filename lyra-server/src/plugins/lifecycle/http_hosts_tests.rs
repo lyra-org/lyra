@@ -211,7 +211,10 @@ async fn store_setting(id: &str, key: &str, value: &str) -> anyhow::Result<()> {
         .cloned()
         .context("the plugin declared its settings")?;
     let changes = validate_updates(&schema, &HashMap::from([(key.to_string(), value.into())]))?;
-    apply_updates(&mut *STATE.db.write().await, id, &schema, &changes)
+    STATE
+        .db
+        .write_outside_catalog(|db| apply_updates(db, id, &schema, &changes))
+        .await
 }
 
 #[tokio::test(flavor = "multi_thread")]

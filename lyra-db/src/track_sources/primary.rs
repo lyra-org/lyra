@@ -6,6 +6,8 @@
 //! Which of a track's sources is its primary: the one playback tries first and whose file's tags
 //! author the track's scanned metadata.
 
+use crate::DbAccessMut;
+
 use std::cmp::Ordering;
 
 use agdb::{
@@ -94,7 +96,7 @@ pub fn choose(contenders: &[Contender<'_>]) -> Option<usize> {
 /// Makes `source_db_id` its track's primary, pinned or not, and every other source of the track
 /// neither.
 pub fn mark(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     track_db_id: DbId,
     source_db_id: DbId,
     pinned: bool,
@@ -131,7 +133,10 @@ pub fn mark(
 
 /// Picks the track's primary again, as [`choose`] does, returning it with whether it changed;
 /// `None` for a track without sources.
-pub fn repick(db: &mut impl DbAccess, track_db_id: DbId) -> anyhow::Result<Option<(DbId, bool)>> {
+pub fn repick(
+    db: &mut impl DbAccessMut,
+    track_db_id: DbId,
+) -> anyhow::Result<Option<(DbId, bool)>> {
     let sources = of_track(db, track_db_id)?;
     let mut contenders = Vec::with_capacity(sources.len());
     for source in &sources {
@@ -164,7 +169,7 @@ pub fn repick(db: &mut impl DbAccess, track_db_id: DbId) -> anyhow::Result<Optio
 /// Picks the primary of each of `tracks` that still exists again, as [`repick`] does, and marks the
 /// files of a changed pick for the next sync to read, so its tags author the track's scanned
 /// metadata.
-pub fn repick_and_reread(db: &mut impl DbAccess, tracks: &[DbId]) -> anyhow::Result<()> {
+pub fn repick_and_reread(db: &mut impl DbAccessMut, tracks: &[DbId]) -> anyhow::Result<()> {
     let mut reread = Vec::new();
     for track in crate::graph::existing_ids(db, &crate::dedup_positive_ids(tracks), "Track")? {
         if let Some((primary, true)) = repick(db, track)? {
@@ -176,7 +181,7 @@ pub fn repick_and_reread(db: &mut impl DbAccess, tracks: &[DbId]) -> anyhow::Res
 
 /// Picks the primary again, as [`repick_and_reread`] does, of the tracks playing the sources
 /// that depend on `entries`, once whether those can play changed.
-pub fn repick_depending_on(db: &mut impl DbAccess, entries: &[DbId]) -> anyhow::Result<()> {
+pub fn repick_depending_on(db: &mut impl DbAccessMut, entries: &[DbId]) -> anyhow::Result<()> {
     let mut tracks = Vec::new();
     for &entry in entries {
         for source in super::depending_on(db, entry)? {

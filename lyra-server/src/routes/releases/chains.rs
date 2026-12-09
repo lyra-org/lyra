@@ -3,10 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 #[cfg(feature = "docgen")]
 use aide::transform::TransformOperation;
 use axum::{
@@ -72,7 +71,7 @@ pub(super) struct ReplaceReleaseChainsRequest {
 }
 
 /// The release `id` names, if it is one the principal can see.
-fn visible_release(db: &DbAny, principal: &Principal, id: &str) -> Result<DbId, AppError> {
+fn visible_release(db: &impl DbAccess, principal: &Principal, id: &str) -> Result<DbId, AppError> {
     let not_found = || AppError::not_found(format!("Release not found: {id}"));
     let release_db_id = lyra_db::lookup::find_node_id_by_id(db, id)?.ok_or_else(not_found)?;
     crate::services::auth::access::require_entity_accessible(
@@ -102,10 +101,12 @@ pub(super) async fn get_release_chains(
     Path(id): Path<String>,
 ) -> Result<Json<ReleaseChainsResponse>, AppError> {
     let principal = require_authenticated(bearer_credential(&headers)).await?;
-    let db = &*STATE.db.read().await;
-    let release_db_id = visible_release(db, &principal, &id)?;
-    let chains = lyra_db::chains::get_for_release(db, release_db_id)?;
-    Ok(Json(chains_response(chains::public_chains(db, chains)?)))
+    let chains = STATE.db.read(|db| -> Result<_, AppError> {
+        let release_db_id = visible_release(db, &principal, &id)?;
+        let chains = lyra_db::chains::get_for_release(db, release_db_id)?;
+        Ok(chains::public_chains(db, chains)?)
+    })?;
+    Ok(Json(chains_response(chains)))
 }
 
 pub(super) async fn replace_release_chains(
@@ -115,22 +116,24 @@ pub(super) async fn replace_release_chains(
 ) -> Result<Json<ReleaseChainsResponse>, AppError> {
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     require_permission(&principal, Permission::ManageMetadata)?;
-    let mut db = STATE.db.write().await;
-    let release_db_id = visible_release(&db, &principal, &id)?;
-
-    let chains =
-        chains::replace(&mut db, &principal, release_db_id, &request.chains).map_err(|error| {
-            match error {
-                ReplaceChainsError::ReleaseNotFound => {
-                    AppError::not_found(format!("Release not found: {id}"))
+    let chains = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let release_db_id = visible_release(db, &principal, &id)?;
+            chains::replace(db, &principal, release_db_id, &request.chains).map_err(|error| {
+                match error {
+                    ReplaceChainsError::ReleaseNotFound => {
+                        AppError::not_found(format!("Release not found: {id}"))
+                    }
+                    ReplaceChainsError::TrackNotOnRelease(track_id) => {
+                        AppError::bad_request(format!("track {track_id} is not on release {id}"))
+                    }
+                    ReplaceChainsError::Internal(error) => error.into(),
+                    error => AppError::bad_request(error.to_string()),
                 }
-                ReplaceChainsError::TrackNotOnRelease(track_id) => {
-                    AppError::bad_request(format!("track {track_id} is not on release {id}"))
-                }
-                ReplaceChainsError::Internal(error) => error.into(),
-                error => AppError::bad_request(error.to_string()),
-            }
-        })?;
+            })
+        })
+        .await?;
     Ok(Json(chains_response(chains)))
 }
 
@@ -238,79 +241,81 @@ mod tests {
     /// Urn, whose "Libera" parts make a chain, beside another release in the same library.
     async fn fixture() -> anyhow::Result<Fixture> {
         init_library_test_state(std::path::PathBuf::from(".")).await?;
-        let (users, release, tracks, other_track, hidden_track) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let role = format!("chain-manager-{}", nanoid());
-            lyra_db::roles::create(
-                &mut db,
-                &lyra_db::roles::Role {
-                    db_id: None,
-                    id: nanoid(),
-                    name: role.clone(),
-                    permissions: vec![lyra_db::Permission::ManageMetadata],
-                },
-            )?;
-            let library = insert_library(&mut db, "Chains", "/tmp/lyra-route-chains")?;
-            let mut users = Vec::new();
-            for name in ["chain-manager", "chain-viewer", "chain-outsider"] {
-                users.push(lyra_db::users::create(
-                    &mut db,
-                    &lyra_db::fixtures::test_user(name)?,
-                )?);
-            }
-            lyra_db::roles::ensure_user_has_role(&mut db, users[0], &role)?;
-            for &user in &users[..2] {
-                lyra_db::libraries::grant_access(
-                    &mut db,
-                    user,
-                    library,
-                    lyra_db::libraries::AccessKind::ReadWrite,
+        let (users, release, tracks, other_track, hidden_track) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let role = format!("chain-manager-{}", nanoid());
+                lyra_db::roles::create(
+                    db,
+                    &lyra_db::roles::Role {
+                        db_id: None,
+                        id: nanoid(),
+                        name: role.clone(),
+                        permissions: vec![lyra_db::Permission::ManageMetadata],
+                    },
                 )?;
-            }
+                let library = insert_library(db, "Chains", "/tmp/lyra-route-chains")?;
+                let mut users = Vec::new();
+                for name in ["chain-manager", "chain-viewer", "chain-outsider"] {
+                    users.push(lyra_db::users::create(
+                        db,
+                        &lyra_db::fixtures::test_user(name)?,
+                    )?);
+                }
+                lyra_db::roles::ensure_user_has_role(db, users[0], &role)?;
+                for &user in &users[..2] {
+                    lyra_db::libraries::grant_access(
+                        db,
+                        user,
+                        library,
+                        lyra_db::libraries::AccessKind::ReadWrite,
+                    )?;
+                }
 
-            let public_id = |db: &agdb::DbAny, id| -> anyhow::Result<String> {
-                Ok(lyra_db::lookup::find_id_by_db_id(db, id)?.expect("public id"))
-            };
-            let urn = insert_release(&mut db, "Urn")?;
-            let portal = insert_release(&mut db, "Portal of I")?;
-            let mut tracks = Vec::new();
-            for (number, title) in [
-                "Libera (Part I) – Saturnine Spheres",
-                "Libera (Part II) – Ascent of Burning Moths",
-                "Eyrie",
-                "Urn (Part I) – And Within the Void We Are Breathless",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let track_db_id = insert_track(&mut db, title)?;
-                let mut track = lyra_db::tracks::get_by_id(&*db, track_db_id)?.expect("track");
-                track.disc = Some(1);
-                track.track = Some(number as u32 + 1);
-                lyra_db::tracks::update(&mut db, &track)?;
-                lyra_db::releases::link_track(&mut *db, urn, track_db_id)?;
-                tracks.push(public_id(&db, track_db_id)?);
-            }
-            let other = insert_track(&mut db, "Tapestry of the Starless Abstract")?;
-            lyra_db::releases::link_track(&mut *db, portal, other)?;
-            for release in [urn, portal] {
-                lyra_db::graph::ensure_owned_edge(&mut *db, library, release)?;
-            }
-            let private =
-                insert_library(&mut db, "Private Chains", "/tmp/lyra-route-chains-private")?;
-            let sealed = insert_release(&mut db, "Sealed")?;
-            let hidden = insert_track(&mut db, "Sealed Track")?;
-            lyra_db::releases::link_track(&mut *db, sealed, hidden)?;
-            lyra_db::graph::ensure_owned_edge(&mut *db, private, sealed)?;
-            (
-                users,
-                public_id(&db, urn)?,
-                tracks,
-                public_id(&db, other)?,
-                public_id(&db, hidden)?,
-            )
-        };
+                let public_id = |db: &lyra_db::DbWrite<'_, '_>, id| -> anyhow::Result<String> {
+                    Ok(lyra_db::lookup::find_id_by_db_id(db, id)?.expect("public id"))
+                };
+                let urn = insert_release(db, "Urn")?;
+                let portal = insert_release(db, "Portal of I")?;
+                let mut tracks = Vec::new();
+                for (number, title) in [
+                    "Libera (Part I) – Saturnine Spheres",
+                    "Libera (Part II) – Ascent of Burning Moths",
+                    "Eyrie",
+                    "Urn (Part I) – And Within the Void We Are Breathless",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let track_db_id = insert_track(db, title)?;
+                    let mut track = lyra_db::tracks::get_by_id(db, track_db_id)?.expect("track");
+                    track.disc = Some(1);
+                    track.track = Some(number as u32 + 1);
+                    lyra_db::tracks::update(db, &track)?;
+                    lyra_db::releases::link_track(db, urn, track_db_id)?;
+                    tracks.push(public_id(db, track_db_id)?);
+                }
+                let other = insert_track(db, "Tapestry of the Starless Abstract")?;
+                lyra_db::releases::link_track(db, portal, other)?;
+                for release in [urn, portal] {
+                    lyra_db::graph::ensure_owned_edge(db, library, release)?;
+                }
+                let private =
+                    insert_library(db, "Private Chains", "/tmp/lyra-route-chains-private")?;
+                let sealed = insert_release(db, "Sealed")?;
+                let hidden = insert_track(db, "Sealed Track")?;
+                lyra_db::releases::link_track(db, sealed, hidden)?;
+                lyra_db::graph::ensure_owned_edge(db, private, sealed)?;
+                Ok((
+                    users,
+                    public_id(db, urn)?,
+                    tracks,
+                    public_id(db, other)?,
+                    public_id(db, hidden)?,
+                ))
+            })
+            .await?;
         Ok(Fixture {
             routes: Router::new()
                 .nest("/releases", release_routes())

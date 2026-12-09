@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use agdb::{
     DbId,
     QueryId,
@@ -444,7 +446,7 @@ fn now_ms() -> u64 {
 }
 
 /// The user an `owner_id` filter names.
-fn resolve_owner_filter(db: &agdb::DbAny, owner_id: &str) -> Result<DbId, AppError> {
+fn resolve_owner_filter(db: &impl DbAccess, owner_id: &str) -> Result<DbId, AppError> {
     crate::services::auth::accounts::get_by_public_id(db, owner_id)?
         .and_then(|user| user.db_id)
         .ok_or_else(|| AppError::not_found(format!("User not found: {owner_id}")))
@@ -452,7 +454,7 @@ fn resolve_owner_filter(db: &agdb::DbAny, owner_id: &str) -> Result<DbId, AppErr
 
 /// The response to a playlist write that applied nothing.
 fn playlist_error(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     error: playlists::PlaylistError,
 ) -> AppError {
@@ -501,7 +503,10 @@ fn invalid_request(err: anyhow::Error) -> AppError {
     }
 }
 
-fn resolve_owner_id(db: &agdb::DbAny, owner_db_id: Option<DbId>) -> anyhow::Result<Option<String>> {
+fn resolve_owner_id(
+    db: &impl DbAccess,
+    owner_db_id: Option<DbId>,
+) -> anyhow::Result<Option<String>> {
     match owner_db_id {
         Some(db_id) => lyra_db::lookup::find_id_by_db_id(db, db_id),
         None => Ok(None),
@@ -537,7 +542,7 @@ fn playlist_to_response(
 
 /// Summary for a single playlist, for the handlers that return one.
 fn playlist_summary(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     playlist_db_id: DbId,
 ) -> anyhow::Result<playlists::PlaylistSummary> {
@@ -563,7 +568,7 @@ fn require_visible_playlist(
     Err(AppError::not_found(format!("not found: {id}")))
 }
 
-/// Resolves `id` to a playlist the principal owns, under the guard that acts on it: 404 when
+/// Resolves `id` to a playlist the principal owns, in the write that acts on it: 404 when
 /// they can't see it, 403 when it is another user's they can.
 fn require_owned_playlist(
     db: &impl lyra_db::DbAccess,
@@ -577,7 +582,7 @@ fn require_owned_playlist(
     Ok(playlist_db_id)
 }
 
-/// Resolves `id` to a playlist the principal may delete, under the guard that deletes it: 404
+/// Resolves `id` to a playlist the principal may delete, in the write that deletes it: 404
 /// when they can't see it, 403 when it is another user's they can.
 fn require_deletable_playlist(
     db: &impl lyra_db::DbAccess,
@@ -592,7 +597,7 @@ fn require_deletable_playlist(
 }
 
 fn build_track_response_unchecked(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     track: TrackResponse,
     track_db_id: DbId,
     entry_id: String,
@@ -628,7 +633,7 @@ fn build_track_response_unchecked(
 }
 
 fn build_track_response(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     track: TrackResponse,
     track_db_id: DbId,
@@ -653,7 +658,7 @@ fn build_track_response(
 }
 
 fn build_tracks(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     playlist_db_id: DbId,
     inc: PlaylistInc,
@@ -668,7 +673,7 @@ fn build_tracks(
 
 /// The entries a write left, with the playlist's revision after it.
 fn entries_response(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     playlist_db_id: DbId,
     entries: Vec<playlists::PlaylistTrackLink>,
@@ -682,7 +687,7 @@ fn entries_response(
 /// The entries as items, leaving out those whose track is gone; the items of tracks hidden from
 /// the principal are unavailable.
 fn entry_responses(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     entries: Vec<playlists::PlaylistTrackLink>,
     inc: PlaylistInc,
@@ -726,22 +731,27 @@ async fn create_playlist(
         .transpose()?;
 
     let now = now_ms();
-    let mut db = STATE.db.write().await;
-    let user_db_id = principal.require(&db)?;
-    let (_, created) = playlists::create(
-        &mut db,
-        &playlists::CreatePlaylistRequest {
-            user_db_id,
-            name: request.name,
-            description: request.description,
-            is_public: request.is_public,
-            created_at_ms: Some(now),
-            updated_at_ms: Some(now),
-            track_db_ids: Vec::new(),
-            request_id,
-        },
-    )
-    .map_err(|err| playlist_error(&db, &principal, err))?;
+    let created = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let user_db_id = principal.require(db)?;
+            let (_, created) = playlists::create(
+                db,
+                &playlists::CreatePlaylistRequest {
+                    user_db_id,
+                    name: request.name,
+                    description: request.description,
+                    is_public: request.is_public,
+                    created_at_ms: Some(now),
+                    updated_at_ms: Some(now),
+                    track_db_ids: Vec::new(),
+                    request_id,
+                },
+            )
+            .map_err(|err| playlist_error(db, &principal, err))?;
+            Ok(created)
+        })
+        .await?;
 
     Ok((
         StatusCode::CREATED,
@@ -763,7 +773,7 @@ async fn check_playlists(
         &headers,
         request.track_ids,
         "playlist check",
-        playlists::holding_playlists,
+        |db, principal, track_db_ids| playlists::holding_playlists(db, principal, track_db_ids),
     )
     .await?
     .into_iter()
@@ -791,70 +801,72 @@ async fn get_playlists(
     let page_request = page.resolve();
     let sort = parse_playlist_sort_specs(sort_by, sort_order)?;
 
-    let db = &*STATE.db.read().await;
-    let owner = owner_id
-        .as_deref()
-        .map(|owner_id| resolve_owner_filter(db, owner_id))
-        .transpose()?;
-    let (playlists, mut summaries) = playlists::list_visible(
-        db,
-        &principal,
-        playlists::PlaylistFilter {
-            owner,
-            favorite,
-            ..playlists::PlaylistFilter::default()
-        },
-        &sort,
-        search_term.as_deref(),
-    )
-    .map_err(invalid_request)?;
-    let page = page_request.slice(playlists);
+    let page = STATE.db.read(|db| -> Result<_, AppError> {
+        let owner = owner_id
+            .as_deref()
+            .map(|owner_id| resolve_owner_filter(db, owner_id))
+            .transpose()?;
+        let (playlists, mut summaries) = playlists::list_visible(
+            db,
+            &principal,
+            playlists::PlaylistFilter {
+                owner,
+                favorite,
+                ..playlists::PlaylistFilter::default()
+            },
+            &sort,
+            search_term.as_deref(),
+        )
+        .map_err(invalid_request)?;
+        let page = page_request.slice(playlists);
 
-    let playlist_db_ids = page
-        .items
-        .iter()
-        .filter_map(|playlist| playlist.db_id.clone().map(DbId::from))
-        .collect::<Vec<_>>();
-    // The sort pass already summarised these unless it sorted on a field that
-    // did not need them.
-    if !playlist_db_ids.iter().all(|id| summaries.contains_key(id)) {
-        summaries = playlists::summaries(db, &principal, &playlist_db_ids)?;
-    }
-    let mut owners = playlists::owner_ids(db, &playlist_db_ids)?;
-    let covers = if inc.covers {
-        let targets = page
+        let playlist_db_ids = page
             .items
             .iter()
-            .map(CoverTarget::Playlist)
+            .filter_map(|playlist| playlist.db_id.clone().map(DbId::from))
             .collect::<Vec<_>>();
-        route_covers::resolve_principal_covers(db, &principal, &targets)?
-    } else {
-        HashMap::new()
-    };
-
-    let page = page.try_map_items(|playlists| {
-        let mut items = Vec::with_capacity(playlists.len());
-        for playlist in playlists {
-            let playlist_db_id: DbId = playlist
-                .db_id
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("playlist missing db_id"))?
-                .into();
-            let tracks = if inc.tracks {
-                Some(build_tracks(db, &principal, playlist_db_id, inc)?)
-            } else {
-                None
-            };
-            let cover = route_covers::cover_field(&covers, inc.covers, Some(playlist_db_id));
-            items.push(playlist_to_response(
-                playlist,
-                tracks,
-                cover,
-                owners.remove(&playlist_db_id),
-                summaries.get(&playlist_db_id).copied().unwrap_or_default(),
-            ));
+        // The sort pass already summarised these unless it sorted on a field that
+        // did not need them.
+        if !playlist_db_ids.iter().all(|id| summaries.contains_key(id)) {
+            summaries = playlists::summaries(db, &principal, &playlist_db_ids)?;
         }
-        Ok::<_, AppError>(items)
+        let mut owners = playlists::owner_ids(db, &playlist_db_ids)?;
+        let covers = if inc.covers {
+            let targets = page
+                .items
+                .iter()
+                .map(CoverTarget::Playlist)
+                .collect::<Vec<_>>();
+            route_covers::resolve_principal_covers(db, &principal, &targets)?
+        } else {
+            HashMap::new()
+        };
+
+        let page = page.try_map_items(|playlists| {
+            let mut items = Vec::with_capacity(playlists.len());
+            for playlist in playlists {
+                let playlist_db_id: DbId = playlist
+                    .db_id
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("playlist missing db_id"))?
+                    .into();
+                let tracks = if inc.tracks {
+                    Some(build_tracks(db, &principal, playlist_db_id, inc)?)
+                } else {
+                    None
+                };
+                let cover = route_covers::cover_field(&covers, inc.covers, Some(playlist_db_id));
+                items.push(playlist_to_response(
+                    playlist,
+                    tracks,
+                    cover,
+                    owners.remove(&playlist_db_id),
+                    summaries.get(&playlist_db_id).copied().unwrap_or_default(),
+                ));
+            }
+            Ok::<_, AppError>(items)
+        })?;
+        Ok(page)
     })?;
 
     Ok(Json(page))
@@ -868,41 +880,43 @@ async fn get_playlist(
     let principal = require_principal(bearer_credential(&headers)).await?;
     let inc = parse_inc(query.inc)?;
 
-    let db = &*STATE.db.read().await;
-    let playlist_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
-        .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
-    let playlist = lyra_db::playlists::get_by_id(db, playlist_db_id)?
-        .ok_or_else(|| AppError::not_found(format!("Playlist not found: {}", id)))?;
+    let response = STATE.db.read(|db| -> Result<_, AppError> {
+        let playlist_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
+            .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
+        let playlist = lyra_db::playlists::get_by_id(db, playlist_db_id)?
+            .ok_or_else(|| AppError::not_found(format!("Playlist not found: {}", id)))?;
 
-    // Check access: owner or public
-    let owner_db_id = playlists::get_owner(db, QueryId::Id(playlist_db_id))?;
-    if !crate::services::auth::access::playlist_accessible(db, &principal, playlist_db_id)? {
-        return Err(AppError::not_found(format!("Playlist not found: {}", id)));
-    }
+        // Check access: owner or public
+        let owner_db_id = playlists::get_owner(db, QueryId::Id(playlist_db_id))?;
+        if !crate::services::auth::access::playlist_accessible(db, &principal, playlist_db_id)? {
+            return Err(AppError::not_found(format!("Playlist not found: {}", id)));
+        }
 
-    let tracks = if inc.tracks {
-        Some(build_tracks(db, &principal, playlist_db_id, inc)?)
-    } else {
-        None
-    };
-    let cover = if inc.covers {
-        let covers = route_covers::resolve_principal_covers(
-            db,
-            &principal,
-            &[CoverTarget::Playlist(&playlist)],
-        )?;
-        route_covers::cover_field(&covers, true, Some(playlist_db_id))
-    } else {
-        None
-    };
+        let tracks = if inc.tracks {
+            Some(build_tracks(db, &principal, playlist_db_id, inc)?)
+        } else {
+            None
+        };
+        let cover = if inc.covers {
+            let covers = route_covers::resolve_principal_covers(
+                db,
+                &principal,
+                &[CoverTarget::Playlist(&playlist)],
+            )?;
+            route_covers::cover_field(&covers, true, Some(playlist_db_id))
+        } else {
+            None
+        };
 
-    Ok(Json(playlist_to_response(
-        playlist,
-        tracks,
-        cover,
-        resolve_owner_id(db, owner_db_id)?,
-        playlist_summary(db, &principal, playlist_db_id)?,
-    )))
+        Ok(playlist_to_response(
+            playlist,
+            tracks,
+            cover,
+            resolve_owner_id(db, owner_db_id)?,
+            playlist_summary(db, &principal, playlist_db_id)?,
+        ))
+    })?;
+    Ok(Json(response))
 }
 
 async fn update_playlist(
@@ -912,22 +926,26 @@ async fn update_playlist(
 ) -> Result<Json<PlaylistResponse>, AppError> {
     let principal = require_principal(bearer_credential(&headers)).await?;
 
-    let mut db = STATE.db.write().await;
-    let playlist_db_id = require_owned_playlist(&db, &principal, &id)?;
-    let playlist = playlists::update(
-        &mut db,
-        &playlists::UpdatePlaylistRequest {
-            playlist_id: QueryId::Id(playlist_db_id),
-            name: request.name,
-            description: request.description,
-            is_public: request.is_public,
-            updated_at_ms: Some(now_ms()),
-        },
-    )
-    .map_err(|err| AppError::bad_request(err.to_string()))?
-    .ok_or_else(|| AppError::not_found(format!("Playlist not found: {}", id)))?;
-
-    let summary = playlist_summary(&db, &principal, playlist_db_id)?;
+    let (playlist, summary) = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let playlist_db_id = require_owned_playlist(db, &principal, &id)?;
+            let playlist = playlists::update(
+                db,
+                &playlists::UpdatePlaylistRequest {
+                    playlist_id: QueryId::Id(playlist_db_id),
+                    name: request.name,
+                    description: request.description,
+                    is_public: request.is_public,
+                    updated_at_ms: Some(now_ms()),
+                },
+            )
+            .map_err(|err| AppError::bad_request(err.to_string()))?
+            .ok_or_else(|| AppError::not_found(format!("Playlist not found: {}", id)))?;
+            let summary = playlist_summary(db, &principal, playlist_db_id)?;
+            Ok((playlist, summary))
+        })
+        .await?;
     Ok(Json(playlist_to_response(
         playlist,
         None,
@@ -944,15 +962,15 @@ async fn delete_playlist(
 ) -> Result<StatusCode, AppError> {
     let principal = require_principal(bearer_credential(&headers)).await?;
 
-    let mut db = STATE.db.write().await;
-    let playlist_db_id = require_deletable_playlist(&db, &principal, &id)?;
-    playlists::delete(
-        &mut db,
-        QueryId::Id(playlist_db_id),
-        query.expected_revision,
-    )
-    .map_err(|err| playlist_error(&db, &principal, err))?
-    .ok_or_else(|| AppError::not_found(format!("Playlist not found: {}", id)))?;
+    STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let playlist_db_id = require_deletable_playlist(db, &principal, &id)?;
+            playlists::delete(db, QueryId::Id(playlist_db_id), query.expected_revision)
+                .map_err(|err| playlist_error(db, &principal, err))?
+                .ok_or_else(|| AppError::not_found(format!("Playlist not found: {}", id)))
+        })
+        .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -970,19 +988,23 @@ async fn add_playlist_tracks(
         .transpose()?;
     playlists::check_added_track_count(request.track_ids.len())?;
 
-    let mut db = STATE.db.write().await;
-    let playlist_db_id = require_owned_playlist(&db, &principal, &id)?;
-    let added = playlists::add_tracks_for_principal(
-        &mut db,
-        &principal,
-        playlist_db_id,
-        &request.track_ids,
-        request.position,
-        request_id.as_ref(),
-    )
-    .map_err(|err| playlist_error(&db, &principal, err))?;
+    STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let playlist_db_id = require_owned_playlist(db, &principal, &id)?;
+            let added = playlists::add_tracks_for_principal(
+                db,
+                &principal,
+                playlist_db_id,
+                &request.track_ids,
+                request.position,
+                request_id.as_ref(),
+            )
+            .map_err(|err| playlist_error(db, &principal, err))?;
 
-    entries_response(&db, &principal, playlist_db_id, added)
+            entries_response(db, &principal, playlist_db_id, added)
+        })
+        .await
 }
 
 async fn remove_playlist_entries(
@@ -997,49 +1019,56 @@ async fn remove_playlist_entries(
     }
     playlists::check_id_count("entry ids", entry_ids.len())?;
 
-    let mut db = STATE.db.write().await;
-    let playlist_db_id = require_owned_playlist(&db, &principal, &id)?;
+    STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let playlist_db_id = require_owned_playlist(db, &principal, &id)?;
 
-    let removed_tracks =
-        playlists::remove_tracks(&mut db, playlist_db_id, &entry_ids).map_err(|err| {
-            let message = err.to_string();
-            if message.starts_with("playlist entry not found") {
-                AppError::not_found(message)
-            } else {
-                invalid_request(err)
+            let removed_tracks =
+                playlists::remove_tracks(db, playlist_db_id, &entry_ids).map_err(|err| {
+                    let message = err.to_string();
+                    if message.starts_with("playlist entry not found") {
+                        AppError::not_found(message)
+                    } else {
+                        invalid_request(err)
+                    }
+                })?;
+
+            let mut tracks = Vec::with_capacity(removed_tracks.len());
+            for playlist_track in &removed_tracks {
+                tracks.push(
+                    lyra_db::tracks::get_by_id(db, playlist_track.track_db_id)?.ok_or_else(
+                        || {
+                            AppError::from(anyhow::anyhow!(
+                                "removed playlist entry '{}' references missing track {}",
+                                playlist_track.entry_id,
+                                playlist_track.track_db_id.0
+                            ))
+                        },
+                    )?,
+                );
             }
-        })?;
-
-    let mut tracks = Vec::with_capacity(removed_tracks.len());
-    for playlist_track in &removed_tracks {
-        tracks.push(
-            lyra_db::tracks::get_by_id(&db, playlist_track.track_db_id)?.ok_or_else(|| {
-                AppError::from(anyhow::anyhow!(
-                    "removed playlist entry '{}' references missing track {}",
+            let responses = TrackChains::responses(db, tracks)?;
+            let mut removed = Vec::with_capacity(responses.len());
+            for (playlist_track, track) in removed_tracks.into_iter().zip(responses) {
+                removed.push(build_track_response(
+                    db,
+                    &principal,
+                    track,
+                    playlist_track.track_db_id,
                     playlist_track.entry_id,
-                    playlist_track.track_db_id.0
-                ))
-            })?,
-        );
-    }
-    let responses = TrackChains::responses(&db, tracks)?;
-    let mut removed = Vec::with_capacity(responses.len());
-    for (playlist_track, track) in removed_tracks.into_iter().zip(responses) {
-        removed.push(build_track_response(
-            &db,
-            &principal,
-            track,
-            playlist_track.track_db_id,
-            playlist_track.entry_id,
-            playlist_track.position,
-            PlaylistInc::TRACKS_ONLY,
-        )?);
-    }
+                    playlist_track.position,
+                    PlaylistInc::TRACKS_ONLY,
+                )?);
+            }
 
-    Ok(Json(PlaylistEntriesResponse {
-        revision: lyra_db::playlists::revision(&*db, playlist_db_id)?,
-        items: removed,
-    }))
+            Ok(PlaylistEntriesResponse {
+                revision: lyra_db::playlists::revision(db, playlist_db_id)?,
+                items: removed,
+            })
+        })
+        .await
+        .map(Json)
 }
 
 async fn remove_playlist_tracks(
@@ -1064,19 +1093,25 @@ async fn move_playlist_track(
 ) -> Result<Json<PlaylistEntriesResponse>, AppError> {
     let principal = require_principal(bearer_credential(&headers)).await?;
 
-    let mut db = STATE.db.write().await;
-    let playlist_db_id = require_owned_playlist(&db, &principal, &id)?;
-    playlists::move_track(&mut db, playlist_db_id, &entry_id, request.position).map_err(|err| {
-        let message = err.to_string();
-        if message.starts_with("playlist entry not found") {
-            AppError::not_found(message)
-        } else {
-            AppError::from(err)
-        }
-    })?;
+    STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let playlist_db_id = require_owned_playlist(db, &principal, &id)?;
+            playlists::move_track(db, playlist_db_id, &entry_id, request.position).map_err(
+                |err| {
+                    let message = err.to_string();
+                    if message.starts_with("playlist entry not found") {
+                        AppError::not_found(message)
+                    } else {
+                        AppError::from(err)
+                    }
+                },
+            )?;
 
-    let entries = playlists::get_tracks(&db, QueryId::Id(playlist_db_id))?;
-    entries_response(&db, &principal, playlist_db_id, entries)
+            let entries = playlists::get_tracks(db, QueryId::Id(playlist_db_id))?;
+            entries_response(db, &principal, playlist_db_id, entries)
+        })
+        .await
 }
 
 #[cfg(feature = "docgen")]
@@ -1208,10 +1243,8 @@ pub(crate) fn playlist_openapi_routes() -> aide::axum::ApiRouter {
 
 #[cfg(test)]
 mod tests {
-    use agdb::{
-        DbAny,
-        DbId,
-    };
+    use agdb::DbId;
+    use lyra_db::DbAccessMut;
 
     use super::UpdatePlaylistRequest;
 
@@ -1249,11 +1282,15 @@ mod tests {
 
     use super::*;
 
-    fn create_test_user(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn create_test_user(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         lyra_db::test_db::insert_user(db, "playlist-test-user")
     }
 
-    fn seed_playlist(db: &mut DbAny, user_db_id: DbId, name: &str) -> anyhow::Result<DbId> {
+    fn seed_playlist(
+        db: &mut impl DbAccessMut,
+        user_db_id: DbId,
+        name: &str,
+    ) -> anyhow::Result<DbId> {
         playlists::create(
             db,
             &playlists::CreatePlaylistRequest {
@@ -1305,7 +1342,11 @@ mod tests {
         entry_id: String,
     }
 
-    fn seed_entries(db: &mut DbAny, playlist_db_id: DbId, track_db_id: DbId) -> Vec<String> {
+    fn seed_entries(
+        db: &mut impl DbAccessMut,
+        playlist_db_id: DbId,
+        track_db_id: DbId,
+    ) -> Vec<String> {
         (0..2)
             .map(|_| {
                 playlists::add_track(db, QueryId::Id(playlist_db_id), QueryId::Id(track_db_id))
@@ -1322,38 +1363,40 @@ mod tests {
         request: impl AsyncFnOnce(AttackerRequest) -> T,
     ) -> anyhow::Result<(bool, RecycleOutcome<T>)> {
         crate::plugins::testing::init_default_test_state()?;
-        let (attacker, victim, track_db_id, playlist_db_id, entry_ids, request_input) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let attacker = lyra_db::test_db::insert_user(&mut db, "attacker")?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                attacker,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            let victim = lyra_db::test_db::insert_user(&mut db, "victim")?;
-            let track_db_id = insert_track(&mut db, "Shared Track")?;
-            let playlist_db_id = seed_playlist(&mut db, attacker, "Attacker's")?;
-            let entry_ids = seed_entries(&mut db, playlist_db_id, track_db_id);
-            let public_id = |db_id| {
-                lyra_db::lookup::find_id_by_db_id(&*db, db_id)?
-                    .ok_or_else(|| anyhow!("public id missing for {db_id:?}"))
-            };
-            let playlist_id = public_id(playlist_db_id)?;
-            let track_id = public_id(track_db_id)?;
-            (
-                attacker,
-                victim,
-                track_db_id,
-                playlist_db_id,
-                entry_ids,
-                (playlist_id, track_id),
-            )
-        };
+        let (attacker, victim, track_db_id, playlist_db_id, entry_ids, request_input) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let attacker = lyra_db::test_db::insert_user(db, "attacker")?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    attacker,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                let victim = lyra_db::test_db::insert_user(db, "victim")?;
+                let track_db_id = insert_track(db, "Shared Track")?;
+                let playlist_db_id = seed_playlist(db, attacker, "Attacker's")?;
+                let entry_ids = seed_entries(db, playlist_db_id, track_db_id);
+                let public_id = |db_id| {
+                    lyra_db::lookup::find_id_by_db_id(db, db_id)?
+                        .ok_or_else(|| anyhow!("public id missing for {db_id:?}"))
+                };
+                let playlist_id = public_id(playlist_db_id)?;
+                let track_id = public_id(track_db_id)?;
+                Ok((
+                    attacker,
+                    victim,
+                    track_db_id,
+                    playlist_db_id,
+                    entry_ids,
+                    (playlist_id, track_id),
+                ))
+            })
+            .await?;
         let (playlist_id, track_id) = request_input;
         let headers = session_headers(attacker).await?;
 
-        let mut victim_playlist = None;
+        let victim_playlist = std::sync::Arc::new(std::sync::Mutex::new(None));
         let (reached, output) = crate::services::testing::run_with_recycle_at(
             gap,
             request(AttackerRequest {
@@ -1362,19 +1405,23 @@ mod tests {
                 track_id,
                 entry_id: entry_ids[0].clone(),
             }),
-            |db| {
-                playlists::delete(db, QueryId::Id(playlist_db_id), None)
-                    .expect("delete attacker playlist")
-                    .expect("attacker playlist exists");
-                let recycled = seed_playlist(db, victim, "Victim's").expect("seed victim playlist");
-                assert_eq!(
-                    recycled, playlist_db_id,
-                    "agdb must reuse the playlist DbId"
-                );
-                victim_playlist = Some(VictimPlaylist {
-                    db_id: recycled,
-                    entry_ids: seed_entries(db, recycled, track_db_id),
-                });
+            {
+                let victim_playlist = std::sync::Arc::clone(&victim_playlist);
+                move |db| {
+                    playlists::delete(db, QueryId::Id(playlist_db_id), None)
+                        .expect("delete attacker playlist")
+                        .expect("attacker playlist exists");
+                    let recycled =
+                        seed_playlist(db, victim, "Victim's").expect("seed victim playlist");
+                    assert_eq!(
+                        recycled, playlist_db_id,
+                        "agdb must reuse the playlist DbId"
+                    );
+                    *victim_playlist.lock().expect("victim playlist") = Some(VictimPlaylist {
+                        db_id: recycled,
+                        entry_ids: seed_entries(db, recycled, track_db_id),
+                    });
+                }
             },
         )
         .await;
@@ -1383,7 +1430,7 @@ mod tests {
             RecycleOutcome {
                 playlist_db_id,
                 entry_ids,
-                victim: victim_playlist,
+                victim: victim_playlist.lock().expect("victim playlist").take(),
                 output,
             },
         ))
@@ -1459,7 +1506,7 @@ mod tests {
     /// Runs the recycle at every gap `request` has.
     async fn for_each_recycled_gap(
         request: impl AsyncFn(AttackerRequest) -> Result<(), StatusCode>,
-        check: impl Fn(usize, &agdb::DbAny, &VictimPlaylist) -> anyhow::Result<()>,
+        check: impl Fn(usize, &lyra_db::DbRead<'_, '_>, &VictimPlaylist) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         crate::services::testing::for_each_db_gap(
             async |gap| run_against_recycled_playlist(gap, &request).await,
@@ -1467,13 +1514,13 @@ mod tests {
                 let victim = outcome
                     .victim
                     .ok_or_else(|| anyhow!("victim playlist not created at gap {gap}"))?;
-                check(gap, &*STATE.db.read().await, &victim)
+                STATE.db.read(|db| check(gap, db, &victim))
             },
         )
         .await
     }
 
-    fn entry_ids(db: &agdb::DbAny, playlist_db_id: DbId) -> anyhow::Result<Vec<String>> {
+    fn entry_ids(db: &impl DbAccess, playlist_db_id: DbId) -> anyhow::Result<Vec<String>> {
         Ok(lyra_db::playlists::get_tracks(db, playlist_db_id)?
             .into_iter()
             .map(|track| track.entry_id)
@@ -1483,7 +1530,7 @@ mod tests {
     /// The victim's playlist keeps exactly the entries it was created with.
     fn victim_entries_untouched(
         gap: usize,
-        db: &agdb::DbAny,
+        db: &impl DbAccess,
         victim: &VictimPlaylist,
     ) -> anyhow::Result<()> {
         assert_eq!(
@@ -1499,16 +1546,18 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
         let expected = (0..5).map(|n| format!("List {n}")).collect::<Vec<_>>();
-        let user = {
-            let mut db = STATE.db.write().await;
-            let user = create_test_user(&mut db)?;
-            for name in &expected {
-                seed_playlist(&mut db, user, name)?;
-            }
-            let other = lyra_db::test_db::insert_user(&mut db, "playlist-pages-other")?;
-            seed_playlist(&mut db, other, "List Hidden")?;
-            user
-        };
+        let user = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user = create_test_user(db)?;
+                for name in &expected {
+                    seed_playlist(db, user, name)?;
+                }
+                let other = lyra_db::test_db::insert_user(db, "playlist-pages-other")?;
+                seed_playlist(db, other, "List Hidden")?;
+                Ok(user)
+            })
+            .await?;
         let headers = session_headers(user).await?;
         let page = async |offset: usize| {
             let uri: axum::http::Uri = format!("/?limit=2&offset={offset}").parse()?;
@@ -1537,17 +1586,26 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
         crate::services::auth::ensure_default_user(&STATE.config()).await?;
-        let db = STATE.db.read().await;
-        let default_user = lyra_db::users::get_by_username(&db, lyra_db::users::DEFAULT_USERNAME)?
+        let default_user = STATE
+            .db
+            .read(|db| lyra_db::users::get_by_username(db, lyra_db::users::DEFAULT_USERNAME))?
             .ok_or_else(|| anyhow!("default user missing"))?;
 
-        assert!(resolve_owner_filter(&db, &default_user.id).is_err());
+        assert!(
+            STATE
+                .db
+                .read(|db| resolve_owner_filter(db, &default_user.id))
+                .is_err()
+        );
 
         let mut config = STATE.config().as_ref().clone();
         config.auth.enabled = false;
         crate::services::testing::publish_config(config);
         assert_eq!(
-            resolve_owner_filter(&db, &default_user.id).ok(),
+            STATE
+                .db
+                .read(|db| resolve_owner_filter(db, &default_user.id))
+                .ok(),
             default_user.db_id
         );
         Ok(())
@@ -1559,9 +1617,10 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         let (_, control) = run_against_recycled_playlist(None, rename).await?;
         assert_eq!(control.output, Ok(()));
-        let renamed =
-            lyra_db::playlists::get_by_id(&*STATE.db.read().await, control.playlist_db_id)?
-                .ok_or_else(|| anyhow!("control playlist missing"))?;
+        let renamed = STATE
+            .db
+            .read(|db| lyra_db::playlists::get_by_id(db, control.playlist_db_id))?
+            .ok_or_else(|| anyhow!("control playlist missing"))?;
         assert_eq!(renamed.name, "Renamed");
 
         for_each_recycled_gap(rename, |gap, db, victim| {
@@ -1580,7 +1639,9 @@ mod tests {
         let (_, control) = run_against_recycled_playlist(None, delete).await?;
         assert_eq!(control.output, Ok(()));
         assert!(
-            lyra_db::playlists::get_by_id(&*STATE.db.read().await, control.playlist_db_id)?
+            STATE
+                .db
+                .read(|db| lyra_db::playlists::get_by_id(db, control.playlist_db_id))?
                 .is_none()
         );
 
@@ -1601,11 +1662,17 @@ mod tests {
         let (_, control) = run_against_recycled_playlist(None, add_track).await?;
         assert_eq!(control.output, Ok(()));
         assert_eq!(
-            entry_ids(&*STATE.db.read().await, control.playlist_db_id)?.len(),
+            STATE
+                .db
+                .read(|db| entry_ids(db, control.playlist_db_id))?
+                .len(),
             3
         );
 
-        for_each_recycled_gap(add_track, victim_entries_untouched).await
+        for_each_recycled_gap(add_track, |gap, db, victim| {
+            victim_entries_untouched(gap, db, victim)
+        })
+        .await
     }
 
     #[tokio::test]
@@ -1615,11 +1682,14 @@ mod tests {
         let (_, control) = run_against_recycled_playlist(None, remove_entry).await?;
         assert_eq!(control.output, Ok(()));
         assert_eq!(
-            entry_ids(&*STATE.db.read().await, control.playlist_db_id)?,
+            STATE.db.read(|db| entry_ids(db, control.playlist_db_id))?,
             control.entry_ids[1..]
         );
 
-        for_each_recycled_gap(remove_entry, victim_entries_untouched).await
+        for_each_recycled_gap(remove_entry, |gap, db, victim| {
+            victim_entries_untouched(gap, db, victim)
+        })
+        .await
     }
 
     #[tokio::test]
@@ -1630,11 +1700,14 @@ mod tests {
         assert_eq!(control.output, Ok(()));
         let moved = [control.entry_ids[1].clone(), control.entry_ids[0].clone()];
         assert_eq!(
-            entry_ids(&*STATE.db.read().await, control.playlist_db_id)?,
+            STATE.db.read(|db| entry_ids(db, control.playlist_db_id))?,
             moved
         );
 
-        for_each_recycled_gap(move_entry, victim_entries_untouched).await
+        for_each_recycled_gap(move_entry, |gap, db, victim| {
+            victim_entries_untouched(gap, db, victim)
+        })
+        .await
     }
 
     #[test]
@@ -1710,7 +1783,7 @@ mod tests {
             revision: 1,
             created_request_id: None,
         };
-        let playlist_db_id = lyra_db::playlists::create(&mut db, &playlist, user_db_id)?;
+        let playlist_db_id = lyra_db::playlists::create(&mut db, &playlist, user_db_id, &[])?;
         let pt =
             db.transaction_mut(|t| lyra_db::playlists::add_track(t, playlist_db_id, track_db_id))?;
         let track = lyra_db::tracks::get_by_id(&db, track_db_id)?
@@ -1752,54 +1825,56 @@ mod tests {
     impl RequestWorld {
         async fn new() -> anyhow::Result<Self> {
             crate::plugins::testing::init_library_test_state(std::path::PathBuf::from(".")).await?;
-            let world = {
-                let mut db = STATE.db.write().await;
-                lyra_db::roles::ensure_builtin_roles(&mut db)?;
-                let viewer = lyra_db::users::create(
-                    &mut db,
-                    &lyra_db::fixtures::test_user("playlist-requests-viewer")?,
-                )?;
-                let other = lyra_db::users::create(
-                    &mut db,
-                    &lyra_db::fixtures::test_user("playlist-requests-other")?,
-                )?;
-                let visible_library = lyra_db::test_db::insert_library(
-                    &mut db,
-                    "Visible",
-                    "/tmp/lyra-playlist-requests-visible",
-                )?;
-                let hidden_library = lyra_db::test_db::insert_library(
-                    &mut db,
-                    "Hidden",
-                    "/tmp/lyra-playlist-requests-hidden",
-                )?;
-                for user in [viewer, other] {
-                    lyra_db::libraries::grant_access(
-                        &mut *db,
-                        user,
-                        visible_library,
-                        lyra_db::libraries::AccessKind::ReadWrite,
+            let world = STATE
+                .db
+                .write(|db| -> anyhow::Result<_> {
+                    lyra_db::roles::ensure_builtin_roles(db)?;
+                    let viewer = lyra_db::users::create(
+                        db,
+                        &lyra_db::fixtures::test_user("playlist-requests-viewer")?,
                     )?;
-                }
-                let mut visible = [DbId(0); 3];
-                for (index, track) in visible.iter_mut().enumerate() {
-                    *track = insert_track(&mut db, &format!("Visible {index}"))?;
-                    connect(&mut db, visible_library, *track)?;
-                }
-                let hidden = insert_track(&mut db, "Hidden")?;
-                connect(&mut db, hidden_library, hidden)?;
-                let release = insert_release(&mut db, "Release")?;
-                connect(&mut db, visible_library, release)?;
-                Self {
-                    viewer,
-                    other,
-                    visible_library,
-                    visible,
-                    hidden,
-                    release,
-                    authorization: String::new(),
-                }
-            };
+                    let other = lyra_db::users::create(
+                        db,
+                        &lyra_db::fixtures::test_user("playlist-requests-other")?,
+                    )?;
+                    let visible_library = lyra_db::test_db::insert_library(
+                        db,
+                        "Visible",
+                        "/tmp/lyra-playlist-requests-visible",
+                    )?;
+                    let hidden_library = lyra_db::test_db::insert_library(
+                        db,
+                        "Hidden",
+                        "/tmp/lyra-playlist-requests-hidden",
+                    )?;
+                    for user in [viewer, other] {
+                        lyra_db::libraries::grant_access(
+                            db,
+                            user,
+                            visible_library,
+                            lyra_db::libraries::AccessKind::ReadWrite,
+                        )?;
+                    }
+                    let mut visible = [DbId(0); 3];
+                    for (index, track) in visible.iter_mut().enumerate() {
+                        *track = insert_track(db, &format!("Visible {index}"))?;
+                        connect(db, visible_library, *track)?;
+                    }
+                    let hidden = insert_track(db, "Hidden")?;
+                    connect(db, hidden_library, hidden)?;
+                    let release = insert_release(db, "Release")?;
+                    connect(db, visible_library, release)?;
+                    Ok(Self {
+                        viewer,
+                        other,
+                        visible_library,
+                        visible,
+                        hidden,
+                        release,
+                        authorization: String::new(),
+                    })
+                })
+                .await?;
             let session =
                 crate::services::testing::create_session(world.viewer, Default::default()).await?;
             Ok(Self {
@@ -1809,7 +1884,9 @@ mod tests {
         }
 
         async fn public_id(&self, db_id: DbId) -> anyhow::Result<String> {
-            lyra_db::lookup::find_id_by_db_id(&*STATE.db.read().await, db_id)?
+            STATE
+                .db
+                .read(|db| lyra_db::lookup::find_id_by_db_id(db, db_id))?
                 .ok_or_else(|| anyhow!("public id missing for {db_id:?}"))
         }
 
@@ -1850,7 +1927,9 @@ mod tests {
                 .as_str()
                 .ok_or_else(|| anyhow!("created playlist has no id: {body}"))?
                 .to_string();
-            let db_id = lyra_db::lookup::find_node_id_by_id(&*STATE.db.read().await, &id)?
+            let db_id = STATE
+                .db
+                .read(|db| lyra_db::lookup::find_node_id_by_id(db, &id))?
                 .ok_or_else(|| anyhow!("created playlist missing"))?;
             Ok((id, db_id))
         }
@@ -1870,23 +1949,25 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         let world = RequestWorld::new().await?;
         let [a, b, unheld] = world.visible;
-        let (first, second, theirs) = {
-            let mut db = STATE.db.write().await;
-            let first = seed_playlist(&mut db, world.viewer, "First")?;
-            let second = seed_playlist(&mut db, world.viewer, "Second")?;
-            let theirs = seed_playlist(&mut db, world.other, "Theirs")?;
-            let mut public = lyra_db::playlists::get_by_id(&*db, theirs)?.expect("playlist");
-            public.is_public = Some(true);
-            lyra_db::playlists::update(&mut db, &public)?;
-            for (playlist, tracks) in [
-                (first, vec![a, b, a, world.hidden]),
-                (second, vec![a]),
-                (theirs, vec![a, b, unheld]),
-            ] {
-                lyra_db::playlists::add_tracks(&mut *db, playlist, &tracks, None)?;
-            }
-            (first, second, theirs)
-        };
+        let (first, second, theirs) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let first = seed_playlist(db, world.viewer, "First")?;
+                let second = seed_playlist(db, world.viewer, "Second")?;
+                let theirs = seed_playlist(db, world.other, "Theirs")?;
+                let mut public = lyra_db::playlists::get_by_id(db, theirs)?.expect("playlist");
+                public.is_public = Some(true);
+                lyra_db::playlists::update(db, &public)?;
+                for (playlist, tracks) in [
+                    (first, vec![a, b, a, world.hidden]),
+                    (second, vec![a]),
+                    (theirs, vec![a, b, unheld]),
+                ] {
+                    lyra_db::playlists::add_tracks(db, playlist, &tracks, None)?;
+                }
+                Ok((first, second, theirs))
+            })
+            .await?;
         let [first, second, _theirs] = [
             world.public_id(first).await?,
             world.public_id(second).await?,
@@ -1976,30 +2057,36 @@ mod tests {
             already_created
         );
         assert_eq!(
-            lyra_db::playlists::owned_ids(&*STATE.db.read().await, world.viewer)?.len(),
+            STATE
+                .db
+                .read(|db| lyra_db::playlists::owned_ids(db, world.viewer))?
+                .len(),
             3,
             "the retry created nothing"
         );
 
         // Another user's request id is theirs alone.
-        {
-            let mut db = STATE.db.write().await;
-            playlists::create(
-                &mut db,
-                &playlists::CreatePlaylistRequest {
-                    user_db_id: world.other,
-                    name: "Theirs".to_string(),
-                    description: None,
-                    is_public: Some(true),
-                    created_at_ms: None,
-                    updated_at_ms: None,
-                    track_db_ids: Vec::new(),
-                    request_id: Some(playlists::RequestId::parse(
-                        "theirs-request-01".to_string(),
-                    )?),
-                },
-            )?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                playlists::create(
+                    db,
+                    &playlists::CreatePlaylistRequest {
+                        user_db_id: world.other,
+                        name: "Theirs".to_string(),
+                        description: None,
+                        is_public: Some(true),
+                        created_at_ms: None,
+                        updated_at_ms: None,
+                        track_db_ids: Vec::new(),
+                        request_id: Some(playlists::RequestId::parse(
+                            "theirs-request-01".to_string(),
+                        )?),
+                    },
+                )?;
+                Ok(())
+            })
+            .await?;
         world.create(Some("theirs-request-01")).await?;
 
         // An update keeps the request, still answered with the revision the create left; a
@@ -2042,12 +2129,14 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         let world = RequestWorld::new().await?;
         let [a, b, c] = world.visible;
-        let fading = {
-            let mut db = STATE.db.write().await;
-            let fading = insert_track(&mut db, "Fading")?;
-            connect(&mut db, world.visible_library, fading)?;
-            fading
-        };
+        let fading = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let fading = insert_track(db, "Fading")?;
+                connect(db, world.visible_library, fading)?;
+                Ok(fading)
+            })
+            .await?;
         let (playlist, playlist_db_id) = world.create(None).await?;
         let (elsewhere, _) = world.create(None).await?;
         let [a, b, c, fading_id, hidden] = [
@@ -2107,26 +2196,29 @@ mod tests {
             .await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(removed["revision"], 4);
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::metadata::cascade_remove_entities(&mut db, &[world.visible[2]])?;
-            assert_eq!(
-                lyra_db::playlists::revision(&*db, playlist_db_id)?,
-                5,
-                "deleting a held track changes the playlist"
-            );
-            let path = db
-                .exec(
-                    agdb::QueryBuilder::search()
-                        .from(world.visible_library)
-                        .to(fading)
-                        .query(),
-                )?
-                .ids();
-            let library_edge = path.into_iter().filter(|id| id.0 < 0).collect::<Vec<_>>();
-            assert_eq!(library_edge.len(), 1);
-            db.exec_mut(agdb::QueryBuilder::remove().ids(library_edge).query())?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::metadata::cascade_remove_entities(db, &[world.visible[2]])?;
+                assert_eq!(
+                    lyra_db::playlists::revision(db, playlist_db_id)?,
+                    5,
+                    "deleting a held track changes the playlist"
+                );
+                let path = db
+                    .exec(
+                        agdb::QueryBuilder::search()
+                            .from(world.visible_library)
+                            .to(fading)
+                            .query(),
+                    )?
+                    .ids();
+                let library_edge = path.into_iter().filter(|id| id.0 < 0).collect::<Vec<_>>();
+                assert_eq!(library_edge.len(), 1);
+                db.exec_mut(agdb::QueryBuilder::remove().ids(library_edge).query())?;
+                Ok(())
+            })
+            .await?;
         let (status, body) = world
             .send("POST", &tracks_uri, add(&[&a, &c, &a], request_id))
             .await?;
@@ -2140,7 +2232,9 @@ mod tests {
             "the revision the add left, not the current one"
         );
         assert_eq!(
-            lyra_db::playlists::revision(&*STATE.db.read().await, playlist_db_id)?,
+            STATE
+                .db
+                .read(|db| lyra_db::playlists::revision(db, playlist_db_id))?,
             5,
             "the retry changes nothing"
         );
@@ -2354,7 +2448,12 @@ mod tests {
                 }),
             )
         );
-        assert!(lyra_db::playlists::get_by_id(&*STATE.db.read().await, playlist_db_id)?.is_some());
+        assert!(
+            STATE
+                .db
+                .read(|db| lyra_db::playlists::get_by_id(db, playlist_db_id))?
+                .is_some()
+        );
 
         let (status, _) = world
             .send(
@@ -2364,7 +2463,12 @@ mod tests {
             )
             .await?;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        assert!(lyra_db::playlists::get_by_id(&*STATE.db.read().await, playlist_db_id)?.is_none());
+        assert!(
+            STATE
+                .db
+                .read(|db| lyra_db::playlists::get_by_id(db, playlist_db_id))?
+                .is_none()
+        );
 
         let (guarded, guarded_db_id) = world.create(None).await?;
         for revision in ["", "%20", "abc", "-1", "1.0"] {
@@ -2378,7 +2482,10 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{revision:?}: {body}");
         }
         assert!(
-            lyra_db::playlists::get_by_id(&*STATE.db.read().await, guarded_db_id)?.is_some(),
+            STATE
+                .db
+                .read(|db| lyra_db::playlists::get_by_id(db, guarded_db_id))?
+                .is_some(),
             "a malformed condition deletes nothing"
         );
 
@@ -2403,15 +2510,17 @@ mod tests {
     {
         let _guard = crate::services::testing::runtime_test_lock().await;
         let world = RequestWorld::new().await?;
-        let (public, private) = {
-            let mut db = STATE.db.write().await;
-            let public = seed_playlist(&mut db, world.other, "Public")?;
-            let mut stored = lyra_db::playlists::get_by_id(&*db, public)?.expect("playlist");
-            stored.is_public = Some(true);
-            lyra_db::playlists::update(&mut db, &stored)?;
-            let private = seed_playlist(&mut db, world.other, "Private")?;
-            (public, private)
-        };
+        let (public, private) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let public = seed_playlist(db, world.other, "Public")?;
+                let mut stored = lyra_db::playlists::get_by_id(db, public)?.expect("playlist");
+                stored.is_public = Some(true);
+                lyra_db::playlists::update(db, &stored)?;
+                let private = seed_playlist(db, world.other, "Private")?;
+                Ok((public, private))
+            })
+            .await?;
         let [public, private, track] = [
             world.public_id(public).await?,
             world.public_id(private).await?,

@@ -136,28 +136,30 @@ async fn provider_external_reference_resolves_all_owners_and_excludes_seed() -> 
     crate::plugins::testing::init_library_test_state(std::env::temp_dir()).await?;
     let plugin = TempSimilarPluginDir::new()?;
 
-    let (seed, same_library) = {
-        let mut db = STATE.db.write().await;
-        let seed_library = insert_library(&mut db, "Seed", "/seed")?;
-        let other_library = insert_library(&mut db, "Other", "/other")?;
-        let seed = insert_release(&mut db, "Seed")?;
-        let same_library = insert_release(&mut db, "Same Library")?;
-        let other = insert_release(&mut db, "Other Library")?;
-        connect(&mut db, seed_library, seed)?;
-        connect(&mut db, seed_library, same_library)?;
-        connect(&mut db, other_library, other)?;
-        for release in [seed, same_library, other] {
-            lyra_db::external_ids::upsert(
-                &mut db,
-                release,
-                "similartest",
-                "release_group_id",
-                "group-1",
-                lyra_db::IdSource::Resolved,
-            )?;
-        }
-        (seed, same_library)
-    };
+    let (seed, same_library) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let seed_library = insert_library(db, "Seed", "/seed")?;
+            let other_library = insert_library(db, "Other", "/other")?;
+            let seed = insert_release(db, "Seed")?;
+            let same_library = insert_release(db, "Same Library")?;
+            let other = insert_release(db, "Other Library")?;
+            connect(db, seed_library, seed)?;
+            connect(db, seed_library, same_library)?;
+            connect(db, other_library, other)?;
+            for release in [seed, same_library, other] {
+                lyra_db::external_ids::upsert(
+                    db,
+                    release,
+                    "similartest",
+                    "release_group_id",
+                    "group-1",
+                    lyra_db::IdSource::Resolved,
+                )?;
+            }
+            Ok((seed, same_library))
+        })
+        .await?;
 
     publish_test_runtime(&plugin).await?;
 
@@ -185,15 +187,17 @@ async fn provider_external_reference_resolves_all_owners_and_excludes_seed() -> 
 async fn timed_out_provider_falls_through_to_lower_priority_provider() -> Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
     crate::plugins::testing::init_library_test_state(std::env::temp_dir()).await?;
-    let (seed, candidate, candidate_public_id) = {
-        let mut db = STATE.db.write().await;
-        let seed = insert_release(&mut db, "Seed")?;
-        let candidate = insert_release(&mut db, "Candidate")?;
-        let public_id = lyra_db::releases::get_by_id(&db, candidate)?
-            .ok_or_else(|| anyhow!("candidate missing"))?
-            .id;
-        (seed, candidate, public_id)
-    };
+    let (seed, candidate, candidate_public_id) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let seed = insert_release(db, "Seed")?;
+            let candidate = insert_release(db, "Candidate")?;
+            let public_id = lyra_db::releases::get_by_id(&*db, candidate)?
+                .ok_or_else(|| anyhow!("candidate missing"))?
+                .id;
+            Ok((seed, candidate, public_id))
+        })
+        .await?;
     let plugin = TempSimilarPluginDir::with_source(
         &["lyra.metadata", "harmony.task"],
         &format!(
@@ -221,10 +225,10 @@ async fn timed_out_provider_falls_through_to_lower_priority_provider() -> Result
         ),
     )?;
     let runtime = publish_test_runtime(&plugin).await?;
-    {
-        let mut db = STATE.db.write().await;
-        lyra_db::providers::move_to(&mut db, "slow", 0)?;
-    }
+    STATE
+        .db
+        .write(|db| lyra_db::providers::move_to(db, "slow", 0))
+        .await?;
 
     let started = Instant::now();
     let releases = tokio::time::timeout(
@@ -253,15 +257,17 @@ async fn timed_out_provider_falls_through_to_lower_priority_provider() -> Result
 async fn dispatcher_queue_delay_does_not_consume_handler_timeout() -> Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
     crate::plugins::testing::init_library_test_state(std::env::temp_dir()).await?;
-    let (seed, candidate, candidate_public_id) = {
-        let mut db = STATE.db.write().await;
-        let seed = insert_release(&mut db, "Seed")?;
-        let candidate = insert_release(&mut db, "Candidate")?;
-        let public_id = lyra_db::releases::get_by_id(&db, candidate)?
-            .ok_or_else(|| anyhow!("candidate missing"))?
-            .id;
-        (seed, candidate, public_id)
-    };
+    let (seed, candidate, candidate_public_id) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let seed = insert_release(db, "Seed")?;
+            let candidate = insert_release(db, "Candidate")?;
+            let public_id = lyra_db::releases::get_by_id(&*db, candidate)?
+                .ok_or_else(|| anyhow!("candidate missing"))?
+                .id;
+            Ok((seed, candidate, public_id))
+        })
+        .await?;
     let plugin = TempSimilarPluginDir::with_source(
         &["lyra.metadata"],
         r#"
@@ -307,15 +313,17 @@ async fn dispatcher_queue_delay_does_not_consume_handler_timeout() -> Result<()>
 async fn in_vm_dispatch_is_not_wrapped_in_provider_call_lock() -> Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
     crate::plugins::testing::init_library_test_state(std::env::temp_dir()).await?;
-    let (seed, candidate, candidate_public_id) = {
-        let mut db = STATE.db.write().await;
-        let seed = insert_release(&mut db, "Seed")?;
-        let candidate = insert_release(&mut db, "Candidate")?;
-        let public_id = lyra_db::releases::get_by_id(&db, candidate)?
-            .ok_or_else(|| anyhow!("candidate missing"))?
-            .id;
-        (seed, candidate, public_id)
-    };
+    let (seed, candidate, candidate_public_id) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let seed = insert_release(db, "Seed")?;
+            let candidate = insert_release(db, "Candidate")?;
+            let public_id = lyra_db::releases::get_by_id(&*db, candidate)?
+                .ok_or_else(|| anyhow!("candidate missing"))?
+                .id;
+            Ok((seed, candidate, public_id))
+        })
+        .await?;
     let plugin = TempSimilarPluginDir::with_source(
         &["lyra.metadata"],
         r#"
@@ -375,10 +383,7 @@ async fn in_vm_dispatch_is_not_wrapped_in_provider_call_lock() -> Result<()> {
 async fn recursive_similar_call_fails_without_blocking_executor() -> Result<()> {
     let _guard = crate::services::testing::runtime_test_lock().await;
     crate::plugins::testing::init_library_test_state(std::env::temp_dir()).await?;
-    let seed = {
-        let mut db = STATE.db.write().await;
-        insert_release(&mut db, "Seed")?
-    };
+    let seed = STATE.db.write(|db| insert_release(db, "Seed")).await?;
     let plugin = TempSimilarPluginDir::with_source(
         &["lyra.metadata", "lyra.releases"],
         r#"

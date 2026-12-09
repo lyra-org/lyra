@@ -3,13 +3,14 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 pub mod discards;
 pub mod display;
 
 use super::DbAccess;
 use agdb::{
     CountComparison,
-    DbAnyTransactionMut,
     DbElement,
     DbId,
     DbValue,
@@ -250,7 +251,7 @@ pub fn holds_file(db: &impl DbAccess, path: &str) -> anyhow::Result<bool> {
 /// Pins `source` as the cover the owner shows, or clears the pin with `None`. Returns false,
 /// changing nothing, when the owner has no cover from `source`.
 pub fn select(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
     source: Option<CoverSource>,
 ) -> anyhow::Result<bool> {
@@ -335,7 +336,7 @@ fn owner_count(db: &impl DbAccess, cover_db_id: DbId) -> anyhow::Result<usize> {
 }
 
 fn link(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
     cover_db_id: DbId,
     source: CoverSource,
@@ -358,7 +359,7 @@ fn link(
 
 /// Gives `winner` the covers of `loser` for the sources it has none from, sharing their nodes.
 /// The loser's pin carries over only when the winner had no covers at all.
-pub fn adopt_missing(db: &mut impl DbAccess, winner: DbId, loser: DbId) -> anyhow::Result<()> {
+pub fn adopt_missing(db: &mut impl DbAccessMut, winner: DbId, loser: DbId) -> anyhow::Result<()> {
     let winner_sources = sources(db, winner)?;
     let had_cover = !winner_sources.is_empty();
     let mut adopted = false;
@@ -412,7 +413,7 @@ impl OwnerKind {
 /// in; `first` is whether it had no cover before, so the genre wins its listens earned while it
 /// had one are reconsidered.
 fn cover_gained(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
     kind: OwnerKind,
     first: bool,
@@ -435,7 +436,7 @@ fn cover_gained(
 
 /// The owner lost a cover; `last` is whether it has none left.
 fn cover_lost(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
     kind: OwnerKind,
     last: bool,
@@ -465,7 +466,7 @@ pub struct DetachedCover {
 /// Removes the owner's cover from `source`. The node goes too unless another owner shares it,
 /// and its file is then listed for discarding.
 pub fn remove(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
     source: CoverSource,
 ) -> anyhow::Result<Option<DetachedCover>> {
@@ -474,7 +475,7 @@ pub fn remove(
 }
 
 fn detach(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
     kind: OwnerKind,
     source: CoverSource,
@@ -497,7 +498,7 @@ fn detach(
 }
 
 /// Detaches every cover of the owner, as when the owner is deleted.
-pub fn remove_all(db: &mut impl DbAccess, owner_db_id: DbId) -> anyhow::Result<()> {
+pub fn remove_all(db: &mut impl DbAccessMut, owner_db_id: DbId) -> anyhow::Result<()> {
     let kind = match OwnerKind::of(db, owner_db_id)? {
         // A playlist going with its covers needs no new revision.
         OwnerKind::Playlist => OwnerKind::Other,
@@ -522,7 +523,7 @@ pub struct UpsertedCover {
 /// A node the owner alone holds is updated in place and keeps its public id; a shared one is
 /// left to its other owners and the owner gets a node of its own.
 pub fn upsert(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
     source: CoverSource,
     mut cover: Cover,
@@ -538,7 +539,7 @@ pub fn upsert(
             if let Some(previous) = &previous {
                 cover.id.clone_from(&previous.id);
             }
-            super::replace_element_in_transaction(
+            super::replace_element(
                 db,
                 edge.cover_db_id,
                 [
@@ -589,7 +590,7 @@ pub fn upsert(
     Ok(UpsertedCover { cover, replaced })
 }
 
-fn insert_node(db: &mut DbAnyTransactionMut<'_>, cover: &Cover) -> anyhow::Result<DbId> {
+fn insert_node(db: &mut impl DbAccessMut, cover: &Cover) -> anyhow::Result<DbId> {
     let mut cover = cover.clone();
     cover.db_id = None;
     db.exec_mut(QueryBuilder::insert().element(&cover).query())?
@@ -623,15 +624,15 @@ mod tests {
     }
 
     fn upsert_cover(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         owner_db_id: DbId,
         source: CoverSource,
         cover: Cover,
     ) -> anyhow::Result<UpsertedCover> {
-        db.transaction_mut(|t| upsert(t, owner_db_id, source, cover))
+        upsert(db, owner_db_id, source, cover)
     }
 
-    fn insert_owner(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn insert_owner(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         let qr = db.exec_mut(QueryBuilder::insert().nodes().count(1).query())?;
         qr.ids()
             .first()
@@ -639,11 +640,11 @@ mod tests {
             .ok_or_else(|| anyhow!("owner insert returned no id"))
     }
 
-    fn shown_id(db: &DbAny, owner_db_id: DbId) -> anyhow::Result<Option<String>> {
+    fn shown_id(db: &impl DbAccess, owner_db_id: DbId) -> anyhow::Result<Option<String>> {
         Ok(get(db, owner_db_id)?.map(|cover| cover.id))
     }
 
-    fn listed_paths(db: &DbAny) -> anyhow::Result<Vec<String>> {
+    fn listed_paths(db: &impl DbAccess) -> anyhow::Result<Vec<String>> {
         let mut paths = discards::listed(db)?
             .into_iter()
             .map(|listed| listed.path)

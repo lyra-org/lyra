@@ -3,9 +3,13 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use crate::nanoid;
 use agdb::{
-    DbAny,
     DbElement,
     DbId,
     QueryBuilder,
@@ -64,7 +68,7 @@ pub(crate) struct MetadataMappingConfigNode {
 }
 
 pub fn ensure(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     default_config: impl FnOnce() -> MetadataMappingConfig,
 ) -> anyhow::Result<MetadataMappingConfig> {
     if let Some(config) = get(db)? {
@@ -80,46 +84,25 @@ pub fn ensure(
     let rules_json =
         serde_json::to_string(&default.rules).context("serialising default mapping rules")?;
 
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        // Re-check inside the transaction; otherwise two concurrent
-        // `ensure` callers both pass the outer `get` and both insert,
-        // leaving two config nodes edged off ServerInfo.
-        let existing: Vec<MetadataMappingConfigNode> = t
-            .exec(
-                QueryBuilder::select()
-                    .elements::<MetadataMappingConfigNode>()
-                    .search()
-                    .from(server_db_id)
-                    .where_()
-                    .neighbor()
-                    .end_where()
-                    .query(),
-            )?
-            .try_into()?;
-        if !existing.is_empty() {
-            return Ok(());
-        }
-        let node = MetadataMappingConfigNode {
-            db_id: None,
-            id: nanoid(),
-            rules_json,
-        };
-        let result = t.exec_mut(QueryBuilder::insert().element(&node).query())?;
-        let inserted_id = result.ids()[0];
-        t.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from(server_db_id)
-                .to(inserted_id)
-                .query(),
-        )?;
-        Ok(())
-    })?;
+    let node = MetadataMappingConfigNode {
+        db_id: None,
+        id: nanoid(),
+        rules_json,
+    };
+    let result = db.exec_mut(QueryBuilder::insert().element(&node).query())?;
+    let inserted_id = result.ids()[0];
+    db.exec_mut(
+        QueryBuilder::insert()
+            .edges()
+            .from(server_db_id)
+            .to(inserted_id)
+            .query(),
+    )?;
 
     get(db)?.ok_or_else(|| anyhow!("metadata mapping config missing after ensure"))
 }
 
-pub fn get(db: &DbAny) -> anyhow::Result<Option<MetadataMappingConfig>> {
+pub fn get(db: &impl DbAccess) -> anyhow::Result<Option<MetadataMappingConfig>> {
     let Some(node) = find_node(db)? else {
         return Ok(None);
     };
@@ -127,60 +110,58 @@ pub fn get(db: &DbAny) -> anyhow::Result<Option<MetadataMappingConfig>> {
 }
 
 /// Replaces the stored rules; callers validate them first.
-pub fn update(db: &mut DbAny, config: &MetadataMappingConfig) -> anyhow::Result<()> {
+pub fn update(db: &mut impl DbAccessMut, config: &MetadataMappingConfig) -> anyhow::Result<()> {
     let rules_json = serde_json::to_string(&config.rules).context("serialising mapping rules")?;
 
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        let server_infos: Vec<server::ServerInfo> = t
-            .exec(
-                QueryBuilder::select()
-                    .elements::<server::ServerInfo>()
-                    .search()
-                    .from("server")
-                    .where_()
-                    .neighbor()
-                    .end_where()
-                    .query(),
-            )?
-            .try_into()?;
-        let server_db_id: DbId = server_infos
-            .into_iter()
-            .next()
-            .and_then(|s| s.db_id)
-            .ok_or_else(|| anyhow!("server info missing"))?;
-
-        let nodes: Vec<MetadataMappingConfigNode> = t
-            .exec(
-                QueryBuilder::select()
-                    .elements::<MetadataMappingConfigNode>()
-                    .search()
-                    .from(server_db_id)
-                    .where_()
-                    .neighbor()
-                    .end_where()
-                    .query(),
-            )?
-            .try_into()?;
-        let existing = nodes
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("metadata mapping config node missing; call ensure() first"))?;
-        let node_id: DbId = existing
-            .db_id
-            .map(DbId::from)
-            .ok_or_else(|| anyhow!("existing metadata mapping node missing db_id"))?;
-
-        t.exec_mut(
-            QueryBuilder::insert()
-                .values_uniform([("rules_json", rules_json.as_str()).into()])
-                .ids(node_id)
+    let server_infos: Vec<server::ServerInfo> = db
+        .exec(
+            QueryBuilder::select()
+                .elements::<server::ServerInfo>()
+                .search()
+                .from("server")
+                .where_()
+                .neighbor()
+                .end_where()
                 .query(),
-        )?;
-        Ok(())
-    })
+        )?
+        .try_into()?;
+    let server_db_id: DbId = server_infos
+        .into_iter()
+        .next()
+        .and_then(|s| s.db_id)
+        .ok_or_else(|| anyhow!("server info missing"))?;
+
+    let nodes: Vec<MetadataMappingConfigNode> = db
+        .exec(
+            QueryBuilder::select()
+                .elements::<MetadataMappingConfigNode>()
+                .search()
+                .from(server_db_id)
+                .where_()
+                .neighbor()
+                .end_where()
+                .query(),
+        )?
+        .try_into()?;
+    let existing = nodes
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("metadata mapping config node missing; call ensure() first"))?;
+    let node_id: DbId = existing
+        .db_id
+        .map(DbId::from)
+        .ok_or_else(|| anyhow!("existing metadata mapping node missing db_id"))?;
+
+    db.exec_mut(
+        QueryBuilder::insert()
+            .values_uniform([("rules_json", rules_json.as_str()).into()])
+            .ids(node_id)
+            .query(),
+    )?;
+    Ok(())
 }
 
-fn find_node(db: &DbAny) -> anyhow::Result<Option<MetadataMappingConfigNode>> {
+fn find_node(db: &impl DbAccess) -> anyhow::Result<Option<MetadataMappingConfigNode>> {
     let Some(server_info) = server::get(db)? else {
         return Ok(None);
     };

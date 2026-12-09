@@ -3,8 +3,12 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use agdb::{
-    DbAny,
     DbElement,
     DbId,
     QueryBuilder,
@@ -48,7 +52,7 @@ pub fn get(db: &impl super::DbAccess) -> anyhow::Result<Vec<MixerConfig>> {
     Ok(mixers)
 }
 
-pub fn get_by_mixer_id(db: &DbAny, mixer_id: &str) -> anyhow::Result<Option<MixerConfig>> {
+pub fn get_by_mixer_id(db: &impl DbAccess, mixer_id: &str) -> anyhow::Result<Option<MixerConfig>> {
     let mixers: Vec<MixerConfig> = db
         .exec(
             QueryBuilder::select()
@@ -67,7 +71,7 @@ pub fn get_by_mixer_id(db: &DbAny, mixer_id: &str) -> anyhow::Result<Option<Mixe
     Ok(mixers.into_iter().next())
 }
 
-pub fn upsert(db: &mut DbAny, mixer: &MixerConfig) -> anyhow::Result<DbId> {
+pub fn upsert(db: &mut impl DbAccessMut, mixer: &MixerConfig) -> anyhow::Result<DbId> {
     let existing = get_by_mixer_id(db, &mixer.mixer_id)?;
     let mut to_save = mixer.clone();
     if let Some(ref e) = existing {
@@ -91,7 +95,11 @@ pub fn upsert(db: &mut DbAny, mixer: &MixerConfig) -> anyhow::Result<DbId> {
 
 /// Registers a mixer at the end of the order unless it is already stored, and names it
 /// `display_name`, or its id without one. A stored mixer keeps its place and is renamed.
-pub fn register(db: &mut DbAny, mixer_id: &str, display_name: Option<&str>) -> anyhow::Result<()> {
+pub fn register(
+    db: &mut impl DbAccessMut,
+    mixer_id: &str,
+    display_name: Option<&str>,
+) -> anyhow::Result<()> {
     let display_name = display_name.unwrap_or(mixer_id);
     if let Some(mut existing) = get_by_mixer_id(db, mixer_id)? {
         if existing.display_name != display_name {
@@ -117,7 +125,7 @@ pub fn register(db: &mut DbAny, mixer_id: &str, display_name: Option<&str>) -> a
 /// Moves a mixer to `position`, clamped to the end, and renumbers the rest
 /// without gaps. Returns `false` when the mixer does not exist.
 pub fn move_to(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     mixer_id: &str,
     position: u32,
 ) -> anyhow::Result<bool> {
@@ -143,7 +151,7 @@ pub fn move_to(
 
 /// Returns `false` when the mixer does not exist.
 pub fn set_enabled(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     mixer_id: &str,
     enabled: bool,
 ) -> anyhow::Result<bool> {
@@ -165,7 +173,7 @@ mod tests {
     use super::*;
     use crate::test_db::TestDb;
 
-    fn order(db: &DbAny) -> anyhow::Result<Vec<(String, u32)>> {
+    fn order(db: &impl DbAccess) -> anyhow::Result<Vec<(String, u32)>> {
         Ok(get(db)?
             .into_iter()
             .map(|mixer| (mixer.mixer_id, mixer.position))

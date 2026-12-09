@@ -5,12 +5,11 @@
 
 //! The connection resource: a user's WebSocket connections joined with the playback each drives.
 
+use lyra_db::DbAccess;
+
 use std::collections::HashMap;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use serde::{
     Deserialize,
     Serialize,
@@ -91,7 +90,10 @@ impl UserConnection {
     }
 
     /// The track session the connection reports for its playback, if it still exists.
-    pub(crate) fn current_session(&self, db: &DbAny) -> anyhow::Result<Option<CurrentSession>> {
+    pub(crate) fn current_session(
+        &self,
+        db: &impl DbAccess,
+    ) -> anyhow::Result<Option<CurrentSession>> {
         let Some(session_id) = self.playback.as_ref().map(|playback| playback.session_id) else {
             return Ok(None);
         };
@@ -119,14 +121,13 @@ pub(crate) async fn list(
     now_ms: u64,
 ) -> Result<Vec<UserConnection>, PlaybackError> {
     let snapshots = registry::list_user_connections(&principal.user_public_id).await;
-    let db = STATE.db.read().await;
-    join(&db, principal, snapshots, now_ms)
+    STATE.db.read(|db| join(db, principal, snapshots, now_ms))
 }
 
 /// Joins registry snapshots of the principal's connections with the playbacks their native
 /// scopes are bound to. Snapshots of other users' connections are left out.
 pub(crate) fn join(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     snapshots: Vec<ConnectionSnapshot>,
     now_ms: u64,
@@ -148,7 +149,7 @@ pub(crate) fn join(
 /// ids, with the playbacks their native scopes are bound to, leaving out the playbacks whose
 /// current track the viewer can't see. Snapshots of anyone else's connections are left out.
 pub(crate) fn join_owned(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer_db_id: DbId,
     owners: &[(DbId, &str)],
     snapshots: Vec<ConnectionSnapshot>,
@@ -190,7 +191,7 @@ fn is_bound(snapshot: &ConnectionSnapshot) -> bool {
 /// The public id of each of the owner's playbacks the viewer can see, keyed by its current track
 /// session.
 fn playback_ids_by_session(
-    db: &DbAny,
+    db: &impl DbAccess,
     owner_db_id: DbId,
     viewer_db_id: DbId,
     now_ms: u64,
@@ -323,15 +324,21 @@ mod tests {
         let (playback_id, _) = fixture::drive_new_playback(&alice, "driving").await?;
 
         let now_ms = crate::services::playback_sessions::now_ms()?;
-        let db = STATE.db.read().await;
-        let alice_user = lyra_db::users::get_by_id(&*db, alice.db_id)?.expect("alice");
-        let listed = join_owned(
-            &db,
-            bob.db_id,
-            &[(alice.db_id, alice.principal.user_public_id.as_str())],
-            registry::list_connections().await,
-            now_ms,
-        )?;
+        let snapshots = registry::list_connections().await;
+        let (listed, all, active) = STATE.db.read(|db| -> anyhow::Result<_> {
+            let alice_user = lyra_db::users::get_by_id(db, alice.db_id)?.expect("alice");
+            let listed = join_owned(
+                db,
+                bob.db_id,
+                &[(alice.db_id, alice.principal.user_public_id.as_str())],
+                snapshots,
+                now_ms,
+            )?;
+            let owners = [alice_user];
+            let all = playbacks::list_active(db, &bob.principal, &owners, true, now_ms)?;
+            let active = playbacks::list_active(db, &bob.principal, &owners, false, now_ms)?;
+            Ok((listed, all, active))
+        })?;
         assert_eq!(
             listed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
             [driving.public_id.as_str()],
@@ -340,9 +347,6 @@ mod tests {
         assert_eq!(listed[0].user_id, alice.principal.user_public_id);
         assert_eq!(listed[0].playback_id(), Some(playback_id.as_str()));
 
-        let owners = [alice_user];
-        let all = playbacks::list_active(&db, &bob.principal, &owners, true, now_ms)?;
-        let active = playbacks::list_active(&db, &bob.principal, &owners, false, now_ms)?;
         assert_eq!(
             all.iter().map(|a| &a.playback_id).collect::<Vec<_>>(),
             active.iter().map(|a| &a.playback_id).collect::<Vec<_>>()
@@ -354,7 +358,6 @@ mod tests {
             controller(&listed, &playback_id).map(|c| c.id.as_str()),
             Some(driving.public_id.as_str())
         );
-        drop(db);
 
         for connection in [driving, bobs] {
             registry::unregister(connection.connection_id).await;

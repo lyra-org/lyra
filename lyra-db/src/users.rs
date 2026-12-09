@@ -3,10 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use crate::nanoid;
 use agdb::{
     CountComparison,
-    DbAny,
     DbElement,
     DbId,
     QueryBuilder,
@@ -144,7 +145,7 @@ pub fn session_owner(db: &impl super::DbAccess, session_id: DbId) -> anyhow::Res
 }
 
 /// Creates the default user with `password_hash` unless it exists.
-pub fn ensure_default_user(db: &mut DbAny, password_hash: &str) -> anyhow::Result<DbId> {
+pub fn ensure_default_user(db: &mut impl DbAccessMut, password_hash: &str) -> anyhow::Result<DbId> {
     if let Some(user) = get_by_username(db, DEFAULT_USERNAME)?
         && let Some(db_id) = user.db_id
     {
@@ -162,45 +163,45 @@ pub fn ensure_default_user(db: &mut DbAny, password_hash: &str) -> anyhow::Resul
     )
 }
 
-pub fn create(db: &mut DbAny, user: &User) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| -> anyhow::Result<DbId> {
-        let user_db_id = t
-            .exec_mut(QueryBuilder::insert().element(user).query())?
-            .ids()[0];
-        t.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from("users")
-                .to(user_db_id)
-                .query(),
-        )?;
+pub fn create(db: &mut impl DbAccessMut, user: &User) -> anyhow::Result<DbId> {
+    let user_db_id = db
+        .exec_mut(QueryBuilder::insert().element(user).query())?
+        .ids()[0];
+    db.exec_mut(
+        QueryBuilder::insert()
+            .edges()
+            .from("users")
+            .to(user_db_id)
+            .query(),
+    )?;
 
-        Ok(user_db_id)
-    })
+    Ok(user_db_id)
 }
 
-pub fn login(db: &mut DbAny, user_db_id: DbId, session: &Session) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| -> anyhow::Result<DbId> {
-        anyhow::ensure!(
-            get_by_id(t, user_db_id)?.is_some(),
-            "session owner {user_db_id:?} is not a user"
-        );
-        let session_id = t
-            .exec_mut(QueryBuilder::insert().element(session).query())?
-            .ids()[0];
-        t.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from(session_id)
-                .to(user_db_id)
-                .query(),
-        )?;
+pub fn login(
+    db: &mut impl DbAccessMut,
+    user_db_id: DbId,
+    session: &Session,
+) -> anyhow::Result<DbId> {
+    anyhow::ensure!(
+        get_by_id(db, user_db_id)?.is_some(),
+        "session owner {user_db_id:?} is not a user"
+    );
+    let session_id = db
+        .exec_mut(QueryBuilder::insert().element(session).query())?
+        .ids()[0];
+    db.exec_mut(
+        QueryBuilder::insert()
+            .edges()
+            .from(session_id)
+            .to(user_db_id)
+            .query(),
+    )?;
 
-        Ok(session_id)
-    })
+    Ok(session_id)
 }
 
-pub fn revoke_session_by_id(db: &mut DbAny, session_id: DbId) -> anyhow::Result<bool> {
+pub fn revoke_session_by_id(db: &mut impl DbAccessMut, session_id: DbId) -> anyhow::Result<bool> {
     if find_session_by_id(db, session_id)?.is_none() {
         return Ok(false);
     }
@@ -209,11 +210,12 @@ pub fn revoke_session_by_id(db: &mut DbAny, session_id: DbId) -> anyhow::Result<
 }
 
 pub fn update_session_last_seen(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::OutsideCatalogMut,
     session_id: DbId,
     last_seen_at_ms: i64,
 ) -> anyhow::Result<()> {
-    db.exec_mut(
+    super::ExecOutside::exec_outside(
+        db,
         QueryBuilder::insert()
             .values_uniform([("last_seen_at_ms", last_seen_at_ms).into()])
             .ids(session_id)
@@ -238,7 +240,7 @@ pub fn session_plugin_data(
 }
 
 pub fn set_session_plugin_data(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     session_id: DbId,
     plugin_id: &str,
     value: Option<&str>,
@@ -260,7 +262,10 @@ pub fn set_session_plugin_data(
     Ok(())
 }
 
-pub fn revoke_session_by_token_hash(db: &mut DbAny, token_hash: &str) -> anyhow::Result<bool> {
+pub fn revoke_session_by_token_hash(
+    db: &mut impl DbAccessMut,
+    token_hash: &str,
+) -> anyhow::Result<bool> {
     let Some((_, _, session_id)) = find_by_session_token_hash(db, token_hash)? else {
         return Ok(false);
     };
@@ -319,7 +324,7 @@ pub fn sessions_for_user(
 }
 
 pub fn revoke_sessions_for_user_except(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     user_db_id: DbId,
     keep_public_id: &str,
 ) -> anyhow::Result<u64> {
@@ -337,7 +342,7 @@ pub fn revoke_sessions_for_user_except(
 }
 
 pub fn revoke_all_sessions_for_user(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     user_db_id: DbId,
 ) -> anyhow::Result<u64> {
     let session_ids = find_sessions_for_user(db, user_db_id)?;
@@ -348,8 +353,8 @@ pub fn revoke_all_sessions_for_user(
     Ok(count)
 }
 
-pub fn delete_user(db: &mut impl super::DbAccess, user_db_id: DbId) -> anyhow::Result<()> {
-    super::lyrics::delete_personal_for_owner_in_txn(db, user_db_id)?;
+pub fn delete_user(db: &mut impl super::DbAccessMut, user_db_id: DbId) -> anyhow::Result<()> {
+    super::lyrics::delete_personal_for_owner(db, user_db_id)?;
     revoke_all_sessions_for_user(db, user_db_id)?;
     super::playbacks::delete_for_user(db, user_db_id)?;
     super::settings::plugins::remove_all_for_user(db, user_db_id)?;
@@ -361,7 +366,6 @@ pub fn delete_user(db: &mut impl super::DbAccess, user_db_id: DbId) -> anyhow::R
     super::listens::remove_totals_for_user(db, user_db_id)?;
     let listens = super::listens::ids_for_user(db, user_db_id)?;
     db.exec_mut(QueryBuilder::remove().ids(user_db_id).query())?;
-    // After the user, so no removal walks the user's other listens (agnesoft/agdb#2030).
     if !listens.is_empty() {
         db.exec_mut(QueryBuilder::remove().ids(listens).query())?;
     }
@@ -369,7 +373,7 @@ pub fn delete_user(db: &mut impl super::DbAccess, user_db_id: DbId) -> anyhow::R
 }
 
 pub fn update_user_password(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     user_db_id: DbId,
     password_hash: &str,
 ) -> anyhow::Result<()> {

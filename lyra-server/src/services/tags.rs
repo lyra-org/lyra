@@ -3,16 +3,18 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::collections::HashMap;
 use std::time::{
     SystemTime,
     UNIX_EPOCH,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use crate::services::auth::{
     Principal,
@@ -22,7 +24,6 @@ use lyra_db::{
     Tag,
     tags::{
         CreateOutcome,
-        RenameConflict,
         TagNormalizeError,
     },
 };
@@ -43,6 +44,12 @@ pub(crate) enum TagServiceError {
     EmptyPatch,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+}
+
+impl From<agdb::DbError> for TagServiceError {
+    fn from(err: agdb::DbError) -> Self {
+        Self::Internal(err.into())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,34 +88,28 @@ impl NewTag {
 /// Create or reuse a tag, then attach the target. Whitelists + writes atomically. Color is
 /// ignored on reuse.
 pub(crate) fn create(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
     target_db_id: DbId,
     tag: &NewTag,
 ) -> Result<CreateResult, TagServiceError> {
     let now_ms = now_ms().map_err(TagServiceError::Internal)?;
 
-    db.transaction_mut(
-        |t| -> anyhow::Result<Result<CreateResult, TagServiceError>> {
-            let visibility = TargetVisibility::for_user(t, owner_db_id)?;
-            if !targetable(t, &visibility, target_db_id)? {
-                return Ok(Err(TagServiceError::NotTargetable));
-            }
-            let (_, outcome) =
-                lyra_db::tags::create(t, owner_db_id, target_db_id, &tag.name, &tag.color, now_ms)?;
-            let result = match outcome {
-                CreateOutcome::Created => CreateResult::Created,
-                CreateOutcome::ReusedExisting => CreateResult::Reused,
-            };
-            Ok(Ok(result))
-        },
-    )
-    .map_err(TagServiceError::Internal)?
+    let visibility = TargetVisibility::for_user(db, owner_db_id)?;
+    if !targetable(db, &visibility, target_db_id)? {
+        return Err(TagServiceError::NotTargetable);
+    }
+    let (_, outcome) =
+        lyra_db::tags::create(db, owner_db_id, target_db_id, &tag.name, &tag.color, now_ms)?;
+    Ok(match outcome {
+        CreateOutcome::Created => CreateResult::Created,
+        CreateOutcome::ReusedExisting => CreateResult::Reused,
+    })
 }
 
 /// Detach a target from the caller's named tag. No visibility gate.
 pub(crate) fn remove_target(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
     target_db_id: DbId,
     raw_tag_name: &str,
@@ -116,18 +117,15 @@ pub(crate) fn remove_target(
     let normalized =
         lyra_db::tags::normalize_tag_name(raw_tag_name).map_err(TagServiceError::BadTagName)?;
 
-    db.transaction_mut(|t| -> anyhow::Result<Result<(), TagServiceError>> {
-        if target_kind(t, target_db_id)?.is_none() {
-            return Ok(Err(TagServiceError::NotTargetable));
-        }
-        lyra_db::tags::remove_target(t, owner_db_id, target_db_id, &normalized)?;
-        Ok(Ok(()))
-    })
-    .map_err(TagServiceError::Internal)?
+    if target_kind(db, target_db_id)?.is_none() {
+        return Err(TagServiceError::NotTargetable);
+    }
+    lyra_db::tags::remove_target(db, owner_db_id, target_db_id, &normalized)?;
+    Ok(())
 }
 
 pub(crate) fn has_target(
-    db: &DbAny,
+    db: &impl DbAccess,
     owner_db_id: DbId,
     target_db_id: DbId,
     raw_tag_name: &str,
@@ -145,7 +143,7 @@ pub(crate) fn has_target(
 
 /// Each target's tags, keyed by target. Non-whitelisted and non-visible targets are absent.
 pub(crate) fn get_for_targets_many(
-    db: &DbAny,
+    db: &impl DbAccess,
     owner_db_id: DbId,
     target_db_ids: &[DbId],
 ) -> Result<HashMap<DbId, Vec<Tag>>, TagServiceError> {
@@ -166,7 +164,7 @@ pub(crate) fn get_for_targets_many(
 /// Targets tagged `raw_tag_name` by `owner`. Non-visible playlists are filtered out; underlying
 /// edges persist in the graph.
 pub(crate) fn get_tagged(
-    db: &DbAny,
+    db: &impl DbAccess,
     owner_db_id: DbId,
     raw_tag_name: &str,
 ) -> Result<(Vec<DbId>, String), TagServiceError> {
@@ -182,7 +180,7 @@ pub(crate) fn get_tagged(
 
 /// Fetch a tag by public nanoid. Non-owner returns `NotFound` (opaque).
 pub(crate) fn get_by_public_id(
-    db: &DbAny,
+    db: &impl DbAccess,
     owner_db_id: DbId,
     public_tag_id: &str,
 ) -> Result<Tag, TagServiceError> {
@@ -199,7 +197,7 @@ pub(crate) fn get_by_public_id(
 }
 
 pub(crate) fn resolve_owned_tag_id(
-    db: &DbAny,
+    db: &impl DbAccess,
     owner_db_id: DbId,
     public_tag_id: &str,
 ) -> Result<DbId, TagServiceError> {
@@ -232,7 +230,7 @@ fn ensure_owner(
 
 /// Update a tag's name and/or color. Empty patch → `EmptyPatch`; collision → `RenameConflict`.
 pub(crate) fn update(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
     tag_db_id: DbId,
     raw_new_name: Option<&str>,
@@ -252,40 +250,35 @@ pub(crate) fn update(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let result = db
-        .transaction_mut(|t| -> anyhow::Result<Result<Tag, RenameConflict>> {
-            lyra_db::tags::update(
-                t,
-                tag_db_id,
-                normalized.as_deref(),
-                color_trimmed.as_deref(),
-            )
-        })
-        .map_err(TagServiceError::Internal)?;
-
-    result.map_err(|_| TagServiceError::RenameConflict)
+    lyra_db::tags::update(
+        db,
+        tag_db_id,
+        normalized.as_deref(),
+        color_trimmed.as_deref(),
+    )?
+    .map_err(|_| TagServiceError::RenameConflict)
 }
 
 pub(crate) fn delete(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
     tag_db_id: DbId,
 ) -> Result<(), TagServiceError> {
     ensure_owner(db, tag_db_id, owner_db_id)?;
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        lyra_db::tags::delete(t, tag_db_id)?;
-        Ok(())
-    })
-    .map_err(TagServiceError::Internal)
+    lyra_db::tags::delete(db, tag_db_id)?;
+    Ok(())
 }
 
-pub(crate) fn list_for_user(db: &DbAny, owner_db_id: DbId) -> Result<Vec<Tag>, TagServiceError> {
+pub(crate) fn list_for_user(
+    db: &impl DbAccess,
+    owner_db_id: DbId,
+) -> Result<Vec<Tag>, TagServiceError> {
     lyra_db::tags::list_for_user(db, owner_db_id).map_err(TagServiceError::Internal)
 }
 
 /// The public ids of a tag's targets, filtered by caller-side visibility.
 pub(crate) fn list_targets(
-    db: &DbAny,
+    db: &impl DbAccess,
     owner_db_id: DbId,
     tag_db_id: DbId,
 ) -> Result<Vec<String>, TagServiceError> {
@@ -313,7 +306,7 @@ pub(crate) fn list_targets(
 }
 
 fn visible_targets(
-    db: &DbAny,
+    db: &impl DbAccess,
     visibility: &TargetVisibility,
     target_db_ids: &[DbId],
 ) -> Result<Vec<DbId>, TagServiceError> {
@@ -401,10 +394,7 @@ fn now_ms() -> anyhow::Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agdb::{
-        DbAny,
-        QueryBuilder,
-    };
+    use agdb::QueryBuilder;
     use lyra_db::fixtures::test_user;
     use lyra_db::nanoid;
     use lyra_db::roots::{
@@ -418,7 +408,7 @@ mod tests {
     };
 
     fn create_tag(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         owner_db_id: DbId,
         target_db_id: DbId,
         name: &str,
@@ -427,11 +417,11 @@ mod tests {
         create(db, owner_db_id, target_db_id, &NewTag::parse(name, color)?)
     }
 
-    fn create_user(db: &mut DbAny, username: &str) -> anyhow::Result<DbId> {
+    fn create_user(db: &mut impl DbAccessMut, username: &str) -> anyhow::Result<DbId> {
         users::create(db, &test_user(username)?)
     }
 
-    fn create_track(db: &mut DbAny) -> anyhow::Result<(DbId, String)> {
+    fn create_track(db: &mut impl DbAccessMut) -> anyhow::Result<(DbId, String)> {
         let public_id = nanoid();
         let track_db_id = db
             .exec_mut(
@@ -465,7 +455,7 @@ mod tests {
     }
 
     fn attach_entity_to_library(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         library_db_id: DbId,
         target_db_id: DbId,
     ) -> anyhow::Result<()> {
@@ -480,7 +470,7 @@ mod tests {
     }
 
     fn create_accessible_track(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         user_db_id: DbId,
     ) -> anyhow::Result<(DbId, String, DbId)> {
         let (track_db_id, public_id) = create_track(db)?;
@@ -492,7 +482,7 @@ mod tests {
     }
 
     fn create_playlist(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         owner: DbId,
         is_public: bool,
     ) -> anyhow::Result<(DbId, String)> {
@@ -508,7 +498,7 @@ mod tests {
             revision: 1,
             created_request_id: None,
         };
-        let db_id = lyra_db::playlists::create(db, &playlist, owner)?;
+        let db_id = lyra_db::playlists::create(db, &playlist, owner, &[])?;
         Ok((db_id, public_id))
     }
 

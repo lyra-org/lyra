@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::{
     collections::HashMap,
     time::{
@@ -11,10 +16,7 @@ use std::{
     },
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use serde::Serialize;
 
@@ -75,24 +77,33 @@ fn update(
     )
 }
 
-/// Announces the change a committed write made, if it made one, to plugins, and to the user's
-/// sockets when the caller may see the target.
-fn announce(written: (MutationOutcome, Option<RatingUpdatePayload>)) -> MutationOutcome {
-    let (outcome, update) = written;
-    if let Some(update) = update {
-        if outcome == MutationOutcome::Applied {
-            channels::publish_event(
-                &update.user_id,
-                EventMessage::RatingChanged(RatingChanged {
-                    target_id: update.target_id.clone(),
-                    target_type: update.target_type,
-                    rating: update.rating,
-                }),
-            );
+/// What a write did, to announce once it committed.
+#[must_use = "announce the change once its write committed"]
+pub(crate) struct Written {
+    outcome: MutationOutcome,
+    update: Option<RatingUpdatePayload>,
+}
+
+impl Written {
+    /// Announces the change the committed write made, if it made one, to plugins, and to the
+    /// user's sockets when the caller may see the target.
+    pub(crate) fn announce(self) -> MutationOutcome {
+        let Self { outcome, update } = self;
+        if let Some(update) = update {
+            if outcome == MutationOutcome::Applied {
+                channels::publish_event(
+                    &update.user_id,
+                    EventMessage::RatingChanged(RatingChanged {
+                        target_id: update.target_id.clone(),
+                        target_type: update.target_type,
+                        rating: update.rating,
+                    }),
+                );
+            }
+            send_update("rating", |dispatch| dispatch.dispatch_rating_update(update));
         }
-        send_update("rating", |dispatch| dispatch.dispatch_rating_update(update));
+        outcome
     }
-    outcome
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,54 +112,57 @@ pub(crate) enum MutationOutcome {
     NotTargetable,
 }
 
-/// Sets the caller's rating of a target it can see, announcing it to plugins.
+/// Sets the caller's rating of a target it can see, to announce to plugins.
 pub(crate) fn set_for_principal(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     principal: &Principal,
     target_db_id: DbId,
     value: RatingValue,
-) -> anyhow::Result<MutationOutcome> {
+) -> anyhow::Result<Written> {
     let now_ms = now_ms()?;
-    db.transaction_mut(|t| -> anyhow::Result<_> {
-        let Some(kind) = targetable_kind(t, principal, target_db_id)? else {
-            return Ok((MutationOutcome::NotTargetable, None));
-        };
-        lyra_db::ratings::upsert(t, principal.require(t)?, target_db_id, value, now_ms)?;
-        let update = update(t, principal, target_db_id, kind, Some(value))?;
-        Ok((MutationOutcome::Applied, update))
+    let Some(kind) = targetable_kind(db, principal, target_db_id)? else {
+        return Ok(Written {
+            outcome: MutationOutcome::NotTargetable,
+            update: None,
+        });
+    };
+    lyra_db::ratings::upsert(db, principal.require(db)?, target_db_id, value, now_ms)?;
+    let update = update(db, principal, target_db_id, kind, Some(value))?;
+    Ok(Written {
+        outcome: MutationOutcome::Applied,
+        update,
     })
-    .map(announce)
 }
 
 /// Clears the caller's rating even of a target it can no longer see, so stored state can be
 /// removed after access changes. A hidden target still answers `NotTargetable`, so removal does
-/// not reveal that it exists. A rating that was cleared is announced to plugins.
+/// not reveal that it exists. A rating that was cleared is to announce to plugins.
 pub(crate) fn remove_for_principal(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     principal: &Principal,
     target_db_id: DbId,
-) -> anyhow::Result<MutationOutcome> {
-    db.transaction_mut(|t| -> anyhow::Result<_> {
-        let Some(kind) = target_kind(t, target_db_id)? else {
-            return Ok((MutationOutcome::NotTargetable, None));
-        };
-        let update = if lyra_db::ratings::remove(t, principal.require(t)?, target_db_id)? {
-            update(t, principal, target_db_id, kind, None)?
-        } else {
-            None
-        };
-        let outcome = if targetable_by_principal(t, principal, target_db_id)? {
-            MutationOutcome::Applied
-        } else {
-            MutationOutcome::NotTargetable
-        };
-        Ok((outcome, update))
-    })
-    .map(announce)
+) -> anyhow::Result<Written> {
+    let Some(kind) = target_kind(db, target_db_id)? else {
+        return Ok(Written {
+            outcome: MutationOutcome::NotTargetable,
+            update: None,
+        });
+    };
+    let update = if lyra_db::ratings::remove(db, principal.require(db)?, target_db_id)? {
+        update(db, principal, target_db_id, kind, None)?
+    } else {
+        None
+    };
+    let outcome = if targetable_by_principal(db, principal, target_db_id)? {
+        MutationOutcome::Applied
+    } else {
+        MutationOutcome::NotTargetable
+    };
+    Ok(Written { outcome, update })
 }
 
 pub(crate) fn get_for_principal(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     target_db_id: DbId,
 ) -> anyhow::Result<Option<RatingValue>> {
@@ -160,7 +174,7 @@ pub(crate) fn get_for_principal(
 
 /// The caller's ratings of the targets it can see; unrated targets are absent.
 pub(crate) fn values_for_principal(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     target_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, RatingValue>> {
@@ -178,7 +192,7 @@ pub(crate) fn values_for_principal(
 /// Every user's average rating of the targets the caller can see, or nothing while the
 /// `instance_stats` setting is off; unrated targets are absent.
 pub(crate) fn averages_for_principal(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     target_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, f64>> {
@@ -257,7 +271,7 @@ mod tests {
     };
 
     fn principal(
-        db: &DbAny,
+        db: &impl DbAccess,
         user_db_id: DbId,
         accessible_library_ids: HashSet<String>,
     ) -> Principal {
@@ -290,17 +304,18 @@ mod tests {
             &without_access,
             hidden,
             RatingValue::new(3).unwrap(),
-        )?;
-        remove_for_principal(&mut db, &principal, release)?;
+        )?
+        .announce();
+        remove_for_principal(&mut db, &principal, release)?.announce();
         assert_eq!(announced(), vec![]);
 
-        set_for_principal(&mut db, &principal, release, RatingValue::new(2).unwrap())?;
-        set_for_principal(&mut db, &principal, release, RatingValue::new(5).unwrap())?;
-        remove_for_principal(&mut db, &principal, release)?;
+        set_for_principal(&mut db, &principal, release, RatingValue::new(2).unwrap())?.announce();
+        set_for_principal(&mut db, &principal, release, RatingValue::new(5).unwrap())?.announce();
+        remove_for_principal(&mut db, &principal, release)?.announce();
         // A rating of a track the user no longer sees is still cleared, and announced to plugins.
-        set_for_principal(&mut db, &principal, hidden, RatingValue::new(1).unwrap())?;
+        set_for_principal(&mut db, &principal, hidden, RatingValue::new(1).unwrap())?.announce();
         assert_eq!(
-            remove_for_principal(&mut db, &without_access, hidden)?,
+            remove_for_principal(&mut db, &without_access, hidden)?.announce(),
             MutationOutcome::NotTargetable
         );
         let hidden_id = lyra_db::lookup::find_id_by_db_id(&db, hidden)?.unwrap();
@@ -358,12 +373,12 @@ mod tests {
         let track = insert_track(&mut db, "Track")?;
         connect(&mut db, library, track)?;
         let visible = principal(&db, user, HashSet::from([library_public_id]));
-        set_for_principal(&mut db, &visible, track, RatingValue::new(4).unwrap())?;
+        set_for_principal(&mut db, &visible, track, RatingValue::new(4).unwrap())?.announce();
 
         let hidden = principal(&db, user, HashSet::new());
         assert!(get_for_principal(&db, &hidden, track)?.is_none());
         assert_eq!(
-            remove_for_principal(&mut db, &hidden, track)?,
+            remove_for_principal(&mut db, &hidden, track)?.announce(),
             MutationOutcome::NotTargetable
         );
         assert!(get_for_principal(&db, &visible, track)?.is_none());

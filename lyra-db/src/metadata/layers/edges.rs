@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -10,7 +12,6 @@ use std::collections::{
 
 use agdb::{
     CountComparison,
-    DbAnyTransactionMut,
     DbElement,
     DbId,
     DbType,
@@ -85,7 +86,7 @@ const ARTIST_LAYER: &str = "ArtistLayer";
 /// Every relationship edge points from the referenced entity into its layer,
 /// so a layer has no outgoing edges and traversals cannot pass through it.
 fn insert(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     layer_id: DbId,
     target_id: DbId,
     edge: &impl DbType,
@@ -113,7 +114,7 @@ fn decode<T: DbType<ValueType = T>>(element: &agdb::DbElement) -> anyhow::Result
         edge_id: element.id,
         layer_id: element.to,
         target_id: element.from,
-        edge: T::from_db_element(element)?,
+        edge: T::from_db_element(element.clone())?,
     })
 }
 
@@ -157,7 +158,7 @@ fn of_target<T: DbType<ValueType = T>>(
     .collect()
 }
 
-fn remove(db: &mut impl DbAccess, edge_ids: Vec<DbId>) -> anyhow::Result<()> {
+fn remove(db: &mut impl DbAccessMut, edge_ids: Vec<DbId>) -> anyhow::Result<()> {
     if !edge_ids.is_empty() {
         db.exec_mut(QueryBuilder::remove().ids(edge_ids).query())?;
     }
@@ -206,7 +207,7 @@ pub fn credits(db: &impl DbAccess, layer_id: DbId) -> anyhow::Result<Vec<LayerLi
 /// are kept. Like effective credits, an artist holds a role once per detail, so
 /// a repeated artist and detail keeps its first place.
 pub fn replace_credits(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     layer_id: DbId,
     credit_type: CreditType,
     desired: &[LayerCreditInput],
@@ -271,7 +272,7 @@ pub fn relations(
 /// kept. A repeated artist keeps its first entry. Returns false when the layer
 /// already held exactly these.
 pub fn replace_relations(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     layer_id: DbId,
     relation_type: ArtistRelationType,
     desired: &[LayerRelationInput],
@@ -334,7 +335,7 @@ pub fn genres(db: &impl DbAccess, layer_id: DbId) -> anyhow::Result<Vec<LayerLin
 /// Replaces the layer's genres, ordered as given and without repeats. Returns
 /// false when the layer already held exactly these.
 pub fn replace_genres(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     layer_id: DbId,
     genre_ids: &[DbId],
 ) -> anyhow::Result<bool> {
@@ -377,7 +378,7 @@ pub fn labels(db: &impl DbAccess, layer_id: DbId) -> anyhow::Result<Vec<LayerLin
 /// no longer referenced by any release or layer are collected. Returns false
 /// when the layer already held exactly these.
 pub(crate) fn replace_labels(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     layer_id: DbId,
     desired: &[LabelLinkInput],
 ) -> anyhow::Result<bool> {
@@ -484,7 +485,7 @@ pub(crate) fn label_ids_of(db: &impl DbAccess, layer_ids: &[DbId]) -> anyhow::Re
 /// Points every layer edge referencing artist `loser` at `winner` instead,
 /// keeping its properties. An edge the layer already holds for `winner` in the
 /// same role or relation type is dropped instead of repeated.
-pub fn retarget_artist(db: &mut impl DbAccess, winner: DbId, loser: DbId) -> anyhow::Result<()> {
+pub fn retarget_artist(db: &mut impl DbAccessMut, winner: DbId, loser: DbId) -> anyhow::Result<()> {
     if winner == loser {
         return Ok(());
     }
@@ -527,7 +528,7 @@ pub fn retarget_artist(db: &mut impl DbAccess, winner: DbId, loser: DbId) -> any
 
 /// Points every layer edge referencing genre `loser` at `winner` instead, keeping its place. A
 /// layer holding both keeps its edge for `winner` where it is.
-pub fn retarget_genre(db: &mut impl DbAccess, winner: DbId, loser: DbId) -> anyhow::Result<()> {
+pub fn retarget_genre(db: &mut impl DbAccessMut, winner: DbId, loser: DbId) -> anyhow::Result<()> {
     if winner == loser {
         return Ok(());
     }
@@ -547,7 +548,7 @@ pub fn retarget_genre(db: &mut impl DbAccess, winner: DbId, loser: DbId) -> anyh
 /// Points every layer edge referencing label `loser` at `winner` instead, keeping its place and
 /// catalog number. A layer holding both keeps its edge for `winner` where it is, which takes
 /// `loser`'s catalog number only when it has none.
-pub fn retarget_label(db: &mut impl DbAccess, winner: DbId, loser: DbId) -> anyhow::Result<()> {
+pub fn retarget_label(db: &mut impl DbAccessMut, winner: DbId, loser: DbId) -> anyhow::Result<()> {
     if winner == loser {
         return Ok(());
     }
@@ -609,7 +610,7 @@ pub fn referencing_owners(db: &impl DbAccess, target_id: DbId) -> anyhow::Result
 
 /// Replaces `to_layer`'s relationship edges with copies of `from_layer`'s.
 pub(crate) fn copy_all(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     from_layer: DbId,
     to_layer: DbId,
 ) -> anyhow::Result<()> {
@@ -677,7 +678,7 @@ mod tests {
         test_db::new_test_db,
     };
 
-    fn layer_of(db: &mut DbAny, node_id: DbId, source_id: &str) -> anyhow::Result<DbId> {
+    fn layer_of(db: &mut impl DbAccessMut, node_id: DbId, source_id: &str) -> anyhow::Result<DbId> {
         upsert(
             db,
             node_id,
@@ -693,7 +694,7 @@ mod tests {
         }
     }
 
-    fn label(db: &mut DbAny, name: &str) -> anyhow::Result<DbId> {
+    fn label(db: &mut impl DbAccessMut, name: &str) -> anyhow::Result<DbId> {
         crate::labels::resolve(
             db,
             &ResolveLabel {
@@ -703,7 +704,10 @@ mod tests {
         )
     }
 
-    fn credited(db: &DbAny, layer_id: DbId) -> anyhow::Result<Vec<(CreditType, DbId, u64)>> {
+    fn credited(
+        db: &impl DbAccess,
+        layer_id: DbId,
+    ) -> anyhow::Result<Vec<(CreditType, DbId, u64)>> {
         Ok(credits(db, layer_id)?
             .into_iter()
             .map(|link| {
@@ -1020,7 +1024,7 @@ mod tests {
             )
         })?;
 
-        db.transaction_mut(|t| super::super::remove_inside_tx(t, release_id, "provider"))?;
+        db.transaction_mut(|t| super::super::remove(t, release_id, "provider"))?;
         assert!(!is_referenced(&db, artist_id)?);
         assert!(get_label(&db, blue_note)?.is_none());
 
@@ -1128,7 +1132,7 @@ mod tests {
         Ok(())
     }
 
-    fn genre_ids(db: &DbAny, layer: DbId) -> anyhow::Result<Vec<DbId>> {
+    fn genre_ids(db: &impl DbAccess, layer: DbId) -> anyhow::Result<Vec<DbId>> {
         Ok(genres(db, layer)?
             .into_iter()
             .map(|link| link.target_id)

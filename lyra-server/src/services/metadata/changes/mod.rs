@@ -10,6 +10,8 @@
 //! runs the operations in order, each resolving and checking what it names against what the ones
 //! before it staged, and any failure rolls the whole set back.
 
+use lyra_db::DbAccessMut;
+
 mod copies;
 mod external_ids;
 mod merge;
@@ -21,7 +23,6 @@ mod rename_genre;
 use std::collections::HashSet;
 
 use agdb::{
-    DbAnyTransactionMut,
     DbError,
     DbId,
 };
@@ -60,9 +61,9 @@ use crate::services::{
     providers::provider_registry,
 };
 
-/// The most operations a set takes, all of them under one hold of the database's write lock.
+/// The most operations a set takes, all of them in one write of the database.
 const MAX_CHANGES: usize = 50;
-/// The most losers a set's merges take together, as each one costs a merge under that lock.
+/// The most losers a set's merges take together, as each one costs a merge in that write.
 const MAX_LOSERS: usize = 50;
 
 /// Why one operation of a set failed.
@@ -143,7 +144,7 @@ impl From<Recheck> for ChangeSetError {
     }
 }
 
-/// The runs looked up before the database guard, under which a lookup can't run: the libraries the
+/// The runs looked up before the write, in which a lookup can't run: the libraries the
 /// set's entities reached, and those of them with a run on them.
 struct CheckedRuns {
     checked: HashSet<String>,
@@ -240,26 +241,26 @@ async fn unique_track_ids(changes: &[MetadataChange]) -> HashSet<(String, String
         .unique_track_id_pairs()
 }
 
-/// Looks up the runs on what the set reaches, when an operation needs that. It takes the database
-/// lock itself, so it can't run under a guard of the caller's. It reports nothing: an operation
+/// Looks up the runs on what the set reaches, when an operation needs that. It reads the database
+/// itself, so it can't run inside a read or write of the caller's. It reports nothing: an operation
 /// does, once its caller may know of the library.
 async fn checked_runs(changes: &[MetadataChange]) -> anyhow::Result<Option<CheckedRuns>> {
     if !changes.iter().any(MetadataChange::needs_run_check) {
         return Ok(None);
     }
-    let mut checked = HashSet::new();
-    {
-        let db = STATE.db.read().await;
+    let checked = STATE.db.read(|db| -> anyhow::Result<_> {
+        let mut checked = HashSet::new();
         for public_id in changes.iter().flat_map(MetadataChange::entity_ids) {
-            if let Some(entity) = lyra_db::lookup::find_node_id_by_id(&*db, public_id)? {
+            if let Some(entity) = lyra_db::lookup::find_node_id_by_id(db, public_id)? {
                 checked.extend(
-                    access::affected_libraries(&*db, entity)?
+                    access::affected_libraries(db, entity)?
                         .into_iter()
                         .map(|library| library.id),
                 );
             }
         }
-    }
+        Ok(checked)
+    })?;
     let mut running = HashSet::new();
     for library in &checked {
         if library_has_active_run(library).await? {
@@ -407,7 +408,7 @@ fn require_expected<T>(expected: Option<T>) -> Result<T, ChangeError> {
 }
 
 fn apply_change(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     context: &ChangeContext,
     change: &MetadataChange,
     merges: &mut Vec<Merge>,
@@ -546,20 +547,21 @@ pub(crate) async fn preview(
     let unique_track_ids = unique_track_ids(changes).await;
     let runs = checked_runs(changes).await?;
 
-    let db = STATE.db.read().await;
-    let context = ChangeContext {
-        principal: principal.current_with(&db, Permission::ManageMetadata)?,
-        unique_track_ids,
-        runs,
-    };
-    changes
-        .iter()
-        .enumerate()
-        .map(|(index, change)| {
-            preview_change(&*db, &context, change)
-                .map_err(|error| ChangeSetError::Failed { index, error })
-        })
-        .collect()
+    STATE.db.read(|db| {
+        let context = ChangeContext {
+            principal: principal.current_with(db, Permission::ManageMetadata)?,
+            unique_track_ids,
+            runs,
+        };
+        changes
+            .iter()
+            .enumerate()
+            .map(|(index, change)| {
+                preview_change(db, &context, change)
+                    .map_err(|error| ChangeSetError::Failed { index, error })
+            })
+            .collect()
+    })
 }
 
 /// Applies the operations in order in one transaction, or none of them. For a set that checks
@@ -577,22 +579,23 @@ pub(crate) async fn apply(
     };
     let runs = checked_runs(changes).await?;
 
-    let mut db = STATE.db.write().await;
-    let context = ChangeContext {
-        principal: principal.current_with(&db, Permission::ManageMetadata)?,
-        unique_track_ids,
-        runs,
-    };
-    let mut merges = Vec::new();
-    let results = db.transaction_mut(|t| {
-        changes
+    let mut writer = STATE.db.writer().await;
+    let (results, merges) = writer.write(|db| -> Result<_, ChangeSetError> {
+        let context = ChangeContext {
+            principal: principal.current_with(db, Permission::ManageMetadata)?,
+            unique_track_ids,
+            runs,
+        };
+        let mut merges = Vec::new();
+        let results = changes
             .iter()
             .enumerate()
             .map(|(index, change)| {
-                apply_change(t, &context, change, &mut merges)
+                apply_change(db, &context, change, &mut merges)
                     .map_err(|error| ChangeSetError::Failed { index, error })
             })
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((results, merges))
     })?;
     STATE.generation().merge_journal.record(merges);
     Ok(results)

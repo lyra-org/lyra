@@ -5,8 +5,10 @@
 
 use std::path::PathBuf;
 
-use agdb::DbAny;
-use lyra_db::nanoid;
+use lyra_db::{
+    DbAccessMut,
+    nanoid,
+};
 
 use anyhow::{
     Result,
@@ -169,15 +171,16 @@ async fn find_or_create_library(
             .map_err(|e| anyhow::anyhow!("path canonicalize task panicked: {e}"))?
     };
 
-    let db = STATE.db.get();
-    let mut db_write = db.write().await;
-    find_or_create_library_locked(&mut db_write, config, path, path_key, source)
+    STATE
+        .db
+        .write(|db| find_or_create_library_locked(db, config, path, path_key, source))
+        .await
 }
 
-/// Runs under the held DB write lock. `path_key` is
-/// [`lyra_db::libraries::path_key_for`] of `path`, computed off the lock.
+/// Runs inside a write. `path_key` is
+/// [`lyra_db::libraries::path_key_for`] of `path`, computed before it.
 fn find_or_create_library_locked(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     config: &LibraryConfig,
     path: PathBuf,
     path_key: String,
@@ -188,28 +191,21 @@ fn find_or_create_library_locked(
         .clone()
         .unwrap_or_else(|| DEFAULT_BOOTSTRAP_LIBRARY_NAME.to_string());
 
-    // One txn so a crash between node and edge can't orphan a Library.
-    let lookup_path = path.clone();
-    let lookup_key = path_key.clone();
-    let outcome = db.transaction_mut(
-        |t| -> Result<Library, lyra_db::libraries::LibraryCreateError> {
-            if let Some(existing) = lyra_db::libraries::find_by_path_key(t, &lookup_key)? {
-                return Ok(existing);
-            }
-            lyra_db::libraries::create_system(
-                t,
-                lyra_db::libraries::LibraryInsert {
-                    id: nanoid(),
-                    name: display_name,
-                    path: lookup_path,
-                    path_key: lookup_key,
-                    language: config.language.clone(),
-                    country: config.country.clone(),
-                    follow_links: false,
-                },
-            )
-        },
-    );
+    let outcome = match lyra_db::libraries::find_by_path_key(db, &path_key)? {
+        Some(existing) => Ok(existing),
+        None => lyra_db::libraries::create_system(
+            db,
+            lyra_db::libraries::LibraryInsert {
+                id: nanoid(),
+                name: display_name,
+                path: path.clone(),
+                path_key,
+                language: config.language.clone(),
+                country: config.country.clone(),
+                follow_links: false,
+            },
+        ),
+    };
 
     match outcome {
         Ok(library) => Ok(library),
@@ -240,9 +236,9 @@ fn find_or_create_library_locked(
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccessMut;
     use std::path::PathBuf;
 
-    use agdb::DbAny;
     use lyra_db::nanoid;
 
     use super::{
@@ -257,7 +253,7 @@ mod tests {
     };
 
     fn find_or_create_at(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         dir: &str,
         source: BootstrapSource,
     ) -> anyhow::Result<Library> {

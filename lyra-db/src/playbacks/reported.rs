@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    ExecOutside,
+    OutsideCatalogMut,
+};
+
 use agdb::{
     DbId,
     QueryBuilder,
@@ -14,7 +19,7 @@ use super::{
     Playback,
     PlaybackSource,
     count_for_user_up_to_limit,
-    delete_in_transaction,
+    delete,
     get_by_id,
     get_current_session_id,
     get_owner_id,
@@ -131,7 +136,7 @@ pub fn get_reported(
 /// Binds a new reported playback. The caller expires the user's lapsed ones first, with
 /// [`expire_reported_for_user`], so they hold no capacity.
 pub fn insert_reported(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     plugin_id: &str,
     session_key: &str,
@@ -174,7 +179,7 @@ pub fn insert_reported(
         created_play_id: None,
     };
     let id = insert(db, &playback, user_db_id, current_session_db_id)?;
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .aliases(reported_alias(user_db_id, plugin_id, session_key))
             .ids(id)
@@ -193,7 +198,7 @@ pub struct ExpiredReported {
 }
 
 pub fn expire_reported_for_user(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     now_ms: u64,
 ) -> anyhow::Result<Vec<ExpiredReported>> {
@@ -220,7 +225,7 @@ pub fn expire_reported_for_user(
 }
 
 pub fn expire_reported(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     now_ms: u64,
 ) -> anyhow::Result<Vec<ExpiredReported>> {
     let cutoff = now_ms.saturating_sub(REPORTED_PLAYBACK_RETENTION_MS);
@@ -247,7 +252,7 @@ pub fn expire_reported(
 /// Removes the candidates, reported playbacks observed before their retention, that
 /// [`reported_lapsed`].
 fn remove_expired(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     candidates: Vec<DbId>,
     now_ms: u64,
 ) -> anyhow::Result<Vec<ExpiredReported>> {
@@ -269,7 +274,7 @@ fn remove_expired(
             user_db_id,
             current_session_db_id,
         });
-        delete_in_transaction(db, id)?;
+        delete(db, id)?;
     }
     Ok(expired)
 }

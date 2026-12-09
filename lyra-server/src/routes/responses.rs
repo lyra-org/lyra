@@ -3,12 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::HashMap;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use crate::services::{
     catalog::Availability,
@@ -556,7 +555,7 @@ pub(crate) struct TrackChains {
 
 impl TrackChains {
     pub(crate) fn of<'a>(
-        db: &DbAny,
+        db: &impl DbAccess,
         tracks: impl IntoIterator<Item = &'a lyra_db::Track>,
     ) -> anyhow::Result<Self> {
         let track_db_ids = tracks
@@ -599,7 +598,7 @@ impl TrackChains {
 
     /// The responses for `tracks`, in order, with their chains read in one lookup.
     pub(crate) fn responses(
-        db: &DbAny,
+        db: &impl DbAccess,
         tracks: Vec<lyra_db::Track>,
     ) -> anyhow::Result<Vec<TrackResponse>> {
         let chains = Self::of(db, &tracks)?;

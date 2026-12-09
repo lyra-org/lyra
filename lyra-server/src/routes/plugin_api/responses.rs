@@ -487,17 +487,20 @@ mod tests {
         );
 
         let shut_out = signed_in("plugin-bridge-shut-out", Vec::new()).await?;
-        {
-            let mut db = STATE.db.write().await;
-            let user_db_id = shut_out.principal.require(&*db)?;
-            let library_ids = lyra_db::libraries::get(&*db)?
-                .into_iter()
-                .filter_map(|library| library.db_id)
-                .collect::<Vec<_>>();
-            for library_db_id in library_ids {
-                lyra_db::libraries::revoke_access(&mut db, user_db_id, library_db_id)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = shut_out.principal.require(db)?;
+                let library_ids = lyra_db::libraries::get(db)?
+                    .into_iter()
+                    .filter_map(|library| library.db_id)
+                    .collect::<Vec<_>>();
+                for library_db_id in library_ids {
+                    lyra_db::libraries::revoke_access(db, user_db_id, library_db_id)?;
+                }
+                Ok(())
+            })
+            .await?;
         assert_eq!(
             status_of(Some(&shut_out), &track_id, TrackPurpose::Stream).await,
             Err(StatusCode::NOT_FOUND),
@@ -556,17 +559,18 @@ mod tests {
         std::fs::create_dir_all(&test_dir)?;
         init_library_test_state(test_dir.clone()).await?;
 
-        let (track_id, release_id) = {
-            let mut db = STATE.db.write().await;
-            let track_db_id = lyra_db::fixtures::insert_track(&mut db, "Public Stream Track")?;
-            let track_id = lyra_db::lookup::find_id_by_db_id(&*db, track_db_id)?
-                .context("inserted track has public id")?;
-            let release_db_id =
-                lyra_db::fixtures::insert_release(&mut db, "Public Stream Release")?;
-            let release_id = lyra_db::lookup::find_id_by_db_id(&*db, release_db_id)?
-                .context("inserted release has public id")?;
-            (track_id, release_id)
-        };
+        let (track_id, release_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let track_db_id = lyra_db::fixtures::insert_track(db, "Public Stream Track")?;
+                let track_id = lyra_db::lookup::find_id_by_db_id(db, track_db_id)?
+                    .context("inserted track has public id")?;
+                let release_db_id = lyra_db::fixtures::insert_release(db, "Public Stream Release")?;
+                let release_id = lyra_db::lookup::find_id_by_db_id(db, release_db_id)?
+                    .context("inserted release has public id")?;
+                Ok((track_id, release_id))
+            })
+            .await?;
 
         let access = stream_track_access(None, ClientAddress::default(), true)
             .map_err(|error| anyhow::anyhow!("public access failed: {error:?}"))?;
@@ -683,17 +687,17 @@ mod tests {
     ) -> anyhow::Result<(String, std::path::PathBuf)> {
         let path = dir.join("cover.png");
         image::DynamicImage::new_rgb8(200, 200).save(&path)?;
-        let mut db = STATE.db.write().await;
-        lyra_db::test_db::insert_library(
-            &mut db,
-            "Covers",
-            dir.to_str().context("UTF-8 temp path")?,
-        )?;
-        let release = lyra_db::fixtures::insert_release(&mut db, "Release")?;
-        let cover_id = db
-            .transaction_mut(|t| {
-                lyra_db::covers::upsert(
-                    t,
+        let cover_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::test_db::insert_library(
+                    db,
+                    "Covers",
+                    dir.to_str().context("UTF-8 temp path")?,
+                )?;
+                let release = lyra_db::fixtures::insert_release(db, "Release")?;
+                Ok(lyra_db::covers::upsert(
+                    db,
                     release,
                     lyra_db::covers::CoverSource::Local,
                     lyra_db::Cover {
@@ -705,10 +709,11 @@ mod tests {
                         blurhash: None,
                         provider_id: None,
                     },
-                )
-            })?
-            .cover
-            .id;
+                )?
+                .cover
+                .id)
+            })
+            .await?;
         Ok((cover_id, path))
     }
 
@@ -1550,9 +1555,11 @@ mod tests {
             "fallback",
             "a cover whose file is gone"
         );
-        let db = STATE.db.read().await;
         assert!(
-            lyra_db::covers::get_by_public_id(&*db, &cover_id)?.is_none(),
+            STATE
+                .db
+                .read(|db| lyra_db::covers::get_by_public_id(db, &cover_id))?
+                .is_none(),
             "a cover confirmed gone is removed, as the REST route removes it"
         );
         Ok(())

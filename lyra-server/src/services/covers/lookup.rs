@@ -5,15 +5,14 @@
 
 //! Covers by item id, for callers holding only ids.
 
+use lyra_db::DbAccess;
+
 use std::collections::{
     HashMap,
     HashSet,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use super::{
     ResolvedCover,
@@ -27,7 +26,7 @@ use super::{
 /// The covers of the items of `item_ids` the filter's viewer can see, keyed by item id, as
 /// [`shown::resolve`] picks them. Items of other types are absent.
 pub(crate) fn resolve(
-    db: &DbAny,
+    db: &impl DbAccess,
     filter: &CoverFilter<'_>,
     item_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, ResolvedCover>> {
@@ -65,6 +64,7 @@ pub(crate) fn resolve(
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccessMut;
     use std::collections::HashSet;
 
     use super::*;
@@ -98,7 +98,7 @@ mod tests {
 
     /// Three releases in Rock, each with a track and a cover file in `dir`.
     fn covered_releases(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         dir: &std::path::Path,
     ) -> anyhow::Result<Vec<(DbId, DbId)>> {
         let mut releases = Vec::new();
@@ -109,28 +109,26 @@ mod tests {
             lyra_db::genres::sync_release_genres(db, release, &["Rock".to_string()])?;
             let path = dir.join(format!("{title}.png"));
             std::fs::write(&path, b"cover")?;
-            db.transaction_mut(|t| {
-                lyra_db::covers::upsert(
-                    t,
-                    release,
-                    CoverSource::Local,
-                    Cover {
-                        db_id: None,
-                        id: title.to_string(),
-                        path: path.to_string_lossy().into_owned(),
-                        mime_type: "image/png".to_string(),
-                        hash: title.to_string(),
-                        blurhash: None,
-                        provider_id: None,
-                    },
-                )
-            })?;
+            lyra_db::covers::upsert(
+                db,
+                release,
+                CoverSource::Local,
+                Cover {
+                    db_id: None,
+                    id: title.to_string(),
+                    path: path.to_string_lossy().into_owned(),
+                    mime_type: "image/png".to_string(),
+                    hash: title.to_string(),
+                    blurhash: None,
+                    provider_id: None,
+                },
+            )?;
             releases.push((release, track));
         }
         Ok(releases)
     }
 
-    fn remove_cover_file(db: &DbAny, release: DbId) -> anyhow::Result<()> {
+    fn remove_cover_file(db: &impl DbAccess, release: DbId) -> anyhow::Result<()> {
         let cover = lyra_db::covers::get(db, release)?.expect("cover exists");
         std::fs::remove_file(cover.path)?;
         Ok(())
@@ -140,7 +138,7 @@ mod tests {
         covers.get(&item).map(|cover| cover.owner_db_id)
     }
 
-    fn genre_winner(db: &DbAny, genre: &lyra_db::genres::Genre) -> anyhow::Result<DbId> {
+    fn genre_winner(db: &impl DbAccess, genre: &lyra_db::genres::Genre) -> anyhow::Result<DbId> {
         let (_, profile) = db_display::get_profile(
             db,
             db_display::DisplayCoverScope::Instance,
@@ -176,7 +174,11 @@ mod tests {
 
     /// Serves the bytes of `item`'s cover as an image route does: a file confirmed gone serves
     /// nothing and its record is removed.
-    async fn serve(db: &mut DbAny, filter: &CoverFilter<'_>, item: DbId) -> anyhow::Result<bool> {
+    async fn serve(
+        db: &mut impl DbAccessMut,
+        filter: &CoverFilter<'_>,
+        item: DbId,
+    ) -> anyhow::Result<bool> {
         let found = resolve(db, filter, &[item])?;
         let candidates = stale::candidates_of(&*db, &found)?;
         let (found, stale_covers) = stale::keep_present(found, candidates).await?;
@@ -239,9 +241,10 @@ mod tests {
                 created_request_id: None,
             },
             owner_db_id,
+            &[],
         )?;
         for (_, track) in &releases {
-            db.transaction_mut(|t| lyra_db::playlists::add_track(t, playlist_db_id, *track))?;
+            lyra_db::playlists::add_track(&mut db, playlist_db_id, *track)?;
         }
         db_display::sync_playlist_cover(&mut db, playlist_db_id)?;
         let sources = db_display::playlist_cover_sources(&db, playlist_db_id)?;

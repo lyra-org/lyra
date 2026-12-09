@@ -3,12 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::cmp::Ordering;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use crate::services::{
     auth::Principal,
@@ -47,7 +46,7 @@ fn language_matches(stored: &str, hint: &str) -> bool {
 
 /// Ownership uses [`Principal::require`].
 pub(crate) fn visible_for_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_db_id: DbId,
     viewer: Option<&Principal>,
 ) -> anyhow::Result<Vec<Lyrics>> {
@@ -182,7 +181,7 @@ pub(crate) struct RankedLyrics {
 /// The lyrics of each of `track_db_ids` that `principal` can see and `ranking` keeps, best
 /// first. Tracks that are missing or hidden from `principal` are left out.
 pub(crate) fn ranked_for_tracks(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_db_ids: &[DbId],
     principal: &Principal,
     ranking: Ranking<'_>,
@@ -223,7 +222,7 @@ pub(crate) struct LyricsEntry {
 /// row: a personal row only its owner, a provider row while its provider is active. Other ids
 /// are left out.
 pub(crate) fn entries_by_ids(
-    db: &DbAny,
+    db: &impl DbAccess,
     lyrics_db_ids: &[DbId],
     principal: &Principal,
 ) -> anyhow::Result<Vec<(DbId, LyricsEntry)>> {

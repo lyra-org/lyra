@@ -94,16 +94,17 @@ pub(crate) async fn session_auth(
 ) -> anyhow::Result<crate::services::auth::ResolvedAuth> {
     use crate::services::auth;
 
-    let principal = {
-        let db = STATE.db.read().await;
-        auth::Principal::load(&*db, user_db_id)?
-            .ok_or_else(|| anyhow::anyhow!("user {user_db_id:?} does not exist"))?
-    };
+    let principal = STATE
+        .db
+        .read(|db| auth::Principal::load(db, user_db_id))?
+        .ok_or_else(|| anyhow::anyhow!("user {user_db_id:?} does not exist"))?;
     let created = auth::sessions::create_session_for_user(&principal, Default::default()).await?;
-    let db = STATE.db.read().await;
-    let (_, session, _) =
-        lyra_db::users::find_by_session_token_hash(&*db, &auth::hash_secret(&created.token))?
-            .ok_or_else(|| anyhow::anyhow!("the new session is stored"))?;
+    let (_, session, _) = STATE
+        .db
+        .read(|db| {
+            lyra_db::users::find_by_session_token_hash(db, &auth::hash_secret(&created.token))
+        })?
+        .ok_or_else(|| anyhow::anyhow!("the new session is stored"))?;
     Ok(auth::ResolvedAuth {
         principal,
         credential: auth::AuthCredential::Session {
@@ -121,15 +122,17 @@ pub(crate) async fn merge_entities(winner_id: &str, loser_id: &str) -> anyhow::R
         model::MergeKind,
     };
 
-    let mut db = STATE.db.write().await;
-    let id_of = |db: &agdb::DbAny, id: &str| {
-        lyra_db::lookup::find_node_id_by_id(db, id)?
-            .ok_or_else(|| anyhow::anyhow!("{id} is missing"))
-    };
-    let (winner, loser) = (id_of(&db, winner_id)?, id_of(&db, loser_id)?);
-    let kind = MergeKind::of(&*db, winner)?
-        .ok_or_else(|| anyhow::anyhow!("{winner_id} can't be merged into"))?;
-    let merge = db.transaction_mut(|t| merge_into(t, kind, winner, loser))?;
+    let mut writer = STATE.db.writer().await;
+    let merge = writer.write(|db| -> anyhow::Result<_> {
+        let id_of = |db: &lyra_db::DbWrite<'_, '_>, id: &str| {
+            lyra_db::lookup::find_node_id_by_id(db, id)?
+                .ok_or_else(|| anyhow::anyhow!("{id} is missing"))
+        };
+        let (winner, loser) = (id_of(db, winner_id)?, id_of(db, loser_id)?);
+        let kind = MergeKind::of(db, winner)?
+            .ok_or_else(|| anyhow::anyhow!("{winner_id} can't be merged into"))?;
+        merge_into(db, kind, winner, loser)
+    })?;
     STATE.generation().merge_journal.record(merge);
     Ok(())
 }
@@ -407,9 +410,9 @@ pub(crate) fn open_memory_state(
         "test state must use a memory database"
     );
     let file_settings = server_settings::normalize_file(&settings)?;
-    let mut created = lyra_db::create(&boot.db)?;
+    let created = lyra_db::create(&boot.db)?;
     let resolved = resolve_settings(
-        &mut created,
+        &created,
         &boot.data_dir,
         &boot.default_server_name,
         library,
@@ -434,7 +437,7 @@ pub(crate) fn library_config(
 
 /// The server record and HLS state the runtime starts with.
 pub(crate) async fn start_runtime() -> anyhow::Result<()> {
-    lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+    STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
     crate::services::hls::init::initialize().await;
     crate::services::transcoding::initialize().await;
     Ok(())
@@ -451,10 +454,7 @@ mod test_state {
         },
     };
 
-    use agdb::{
-        DbAny,
-        DbId,
-    };
+    use agdb::DbId;
 
     use super::{
         library_config,
@@ -652,12 +652,13 @@ mod test_state {
     pub(crate) async fn user_principal(
         user_db_id: DbId,
     ) -> anyhow::Result<crate::services::auth::Principal> {
-        let db = STATE.db.read().await;
-        let user = lyra_db::users::get_by_id(&db, user_db_id)?
-            .ok_or_else(|| anyhow::anyhow!("user {user_db_id:?} does not exist"))?;
-        Ok(crate::services::auth::resolve_principal(
-            &db, user_db_id, user,
-        ))
+        STATE.db.read(|db| {
+            let user = lyra_db::users::get_by_id(db, user_db_id)?
+                .ok_or_else(|| anyhow::anyhow!("user {user_db_id:?} does not exist"))?;
+            Ok(crate::services::auth::resolve_principal(
+                db, user_db_id, user,
+            ))
+        })
     }
 
     /// An admin's principal for an existing user, which sees every track.
@@ -681,49 +682,28 @@ mod test_state {
         Ok(crate::services::auth::sessions::create_session_for_user(&principal, metadata).await?)
     }
 
-    /// Runs `operation` to completion, handing the DB write lock to `between` each time `operation`
-    /// releases the lock and waits on it again. `between` gets the gap's index, starting at 0, so a
-    /// test can mutate the DB between any two guards `operation` takes. The lock is FIFO, so a writer
-    /// queued behind `operation`'s pending acquisition runs as soon as `operation` releases it.
+    /// Runs `operation` to completion, writing `between` at each of its reads and each wait for a
+    /// turn to write, wherever no write holds the turn. `between` gets the gap's index, starting at
+    /// 0, so a test can change the DB between any two of `operation`'s reads and writes.
     pub(crate) async fn run_with_db_gaps<T>(
         operation: impl std::future::Future<Output = T>,
-        mut between: impl FnMut(usize, &mut DbAny),
+        mut between: impl FnMut(usize, &mut lyra_db::DbWrite<'_, '_>) + Send + 'static,
     ) -> T {
-        use std::task::Poll;
-
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        let mut operation = std::pin::pin!(operation);
-        let mut held = Some(STATE.db.write().await);
-        for gap in 0.. {
-            let mut next = loop {
-                if let Poll::Ready(output) = operation.as_mut().poll(&mut cx) {
-                    return output;
-                }
-                let mut next = Box::pin(STATE.db.write());
-                assert!(next.as_mut().poll(&mut cx).is_pending());
-                drop(held.take());
-                match next.as_mut().poll(&mut cx) {
-                    Poll::Pending => break next,
-                    // Nothing was queued ahead, so `operation` waits on something besides the lock.
-                    Poll::Ready(guard) => {
-                        held = Some(guard);
-                        tokio::task::yield_now().await;
-                    }
-                }
-            };
-            loop {
-                if let Poll::Ready(output) = operation.as_mut().poll(&mut cx) {
-                    return output;
-                }
-                if let Poll::Ready(mut guard) = next.as_mut().poll(&mut cx) {
-                    between(gap, &mut guard);
-                    held = Some(guard);
-                    break;
-                }
-                tokio::task::yield_now().await;
+        struct Clear(lyra_db::DbAsync);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                self.0.set_gap(None);
             }
         }
-        unreachable!("gap counter overflowed")
+
+        let db = STATE.db.get();
+        let mut index = 0;
+        db.set_gap(Some(Box::new(move |db| {
+            between(index, db);
+            index += 1;
+        })));
+        let _clear = Clear(db);
+        operation.await
     }
 
     /// Runs `operation`, applying `recycle` in gap `gap` only; `None` is a control run that recycles
@@ -731,18 +711,23 @@ mod test_state {
     pub(crate) async fn run_with_recycle_at<T>(
         gap: Option<usize>,
         operation: impl std::future::Future<Output = T>,
-        recycle: impl FnOnce(&mut DbAny),
+        recycle: impl FnOnce(&mut lyra_db::DbWrite<'_, '_>) + Send + 'static,
     ) -> (bool, T) {
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut recycle = Some(recycle);
-        let output = run_with_db_gaps(operation, |index, db| {
-            if Some(index) == gap
-                && let Some(recycle) = recycle.take()
-            {
-                recycle(db);
+        let output = run_with_db_gaps(operation, {
+            let reached = Arc::clone(&reached);
+            move |index, db| {
+                if Some(index) == gap
+                    && let Some(recycle) = recycle.take()
+                {
+                    recycle(db);
+                    reached.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         })
         .await;
-        (recycle.is_none(), output)
+        (reached.load(std::sync::atomic::Ordering::Relaxed), output)
     }
 
     /// Runs `attempt` at gaps 0, 1, … until one is never reached, handing each reached run's output
@@ -754,7 +739,7 @@ mod test_state {
         for gap in 0.. {
             let (reached, output) = attempt(Some(gap)).await?;
             if !reached {
-                anyhow::ensure!(gap > 0, "the operation released no guard to recycle in");
+                anyhow::ensure!(gap > 0, "the operation neither read nor wrote");
                 return Ok(());
             }
             check(gap, output).await?;
@@ -898,7 +883,10 @@ mod fake_dispatch {
             response: FakeResponse,
         ) -> Result<PluginCallbackHandle> {
             let handler = self.add(response);
-            lyra_db::providers::register(&mut *STATE.db.write().await, provider_id)?;
+            STATE
+                .db
+                .write(|db| lyra_db::providers::register(db, provider_id))
+                .await?;
             let registry = crate::services::providers::provider_registry();
             let mut registry = registry.write().await;
             registry.register(

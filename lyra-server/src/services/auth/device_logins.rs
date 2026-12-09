@@ -7,6 +7,8 @@
 //! Requests live in memory only: a request moves from pending to approved to claimed, and the
 //! claim, not the approval, creates the session.
 
+use lyra_db::DbAccess;
+
 use std::{
     collections::HashMap,
     sync::{
@@ -385,45 +387,45 @@ pub(crate) fn lookup(principal: &Principal, code: &str) -> DeviceLoginResult<Dev
 }
 
 /// What approving binds: the principal's account, or `target`'s when the principal manages that
-/// user, read under one guard as the database has them now.
-async fn authorize_approval(
+/// user, read from one snapshot of the database.
+fn authorize_approval(
     principal: &Principal,
     credential: &AuthCredential,
     target: Option<&str>,
 ) -> DeviceLoginResult<Approval> {
-    let db = STATE.db.read().await;
-    require_enabled()?;
-    let current = principal.current(&db)?;
-    // The default user only ever stands in while authentication is off. A request that resolved
-    // to it then and resumes now no longer authenticates anyone.
-    if current.username == lyra_db::users::DEFAULT_USERNAME {
-        return Err(AuthError::InvalidBearerCredential.into());
-    }
-    let principal_db_id = current.require(&*db)?;
-    if !credential
-        .is_live(&*db, principal_db_id)
-        .map_err(AuthError::from)?
-    {
-        return Err(AuthError::InvalidBearerCredential.into());
-    }
-    let user = match target.filter(|target| *target != current.user_public_id) {
-        None => lyra_db::users::get_by_id(&*db, principal_db_id)
+    STATE.db.read(|db| -> DeviceLoginResult<_> {
+        let current = principal.current(db)?;
+        // The default user only ever stands in while authentication is off. A request that
+        // resolved to it then and resumes now no longer authenticates anyone.
+        if current.username == lyra_db::users::DEFAULT_USERNAME {
+            return Err(AuthError::InvalidBearerCredential.into());
+        }
+        let principal_db_id = current.require(db)?;
+        if !credential
+            .is_live(db, principal_db_id)
             .map_err(AuthError::from)?
-            .ok_or(AuthError::InvalidBearerCredential)?,
-        Some(target) => owners::managed_account(
-            &*db,
-            &current,
-            principal_db_id,
-            target,
-            "cannot approve a device login for a user with permissions you do not hold",
-        )?
-        .ok_or(DeviceLoginError::UserNotFound)?,
-    };
-    Ok(Approval {
-        user_public_id: user.id,
-        password_fingerprint: hash_secret(&user.password),
-        approver_public_id: current.user_public_id,
-        approver_credential: credential.clone(),
+        {
+            return Err(AuthError::InvalidBearerCredential.into());
+        }
+        let user = match target.filter(|target| *target != current.user_public_id) {
+            None => lyra_db::users::get_by_id(db, principal_db_id)
+                .map_err(AuthError::from)?
+                .ok_or(AuthError::InvalidBearerCredential)?,
+            Some(target) => owners::managed_account(
+                db,
+                &current,
+                principal_db_id,
+                target,
+                "cannot approve a device login for a user with permissions you do not hold",
+            )?
+            .ok_or(DeviceLoginError::UserNotFound)?,
+        };
+        Ok(Approval {
+            user_public_id: user.id,
+            password_fingerprint: hash_secret(&user.password),
+            approver_public_id: current.user_public_id,
+            approver_credential: credential.clone(),
+        })
     })
 }
 
@@ -437,7 +439,7 @@ pub(crate) async fn approve(
 ) -> DeviceLoginResult<()> {
     require_enabled()?;
     let code = codes::normalize(code);
-    let approval = authorize_approval(principal, credential, target).await?;
+    let approval = authorize_approval(principal, credential, target)?;
 
     let now = Instant::now();
     let generation = STATE.generation();
@@ -521,12 +523,16 @@ impl Drop for ClaimReservation<'_> {
     }
 }
 
-/// Whether `approval` may still sign in `user_db_id`, read under the write lock that inserts the
+/// Whether `approval` may still sign in `user_db_id`, read in the write that inserts the
 /// session so a change to any of it either comes first and is seen, or comes after the session
 /// exists and revokes it. A password change, any path to it, replaces the stored hash; revoking
 /// the session or key that approved, or its expiry, ends the credential. The approver must also
 /// still manage the account, since a role change touches neither of those.
-fn approval_holds(db: &agdb::DbAny, user_db_id: DbId, approval: &Approval) -> anyhow::Result<bool> {
+fn approval_holds(
+    db: &impl DbAccess,
+    user_db_id: DbId,
+    approval: &Approval,
+) -> anyhow::Result<bool> {
     if !STATE.config().auth.enabled {
         return Ok(false);
     }
@@ -555,15 +561,14 @@ async fn create_session(
     approval: &Approval,
     metadata: SessionMetadata,
 ) -> AuthResult<Option<LoginResult>> {
-    let principal = {
-        let db = STATE.db.read().await;
+    let principal = STATE.db.read(|db| -> anyhow::Result<_> {
         let Some(user_db_id) =
-            lyra_db::users::find_db_id_by_public_id(&*db, &approval.user_public_id)?
+            lyra_db::users::find_db_id_by_public_id(db, &approval.user_public_id)?
         else {
             return Ok(None);
         };
-        Principal::load(&*db, user_db_id)?
-    };
+        Principal::load(db, user_db_id)
+    })?;
     let Some(principal) = principal else {
         return Ok(None);
     };
@@ -673,23 +678,25 @@ mod tests {
         username: &str,
         permissions: &[Permission],
     ) -> anyhow::Result<(DbId, Principal)> {
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user(username)?)?;
-            if !permissions.is_empty() {
-                let role = lyra_db::roles::Role {
-                    db_id: None,
-                    id: lyra_db::nanoid(),
-                    name: format!("{username}-role"),
-                    permissions: permissions.to_vec(),
-                };
-                let role_db_id = lyra_db::roles::create(&mut db, &role)?;
-                lyra_db::roles::assign_role_to_user(&mut db, user_db_id, role_db_id)?;
-            }
-            user_db_id
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user(username)?)?;
+                if !permissions.is_empty() {
+                    let role = lyra_db::roles::Role {
+                        db_id: None,
+                        id: lyra_db::nanoid(),
+                        name: format!("{username}-role"),
+                        permissions: permissions.to_vec(),
+                    };
+                    let role_db_id = lyra_db::roles::create(db, &role)?;
+                    lyra_db::roles::assign_role_to_user(db, user_db_id, role_db_id)?;
+                }
+                Ok(user_db_id)
+            })
+            .await?;
         Ok((user_db_id, user_principal(user_db_id).await?))
     }
 
@@ -801,29 +808,31 @@ mod tests {
 
         approve_as(&principal, &begun.code.to_lowercase(), None).await?;
         assert!(status(&begun.secret)?.approved);
-        {
-            let db = STATE.db.read().await;
+        STATE.db.read(|db| -> anyhow::Result<_> {
             assert!(
-                lyra_db::users::find_sessions_for_user(&db, user_db_id)?.is_empty(),
+                lyra_db::users::find_sessions_for_user(db, user_db_id)?.is_empty(),
                 "status and approval create no session"
             );
-        }
+            Ok(())
+        })?;
 
         let token = token_of(claim(&begun.secret).await?);
         assert_eq!(token_of(claim(&begun.secret).await?), token);
         assert!(status(&begun.secret)?.approved);
 
-        let db = STATE.db.read().await;
-        assert_eq!(
-            lyra_db::users::find_sessions_for_user(&db, user_db_id)?.len(),
-            1
-        );
-        let (user, session, _) =
-            lyra_db::users::find_by_session_token_hash(&db, &hash_secret(&token))?
-                .expect("the session exists");
-        assert_eq!(user.id, principal.user_public_id);
-        assert_eq!(session.client_name.as_deref(), Some("Phone"));
-        assert_eq!(session.user_agent.as_deref(), Some("agent"));
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert_eq!(
+                lyra_db::users::find_sessions_for_user(db, user_db_id)?.len(),
+                1
+            );
+            let (user, session, _) =
+                lyra_db::users::find_by_session_token_hash(db, &hash_secret(&token))?
+                    .expect("the session exists");
+            assert_eq!(user.id, principal.user_public_id);
+            assert_eq!(session.client_name.as_deref(), Some("Phone"));
+            assert_eq!(session.user_agent.as_deref(), Some("agent"));
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -914,12 +923,14 @@ mod tests {
         ));
 
         token_of(claim(&begun.secret).await?);
-        let db = STATE.db.read().await;
-        assert_eq!(
-            lyra_db::users::find_sessions_for_user(&db, first_db_id)?.len(),
-            1
-        );
-        assert!(lyra_db::users::find_sessions_for_user(&db, second_db_id)?.is_empty());
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert_eq!(
+                lyra_db::users::find_sessions_for_user(db, first_db_id)?.len(),
+                1
+            );
+            assert!(lyra_db::users::find_sessions_for_user(db, second_db_id)?.is_empty());
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -1152,11 +1163,13 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()?;
         assert!(tokens.iter().all(|token| token == &tokens[0]));
 
-        let db = STATE.db.read().await;
-        assert_eq!(
-            lyra_db::users::find_sessions_for_user(&db, user_db_id)?.len(),
-            1
-        );
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert_eq!(
+                lyra_db::users::find_sessions_for_user(db, user_db_id)?.len(),
+                1
+            );
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -1187,14 +1200,16 @@ mod tests {
         let allowed = begin_letters()?;
         approve_as(&manager, &allowed.code, Some(&target.user_public_id)).await?;
         let token = token_of(claim(&allowed.secret).await?);
-        let db = STATE.db.read().await;
-        let (user, ..) = lyra_db::users::find_by_session_token_hash(&db, &hash_secret(&token))?
-            .expect("the session exists");
-        assert_eq!(user.id, target.user_public_id);
-        assert_eq!(
-            lyra_db::users::find_sessions_for_user(&db, target_db_id)?.len(),
-            1
-        );
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            let (user, ..) = lyra_db::users::find_by_session_token_hash(db, &hash_secret(&token))?
+                .expect("the session exists");
+            assert_eq!(user.id, target.user_public_id);
+            assert_eq!(
+                lyra_db::users::find_sessions_for_user(db, target_db_id)?.len(),
+                1
+            );
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -1204,12 +1219,13 @@ mod tests {
         init(true).await?;
         let (_, admin) = insert_user("default-admin", &[Permission::Admin]).await?;
         crate::services::auth::ensure_default_user(&STATE.config()).await?;
-        let default_public_id = {
-            let db = STATE.db.read().await;
-            lyra_db::users::get_by_username(&db, lyra_db::users::DEFAULT_USERNAME)?
-                .expect("the default user exists")
-                .id
-        };
+        let default_public_id = STATE.db.read(|db| -> anyhow::Result<_> {
+            Ok(
+                lyra_db::users::get_by_username(db, lyra_db::users::DEFAULT_USERNAME)?
+                    .expect("the default user exists")
+                    .id,
+            )
+        })?;
         let begun = begin_letters()?;
         assert!(matches!(
             approve_as(&admin, &begun.code, Some(&default_public_id)).await,
@@ -1225,10 +1241,13 @@ mod tests {
         let (user_db_id, principal) = insert_user("leaving", &[]).await?;
         let begun = begin_letters()?;
         approve_as(&principal, &begun.code, None).await?;
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::delete_user(&mut db, user_db_id)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::delete_user(db, user_db_id)?;
+                Ok(())
+            })
+            .await?;
 
         assert!(matches!(
             claim(&begun.secret).await,
@@ -1248,17 +1267,22 @@ mod tests {
         let (user_db_id, principal) = insert_user("recycled-claim", &[]).await?;
         let begun = begin_letters()?;
         approve_as(&principal, &begun.code, None).await?;
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::test_db::recycle_user(&mut db, user_db_id, "replacement")?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::test_db::recycle_user(db, user_db_id, "replacement")?;
+                Ok(())
+            })
+            .await?;
 
         assert!(matches!(
             claim(&begun.secret).await,
             Err(DeviceLoginError::NotFound)
         ));
-        let db = STATE.db.read().await;
-        assert!(lyra_db::users::find_sessions_for_user(&db, user_db_id)?.is_empty());
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert!(lyra_db::users::find_sessions_for_user(db, user_db_id)?.is_empty());
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -1270,10 +1294,10 @@ mod tests {
         let (user_db_id, principal) = insert_user("code-only", &[]).await?;
         let password = "correct-login-password";
         let hash = passwords::hash(password).await?;
-        {
-            let mut db = STATE.db.write().await;
-            db.transaction_mut(|t| lyra_db::users::update_user_password(t, user_db_id, &hash))?;
-        }
+        STATE
+            .db
+            .write(|t| lyra_db::users::update_user_password(t, user_db_id, &hash))
+            .await?;
         let client = password_checks::fresh_address();
 
         let begun = begin(SessionMetadata::default(), client, None, None)?;
@@ -1327,8 +1351,10 @@ mod tests {
             claim(secret).await,
             Err(DeviceLoginError::NotFound)
         ));
-        let db = STATE.db.read().await;
-        assert!(lyra_db::users::find_sessions_for_user(&db, user_db_id)?.is_empty());
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert!(lyra_db::users::find_sessions_for_user(db, user_db_id)?.is_empty());
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -1352,9 +1378,8 @@ mod tests {
         let hash = passwords::hash(password).await?;
         STATE
             .db
-            .write()
-            .await
-            .transaction_mut(|t| lyra_db::users::update_user_password(t, user_db_id, &hash))?;
+            .write(|t| lyra_db::users::update_user_password(t, user_db_id, &hash))
+            .await?;
         // The session that changes the password survives the change, and approved the login.
         let session = create_test_session(user_db_id, Default::default()).await?;
         let auth = crate::services::auth::require_auth(Some(&session.token)).await?;
@@ -1377,12 +1402,14 @@ mod tests {
             claim(&begun.secret).await,
             Err(DeviceLoginError::NotFound)
         ));
-        let db = STATE.db.read().await;
-        assert_eq!(
-            lyra_db::users::find_sessions_for_user(&db, user_db_id)?.len(),
-            1,
-            "only the session that changed the password is left"
-        );
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert_eq!(
+                lyra_db::users::find_sessions_for_user(db, user_db_id)?.len(),
+                1,
+                "only the session that changed the password is left"
+            );
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -1410,13 +1437,16 @@ mod tests {
         let begun = begin_letters()?;
         approve_as(&manager, &begun.code, Some(&target.user_public_id)).await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            let mut role = lyra_db::roles::get_role_for_user(&*db, manager_db_id)?
-                .expect("manager has a role");
-            role.permissions.clear();
-            lyra_db::roles::update(&mut *db, &role)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let mut role = lyra_db::roles::get_role_for_user(db, manager_db_id)?
+                    .expect("manager has a role");
+                role.permissions.clear();
+                lyra_db::roles::update(db, &role)?;
+                Ok(())
+            })
+            .await?;
         assert_claim_refused(target_db_id, &begun.secret).await
     }
 
@@ -1430,17 +1460,20 @@ mod tests {
         let begun = begin_letters()?;
         approve_as(&manager, &begun.code, Some(&target.user_public_id)).await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            let role = lyra_db::roles::Role {
-                db_id: None,
-                id: lyra_db::nanoid(),
-                name: "promoted-target-role".to_string(),
-                permissions: vec![Permission::Admin],
-            };
-            let role_db_id = lyra_db::roles::create(&mut db, &role)?;
-            lyra_db::roles::assign_role_to_user(&mut db, target_db_id, role_db_id)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let role = lyra_db::roles::Role {
+                    db_id: None,
+                    id: lyra_db::nanoid(),
+                    name: "promoted-target-role".to_string(),
+                    permissions: vec![Permission::Admin],
+                };
+                let role_db_id = lyra_db::roles::create(db, &role)?;
+                lyra_db::roles::assign_role_to_user(db, target_db_id, role_db_id)?;
+                Ok(())
+            })
+            .await?;
         assert_claim_refused(target_db_id, &begun.secret).await
     }
 
@@ -1490,12 +1523,12 @@ mod tests {
     async fn claim_with_change_at(
         gap: Option<usize>,
         username: &str,
-        change: impl FnOnce(&mut agdb::DbAny, DbId),
+        change: impl FnOnce(&mut lyra_db::DbWrite<'_, '_>, DbId) + Send + 'static,
     ) -> anyhow::Result<(bool, DbId, DeviceLoginResult<DeviceLoginClaim>)> {
         init(true).await?;
         let (user_db_id, _, begun, _) = approved_by_key(username).await?;
         let (reached, outcome) =
-            run_with_recycle_at(gap, claim(&begun.secret), |db| change(db, user_db_id)).await;
+            run_with_recycle_at(gap, claim(&begun.secret), move |db| change(db, user_db_id)).await;
         Ok((reached, user_db_id, outcome))
     }
 
@@ -1517,8 +1550,10 @@ mod tests {
                     matches!(outcome, Err(DeviceLoginError::NotFound)),
                     "a claim survived a password change at gap {gap}"
                 );
-                let db = STATE.db.read().await;
-                assert!(lyra_db::users::find_sessions_for_user(&db, user_db_id)?.is_empty());
+                STATE.db.read(|db| -> anyhow::Result<()> {
+                    assert!(lyra_db::users::find_sessions_for_user(db, user_db_id)?.is_empty());
+                    Ok(())
+                })?;
                 Ok(())
             },
         )
@@ -1544,8 +1579,10 @@ mod tests {
                     outcome.is_err(),
                     "a claim made a session with authentication off at gap {gap}"
                 );
-                let db = STATE.db.read().await;
-                assert!(lyra_db::users::find_sessions_for_user(&db, user_db_id)?.is_empty());
+                STATE.db.read(|db| -> anyhow::Result<()> {
+                    assert!(lyra_db::users::find_sessions_for_user(db, user_db_id)?.is_empty());
+                    Ok(())
+                })?;
                 Ok(())
             },
         )
@@ -1558,12 +1595,13 @@ mod tests {
         init(true).await?;
         let (_, admin) = insert_user("real-admin", &[Permission::Admin]).await?;
         crate::services::auth::ensure_default_user(&STATE.config()).await?;
-        let default_db_id = {
-            let db = STATE.db.read().await;
-            lyra_db::users::get_by_username(&db, lyra_db::users::DEFAULT_USERNAME)?
-                .and_then(|user| user.db_id)
-                .expect("the default user exists")
-        };
+        let default_db_id = STATE.db.read(|db| -> anyhow::Result<_> {
+            Ok(
+                lyra_db::users::get_by_username(db, lyra_db::users::DEFAULT_USERNAME)?
+                    .and_then(|user| user.db_id)
+                    .expect("the default user exists"),
+            )
+        })?;
         let stale_default = user_principal(default_db_id).await?;
         let begun = begin_letters()?;
 
@@ -1578,30 +1616,6 @@ mod tests {
             Err(DeviceLoginError::Auth(AuthError::InvalidBearerCredential))
         ));
         assert!(!status(&begun.secret)?.approved);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn an_approval_rechecks_authentication_once_it_holds_the_database() -> anyhow::Result<()>
-    {
-        let _guard = runtime_test_lock().await;
-        init(true).await?;
-        let (user_db_id, principal) = insert_user("late-approver", &[]).await?;
-        let session = create_test_session(user_db_id, Default::default()).await?;
-        let auth = crate::services::auth::require_auth(Some(&session.token)).await?;
-        let begun = begin_letters()?;
-        let code = begun.code.clone();
-
-        let db_write = STATE.db.write().await;
-        let approval =
-            tokio::spawn(async move { approve(&principal, &auth.credential, &code, None).await });
-        tokio::task::yield_now().await;
-        let mut config = STATE.config().as_ref().clone();
-        config.auth.enabled = false;
-        publish_config(config);
-        drop(db_write);
-
-        assert!(matches!(approval.await?, Err(DeviceLoginError::Disabled)));
         Ok(())
     }
 
@@ -1625,7 +1639,7 @@ mod tests {
         let begun = begin_letters()?;
         approve_as(&principal, &begun.code, None).await?;
 
-        let db_write = STATE.db.write().await;
+        let db_write = STATE.db.writer().await;
         let secret = begun.secret.clone();
         let claiming = tokio::spawn(async move { claim(&secret).await });
         until_claiming(&begun.code).await;
@@ -1653,11 +1667,13 @@ mod tests {
         ));
         assert!(!status(&newcomer.secret)?.approved);
 
-        let db = STATE.db.read().await;
-        assert_eq!(
-            lyra_db::users::find_sessions_for_user(&db, user_db_id)?.len(),
-            1
-        );
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert_eq!(
+                lyra_db::users::find_sessions_for_user(db, user_db_id)?.len(),
+                1
+            );
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -1669,7 +1685,7 @@ mod tests {
         let begun = begin_letters()?;
         approve_as(&principal, &begun.code, None).await?;
 
-        let db_write = STATE.db.write().await;
+        let db_write = STATE.db.writer().await;
         let secret = begun.secret.clone();
         let claiming = tokio::spawn(async move { claim(&secret).await });
         until_claiming(&begun.code).await;

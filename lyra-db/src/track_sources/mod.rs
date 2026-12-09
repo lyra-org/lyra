@@ -3,10 +3,10 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use agdb::{
     CountComparison,
-    DbAny,
-    DbAnyTransactionMut,
     DbElement,
     DbId,
     QueryBuilder,
@@ -118,7 +118,7 @@ pub fn get_by_id(
     super::graph::fetch_typed_by_id(db, source_id, "TrackSource")
 }
 
-pub fn get_by_track(db: &DbAny, track_db_id: DbId) -> anyhow::Result<Vec<TrackSource>> {
+pub fn get_by_track(db: &impl DbAccess, track_db_id: DbId) -> anyhow::Result<Vec<TrackSource>> {
     let sources: Vec<TrackSource> = db
         .exec(
             QueryBuilder::select()
@@ -136,7 +136,10 @@ pub fn get_by_track(db: &DbAny, track_db_id: DbId) -> anyhow::Result<Vec<TrackSo
 }
 
 /// The entry of the file the source plays.
-pub fn get_entry(db: &DbAny, source_id: DbId) -> anyhow::Result<Option<super::entries::Entry>> {
+pub fn get_entry(
+    db: &impl DbAccess,
+    source_id: DbId,
+) -> anyhow::Result<Option<super::entries::Entry>> {
     let entries: Vec<super::entries::Entry> = db
         .exec(
             QueryBuilder::select()
@@ -274,7 +277,7 @@ pub fn get_track_id_by_source_key(
 /// Moves `sources` from the track `from` onto `to`. A pin among them holds only while `to` has
 /// none.
 pub fn move_to_track(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     sources: &[DbId],
     from: DbId,
     to: DbId,
@@ -301,7 +304,7 @@ pub fn move_to_track(
 /// same file. Media tokens and encodes are bound to the id, so a source that plays other audio
 /// takes a new one.
 fn plays_the_same(
-    db: &DbAnyTransactionMut<'_>,
+    db: &impl DbAccess,
     existing_id: DbId,
     entry_db_id: DbId,
     source: &TrackSourceUpsert,
@@ -316,7 +319,7 @@ fn plays_the_same(
 }
 
 pub fn upsert(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     track_db_id: DbId,
     entry_db_id: DbId,
     source: TrackSourceUpsert,
@@ -353,7 +356,7 @@ pub fn upsert(
 
     let source_id = match existing_id {
         Some(existing_id) => {
-            super::replace_element_in_transaction(
+            super::replace_element(
                 db,
                 existing_id,
                 [
@@ -520,7 +523,7 @@ mod tests {
     use crate::test_db::new_test_db;
     use anyhow::anyhow;
 
-    fn insert_entry(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn insert_entry(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         let entry = super::super::entries::Entry {
             db_id: None,
             id: nanoid(),
@@ -546,27 +549,25 @@ mod tests {
     }
 
     fn embedded_source(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         track_db_id: DbId,
         entry_db_id: DbId,
     ) -> anyhow::Result<DbId> {
-        db.transaction_mut(|t| {
-            upsert(
-                t,
-                track_db_id,
-                entry_db_id,
-                TrackSourceUpsert {
-                    source_kind: "embedded_tags".to_string(),
-                    source_key: format!("entry:{}:embedded", entry_db_id.0),
-                    is_primary: false,
-                    start_ms: None,
-                    end_ms: None,
-                    format: Default::default(),
-                    gain: Default::default(),
-                },
-                None,
-            )
-        })
+        upsert(
+            db,
+            track_db_id,
+            entry_db_id,
+            TrackSourceUpsert {
+                source_kind: "embedded_tags".to_string(),
+                source_key: format!("entry:{}:embedded", entry_db_id.0),
+                is_primary: false,
+                start_ms: None,
+                end_ms: None,
+                format: Default::default(),
+                gain: Default::default(),
+            },
+            None,
+        )
     }
 
     #[test]
@@ -608,7 +609,7 @@ mod tests {
     /// A source playing `entry` for `track`, cutting it as track `cue_track_no` of a cue sheet in
     /// `sheet_entry` when given one.
     fn coded_source(
-        db: &mut DbAny,
+        db: &mut agdb::DbAny,
         track: DbId,
         entry: DbId,
         codec: SourceCodec,
@@ -822,7 +823,7 @@ mod tests {
         let mut db = new_test_db()?;
         let track_db_id = insert_track(&mut db, "Track 1")?;
         let (image, other) = (insert_entry(&mut db)?, insert_entry(&mut db)?);
-        let mut write = |entry, start_ms, end_ms| -> anyhow::Result<String> {
+        let write = |entry, start_ms, end_ms| -> anyhow::Result<String> {
             let source = db.transaction_mut(|t| {
                 upsert(
                     t,

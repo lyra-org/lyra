@@ -3,10 +3,14 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use super::users::DEFAULT_USERNAME;
 use agdb::{
     CountComparison,
-    DbAny,
     DbElement,
     DbError,
     DbId,
@@ -109,7 +113,7 @@ pub fn is_builtin_role_name(name: &str) -> bool {
     name.eq_ignore_ascii_case(BUILTIN_ADMIN_ROLE) || name.eq_ignore_ascii_case(BUILTIN_USER_ROLE)
 }
 
-pub fn get(db: &DbAny) -> anyhow::Result<Vec<Role>> {
+pub fn get(db: &impl DbAccess) -> anyhow::Result<Vec<Role>> {
     let mut roles: Vec<Role> = db
         .exec(
             QueryBuilder::select()
@@ -131,7 +135,7 @@ pub fn get(db: &DbAny) -> anyhow::Result<Vec<Role>> {
     Ok(roles)
 }
 
-pub fn get_by_name(db: &DbAny, name: &str) -> anyhow::Result<Option<Role>> {
+pub fn get_by_name(db: &impl DbAccess, name: &str) -> anyhow::Result<Option<Role>> {
     let mut roles: Vec<Role> = db
         .exec(
             QueryBuilder::select()
@@ -178,70 +182,66 @@ pub fn get_role_for_user<A: super::DbAccess>(
     Ok(roles.pop())
 }
 
-pub fn create(db: &mut DbAny, role: &Role) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| -> anyhow::Result<DbId> {
-        let db_id = t
-            .exec_mut(QueryBuilder::insert().element(role).query())?
-            .ids()[0];
-        t.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from("roles")
-                .to(db_id)
-                .query(),
-        )?;
-        Ok(db_id)
-    })
+pub fn create(db: &mut impl DbAccessMut, role: &Role) -> anyhow::Result<DbId> {
+    let db_id = db
+        .exec_mut(QueryBuilder::insert().element(role).query())?
+        .ids()[0];
+    db.exec_mut(
+        QueryBuilder::insert()
+            .edges()
+            .from("roles")
+            .to(db_id)
+            .query(),
+    )?;
+    Ok(db_id)
 }
 
-pub fn update(db: &mut impl super::DbAccess, role: &Role) -> anyhow::Result<()> {
+pub fn update(db: &mut impl super::DbAccessMut, role: &Role) -> anyhow::Result<()> {
     db.exec_mut(QueryBuilder::insert().element(role).query())?;
     Ok(())
 }
 
-pub fn delete(db: &mut DbAny, role_db_id: DbId) -> anyhow::Result<()> {
+pub fn delete(db: &mut impl DbAccessMut, role_db_id: DbId) -> anyhow::Result<()> {
     db.exec_mut(QueryBuilder::remove().ids(role_db_id).query())?;
     Ok(())
 }
 
 pub fn assign_role_to_user(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
     role_db_id: DbId,
 ) -> anyhow::Result<()> {
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        if let Some(current) = get_role_for_user(t, user_db_id)? {
-            if current.db_id == Some(role_db_id) {
-                return Ok(());
-            }
-            // Remove the edge from user to the current role
-            if let Some(current_db_id) = current.db_id {
-                let edges = t.exec(
-                    QueryBuilder::search()
-                        .from(user_db_id)
-                        .to(current_db_id)
-                        .where_()
-                        .edge()
-                        .end_where()
-                        .query(),
-                )?;
-                let edge_ids: Vec<DbId> = edges.elements.into_iter().map(|el| el.id).collect();
-                if !edge_ids.is_empty() {
-                    t.exec_mut(QueryBuilder::remove().ids(edge_ids).query())?;
-                }
+    if let Some(current) = get_role_for_user(db, user_db_id)? {
+        if current.db_id == Some(role_db_id) {
+            return Ok(());
+        }
+        // Remove the edge from user to the current role
+        if let Some(current_db_id) = current.db_id {
+            let edges = db.exec(
+                QueryBuilder::search()
+                    .from(user_db_id)
+                    .to(current_db_id)
+                    .where_()
+                    .edge()
+                    .end_where()
+                    .query(),
+            )?;
+            let edge_ids: Vec<DbId> = edges.elements.into_iter().map(|el| el.id).collect();
+            if !edge_ids.is_empty() {
+                db.exec_mut(QueryBuilder::remove().ids(edge_ids).query())?;
             }
         }
+    }
 
-        t.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from(user_db_id)
-                .to(role_db_id)
-                .query(),
-        )?;
+    db.exec_mut(
+        QueryBuilder::insert()
+            .edges()
+            .from(user_db_id)
+            .to(role_db_id)
+            .query(),
+    )?;
 
-        Ok(())
-    })
+    Ok(())
 }
 
 pub fn has_permission(permissions: &[Permission], required: Permission) -> bool {
@@ -255,7 +255,10 @@ pub fn has_admin_role(db: &impl super::DbAccess, user_db_id: DbId) -> anyhow::Re
         .unwrap_or(false))
 }
 
-pub fn get_users_with_role(db: &DbAny, role_db_id: DbId) -> anyhow::Result<Vec<super::User>> {
+pub fn get_users_with_role(
+    db: &impl DbAccess,
+    role_db_id: DbId,
+) -> anyhow::Result<Vec<super::User>> {
     let mut users: Vec<super::User> = db
         .exec(
             QueryBuilder::select()
@@ -277,11 +280,11 @@ pub fn get_users_with_role(db: &DbAny, role_db_id: DbId) -> anyhow::Result<Vec<s
     Ok(users)
 }
 
-pub fn count_users_with_role(db: &DbAny, role_db_id: DbId) -> anyhow::Result<usize> {
+pub fn count_users_with_role(db: &impl DbAccess, role_db_id: DbId) -> anyhow::Result<usize> {
     Ok(get_users_with_role(db, role_db_id)?.len())
 }
 
-fn get_admin_users(db: &DbAny) -> anyhow::Result<Vec<super::User>> {
+fn get_admin_users(db: &impl DbAccess) -> anyhow::Result<Vec<super::User>> {
     let mut admin_users = Vec::new();
     for user in super::users::get(db)? {
         let Some(user_db_id) = user.db_id else {
@@ -300,18 +303,18 @@ fn get_admin_users(db: &DbAny) -> anyhow::Result<Vec<super::User>> {
 
 /// Counts admins other than the default user, which cannot sign in and so cannot keep the
 /// server administered.
-pub fn count_admins(db: &DbAny) -> anyhow::Result<usize> {
+pub fn count_admins(db: &impl DbAccess) -> anyhow::Result<usize> {
     Ok(get_admin_users(db)?
         .iter()
         .filter(|user| user.username != DEFAULT_USERNAME)
         .count())
 }
 
-pub fn has_non_default_admin(db: &DbAny) -> anyhow::Result<bool> {
+pub fn has_non_default_admin(db: &impl DbAccess) -> anyhow::Result<bool> {
     Ok(count_admins(db)? > 0)
 }
 
-pub fn ensure_builtin_roles(db: &mut DbAny) -> anyhow::Result<()> {
+pub fn ensure_builtin_roles(db: &mut impl DbAccessMut) -> anyhow::Result<()> {
     if get_by_name(db, BUILTIN_ADMIN_ROLE)?.is_none() {
         create(
             db,
@@ -340,7 +343,7 @@ pub fn ensure_builtin_roles(db: &mut DbAny) -> anyhow::Result<()> {
 }
 
 pub fn ensure_user_has_role(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
     role_name: &str,
 ) -> anyhow::Result<()> {

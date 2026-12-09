@@ -7,9 +7,9 @@
 //! tags on them. Each reads what the filter of the same name keeps by, so filtering by a value
 //! read here keeps the items it was read from.
 
-use std::collections::BTreeSet;
+use lyra_db::DbAccess;
 
-use agdb::DbAny;
+use std::collections::BTreeSet;
 
 use super::{
     CatalogError,
@@ -51,7 +51,7 @@ impl Dated for Releases {
 
 /// Every year of the items `matching` keeps, ascending; items without one add none.
 pub(crate) fn years<C: Dated>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     matching: &Match<C>,
 ) -> Result<Vec<u32>, CatalogError> {
@@ -78,7 +78,7 @@ pub(crate) fn tags_read<C: Catalog>(matching: &Match<C>) -> Vec<PersonalData> {
 
 /// The names of the viewer's tags on the items `matching` keeps, ascending.
 pub(crate) fn tags<C: Catalog>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     matching: &Match<C>,
 ) -> Result<Vec<String>, CatalogError> {

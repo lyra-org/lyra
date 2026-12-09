@@ -6,6 +6,8 @@
 //! The one filter, search, sort and page implementation for catalog queries, over the catalog
 //! [`index`](super::index).
 
+use lyra_db::DbAccess;
+
 use std::{
     cmp::Ordering,
     collections::{
@@ -19,10 +21,7 @@ use std::{
     },
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use lyra_db::{
     favorites::FavoriteKind,
@@ -181,17 +180,17 @@ impl PersonalFilter {
         };
         if let Some(favorite) = self.favorite {
             let user = cx.viewer.user_db_id("the favorite filter")?;
-            let favorites = lyra_db::favorites::target_ids(cx.db, user, kind)?;
+            let favorites = lyra_db::favorites::target_ids(&cx.db, user, kind)?;
             restrict(table.slots(&favorites), favorite);
         }
         if let Some(listened) = self.listened {
             let user = cx.viewer.user_db_id("the listened filter")?;
-            let tracks = lyra_db::listens::listened_track_ids(cx.db, user)?;
+            let tracks = lyra_db::listens::listened_track_ids(&cx.db, user)?;
             restrict(listened_by(&tracks), listened);
         }
         let rated = |bounds| -> Result<Bits, CatalogError> {
             let user = cx.viewer.user_db_id("the rating filter")?;
-            Ok(table.slots(&lyra_db::ratings::rated_target_ids(cx.db, user, bounds)?))
+            Ok(table.slots(&lyra_db::ratings::rated_target_ids(&cx.db, user, bounds)?))
         };
         match self.rating {
             RatingFilter::Any => {}
@@ -209,18 +208,18 @@ impl PersonalFilter {
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let tagged = lyra_db::tags::targets_named(cx.db, user, &names)?;
+            let tagged = lyra_db::tags::targets_named(&cx.db, user, &names)?;
             restrict(table.slots(&tagged), true);
         }
         Ok(())
     }
 }
 
-/// What a query reads: the index snapshot its guard sees, the database for the viewer's own
+/// What a query reads: the index snapshot it reads from, the database for the viewer's own
 /// data, and what the viewer may see.
 pub(crate) struct Context<'a> {
     pub(crate) index: Arc<Snapshot>,
-    pub(crate) db: &'a DbAny,
+    pub(crate) db: &'a dyn lyra_db::DbAccess,
     pub(crate) viewer: &'a Viewer,
     pub(crate) scope: Arc<Scope>,
     listen_totals: OnceLock<HashMap<DbId, ListenTotal>>,
@@ -236,7 +235,7 @@ impl<'a> Context<'a> {
             return Ok(totals);
         }
         let user = self.viewer.user_db_id(needed_by)?;
-        let totals = lyra_db::listens::totals(self.db, user)?;
+        let totals = lyra_db::listens::totals(&self.db, user)?;
         Ok(self.listen_totals.get_or_init(|| totals))
     }
 
@@ -276,18 +275,21 @@ impl<'a> Context<'a> {
         }
     }
 
-    pub(crate) fn new(db: &'a DbAny, viewer: &'a Viewer) -> Result<Self, CatalogError> {
-        Ok(Self::with(super::index::snapshot(db)?, db, viewer))
+    pub(crate) fn new(
+        db: &'a dyn lyra_db::DbAccess,
+        viewer: &'a Viewer,
+    ) -> Result<Self, CatalogError> {
+        Ok(Self::with(super::index::snapshot(&db)?, db, viewer))
     }
 
     /// A context for a query with `filter`, narrowed to the availability it asks for.
     pub(crate) fn filtered<C: Catalog>(
-        db: &'a DbAny,
+        db: &'a dyn lyra_db::DbAccess,
         viewer: &'a Viewer,
         filter: &C::Filter,
     ) -> Result<Self, CatalogError> {
         Ok(Self::with_available(
-            super::index::snapshot(db)?,
+            super::index::snapshot(&db)?,
             db,
             viewer,
             C::available(filter),
@@ -295,14 +297,18 @@ impl<'a> Context<'a> {
     }
 
     /// A context reading `index`, which must be a snapshot of `db`.
-    pub(crate) fn with(index: Arc<Snapshot>, db: &'a DbAny, viewer: &'a Viewer) -> Self {
+    pub(crate) fn with(
+        index: Arc<Snapshot>,
+        db: &'a dyn lyra_db::DbAccess,
+        viewer: &'a Viewer,
+    ) -> Self {
         Self::with_available(index, db, viewer, None)
     }
 
     /// [`Self::with`] narrowed to `available`, as a query asking for it is.
     pub(crate) fn with_available(
         index: Arc<Snapshot>,
-        db: &'a DbAny,
+        db: &'a dyn lyra_db::DbAccess,
         viewer: &'a Viewer,
         available: Option<bool>,
     ) -> Self {
@@ -440,7 +446,7 @@ pub(crate) trait Catalog {
     }
 
     /// The entities with these ids, in this order.
-    fn hydrate(db: &DbAny, ids: &[DbId]) -> anyhow::Result<Vec<Self::Item>>;
+    fn hydrate(db: &impl DbAccess, ids: &[DbId]) -> anyhow::Result<Vec<Self::Item>>;
 
     /// The shuffle unit of each of `ids` that the random key moves with others. Every other id
     /// shuffles alone.
@@ -646,7 +652,7 @@ fn narrowed<C: Catalog>(
 /// Every matching id in order.
 #[cfg(test)]
 pub(crate) fn order<C: Catalog>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     query: &Query<C>,
 ) -> Result<Vec<DbId>, CatalogError> {
@@ -673,7 +679,7 @@ pub(crate) fn leading_in<C: Catalog>(
 /// The numeric values of `keys` for each of `ids`, as the catalog computes them to sort by;
 /// a key with no value reads as zero.
 pub(crate) fn counts<C: Catalog>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     filter: &C::Filter,
     ids: Vec<DbId>,
@@ -694,7 +700,7 @@ pub(crate) fn counts<C: Catalog>(
 /// happened, left as `None`. Only the ids the viewer can see come back, and only keys with
 /// numeric values, such as counts and times, have any: a name key reads as `None`.
 pub(crate) fn numbers<C: Catalog>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     filter: &C::Filter,
     ids: Vec<DbId>,
@@ -748,7 +754,7 @@ pub(crate) fn numbers_in<C: Catalog>(
 
 /// One page of matching entities and the number that match.
 pub(crate) fn page<C: Catalog>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     query: &Query<C>,
     offset: u64,
@@ -783,7 +789,7 @@ pub(crate) fn page_in<C: Catalog>(
         .map(|slot| table.id(slot))
         .collect::<Vec<_>>();
     Ok(Page {
-        items: C::hydrate(cx.db, &ids)?,
+        items: C::hydrate(&cx.db, &ids)?,
         total: total as u64,
         offset: offset.min(total as u64),
     })
@@ -1058,6 +1064,8 @@ pub(crate) fn shuffle(seed: u64, id: DbId) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agdb::DbAny;
+    use lyra_db::DbAccessMut;
     use std::collections::HashSet;
 
     use crate::services::catalog::{
@@ -1083,7 +1091,7 @@ mod tests {
         },
     };
 
-    fn search<C: Catalog>(db: &DbAny, filter: C::Filter, term: &str) -> Vec<DbId> {
+    fn search<C: Catalog>(db: &impl DbAccess, filter: C::Filter, term: &str) -> Vec<DbId> {
         let mut query = Query::<C>::new(filter);
         query.matching.search = Some(term.to_string());
         order(db, &Viewer::System, &query).expect("search runs")
@@ -1153,7 +1161,7 @@ mod tests {
         })
     }
 
-    fn found<C: Catalog>(db: &DbAny, viewer: &Viewer, term: &str) -> (Vec<DbId>, u64)
+    fn found<C: Catalog>(db: &impl DbAccess, viewer: &Viewer, term: &str) -> (Vec<DbId>, u64)
     where
         C::Filter: Default,
     {
@@ -1260,7 +1268,7 @@ mod tests {
         Ok(())
     }
 
-    fn named<C: Catalog>(db: &DbAny, name: &str) -> Vec<DbId>
+    fn named<C: Catalog>(db: &impl DbAccess, name: &str) -> Vec<DbId>
     where
         C::Filter: Default,
     {
@@ -1444,19 +1452,19 @@ mod tests {
         Ok((by_name, by_sort))
     }
 
-    fn set_track_sort(db: &mut DbAny, id: DbId, sort: &str) -> anyhow::Result<()> {
+    fn set_track_sort(db: &mut impl DbAccessMut, id: DbId, sort: &str) -> anyhow::Result<()> {
         let mut track = lyra_db::tracks::get_by_id(db, id)?.expect("track exists");
         track.sort_title = Some(sort.to_string());
         lyra_db::tracks::update(db, &track)
     }
 
-    fn set_release_sort(db: &mut DbAny, id: DbId, sort: &str) -> anyhow::Result<()> {
+    fn set_release_sort(db: &mut impl DbAccessMut, id: DbId, sort: &str) -> anyhow::Result<()> {
         let mut release = lyra_db::releases::get_by_id(db, id)?.expect("release exists");
         release.sort_title = Some(sort.to_string());
         lyra_db::releases::update(db, &release)
     }
 
-    fn set_artist_sort(db: &mut DbAny, id: DbId, sort: &str) -> anyhow::Result<()> {
+    fn set_artist_sort(db: &mut impl DbAccessMut, id: DbId, sort: &str) -> anyhow::Result<()> {
         let mut artist = lyra_db::artists::get_by_id(db, id)?.expect("artist exists");
         artist.sort_name = Some(sort.to_string());
         lyra_db::artists::update(db, &artist)
@@ -1532,7 +1540,7 @@ mod tests {
         singles: Vec<DbId>,
     }
 
-    fn book(db: &mut DbAny) -> anyhow::Result<Book> {
+    fn book(db: &mut impl DbAccessMut) -> anyhow::Result<Book> {
         let release = insert_release(db, "THE BOOK 3")?;
         let mut tracks = Vec::new();
         for (number, title) in [
@@ -1570,7 +1578,7 @@ mod tests {
     }
 
     fn shuffled<C: Catalog>(
-        db: &DbAny,
+        db: &impl DbAccess,
         filter: C::Filter,
         sort: SortSpec<C::Key>,
         seed: u64,

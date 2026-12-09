@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    ExecOutside,
+    OutsideCatalogMut,
+};
+
 use crate::nanoid;
 use agdb::{
     CountComparison,
@@ -34,7 +39,7 @@ pub struct UserPluginSettings {
     pub(crate) plugin_id: String,
 }
 
-pub fn find_with<A: DbAccess>(db: &A, plugin_id: &str) -> anyhow::Result<Option<PluginSettings>> {
+pub fn find<A: DbAccess>(db: &A, plugin_id: &str) -> anyhow::Result<Option<PluginSettings>> {
     let mut existing: Vec<PluginSettings> = db
         .exec(
             QueryBuilder::select()
@@ -60,16 +65,16 @@ pub fn find_with<A: DbAccess>(db: &A, plugin_id: &str) -> anyhow::Result<Option<
     }
 }
 
-fn insert_with<A: DbAccess>(db: &mut A, plugin_id: &str) -> anyhow::Result<PluginSettings> {
+fn insert<A: OutsideCatalogMut>(db: &mut A, plugin_id: &str) -> anyhow::Result<PluginSettings> {
     let id = nanoid();
     let node = PluginSettings {
         db_id: None,
         id: id.clone(),
         plugin_id: plugin_id.to_string(),
     };
-    let result = db.exec_mut(QueryBuilder::insert().element(&node).query())?;
+    let result = db.exec_outside(QueryBuilder::insert().element(&node).query())?;
     let result_id = result.ids()[0];
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from("plugin_settings")
@@ -84,19 +89,19 @@ fn insert_with<A: DbAccess>(db: &mut A, plugin_id: &str) -> anyhow::Result<Plugi
     })
 }
 
-pub fn get_or_create_with<A: DbAccess>(
+pub fn get_or_create<A: OutsideCatalogMut>(
     db: &mut A,
     plugin_id: &str,
 ) -> anyhow::Result<PluginSettings> {
-    if let Some(found) = find_with(db, plugin_id)? {
+    if let Some(found) = find(db, plugin_id)? {
         return Ok(found);
     }
 
-    insert_with(db, plugin_id)
+    insert(db, plugin_id)
 }
 
-pub fn remove_with<A: DbAccess>(db: &mut A, plugin_id: &str) -> anyhow::Result<()> {
-    let Some(plugin) = find_with(db, plugin_id)? else {
+pub fn remove<A: OutsideCatalogMut>(db: &mut A, plugin_id: &str) -> anyhow::Result<()> {
+    let Some(plugin) = find(db, plugin_id)? else {
         return Ok(());
     };
 
@@ -104,7 +109,7 @@ pub fn remove_with<A: DbAccess>(db: &mut A, plugin_id: &str) -> anyhow::Result<(
         .db_id
         .ok_or_else(|| anyhow!("plugin settings node missing db_id: {plugin_id}"))?;
     let plugin_db_id = DbId::from(plugin_db_id);
-    let entry_ids: Vec<DbId> = super::find_setting_entries_with(db, plugin_db_id, None)?
+    let entry_ids: Vec<DbId> = super::find_setting_entries(db, plugin_db_id, None)?
         .into_iter()
         .map(|entry| {
             entry.db_id.map(DbId::from).ok_or_else(|| {
@@ -114,14 +119,14 @@ pub fn remove_with<A: DbAccess>(db: &mut A, plugin_id: &str) -> anyhow::Result<(
         .collect::<anyhow::Result<_>>()?;
 
     if !entry_ids.is_empty() {
-        db.exec_mut(QueryBuilder::remove().ids(&entry_ids).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(&entry_ids).query())?;
     }
 
-    db.exec_mut(QueryBuilder::remove().ids(plugin_db_id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(plugin_db_id).query())?;
     Ok(())
 }
 
-pub fn find_user_with<A: DbAccess>(
+pub fn find_user<A: DbAccess>(
     db: &A,
     user_db_id: DbId,
     plugin_id: &str,
@@ -157,7 +162,7 @@ pub fn find_user_with<A: DbAccess>(
     }
 }
 
-fn insert_user_with<A: DbAccess>(
+fn insert_user<A: OutsideCatalogMut>(
     db: &mut A,
     user_db_id: DbId,
     plugin_id: &str,
@@ -168,9 +173,9 @@ fn insert_user_with<A: DbAccess>(
         id: id.clone(),
         plugin_id: plugin_id.to_string(),
     };
-    let result = db.exec_mut(QueryBuilder::insert().element(&node).query())?;
+    let result = db.exec_outside(QueryBuilder::insert().element(&node).query())?;
     let result_id = result.ids()[0];
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from(result_id)
@@ -185,24 +190,24 @@ fn insert_user_with<A: DbAccess>(
     })
 }
 
-pub fn get_or_create_user_with<A: DbAccess>(
+pub fn get_or_create_user<A: OutsideCatalogMut>(
     db: &mut A,
     user_db_id: DbId,
     plugin_id: &str,
 ) -> anyhow::Result<UserPluginSettings> {
-    if let Some(found) = find_user_with(db, user_db_id, plugin_id)? {
+    if let Some(found) = find_user(db, user_db_id, plugin_id)? {
         return Ok(found);
     }
 
-    insert_user_with(db, user_db_id, plugin_id)
+    insert_user(db, user_db_id, plugin_id)
 }
 
-pub fn remove_user_with<A: DbAccess>(
+pub fn remove_user<A: OutsideCatalogMut>(
     db: &mut A,
     user_db_id: DbId,
     plugin_id: &str,
 ) -> anyhow::Result<()> {
-    let Some(node) = find_user_with(db, user_db_id, plugin_id)? else {
+    let Some(node) = find_user(db, user_db_id, plugin_id)? else {
         return Ok(());
     };
 
@@ -213,7 +218,7 @@ pub fn remove_user_with<A: DbAccess>(
         )
     })?;
     let node_db_id = DbId::from(node_db_id);
-    let entry_ids: Vec<DbId> = super::find_setting_entries_with(db, node_db_id, None)?
+    let entry_ids: Vec<DbId> = super::find_setting_entries(db, node_db_id, None)?
         .into_iter()
         .map(|entry| {
             entry.db_id.map(DbId::from).ok_or_else(|| {
@@ -226,14 +231,17 @@ pub fn remove_user_with<A: DbAccess>(
         .collect::<anyhow::Result<_>>()?;
 
     if !entry_ids.is_empty() {
-        db.exec_mut(QueryBuilder::remove().ids(&entry_ids).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(&entry_ids).query())?;
     }
 
-    db.exec_mut(QueryBuilder::remove().ids(node_db_id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(node_db_id).query())?;
     Ok(())
 }
 
-pub(crate) fn remove_all_for_user<A: DbAccess>(db: &mut A, user_db_id: DbId) -> anyhow::Result<()> {
+pub(crate) fn remove_all_for_user<A: OutsideCatalogMut>(
+    db: &mut A,
+    user_db_id: DbId,
+) -> anyhow::Result<()> {
     let nodes: Vec<UserPluginSettings> = db
         .exec(
             QueryBuilder::select()
@@ -257,16 +265,16 @@ pub(crate) fn remove_all_for_user<A: DbAccess>(db: &mut A, user_db_id: DbId) -> 
             continue;
         };
 
-        let entry_ids: Vec<DbId> = super::find_setting_entries_with(db, node_id, None)?
+        let entry_ids: Vec<DbId> = super::find_setting_entries(db, node_id, None)?
             .into_iter()
             .filter_map(|entry| entry.db_id.map(DbId::from))
             .collect();
 
         if !entry_ids.is_empty() {
-            db.exec_mut(QueryBuilder::remove().ids(&entry_ids).query())?;
+            db.exec_outside(QueryBuilder::remove().ids(&entry_ids).query())?;
         }
 
-        db.exec_mut(QueryBuilder::remove().ids(node_id).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(node_id).query())?;
     }
 
     Ok(())
@@ -276,18 +284,9 @@ pub(crate) fn remove_all_for_user<A: DbAccess>(db: &mut A, user_db_id: DbId) -> 
 mod tests {
     use super::*;
     use crate::{
-        settings::upsert_setting_with,
+        settings::upsert_setting,
         test_db::new_test_db,
     };
-    use agdb::DbAny;
-
-    fn get_or_create(db: &mut DbAny, plugin_id: &str) -> anyhow::Result<PluginSettings> {
-        db.transaction_mut(|t| get_or_create_with(t, plugin_id))
-    }
-
-    fn upsert(db: &mut DbAny, parent_id: DbId, key: String, value: String) -> anyhow::Result<DbId> {
-        db.transaction_mut(|t| upsert_setting_with(t, parent_id, key, value))
-    }
 
     #[test]
     fn get_or_create_is_idempotent() -> anyhow::Result<()> {
@@ -308,11 +307,11 @@ mod tests {
 
         let plugin = get_or_create(&mut db, "test-plugin")?;
         let plugin_db_id: DbId = plugin.db_id.unwrap().into();
-        let entry_db_id = upsert(&mut db, plugin_db_id, "key_a".into(), "\"a\"".into())?;
+        let entry_db_id = upsert_setting(&mut db, plugin_db_id, "key_a".into(), "\"a\"".into())?;
 
-        db.transaction_mut(|t| remove_with(t, "test-plugin"))?;
+        db.transaction_mut(|t| remove(t, "test-plugin"))?;
 
-        assert!(find_with(&db, "test-plugin")?.is_none());
+        assert!(find(&db, "test-plugin")?.is_none());
         assert!(
             db.exec(QueryBuilder::select().ids(entry_db_id).query())
                 .is_err()

@@ -5,10 +5,9 @@
 
 //! Queues a plugin's clients save, as ordinary queue-backed playbacks any client can resume.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 use lyra_db::{
     PlaybackSession,
     PlaybackState,
@@ -102,7 +101,7 @@ fn persisted_id(playback: &Playback) -> Result<DbId, PlaybackError> {
 
 /// Moves the saved session to `position_ms`, within its track.
 fn move_saved_session(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     mut session: PlaybackSession,
     position_ms: u64,
     now_ms: u64,
@@ -121,7 +120,7 @@ fn move_saved_session(
 /// Inserts a saved session of the track: stopped at the request's position, within the track,
 /// under a play id of the server's.
 fn insert_saved_session(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     request: &SaveQueueRequest<'_>,
     track_db_id: DbId,
 ) -> Result<DbId, PlaybackError> {
@@ -163,81 +162,74 @@ fn insert_saved_session(
 /// without checking its tracks again; any other queue must be visible to the caller and replaces
 /// the stored one, whatever its revision.
 pub(crate) fn save_queue(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     request: SaveQueueRequest<'_>,
 ) -> Result<SavedQueue, PlaybackError> {
     let client = request.client_name.clone().unwrap_or_default();
-    db.transaction_mut(|t| {
-        let Some((playback, session_id, session)) =
-            own_saved_playback(t, request.user_db_id, request.plugin_id, &client)?
-        else {
-            lyra_db::playbacks::unclaim_saved(t, request.user_db_id, request.plugin_id, &client)?;
-            return create_saved(t, &request, &client);
-        };
-        let playback_db_id = persisted_id(&playback)?;
-        let stored = playback.queue().ok_or(PlaybackError::QueueUnavailable)?;
-        if stored.track_ids == request.track_ids && stored.current_index == request.current_index {
-            move_saved_session(t, session, request.position_ms, request.now_ms)?;
-            lyra_db::playbacks::touch(t, playback_db_id, request.now_ms)?;
-            return Ok(SavedQueue {
-                playback_id: playback.id,
-                changed_revision: None,
-            });
-        }
-        let validated = validate_queue(
-            t,
-            request.principal,
-            QueueSnapshot {
-                track_ids: request.track_ids.clone(),
-                current_index: request.current_index,
-                repeat_mode: stored.repeat_mode,
-                unshuffled_track_ids: (stored.track_ids == request.track_ids)
-                    .then(|| stored.unshuffled_track_ids.clone())
-                    .flatten(),
-                source: None,
-            },
-        )?;
-        let replaced = lyra_db::playbacks::replace_queue_in_transaction(
-            t,
-            playback_db_id,
-            lyra_db::playbacks::QueueReplacement {
-                expected_revision: stored.revision,
-                track_ids: validated.snapshot.track_ids,
-                current_index: validated.snapshot.current_index,
-                repeat_mode: validated.snapshot.repeat_mode,
-                unshuffled_track_ids: validated.snapshot.unshuffled_track_ids,
-                // Kept as stored, not checked again, while the tracks are the same.
-                source: (stored.track_ids == request.track_ids)
-                    .then(|| stored.source.clone())
-                    .flatten(),
-                updated_at_ms: request.now_ms,
-                clear_current_session: false,
-            },
-        )
-        .map_err(super::replace_error)?;
-        if lyra_db::playback_sessions::get_track_id(t, session_id)?
-            == Some(validated.current_track_db_id)
-        {
-            move_saved_session(t, session, request.position_ms, request.now_ms)?;
-        } else {
-            lyra_db::playback_sessions::delete(t, session_id)?;
-            let session_id = insert_saved_session(t, &request, validated.current_track_db_id)?;
-            lyra_db::playbacks::link_current_session(
-                t,
-                playback_db_id,
-                session_id,
-                request.now_ms,
-            )?;
-        }
-        Ok(SavedQueue {
-            changed_revision: replaced.queue().map(|queue| queue.revision),
-            playback_id: replaced.id,
-        })
+    let Some((playback, session_id, session)) =
+        own_saved_playback(db, request.user_db_id, request.plugin_id, &client)?
+    else {
+        lyra_db::playbacks::unclaim_saved(db, request.user_db_id, request.plugin_id, &client)?;
+        return create_saved(db, &request, &client);
+    };
+    let playback_db_id = persisted_id(&playback)?;
+    let stored = playback.queue().ok_or(PlaybackError::QueueUnavailable)?;
+    if stored.track_ids == request.track_ids && stored.current_index == request.current_index {
+        move_saved_session(db, session, request.position_ms, request.now_ms)?;
+        lyra_db::playbacks::touch(db, playback_db_id, request.now_ms)?;
+        return Ok(SavedQueue {
+            playback_id: playback.id,
+            changed_revision: None,
+        });
+    }
+    let validated = validate_queue(
+        db,
+        request.principal,
+        QueueSnapshot {
+            track_ids: request.track_ids.clone(),
+            current_index: request.current_index,
+            repeat_mode: stored.repeat_mode,
+            unshuffled_track_ids: (stored.track_ids == request.track_ids)
+                .then(|| stored.unshuffled_track_ids.clone())
+                .flatten(),
+            source: None,
+        },
+    )?;
+    let replaced = lyra_db::playbacks::replace_queue(
+        db,
+        playback_db_id,
+        lyra_db::playbacks::QueueReplacement {
+            expected_revision: stored.revision,
+            track_ids: validated.snapshot.track_ids,
+            current_index: validated.snapshot.current_index,
+            repeat_mode: validated.snapshot.repeat_mode,
+            unshuffled_track_ids: validated.snapshot.unshuffled_track_ids,
+            // Kept as stored, not checked again, while the tracks are the same.
+            source: (stored.track_ids == request.track_ids)
+                .then(|| stored.source.clone())
+                .flatten(),
+            updated_at_ms: request.now_ms,
+            clear_current_session: false,
+        },
+    )
+    .map_err(super::replace_error)?;
+    if lyra_db::playback_sessions::get_track_id(db, session_id)?
+        == Some(validated.current_track_db_id)
+    {
+        move_saved_session(db, session, request.position_ms, request.now_ms)?;
+    } else {
+        lyra_db::playback_sessions::delete(db, session_id)?;
+        let session_id = insert_saved_session(db, &request, validated.current_track_db_id)?;
+        lyra_db::playbacks::link_current_session(db, playback_db_id, session_id, request.now_ms)?;
+    }
+    Ok(SavedQueue {
+        changed_revision: replaced.queue().map(|queue| queue.revision),
+        playback_id: replaced.id,
     })
 }
 
 fn create_saved(
-    t: &mut impl lyra_db::DbAccess,
+    t: &mut impl lyra_db::OutsideCatalogMut,
     request: &SaveQueueRequest<'_>,
     client: &str,
 ) -> Result<SavedQueue, PlaybackError> {
@@ -290,27 +282,25 @@ fn create_saved(
 /// Deletes the playback the client saved its queue to. One another client has since resumed only
 /// stops being the client's.
 pub(crate) fn remove_saved_queue(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     user_db_id: DbId,
     plugin_id: &str,
     client_name: Option<&str>,
 ) -> Result<Option<DeletedPlayback>, PlaybackError> {
     let client = client_name.unwrap_or("");
-    db.transaction_mut(
-        |t| match own_saved_playback(t, user_db_id, plugin_id, client)? {
-            Some((playback, _, _)) => removal::delete_in_transaction(t, persisted_id(&playback)?),
-            None => {
-                lyra_db::playbacks::unclaim_saved(t, user_db_id, plugin_id, client)?;
-                Ok(None)
-            }
-        },
-    )
+    match own_saved_playback(db, user_db_id, plugin_id, client)? {
+        Some((playback, _, _)) => removal::delete(db, persisted_id(&playback)?),
+        None => {
+            lyra_db::playbacks::unclaim_saved(db, user_db_id, plugin_id, client)?;
+            Ok(None)
+        }
+    }
 }
 
 /// The user's most recently updated queue-backed playback whose queue has a track the user can
 /// play, from any client.
 pub(crate) fn latest_playable(
-    db: &DbAny,
+    db: &impl DbAccess,
     user_db_id: DbId,
     now_ms: u64,
 ) -> Result<Option<LatestQueue>, PlaybackError> {
@@ -360,29 +350,28 @@ pub(crate) fn latest_playable(
 mod tests {
     use std::collections::HashSet;
 
-    use lyra_db::{
-        fixtures::{
-            insert_track,
-            test_user,
-        },
-        test_db::new_test_db,
+    use lyra_db::fixtures::{
+        insert_track,
+        test_user,
     };
 
     use super::*;
     use crate::services::playbacks::{
+        PlaybackUpdate,
         ReportProgressRequest,
-        report_progress,
+        WrittenReport,
+        tests::SharedTestDb,
     };
 
     struct Saver {
-        db: DbAny,
+        db: SharedTestDb,
         principal: Principal,
         user_db_id: DbId,
         tracks: [(DbId, String); 2],
     }
 
     fn saver() -> anyhow::Result<Saver> {
-        let mut db = new_test_db()?;
+        let mut db = SharedTestDb::new()?;
         let user_db_id = lyra_db::users::create(&mut db, &test_user("saver")?)?;
         lyra_db::roles::ensure_builtin_roles(&mut db)?;
         lyra_db::roles::ensure_user_has_role(
@@ -435,7 +424,20 @@ mod tests {
         )
     }
 
-    fn current_session(db: &DbAny, playback_id: &str) -> anyhow::Result<(DbId, PlaybackSession)> {
+    fn report_progress(
+        db: &SharedTestDb,
+        request: ReportProgressRequest,
+    ) -> Result<PlaybackUpdate, PlaybackError> {
+        db.write_then(
+            |db| crate::services::playbacks::report_progress(db, request),
+            WrittenReport::finish,
+        )
+    }
+
+    fn current_session(
+        db: &impl DbAccess,
+        playback_id: &str,
+    ) -> anyhow::Result<(DbId, PlaybackSession)> {
         let playback_db_id = lyra_db::lookup::find_node_id_by_id(db, playback_id)?.unwrap();
         let session_id = lyra_db::playbacks::get_current_session_id(db, playback_db_id)?.unwrap();
         Ok((
@@ -444,7 +446,7 @@ mod tests {
         ))
     }
 
-    fn revision(db: &DbAny, playback_id: &str) -> anyhow::Result<u64> {
+    fn revision(db: &impl DbAccess, playback_id: &str) -> anyhow::Result<u64> {
         let playback_db_id = lyra_db::lookup::find_node_id_by_id(db, playback_id)?.unwrap();
         Ok(lyra_db::playbacks::get_by_id(db, playback_db_id)?
             .unwrap()
@@ -513,8 +515,8 @@ mod tests {
         let playback_db_id =
             lyra_db::lookup::find_node_id_by_id(&saver.db, &saved.playback_id)?.unwrap();
         let source = lyra_db::playbacks::QueueSource::Mix {};
-        saver.db.transaction_mut(|t| {
-            lyra_db::playbacks::replace_queue_in_transaction(
+        saver.db.writer().write(|t| {
+            lyra_db::playbacks::replace_queue(
                 t,
                 playback_db_id,
                 lyra_db::playbacks::QueueReplacement {
@@ -529,7 +531,7 @@ mod tests {
                 },
             )
         })?;
-        let stored = |db: &DbAny| -> anyhow::Result<lyra_db::playbacks::Queue> {
+        let stored = |db: &SharedTestDb| -> anyhow::Result<lyra_db::playbacks::Queue> {
             Ok(lyra_db::playbacks::get_by_id(db, playback_db_id)?
                 .unwrap()
                 .queue()
@@ -594,14 +596,14 @@ mod tests {
         };
         assert!(
             matches!(
-                report_progress(&mut saver.db, progress(&saved_session.play_id)),
+                report_progress(&saver.db, progress(&saved_session.play_id)),
                 Err(PlaybackError::Session(
                     playback_sessions::PlaybackServiceError::PlayConflict(_)
                 ))
             ),
             "resuming a saved play starts a new one"
         );
-        let resumed = report_progress(&mut saver.db, progress("resumed-play"))?;
+        let resumed = report_progress(&saver.db, progress("resumed-play"))?;
         assert!(
             resumed.displaced_session.is_none(),
             "a saved play is not displaced"

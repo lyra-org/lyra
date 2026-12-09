@@ -19,7 +19,7 @@ use std::{
 
 use agdb::DbId;
 use lyra_db::{
-    DbAccess,
+    DbAccessMut,
     DbAsync,
     entries::{
         EntryKind,
@@ -61,13 +61,12 @@ pub(super) async fn sync_lyrics_files(
     reread: &HashSet<DbId>,
     progress: &SyncRunProgress,
 ) -> anyhow::Result<()> {
-    let (entries, roots) = {
-        let db_read = db.read().await;
-        (
-            lyra_db::entries::load_existing(&*db_read, library_db_id)?,
-            Arc::new(MediaRoots::for_principal(&*db_read, None)?),
-        )
-    };
+    let (entries, roots) = db.read(|db| -> anyhow::Result<_> {
+        Ok((
+            lyra_db::entries::load_existing(db, library_db_id)?,
+            Arc::new(MediaRoots::for_principal(db, None)?),
+        ))
+    })?;
     let mut changed = Vec::new();
     for entry in entries {
         let Some(entry_id) = entry.db_id else {
@@ -107,14 +106,14 @@ pub(super) async fn sync_lyrics_files(
     .await?;
     for batch in reads.chunks(WRITE_BATCH) {
         progress.check_cancelled()?;
-        let mut db_write = db.write().await;
-        progress.check_cancelled()?;
-        db_write.transaction_mut(|t| -> anyhow::Result<()> {
+        db.write(|db| -> anyhow::Result<()> {
+            progress.check_cancelled()?;
             for (entry_id, read, seen) in batch {
-                apply_to_entry(t, *entry_id, read, *seen)?;
+                apply_to_entry(db, *entry_id, read, *seen)?;
             }
             Ok(())
-        })?;
+        })
+        .await?;
     }
     Ok(())
 }
@@ -212,7 +211,7 @@ fn decode_text(bytes: &[u8]) -> Option<String> {
 /// tracks takes no sidecar rows. A rejected file leaves the rows as they are; a file that couldn't
 /// be read leaves them too, and clears the stamp, so the next sync reads it again.
 fn apply_to_entry(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     entry_id: DbId,
     read: &SidecarRead,
     stamp: Option<FileStamp>,
@@ -335,8 +334,9 @@ FILE "album.flac" WAVE
     }
 
     async fn entry(library: &Library, path: &Path) -> anyhow::Result<lyra_db::Entry> {
-        let db = STATE.db.read().await;
-        lyra_db::entries::load_existing(&*db, library.db_id.expect("library"))?
+        STATE
+            .db
+            .read(|db| lyra_db::entries::load_existing(db, library.db_id.expect("library")))?
             .into_iter()
             .find(|entry| entry.full_path == path)
             .ok_or_else(|| anyhow::anyhow!("no entry for {}", path.display()))
@@ -345,17 +345,18 @@ FILE "album.flac" WAVE
     /// The local rows of the sources playing `path`, by source.
     async fn local_rows(library: &Library, path: &Path) -> anyhow::Result<Vec<Vec<Lyrics>>> {
         let entry_id = entry(library, path).await?.db_id.expect("entry");
-        let db = STATE.db.read().await;
-        let mut sources = lyra_db::graph::inbound_neighbor_ids(&*db, entry_id, "TrackSource")?;
-        sources.sort();
-        sources
-            .into_iter()
-            .map(|source| {
-                let mut rows = lyra_db::lyrics::local_for_source(&*db, source)?;
-                rows.sort_by(|a, b| (a.origin, &a.language).cmp(&(b.origin, &b.language)));
-                Ok(rows)
-            })
-            .collect()
+        STATE.db.read(|db| {
+            let mut sources = lyra_db::graph::inbound_neighbor_ids(db, entry_id, "TrackSource")?;
+            sources.sort();
+            sources
+                .into_iter()
+                .map(|source| {
+                    let mut rows = lyra_db::lyrics::local_for_source(db, source)?;
+                    rows.sort_by(|a, b| (a.origin, &a.language).cmp(&(b.origin, &b.language)));
+                    Ok(rows)
+                })
+                .collect()
+        })
     }
 
     fn of_origin(rows: &[Lyrics], origin: LocalOrigin) -> Vec<&Lyrics> {

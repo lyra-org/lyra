@@ -5,16 +5,15 @@
 
 //! The Luau side of catalog queries, shared by the catalog modules.
 
+use lyra_db::DbAccess;
+
 use std::collections::{
     BTreeMap,
     BTreeSet,
     HashMap,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use harmony_luau as luau;
 #[cfg(feature = "docgen")]
 use harmony_luau::{
@@ -153,8 +152,8 @@ impl<C: Catalog> PagedQuery<C>
 where
     C::Filter: IdFilter,
 {
-    /// Sets the filter's ids, resolved under the guard the query reads through.
-    pub(crate) fn resolve_ids(&mut self, db: &DbAny) -> luau::runtime::Result<()> {
+    /// Sets the filter's ids, resolved in the read the query is part of.
+    pub(crate) fn resolve_ids(&mut self, db: &impl DbAccess) -> luau::runtime::Result<()> {
         let ids = std::mem::take(&mut self.ids).resolve(db)?;
         self.query.matching.filter.apply(ids);
         Ok(())
@@ -162,7 +161,7 @@ where
 }
 
 /// A match nested in another query or read on its own, with the ids its filter names, read
-/// apart from the rest so they resolve under the guard it is read through.
+/// apart from the rest so they resolve in the read it is part of.
 pub(crate) struct PendingMatch<C: Catalog> {
     pub(crate) matching: Match<C>,
     pub(crate) ids: MatchIds,
@@ -172,10 +171,10 @@ pub(crate) struct PendingMatch<C: Catalog> {
 pub(crate) struct MatchIds(QueryIds);
 
 impl MatchIds {
-    /// Sets `matching`'s filter ids, resolved under the guard it reads through.
+    /// Sets `matching`'s filter ids, resolved in the read it is part of.
     pub(crate) fn apply<C: Catalog>(
         self,
-        db: &DbAny,
+        db: &impl DbAccess,
         matching: &mut Match<C>,
     ) -> luau::runtime::Result<()>
     where
@@ -216,8 +215,8 @@ where
             .transpose()
     }
 
-    /// The match with its filter's ids, resolved under the guard it reads through.
-    pub(crate) fn resolve(self, db: &DbAny) -> luau::runtime::Result<Match<C>> {
+    /// The match with its filter's ids, resolved in the read it is part of.
+    pub(crate) fn resolve(self, db: &impl DbAccess) -> luau::runtime::Result<Match<C>> {
         let mut matching = self.matching;
         self.ids.apply(db, &mut matching)?;
         Ok(matching)
@@ -234,10 +233,11 @@ where
     C::Filter: IdFilter,
 {
     scopes.check_reads(matching.matching.personal())?;
-    let (db, viewer) = db.read().await?;
-    let matching = matching.resolve(&db)?;
-    let years = services::catalog::facets::years(&db, &viewer, &matching).map_err(error)?;
-    harmony_luau::serializable_to_luau_owned(years)
+    db.read(|db, viewer| {
+        let matching = matching.resolve(db)?;
+        let years = services::catalog::facets::years(db, &viewer, &matching).map_err(error)?;
+        harmony_luau::serializable_to_luau_owned(years)
+    })
 }
 
 /// The names of the caller's tags on the items `matching` keeps, for the catalog modules' `tags`.
@@ -250,10 +250,11 @@ where
     C::Filter: IdFilter,
 {
     scopes.check_reads(services::catalog::facets::tags_read(&matching.matching))?;
-    let (db, viewer) = db.read().await?;
-    let matching = matching.resolve(&db)?;
-    let names = services::catalog::facets::tags(&db, &viewer, &matching).map_err(error)?;
-    harmony_luau::serializable_to_luau_owned(names)
+    db.read(|db, viewer| {
+        let matching = matching.resolve(db)?;
+        let names = services::catalog::facets::tags(db, &viewer, &matching).map_err(error)?;
+        harmony_luau::serializable_to_luau_owned(names)
+    })
 }
 
 fn read_match<C: Catalog>(
@@ -356,7 +357,7 @@ impl QueryIds {
         Ok(ids)
     }
 
-    fn resolve(self, db: &DbAny) -> luau::runtime::Result<ResolvedIds> {
+    fn resolve(self, db: &impl DbAccess) -> luau::runtime::Result<ResolvedIds> {
         let mut ids = FilterIds::new(db);
         let mut resolved = ResolvedIds {
             ids: ids.optional(self.ids)?,
@@ -575,16 +576,16 @@ fn read_artist_credit(table: &luau::Table) -> luau::runtime::Result<Option<Credi
     }))
 }
 
-/// Resolves the public ids of a query's filter under the guard the query reads through. Ids
+/// Resolves the public ids of a query's filter in the read the query is part of. Ids
 /// that name no node narrow the filter they are in, so a filter left without any matches
 /// nothing rather than being dropped.
 struct FilterIds<'a> {
-    db: &'a DbAny,
+    db: &'a dyn lyra_db::DbAccess,
     matches_nothing: bool,
 }
 
 impl<'a> FilterIds<'a> {
-    fn new(db: &'a DbAny) -> Self {
+    fn new(db: &'a dyn lyra_db::DbAccess) -> Self {
         Self {
             db,
             matches_nothing: false,
@@ -594,7 +595,7 @@ impl<'a> FilterIds<'a> {
     /// Ids a result must be among, or be linked to one of.
     fn among(&mut self, ids: Vec<String>) -> luau::runtime::Result<Vec<DbId>> {
         let given = !ids.is_empty();
-        let resolved = Resolved::of(self.db, ids)?.db_ids().to_vec();
+        let resolved = Resolved::of(&self.db, ids)?.db_ids().to_vec();
         self.matches_nothing |= given && resolved.is_empty();
         Ok(resolved)
     }
@@ -606,7 +607,7 @@ impl<'a> FilterIds<'a> {
 
     /// Ids results must avoid; ids naming no node are dropped.
     fn excluded(&mut self, ids: Vec<String>) -> luau::runtime::Result<Vec<DbId>> {
-        Ok(Resolved::of(self.db, ids)?.db_ids().to_vec())
+        Ok(Resolved::of(&self.db, ids)?.db_ids().to_vec())
     }
 
     /// The one id a result must be linked to.
@@ -614,7 +615,7 @@ impl<'a> FilterIds<'a> {
         let Some(id) = id else {
             return Ok(None);
         };
-        let resolved = crate::plugins::ids::db_id(self.db, &id)?;
+        let resolved = crate::plugins::ids::db_id(&self.db, &id)?;
         self.matches_nothing |= resolved.is_none();
         Ok(resolved)
     }
@@ -625,19 +626,21 @@ impl<'a> FilterIds<'a> {
     }
 }
 
-/// A catalog lookup of the entities with these ids that the viewer can see, keyed by id.
-pub(crate) type KeyedLookup<T> =
-    fn(&DbAny, &Viewer, &[DbId]) -> Result<HashMap<DbId, T>, CatalogError>;
-
 /// The entities with these ids that the viewer can see, keyed by id.
 pub(crate) async fn keyed_table<T: Serialize + 'static>(
     db: &ViewerDb,
     ids: Vec<String>,
-    lookup: KeyedLookup<T>,
+    lookup: impl FnOnce(
+        &lyra_db::DbRead<'_, '_>,
+        &Viewer,
+        &[DbId],
+    ) -> Result<HashMap<DbId, T>, CatalogError>,
 ) -> luau::runtime::Result<luau::OwnedTable> {
-    let (db, viewer) = db.read().await?;
-    let ids = Resolved::of(&*db, ids)?;
-    let found = lookup(&db, &viewer, ids.db_ids()).map_err(error)?;
+    let (ids, found) = db.read(|db, viewer| {
+        let ids = Resolved::of(db, ids)?;
+        let found = lookup(db, &viewer, ids.db_ids()).map_err(error)?;
+        Ok((ids, found))
+    })?;
     let mut values = Vec::with_capacity(found.len());
     for (id, value) in found {
         values.push((id, harmony_luau::serializable_to_luau_owned(value)?));
@@ -657,7 +660,7 @@ pub(crate) struct Counted<T> {
 /// The page's items with the values of `counts` for each, named as given. The values are the
 /// ones the catalog sorts by, so they follow the viewer and the query's filter.
 pub(crate) fn counted<C: Catalog, T>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     query: &Query<C>,
     page: Page<C::Item>,

@@ -187,7 +187,7 @@ pub(crate) fn issue_media_token(
 }
 
 /// Checks the token against its purpose and track. The holder and source it is bound to are
-/// checked where the track's source is resolved, under the database guard.
+/// checked where the track's source is resolved, in the same read.
 pub(crate) fn validate_media_token(
     token: &str,
     purpose: TrackPurpose,

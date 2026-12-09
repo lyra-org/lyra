@@ -378,22 +378,23 @@ async fn create_user(
 async fn list_users(headers: HeaderMap) -> Result<Json<Vec<PublicUser>>, AppError> {
     let _principal = require_manage_users(bearer_credential(&headers)).await?;
 
-    let db = STATE.db.read().await;
-    let users = accounts::list(&db)?;
-    let public_users = users
-        .into_iter()
-        .map(|user| {
-            let role_name = user
-                .db_id
-                .and_then(|db_id| lyra_db::roles::get_role_for_user(&db, db_id).ok().flatten())
-                .map(|role| role.name);
-            PublicUser {
-                id: user.id,
-                username: user.username,
-                role: role_name,
-            }
-        })
-        .collect();
+    let public_users = STATE.db.read(|db| -> Result<_, AppError> {
+        let users = accounts::list(db)?;
+        Ok(users
+            .into_iter()
+            .map(|user| {
+                let role_name = user
+                    .db_id
+                    .and_then(|db_id| lyra_db::roles::get_role_for_user(db, db_id).ok().flatten())
+                    .map(|role| role.name);
+                PublicUser {
+                    id: user.id,
+                    username: user.username,
+                    role: role_name,
+                }
+            })
+            .collect())
+    })?;
 
     Ok(Json(public_users))
 }
@@ -404,40 +405,43 @@ async fn delete_user(
 ) -> Result<StatusCode, AppError> {
     let principal = require_manage_users(bearer_credential(&headers)).await?;
 
-    let mut db = STATE.db.write().await;
-    let caller = principal.current(&db)?;
-    require_permission(&caller, Permission::ManageUsers)?;
-    let user = lyra_db::users::get_by_public_id(&db, &user_id)?
-        .ok_or_else(|| AppError::not_found(format!("user not found: {user_id}")))?;
-    let user_db_id = user
-        .db_id
-        .ok_or_else(|| AppError::not_found(format!("user has no db_id: {user_id}")))?;
+    let (user, revoked_api_key_ids) = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let caller = principal.current(db)?;
+            require_permission(&caller, Permission::ManageUsers)?;
+            let user = lyra_db::users::get_by_public_id(db, &user_id)?
+                .ok_or_else(|| AppError::not_found(format!("user not found: {user_id}")))?;
+            let user_db_id = user
+                .db_id
+                .ok_or_else(|| AppError::not_found(format!("user has no db_id: {user_id}")))?;
 
-    if user.username == DEFAULT_USERNAME {
-        return Err(AppError::bad_request("cannot delete the default user"));
-    }
+            if user.username == DEFAULT_USERNAME {
+                return Err(AppError::bad_request("cannot delete the default user"));
+            }
 
-    if user_db_id == caller.require(&db)? {
-        return Err(AppError::bad_request("cannot delete yourself"));
-    }
+            if user_db_id == caller.require(db)? {
+                return Err(AppError::bad_request("cannot delete yourself"));
+            }
 
-    if !owners::holds_permissions_of(&*db, &caller, user_db_id)? {
-        return Err(AppError::forbidden(
-            "cannot delete a user with permissions you do not hold",
-        ));
-    }
+            if !owners::holds_permissions_of(db, &caller, user_db_id)? {
+                return Err(AppError::forbidden(
+                    "cannot delete a user with permissions you do not hold",
+                ));
+            }
 
-    if lyra_db::roles::has_admin_role(&db, user_db_id)? && lyra_db::roles::count_admins(&db)? <= 1 {
-        return Err(AppError::bad_request("cannot delete the last admin"));
-    }
+            if lyra_db::roles::has_admin_role(db, user_db_id)?
+                && lyra_db::roles::count_admins(db)? <= 1
+            {
+                return Err(AppError::bad_request("cannot delete the last admin"));
+            }
 
-    let revoked_api_key_ids = db.transaction_mut(|t| -> anyhow::Result<Vec<agdb::DbId>> {
-        let revoked = lyra_db::api_keys::delete_all_for_user(t, user_db_id)?;
-        lyra_db::users::delete_user(t, user_db_id)?;
-        Ok(revoked)
-    })?;
+            let revoked = lyra_db::api_keys::delete_all_for_user(db, user_db_id)?;
+            lyra_db::users::delete_user(db, user_db_id)?;
+            Ok((user, revoked))
+        })
+        .await?;
     crate::services::playbacks::bindings::clear_for_user(&user.id);
-    drop(db);
     api_keys::forget_last_used_many(revoked_api_key_ids);
     remote_registry::close_user_connections(&user.id, CloseReason::UserDeleted).await;
     Ok(StatusCode::NO_CONTENT)
@@ -461,45 +465,50 @@ async fn update_role(
 ) -> Result<StatusCode, AppError> {
     let principal = require_manage_roles(bearer_credential(&headers)).await?;
 
-    let mut db = STATE.db.write().await;
-    let caller = principal.current(&db)?;
-    require_permission(&caller, Permission::ManageRoles)?;
-    let user = lyra_db::users::get_by_public_id(&db, &user_id)?
-        .ok_or_else(|| AppError::not_found(format!("user not found: {user_id}")))?;
-    let user_db_id = user
-        .db_id
-        .ok_or_else(|| AppError::not_found(format!("user has no db_id: {user_id}")))?;
+    STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let caller = principal.current(db)?;
+            require_permission(&caller, Permission::ManageRoles)?;
+            let user = lyra_db::users::get_by_public_id(db, &user_id)?
+                .ok_or_else(|| AppError::not_found(format!("user not found: {user_id}")))?;
+            let user_db_id = user
+                .db_id
+                .ok_or_else(|| AppError::not_found(format!("user has no db_id: {user_id}")))?;
 
-    let target_role = lyra_db::roles::get_by_name(&db, &body.role)?
-        .ok_or_else(|| AppError::not_found(format!("role not found: {}", body.role)))?;
-    let target_role_db_id = target_role
-        .db_id
-        .ok_or_else(|| AppError::not_found("role has no db_id"))?;
+            let target_role = lyra_db::roles::get_by_name(db, &body.role)?
+                .ok_or_else(|| AppError::not_found(format!("role not found: {}", body.role)))?;
+            let target_role_db_id = target_role
+                .db_id
+                .ok_or_else(|| AppError::not_found("role has no db_id"))?;
 
-    require_held_permissions(&caller, &target_role.permissions)?;
+            require_held_permissions(&caller, &target_role.permissions)?;
 
-    if !owners::holds_permissions_of(&*db, &caller, user_db_id)? {
-        return Err(AppError::forbidden(
-            "cannot change the role of a user with permissions you do not hold",
-        ));
-    }
+            if !owners::holds_permissions_of(db, &caller, user_db_id)? {
+                return Err(AppError::forbidden(
+                    "cannot change the role of a user with permissions you do not hold",
+                ));
+            }
 
-    let target_has_admin = target_role.permissions.contains(&Permission::Admin);
-    let current_is_admin = lyra_db::roles::has_admin_role(&db, user_db_id)?;
+            let target_has_admin = target_role.permissions.contains(&Permission::Admin);
+            let current_is_admin = lyra_db::roles::has_admin_role(db, user_db_id)?;
 
-    if current_is_admin && !target_has_admin {
-        if user.username == DEFAULT_USERNAME {
-            return Err(AppError::bad_request("cannot demote the default user"));
-        }
-        if user_db_id == caller.require(&db)? {
-            return Err(AppError::bad_request("cannot demote yourself"));
-        }
-        if lyra_db::roles::count_admins(&db)? <= 1 {
-            return Err(AppError::bad_request("cannot demote the last admin"));
-        }
-    }
+            if current_is_admin && !target_has_admin {
+                if user.username == DEFAULT_USERNAME {
+                    return Err(AppError::bad_request("cannot demote the default user"));
+                }
+                if user_db_id == caller.require(db)? {
+                    return Err(AppError::bad_request("cannot demote yourself"));
+                }
+                if lyra_db::roles::count_admins(db)? <= 1 {
+                    return Err(AppError::bad_request("cannot demote the last admin"));
+                }
+            }
 
-    lyra_db::roles::assign_role_to_user(&mut db, user_db_id, target_role_db_id)?;
+            lyra_db::roles::assign_role_to_user(db, user_db_id, target_role_db_id)?;
+            Ok(())
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -548,10 +557,11 @@ async fn get_me(
     let principal = require_principal(bearer_credential(&headers)).await?;
     let include_permissions = parse_me_includes(query.inc)?;
 
-    let db = STATE.db.read().await;
-    let user_db_id = principal.require(&db)?;
-    let user = lyra_db::users::get_by_id(&db, user_db_id)?
-        .ok_or_else(|| AppError::not_found("user not found"))?;
+    let user = STATE.db.read(|db| -> Result<_, AppError> {
+        let user_db_id = principal.require(db)?;
+        lyra_db::users::get_by_id(db, user_db_id)?
+            .ok_or_else(|| AppError::not_found("user not found"))
+    })?;
 
     Ok(Json(MeResponse {
         id: user.id,
@@ -977,7 +987,6 @@ mod tests {
     }
 
     async fn create_user(username: &str) -> anyhow::Result<(String, agdb::DbId)> {
-        let mut db = STATE.db.write().await;
         let user = User {
             db_id: None,
             id: nanoid(),
@@ -985,7 +994,10 @@ mod tests {
             password: "unused".to_string(),
         };
         let public_id = user.id.clone();
-        let db_id = lyra_db::users::create(&mut db, &user)?;
+        let db_id = STATE
+            .db
+            .write(|db| lyra_db::users::create(db, &user))
+            .await?;
         Ok((public_id, db_id))
     }
 
@@ -1018,32 +1030,34 @@ mod tests {
         role_name: &str,
         permissions: Vec<Permission>,
     ) -> anyhow::Result<HeaderMap> {
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user = User {
-                db_id: None,
-                id: nanoid(),
-                username: username.to_string(),
-                password: "unused".to_string(),
-            };
-            let user_db_id = lyra_db::users::create(&mut db, &user)?;
-            let assigned_role_name = if lyra_db::roles::is_builtin_role_name(role_name) {
-                role_name.to_string()
-            } else {
-                let role = lyra_db::roles::Role {
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user = User {
                     db_id: None,
                     id: nanoid(),
-                    name: role_name.to_string(),
-                    permissions,
+                    username: username.to_string(),
+                    password: "unused".to_string(),
                 };
-                lyra_db::roles::create(&mut db, &role)?;
-                role_name.to_string()
-            };
+                let user_db_id = lyra_db::users::create(db, &user)?;
+                let assigned_role_name = if lyra_db::roles::is_builtin_role_name(role_name) {
+                    role_name.to_string()
+                } else {
+                    let role = lyra_db::roles::Role {
+                        db_id: None,
+                        id: nanoid(),
+                        name: role_name.to_string(),
+                        permissions,
+                    };
+                    lyra_db::roles::create(db, &role)?;
+                    role_name.to_string()
+                };
 
-            lyra_db::roles::ensure_user_has_role(&mut db, user_db_id, &assigned_role_name)?;
-            user_db_id
-        };
+                lyra_db::roles::ensure_user_has_role(db, user_db_id, &assigned_role_name)?;
+                Ok(user_db_id)
+            })
+            .await?;
 
         create_headers_for_user(user_db_id).await
     }
@@ -1058,35 +1072,39 @@ mod tests {
         gap: Option<usize>,
         request: impl AsyncFnOnce(HeaderMap, String) -> StatusCode,
     ) -> anyhow::Result<(bool, StatusCode)> {
-        let (caller_db_id, target_id) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let caller_db_id = lyra_db::users::create(
-                &mut db,
-                &User {
-                    db_id: None,
-                    id: nanoid(),
-                    username: format!("caller-{}", nanoid()),
-                    password: crate::services::auth::passwords::hash("caller-password").await?,
-                },
-            )?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                caller_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            let target = lyra_db::fixtures::test_user(&format!("target-{}", nanoid()))?;
-            lyra_db::users::create(&mut db, &target)?;
-            (caller_db_id, target.id)
-        };
-        let headers = create_headers_for_user(caller_db_id).await?;
-        Ok(
-            crate::services::testing::run_with_recycle_at(gap, request(headers, target_id), |db| {
-                db.transaction_mut(|t| lyra_db::users::delete_user(t, caller_db_id))
-                    .expect("delete caller");
+        let password = crate::services::auth::passwords::hash("caller-password").await?;
+        let (caller_db_id, target_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let caller_db_id = lyra_db::users::create(
+                    db,
+                    &User {
+                        db_id: None,
+                        id: nanoid(),
+                        username: format!("caller-{}", nanoid()),
+                        password,
+                    },
+                )?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    caller_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                let target = lyra_db::fixtures::test_user(&format!("target-{}", nanoid()))?;
+                lyra_db::users::create(db, &target)?;
+                Ok((caller_db_id, target.id))
             })
-            .await,
+            .await?;
+        let headers = create_headers_for_user(caller_db_id).await?;
+        Ok(crate::services::testing::run_with_recycle_at(
+            gap,
+            request(headers, target_id),
+            move |db| {
+                lyra_db::users::delete_user(db, caller_db_id).expect("delete caller");
+            },
         )
+        .await)
     }
 
     async fn assert_deleted_caller_unauthorized(
@@ -1284,12 +1302,11 @@ mod tests {
         let admin_headers =
             create_headers_with_role("first-admin", lyra_db::roles::BUILTIN_ADMIN_ROLE).await?;
         create_headers_with_role("second-admin", lyra_db::roles::BUILTIN_ADMIN_ROLE).await?;
-        let default_id = {
-            let db = STATE.db.read().await;
-            lyra_db::users::get_by_username(&db, DEFAULT_USERNAME)?
-                .expect("default user exists")
-                .id
-        };
+        let default_id = STATE
+            .db
+            .read(|db| lyra_db::users::get_by_username(db, DEFAULT_USERNAME))?
+            .expect("default user exists")
+            .id;
 
         for (auth_enabled, headers) in [(true, admin_headers), (false, HeaderMap::new())] {
             set_auth_enabled(auth_enabled);
@@ -1303,9 +1320,12 @@ mod tests {
             assert!(body.contains("cannot delete the default user"), "{body}");
         }
 
-        let db = STATE.db.read().await;
-        assert!(lyra_db::users::get_by_public_id(&db, &default_id)?.is_some());
-        drop(db);
+        assert!(
+            STATE
+                .db
+                .read(|db| lyra_db::users::get_by_public_id(db, &default_id))?
+                .is_some()
+        );
 
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())
@@ -1340,17 +1360,22 @@ mod tests {
         permissions: Vec<Permission>,
     ) -> anyhow::Result<String> {
         let (public_id, db_id) = create_user(username).await?;
-        let mut db = STATE.db.write().await;
-        lyra_db::roles::create(
-            &mut db,
-            &lyra_db::roles::Role {
-                db_id: None,
-                id: nanoid(),
-                name: format!("{username}-role"),
-                permissions,
-            },
-        )?;
-        lyra_db::roles::ensure_user_has_role(&mut db, db_id, &format!("{username}-role"))?;
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::create(
+                    db,
+                    &lyra_db::roles::Role {
+                        db_id: None,
+                        id: nanoid(),
+                        name: format!("{username}-role"),
+                        permissions,
+                    },
+                )?;
+                lyra_db::roles::ensure_user_has_role(db, db_id, &format!("{username}-role"))?;
+                Ok(())
+            })
+            .await?;
         Ok(public_id)
     }
 
@@ -1401,12 +1426,15 @@ mod tests {
             StatusCode::FORBIDDEN
         );
 
-        let db = STATE.db.read().await;
-        let target = lyra_db::users::get_by_public_id(&db, &target_id)?.expect("target remains");
-        let role = lyra_db::roles::get_role_for_user(&db, target.db_id.expect("stored id"))?
+        let role = STATE
+            .db
+            .read(|db| -> anyhow::Result<_> {
+                let target =
+                    lyra_db::users::get_by_public_id(db, &target_id)?.expect("target remains");
+                lyra_db::roles::get_role_for_user(db, target.db_id.expect("stored id"))
+            })?
             .expect("target keeps its role");
         assert_eq!(role.name, "plugin-owner-role");
-        drop(db);
 
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())
@@ -1425,7 +1453,12 @@ mod tests {
             .await
             .expect("a peer holds nothing the caller lacks");
 
-        assert!(lyra_db::users::get_by_public_id(&*STATE.db.read().await, &peer_id)?.is_none());
+        assert!(
+            STATE
+                .db
+                .read(|db| lyra_db::users::get_by_public_id(db, &peer_id))?
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())
@@ -1437,14 +1470,17 @@ mod tests {
         let test_dir = initialize_test_runtime().await?;
         let headers = create_headers_with_role("role-manager", "role-manager").await?;
         let (admin_user_id, admin_db_id) = create_user("owner").await?;
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                admin_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    admin_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                Ok(())
+            })
+            .await?;
 
         let status = status_of(
             update_role(
@@ -1458,10 +1494,14 @@ mod tests {
         );
         assert_eq!(status, StatusCode::FORBIDDEN);
 
-        let db = STATE.db.read().await;
-        assert!(lyra_db::roles::has_admin_role(&db, admin_db_id)?);
-        assert!(lyra_db::roles::has_non_default_admin(&db)?);
-        drop(db);
+        let (has_admin_role, has_non_default_admin) = STATE.db.read(|db| -> anyhow::Result<_> {
+            Ok((
+                lyra_db::roles::has_admin_role(db, admin_db_id)?,
+                lyra_db::roles::has_non_default_admin(db)?,
+            ))
+        })?;
+        assert!(has_admin_role);
+        assert!(has_non_default_admin);
 
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())
@@ -1472,15 +1512,18 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let test_dir = initialize_test_runtime().await?;
         let (admin_user_id, admin_db_id) = create_user("owner").await?;
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                admin_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    admin_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                Ok(())
+            })
+            .await?;
         let mut config = STATE.config().as_ref().clone();
         config.auth.enabled = false;
         crate::services::testing::publish_config(config);
@@ -1499,9 +1542,11 @@ mod tests {
         );
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        let db = STATE.db.read().await;
-        assert!(lyra_db::roles::has_admin_role(&db, admin_db_id)?);
-        drop(db);
+        assert!(
+            STATE
+                .db
+                .read(|db| lyra_db::roles::has_admin_role(db, admin_db_id))?
+        );
 
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())
@@ -1515,18 +1560,21 @@ mod tests {
         let headers = create_headers_with_role("role-manager", "role-manager").await?;
         let (target_user_id, _target_db_id) = create_user("listener").await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::create(
-                &mut db,
-                &lyra_db::roles::Role {
-                    db_id: None,
-                    id: nanoid(),
-                    name: "escalated".to_string(),
-                    permissions: vec![Permission::ManageUsers, Permission::ManagePlugins],
-                },
-            )?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::create(
+                    db,
+                    &lyra_db::roles::Role {
+                        db_id: None,
+                        id: nanoid(),
+                        name: "escalated".to_string(),
+                        permissions: vec![Permission::ManageUsers, Permission::ManagePlugins],
+                    },
+                )?;
+                Ok(())
+            })
+            .await?;
 
         let status = update_role(
             headers,
@@ -1620,19 +1668,21 @@ mod tests {
 
         let initial_password_hash =
             crate::services::auth::passwords::hash("initial-password-abc").await?;
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user = User {
-                db_id: None,
-                id: nanoid(),
-                username: "rotate-user".to_string(),
-                password: initial_password_hash,
-            };
-            let user_db_id = lyra_db::users::create(&mut db, &user)?;
-            lyra_db::roles::ensure_user_has_role(&mut db, user_db_id, "admin")?;
-            user_db_id
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user = User {
+                    db_id: None,
+                    id: nanoid(),
+                    username: "rotate-user".to_string(),
+                    password: initial_password_hash,
+                };
+                let user_db_id = lyra_db::users::create(db, &user)?;
+                lyra_db::roles::ensure_user_has_role(db, user_db_id, "admin")?;
+                Ok(user_db_id)
+            })
+            .await?;
 
         let session_headers = create_headers_for_user(user_db_id).await?;
 
@@ -1709,17 +1759,19 @@ mod tests {
         let test_dir = initialize_test_runtime().await?;
 
         let target_user_id = nanoid();
-        let target_user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let target = User {
-                db_id: None,
-                id: target_user_id.clone(),
-                username: "target-user".to_string(),
-                password: crate::services::auth::passwords::hash("original-password-abc").await?,
-            };
-            lyra_db::users::create(&mut db, &target)?
+        let target = User {
+            db_id: None,
+            id: target_user_id.clone(),
+            username: "target-user".to_string(),
+            password: crate::services::auth::passwords::hash("original-password-abc").await?,
         };
+        let target_user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                lyra_db::users::create(db, &target)
+            })
+            .await?;
         let target_user_principal =
             crate::services::testing::user_principal(target_user_db_id).await?;
 
@@ -1894,22 +1946,25 @@ mod tests {
         let test_dir = initialize_test_runtime().await?;
 
         let password = "session-meta-pass";
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user = User {
-                db_id: None,
-                id: nanoid(),
-                username: "session-meta".to_string(),
-                password: crate::services::auth::passwords::hash(password).await?,
-            };
-            let user_db_id = lyra_db::users::create(&mut db, &user)?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_USER_ROLE,
-            )?;
+        let user = User {
+            db_id: None,
+            id: nanoid(),
+            username: "session-meta".to_string(),
+            password: crate::services::auth::passwords::hash(password).await?,
         };
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id = lyra_db::users::create(db, &user)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_USER_ROLE,
+                )?;
+                Ok(())
+            })
+            .await?;
 
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, "lyra-test/1.0 (integration)".parse()?);
@@ -1928,10 +1983,10 @@ mod tests {
         .await
         .expect("valid credentials should log in");
 
-        let db = STATE.db.read().await;
-        let (_, session, _) =
-            lyra_db::users::find_by_session_token_hash(&db, &hash_secret(&login.token))?
-                .ok_or_else(|| anyhow::anyhow!("session must exist after login"))?;
+        let (_, session, _) = STATE
+            .db
+            .read(|db| lyra_db::users::find_by_session_token_hash(db, &hash_secret(&login.token)))?
+            .ok_or_else(|| anyhow::anyhow!("session must exist after login"))?;
 
         assert_eq!(
             session.user_agent.as_deref(),
@@ -1941,7 +1996,6 @@ mod tests {
         assert!(session.created_at_ms > 0);
         assert_eq!(session.last_seen_at_ms, session.created_at_ms);
 
-        drop(db);
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())
     }
@@ -1952,22 +2006,25 @@ mod tests {
         let test_dir = initialize_test_runtime().await?;
 
         let password = "bad-client-name-pass";
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user = User {
-                db_id: None,
-                id: nanoid(),
-                username: "bad-client-name".to_string(),
-                password: crate::services::auth::passwords::hash(password).await?,
-            };
-            let user_db_id = lyra_db::users::create(&mut db, &user)?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_USER_ROLE,
-            )?;
+        let user = User {
+            db_id: None,
+            id: nanoid(),
+            username: "bad-client-name".to_string(),
+            password: crate::services::auth::passwords::hash(password).await?,
         };
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id = lyra_db::users::create(db, &user)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_USER_ROLE,
+                )?;
+                Ok(())
+            })
+            .await?;
 
         for client_name in ["Lyra\nDesktop".to_string(), "x".repeat(129)] {
             let result = login_user(

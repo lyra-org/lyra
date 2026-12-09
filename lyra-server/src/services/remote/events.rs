@@ -495,12 +495,11 @@ mod tests {
         assert!(degraded_at[0].remote_control_degraded);
         let mut alice_changes = channels::watch_connection_changes(&alice.principal.user_public_id);
 
-        let first_session_public_id = {
-            let db = crate::services::STATE.db.read().await;
-            lyra_db::playback_sessions::get_by_id(&*db, first_session)?
-                .expect("first session exists")
-                .id
-        };
+        let first_session_public_id = crate::services::STATE
+            .db
+            .read(|db| lyra_db::playback_sessions::get_by_id(db, first_session))?
+            .expect("first session exists")
+            .id;
         crate::services::playbacks::bindings::clear_session(
             first_session,
             &first_session_public_id,

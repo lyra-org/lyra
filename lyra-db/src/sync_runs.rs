@@ -3,11 +3,15 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    DbAccess,
+    ExecOutside,
+    OutsideCatalogMut,
+};
+
 use std::collections::HashSet;
 
 use agdb::{
-    DbAny,
-    DbAnyTransactionMut,
     DbElement,
     DbId,
     QueryBuilder,
@@ -72,21 +76,14 @@ pub struct SyncRunSkippedFileRecord {
     pub skipped_at_ms: u64,
 }
 
-pub fn create(db: &mut DbAny, record: &SyncRunRecord) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| create_in_transaction(t, record))
-}
-
-pub(crate) fn create_in_transaction(
-    db: &mut DbAnyTransactionMut<'_>,
-    record: &SyncRunRecord,
-) -> anyhow::Result<DbId> {
-    let result = db.exec_mut(QueryBuilder::insert().element(record).query())?;
+pub fn create(db: &mut impl OutsideCatalogMut, record: &SyncRunRecord) -> anyhow::Result<DbId> {
+    let result = db.exec_outside(QueryBuilder::insert().element(record).query())?;
     let run_db_id = result
         .ids()
         .first()
         .copied()
         .ok_or_else(|| anyhow::anyhow!("sync run insert returned no id"))?;
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from("sync_runs")
@@ -97,18 +94,11 @@ pub(crate) fn create_in_transaction(
 }
 
 /// Atomically aligns the stored row to `record`.
-pub fn update(db: &mut DbAny, record: &SyncRunRecord) -> anyhow::Result<()> {
-    db.transaction_mut(|t| update_in_transaction(t, record))
-}
-
-pub(crate) fn update_in_transaction(
-    db: &mut DbAnyTransactionMut<'_>,
-    record: &SyncRunRecord,
-) -> anyhow::Result<()> {
+pub fn update(db: &mut impl OutsideCatalogMut, record: &SyncRunRecord) -> anyhow::Result<()> {
     let Some(record_db_id) = record.db_id else {
         anyhow::bail!("cannot update sync run without db_id");
     };
-    super::replace_element_in_transaction(
+    super::replace_element(
         db,
         record_db_id,
         [
@@ -124,16 +114,7 @@ pub(crate) fn update_in_transaction(
 /// Stores `record` unless a newer one of its run is, and `failure` and `skipped_files` under the
 /// run either way, in one transaction. Writes nothing once the run's library is gone.
 pub fn persist(
-    db: &mut DbAny,
-    record: &SyncRunRecord,
-    failure: Option<&SyncRunFailureRecord>,
-    skipped_files: &[SyncRunSkippedFileRecord],
-) -> anyhow::Result<()> {
-    db.transaction_mut(|t| persist_in_transaction(t, record, failure, skipped_files))
-}
-
-fn persist_in_transaction(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl OutsideCatalogMut,
     record: &SyncRunRecord,
     failure: Option<&SyncRunFailureRecord>,
     skipped_files: &[SyncRunSkippedFileRecord],
@@ -148,7 +129,7 @@ fn persist_in_transaction(
                 .ok_or_else(|| anyhow::anyhow!("stored sync run has no db_id"))?;
             // A write that lost the race to the lock leaves the newer record in place.
             if stored.sequence < record.sequence {
-                update_in_transaction(
+                update(
                     db,
                     &SyncRunRecord {
                         db_id: Some(run_db_id),
@@ -158,29 +139,29 @@ fn persist_in_transaction(
             }
             run_db_id
         }
-        None => create_in_transaction(db, record)?,
+        None => create(db, record)?,
     };
     if let Some(failure) = failure {
-        insert_child_in_transaction(db, run_db_id, failure)?;
+        insert_child(db, run_db_id, failure)?;
     }
     for skipped_file in skipped_files {
-        insert_child_in_transaction(db, run_db_id, skipped_file)?;
+        insert_child(db, run_db_id, skipped_file)?;
     }
     Ok(())
 }
 
-fn insert_child_in_transaction(
-    db: &mut DbAnyTransactionMut<'_>,
+fn insert_child(
+    db: &mut impl OutsideCatalogMut,
     run_db_id: DbId,
     child: &impl agdb::DbType,
 ) -> anyhow::Result<()> {
-    let result = db.exec_mut(QueryBuilder::insert().element(child).query())?;
+    let result = db.exec_outside(QueryBuilder::insert().element(child).query())?;
     let child_db_id = result
         .ids()
         .first()
         .copied()
         .ok_or_else(|| anyhow::anyhow!("sync run item insert returned no id"))?;
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from(run_db_id)
@@ -192,7 +173,7 @@ fn insert_child_in_transaction(
 
 /// The stored failures of the run `run_id` names, oldest first.
 pub fn failures_for_run(
-    db: &impl super::DbAccess,
+    db: &impl DbAccess,
     run_id: &str,
 ) -> anyhow::Result<Vec<SyncRunFailureRecord>> {
     let Some(run_db_id) = get_by_id(db, run_id)?.and_then(|run| run.db_id) else {
@@ -217,7 +198,7 @@ pub fn failures_for_run(
 
 /// The stored skipped files of the run `run_id` names, oldest first.
 pub fn skipped_files_for_run(
-    db: &impl super::DbAccess,
+    db: &impl DbAccess,
     run_id: &str,
 ) -> anyhow::Result<Vec<SyncRunSkippedFileRecord>> {
     let Some(run_db_id) = get_by_id(db, run_id)?.and_then(|run| run.db_id) else {
@@ -241,7 +222,7 @@ pub fn skipped_files_for_run(
 }
 
 /// The failures and skipped files stored under a run.
-pub(crate) fn child_ids(db: &impl super::DbAccess, run_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
+pub(crate) fn child_ids(db: &impl DbAccess, run_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
     Ok(db
         .exec(
             QueryBuilder::search()
@@ -255,28 +236,30 @@ pub(crate) fn child_ids(db: &impl super::DbAccess, run_db_id: DbId) -> anyhow::R
 
 /// Removes the library's runs past its newest `keep`, except the latest finished run of each
 /// kind, along with their failures and skipped files.
-pub fn prune_for_library(db: &mut DbAny, library_id: &str, keep: usize) -> anyhow::Result<()> {
-    db.transaction_mut(|t| {
-        let mut finished_kinds = HashSet::new();
-        let mut removed = Vec::new();
-        for (index, run) in list_for_library(t, library_id)?.iter().enumerate() {
-            let latest_finished = !is_active(run) && finished_kinds.insert(run.kind.clone());
-            if index < keep || latest_finished {
-                continue;
-            }
-            if let Some(run_db_id) = run.db_id {
-                removed.extend(child_ids(t, run_db_id)?);
-                removed.push(run_db_id);
-            }
+pub fn prune_for_library(
+    db: &mut impl OutsideCatalogMut,
+    library_id: &str,
+    keep: usize,
+) -> anyhow::Result<()> {
+    let mut finished_kinds = HashSet::new();
+    let mut removed = Vec::new();
+    for (index, run) in list_for_library(db, library_id)?.iter().enumerate() {
+        let latest_finished = !is_active(run) && finished_kinds.insert(run.kind.clone());
+        if index < keep || latest_finished {
+            continue;
         }
-        if !removed.is_empty() {
-            t.exec_mut(QueryBuilder::remove().ids(removed).query())?;
+        if let Some(run_db_id) = run.db_id {
+            removed.extend(child_ids(db, run_db_id)?);
+            removed.push(run_db_id);
         }
-        Ok(())
-    })
+    }
+    if !removed.is_empty() {
+        db.exec_outside(QueryBuilder::remove().ids(removed).query())?;
+    }
+    Ok(())
 }
 
-pub fn list(db: &impl super::DbAccess) -> anyhow::Result<Vec<SyncRunRecord>> {
+pub fn list(db: &impl DbAccess) -> anyhow::Result<Vec<SyncRunRecord>> {
     let runs: Vec<SyncRunRecord> = db
         .exec(
             QueryBuilder::select()
@@ -291,7 +274,7 @@ pub fn list(db: &impl super::DbAccess) -> anyhow::Result<Vec<SyncRunRecord>> {
     Ok(runs)
 }
 
-pub fn get_by_id(db: &impl super::DbAccess, id: &str) -> anyhow::Result<Option<SyncRunRecord>> {
+pub fn get_by_id(db: &impl DbAccess, id: &str) -> anyhow::Result<Option<SyncRunRecord>> {
     let runs: Vec<SyncRunRecord> = db
         .exec(
             QueryBuilder::select()
@@ -313,7 +296,7 @@ pub fn get_by_id(db: &impl super::DbAccess, id: &str) -> anyhow::Result<Option<S
 /// The library's runs, latest first: by sequence, which grows across a library's runs, then by
 /// start, for runs recorded before it did.
 pub fn list_for_library(
-    db: &impl super::DbAccess,
+    db: &impl DbAccess,
     library_id: &str,
 ) -> anyhow::Result<Vec<SyncRunRecord>> {
     let mut runs: Vec<SyncRunRecord> = db
@@ -342,14 +325,14 @@ pub fn list_for_library(
 }
 
 pub fn latest_for_library(
-    db: &impl super::DbAccess,
+    db: &impl DbAccess,
     library_id: &str,
 ) -> anyhow::Result<Option<SyncRunRecord>> {
     Ok(list_for_library(db, library_id)?.into_iter().next())
 }
 
 pub fn active_for_library(
-    db: &impl super::DbAccess,
+    db: &impl DbAccess,
     library_id: &str,
 ) -> anyhow::Result<Option<SyncRunRecord>> {
     Ok(list_for_library(db, library_id)?
@@ -371,6 +354,7 @@ mod tests {
         insert_library,
         new_test_db,
     };
+    use agdb::DbAny;
 
     /// A finished run of `library_id`, numbered by `sequence`.
     fn finished_run(library_id: &str, id: &str, kind: &str, sequence: u64) -> SyncRunRecord {
@@ -416,13 +400,13 @@ mod tests {
         }
     }
 
-    fn library_public_id(db: &DbAny, library: DbId) -> anyhow::Result<String> {
+    fn library_public_id(db: &impl DbAccess, library: DbId) -> anyhow::Result<String> {
         Ok(crate::libraries::get_by_id(db, library)?
             .expect("library exists")
             .id)
     }
 
-    fn ordinals(db: &DbAny, run_id: &str) -> anyhow::Result<Vec<u64>> {
+    fn ordinals(db: &impl DbAccess, run_id: &str) -> anyhow::Result<Vec<u64>> {
         Ok(failures_for_run(db, run_id)?
             .into_iter()
             .map(|failure| failure.ordinal)
@@ -430,7 +414,7 @@ mod tests {
     }
 
     /// Every failure node in the database, reachable from a run or not.
-    fn failure_node_count(db: &DbAny) -> anyhow::Result<usize> {
+    fn failure_node_count(db: &impl DbAccess) -> anyhow::Result<usize> {
         Ok(db
             .exec(
                 QueryBuilder::search()
@@ -528,7 +512,7 @@ mod tests {
                 sequence: 2,
                 ..run.clone()
             };
-            persist_in_transaction(t, &newer, Some(&failure(1)), &[])?;
+            persist(t, &newer, Some(&failure(1)), &[])?;
             anyhow::bail!("the transaction fails after both writes")
         });
 

@@ -105,53 +105,51 @@ pub(crate) fn validate_updates(
         .collect()
 }
 
-pub(crate) fn apply_updates(db: &mut agdb::DbAny, changes: &[Change]) -> Result<()> {
+pub(crate) fn apply_updates(
+    db: &mut impl lyra_db::OutsideCatalogMut,
+    changes: &[Change],
+) -> Result<()> {
     lyra_db::settings::server::ensure(db)?;
-    db.transaction_mut(|t| -> Result<()> {
-        for change in changes {
-            match change {
-                Change::Upsert { key, value } => {
-                    let json = serde_json::to_string(value)
-                        .with_context(|| format!("serialize server setting '{key}'"))?;
-                    lyra_db::settings::server::upsert_with(t, (*key).to_string(), json)?;
-                }
-                Change::Remove { key } => lyra_db::settings::server::remove_with(t, key)?,
+    for change in changes {
+        match change {
+            Change::Upsert { key, value } => {
+                let json = serde_json::to_string(value)
+                    .with_context(|| format!("serialize server setting '{key}'"))?;
+                lyra_db::settings::server::upsert(db, (*key).to_string(), json)?;
             }
+            Change::Remove { key } => lyra_db::settings::server::remove(db, key)?,
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 /// Re-resolves against the stored values now in `db`, keeping the boot
 /// config, the file layer, and the library seed from the current
-/// resolution, and publishes the result. Call while holding the database
-/// write lock so concurrent writes serialize with their republish. A
-/// failure here leaves the database ahead of the running config, which is
-/// logged with the recovery step.
-pub(crate) fn republish(db: &mut agdb::DbAny) -> Result<()> {
+/// resolution, to publish once the write committed. Resolve within the write
+/// and publish before dropping its [`lyra_db::Writer`], so concurrent writes
+/// serialize with their republish.
+pub(crate) fn republish(db: &mut impl lyra_db::OutsideCatalogMut) -> Result<Republish> {
     let boot = STATE.boot.get();
     let previous = STATE.settings.get();
-    let resolved = load_stored(db).and_then(|stored| {
-        resolve(
-            &boot.data_dir,
-            &boot.default_server_name,
-            previous.config.library.clone(),
-            previous.file.clone(),
-            &stored,
-        )
-    });
-    match resolved {
-        Ok(resolved) => {
-            STATE.publish_settings(Arc::new(resolved));
-            Ok(())
-        }
-        Err(error) => {
-            tracing::error!(
-                error = %error,
-                "stored server settings were written but could not be applied; the database is ahead of the running config"
-            );
-            Err(error)
-        }
+    let stored = load_stored(db)?;
+    let resolved = resolve(
+        &boot.data_dir,
+        &boot.default_server_name,
+        previous.config.library.clone(),
+        previous.file.clone(),
+        &stored,
+    )
+    .context("resolve the stored server settings")?;
+    Ok(Republish(resolved))
+}
+
+/// Settings [`republish`] resolved, to publish once their write committed.
+#[must_use = "publish the settings once their write committed"]
+pub(crate) struct Republish(ResolvedSettings);
+
+impl Republish {
+    pub(crate) fn publish(self) {
+        STATE.publish_settings(Arc::new(self.0));
     }
 }
 

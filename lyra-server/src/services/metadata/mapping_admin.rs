@@ -94,10 +94,9 @@ pub(crate) struct ReadFailureSample {
 pub(crate) async fn dry_run_config(
     candidate: &MetadataMappingConfig,
 ) -> anyhow::Result<DryRunReport> {
-    let (libraries, roots) = {
-        let db = STATE.db.read().await;
-        let roots = Arc::new(MediaRoots::for_principal(&*db, None)?);
-        let libraries = lyra_db::libraries::get(&db)?;
+    let (libraries, roots) = STATE.db.read(|db| -> anyhow::Result<_> {
+        let roots = Arc::new(MediaRoots::for_principal(db, None)?);
+        let libraries = lyra_db::libraries::get(db)?;
         let mut all = Vec::new();
         for library in libraries {
             let Some(library_db_id) = library.db_id else {
@@ -105,11 +104,11 @@ pub(crate) async fn dry_run_config(
             };
             all.push((
                 library.path.clone(),
-                lyra_db::entries::load_existing(&*db, library_db_id)?,
+                lyra_db::entries::load_existing(db, library_db_id)?,
             ));
         }
-        (all, roots)
-    };
+        Ok((all, roots))
+    })?;
 
     let mut groups = Vec::new();
     for (library_root, entries) in libraries {
@@ -198,17 +197,16 @@ pub(crate) async fn commit_and_reingest(
     config: MetadataMappingConfig,
     _guard: ReingestGuard,
 ) -> anyhow::Result<ReingestSummary> {
-    let previous = {
-        let mut db = STATE.db.write().await;
-        let current = ensure_config(&mut db)?;
-        update_config(&mut db, &config)?;
-        current
-    };
+    let previous = STATE
+        .db
+        .write(|db| {
+            let current = ensure_config(db)?;
+            update_config(db, &config)?;
+            Ok::<_, anyhow::Error>(current)
+        })
+        .await?;
 
-    let libraries = {
-        let db = STATE.db.read().await;
-        lyra_db::libraries::get(&db)?
-    };
+    let libraries = STATE.db.read(|db| lyra_db::libraries::get(db))?;
 
     let shutdown = crate::services::shutdown::token();
     let finished = tokio::select! {
@@ -235,10 +233,7 @@ pub(crate) async fn commit_and_reingest(
 }
 
 async fn restore_rules(previous: &MetadataMappingConfig) {
-    let rollback_result = {
-        let mut db = STATE.db.write().await;
-        update_config(&mut db, previous)
-    };
+    let rollback_result = STATE.db.write(|db| update_config(db, previous)).await;
     if let Err(rollback_err) = rollback_result {
         tracing::error!(error = %rollback_err, "failed to roll back metadata mapping config");
     }
@@ -341,15 +336,17 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
         let dir = tempfile::tempdir()?;
-        let previous = {
-            let mut db = STATE.db.write().await;
-            lyra_db::test_db::insert_library(
-                &mut db,
-                "Gone",
-                dir.path().join("missing").to_str().expect("utf-8 path"),
-            )?;
-            ensure_config(&mut db)?
-        };
+        let previous = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::test_db::insert_library(
+                    db,
+                    "Gone",
+                    dir.path().join("missing").to_str().expect("utf-8 path"),
+                )?;
+                ensure_config(db)
+            })
+            .await?;
         assert!(!previous.rules.is_empty());
 
         let reingest = commit_and_reingest(
@@ -359,7 +356,7 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(10), reingest).await?;
 
         assert!(result.is_err());
-        let restored = ensure_config(&mut *STATE.db.write().await)?;
+        let restored = STATE.db.write(|db| ensure_config(db)).await?;
         assert_eq!(
             serde_json::to_value(&restored)?,
             serde_json::to_value(&previous)?
@@ -387,9 +384,8 @@ mod tests {
         };
         STATE
             .db
-            .write()
-            .await
-            .transaction_mut(|t| lyra_db::libraries::update(t, &followed))?;
+            .write(|db| lyra_db::libraries::update(db, &followed))
+            .await?;
         let fifo = outside.path().join("fifo.flac");
         assert!(
             std::process::Command::new("mkfifo")
@@ -440,12 +436,14 @@ mod tests {
         let _shutdown = ShutdownResetGuard;
         crate::services::testing::init_default_test_state()?;
         crate::services::shutdown::reset();
-        let (library, previous) = {
-            let mut db = STATE.db.write().await;
-            let library = lyra_db::test_db::insert_library(&mut db, "Busy", "/busy")?;
-            let library = lyra_db::libraries::get_by_id(&db, library)?.expect("library exists");
-            (library, ensure_config(&mut db)?)
-        };
+        let (library, previous) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = lyra_db::test_db::insert_library(db, "Busy", "/busy")?;
+                let library = lyra_db::libraries::get_by_id(db, library)?.expect("library exists");
+                Ok((library, ensure_config(db)?))
+            })
+            .await?;
         // A run that never ends keeps the reingest waiting to start its own.
         let running = crate::services::libraries::begin_test_run(&library).await;
         let mut waits = crate::services::libraries::SYNC_RUN_WAITS.subscribe();
@@ -460,7 +458,10 @@ mod tests {
         )
         .await??;
         assert!(
-            ensure_config(&mut *STATE.db.write().await)?
+            STATE
+                .db
+                .write(|db| ensure_config(db))
+                .await?
                 .rules
                 .is_empty()
         );
@@ -469,7 +470,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), wait_for_reingest()).await?;
 
         assert!(reingest.await?.is_err());
-        let restored = ensure_config(&mut *STATE.db.write().await)?;
+        let restored = STATE.db.write(|db| ensure_config(db)).await?;
         assert_eq!(
             serde_json::to_value(&restored)?,
             serde_json::to_value(&previous)?
@@ -488,22 +489,23 @@ mod tests {
         fixture_with_comments(&inferred_title, "integration_track.flac", &["TITLE"], &[])?;
         fixture_with_comments(&untagged_album, "integration_track.flac", &["ALBUM"], &[])?;
         {
-            let mut db = STATE.db.write().await;
-            let library = db.transaction_mut(|t| {
-                lyra_db::libraries::create_system(
-                    t,
-                    lyra_db::libraries::LibraryInsert {
-                        id: lyra_db::nanoid(),
-                        name: "Music".to_string(),
-                        path: dir.path().to_path_buf(),
-                        path_key: lyra_db::libraries::path_key_for(dir.path()),
-                        language: None,
-                        country: None,
-                        follow_links: false,
-                    },
-                )
-            })?;
-            drop(db);
+            let library = STATE
+                .db
+                .write(|db| {
+                    lyra_db::libraries::create_system(
+                        db,
+                        lyra_db::libraries::LibraryInsert {
+                            id: lyra_db::nanoid(),
+                            name: "Music".to_string(),
+                            path: dir.path().to_path_buf(),
+                            path_key: lyra_db::libraries::path_key_for(dir.path()),
+                            language: None,
+                            country: None,
+                            follow_links: false,
+                        },
+                    )
+                })
+                .await?;
             crate::services::libraries::sync::sync_entries_incremental(
                 &STATE.db.get(),
                 &library,

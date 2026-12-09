@@ -3,12 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::HashSet;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::nanoid;
 
 use lyra_db::{
@@ -201,7 +200,7 @@ pub(crate) fn live_until_ms(playback: &PlaybackSession, reporter: Reporter) -> u
 
 /// Stores a new session of the track for the user, with its live window.
 pub(crate) fn insert_session(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     session: &mut PlaybackSession,
     track_db_id: DbId,
     user_db_id: DbId,
@@ -212,7 +211,7 @@ pub(crate) fn insert_session(
 
 /// Stores a change to the stored session with its live window anew, as `reporter` leaves it.
 pub(crate) fn update_session(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     session: &mut PlaybackSession,
     reporter: Reporter,
 ) -> anyhow::Result<()> {
@@ -238,7 +237,7 @@ pub(crate) fn current_position_ms(playback: &PlaybackSession, now_ms: u64) -> u6
 /// Records the session's play as a listen once it qualifies, returning the new listen for the
 /// transaction's owner to announce after commit. A play declared not to count records nothing.
 fn record_listen(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     playback_record: &PlaybackRecord,
     now_ms: u64,
 ) -> ServiceResult<Option<crate::services::listens::RecordedListen>> {
@@ -300,7 +299,7 @@ pub(crate) fn collect_unique_track_external_id_keys(
 }
 
 pub(crate) fn resolve_merged_track_ids_for_play_count(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_db_id: DbId,
     unique_track_id_pairs: &HashSet<(String, String)>,
 ) -> anyhow::Result<Vec<DbId>> {
@@ -340,7 +339,7 @@ pub(crate) fn resolve_merged_track_ids_for_play_count(
 /// The records of sessions eviction removed, leaving out those whose public ids no longer
 /// resolve.
 pub(crate) fn evicted_records(
-    db: &DbAny,
+    db: &impl DbAccess,
     evicted_playbacks: Vec<lyra_db::EvictedPlayback>,
 ) -> ServiceResult<Vec<EvictedPlaybackRecord>> {
     let mut records = Vec::new();
@@ -372,7 +371,7 @@ pub(crate) fn evicted_records(
 }
 
 #[cfg(test)]
-pub(crate) fn collect_playback_records(db: &DbAny) -> ServiceResult<Vec<PlaybackRecord>> {
+pub(crate) fn collect_playback_records(db: &impl DbAccess) -> ServiceResult<Vec<PlaybackRecord>> {
     let playbacks = map_internal(lyra_db::playback_sessions::get(db))?;
     let mut records = Vec::new();
 
@@ -465,8 +464,8 @@ pub(crate) fn apply_playback_mutation(
     playback.updated_at_ms = now_ms;
 }
 
-pub(crate) fn start_playback_in_transaction(
-    db: &mut impl lyra_db::DbAccess,
+pub(crate) fn start_playback(
+    db: &mut impl lyra_db::OutsideCatalogMut,
     request: StartPlaybackRequest,
 ) -> ServiceResult<TransactionPlaybackUpdate> {
     let StartPlaybackRequest {
@@ -577,7 +576,7 @@ fn owned_session_id(
 
 /// Stores the change to the user's session, as `reporter` leaves it, and returns its record.
 fn store_change(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     playback_session_id: DbId,
     user_db_id: DbId,
     mut playback: PlaybackSession,
@@ -598,8 +597,8 @@ fn store_change(
 }
 
 /// Applies the report to `playback`, a stored session.
-pub(crate) fn report_playback_in_transaction(
-    db: &mut impl lyra_db::DbAccess,
+pub(crate) fn report_playback(
+    db: &mut impl lyra_db::OutsideCatalogMut,
     request: ReportPlaybackRequest,
     mut playback: PlaybackSession,
 ) -> ServiceResult<TransactionPlaybackUpdate> {
@@ -640,8 +639,8 @@ pub(crate) fn report_playback_in_transaction(
 /// `left_at_ms`: its position advanced at its rate since its last report, as
 /// [`current_position_ms`] gives it. The time since that report credits it nothing, so being left
 /// records no listen, and its live window ends at the pause.
-pub(crate) fn pause_left_playback_in_transaction(
-    db: &mut impl lyra_db::DbAccess,
+pub(crate) fn pause_left_playback(
+    db: &mut impl lyra_db::OutsideCatalogMut,
     mut playback: PlaybackSession,
     user_db_id: DbId,
     left_at_ms: u64,
@@ -677,8 +676,8 @@ pub(crate) fn pause_left_playback_in_transaction(
 /// Pauses `playback`, a stored session of the user's whose track is gone, at its last reported
 /// position. Nobody can report a play of a missing track again, so its live window ends at the
 /// pause; with no track, nothing is credited and no update is announced.
-pub(crate) fn pause_trackless_playback_in_transaction(
-    db: &mut impl lyra_db::DbAccess,
+pub(crate) fn pause_trackless_playback(
+    db: &mut impl lyra_db::OutsideCatalogMut,
     mut playback: PlaybackSession,
     user_db_id: DbId,
     now_ms: u64,
@@ -698,8 +697,8 @@ pub(crate) fn pause_trackless_playback_in_transaction(
 }
 
 /// Pauses `playback`, a stored session, at its last reported position.
-pub(crate) fn pause_playback_in_transaction(
-    db: &mut impl lyra_db::DbAccess,
+pub(crate) fn pause_playback(
+    db: &mut impl lyra_db::OutsideCatalogMut,
     playback: PlaybackSession,
     user_db_id: DbId,
     now_ms: u64,
@@ -711,7 +710,7 @@ pub(crate) fn pause_playback_in_transaction(
         return Ok(None);
     }
     let now_ms = now_ms.max(playback.updated_at_ms);
-    report_playback_in_transaction(
+    report_playback(
         db,
         ReportPlaybackRequest {
             user_db_id,

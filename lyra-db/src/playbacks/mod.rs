@@ -3,11 +3,16 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    DbAccessMut,
+    ExecOutside,
+    OutsideCatalogMut,
+};
+
 use std::fmt;
 
 use agdb::{
     CountComparison,
-    DbAny,
     DbError,
     DbId,
     DbTypeMarker,
@@ -439,25 +444,25 @@ pub enum ReplaceQueueError {
 
 #[cfg(any(test, feature = "testing"))]
 pub fn create(
-    db: &mut DbAny,
+    db: &mut impl OutsideCatalogMut,
     playback: &Playback,
     owner_db_id: DbId,
     current_session_db_id: DbId,
 ) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| insert(t, playback, owner_db_id, current_session_db_id))
+    insert(db, playback, owner_db_id, current_session_db_id)
 }
 
 pub fn insert(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     playback: &Playback,
     owner_db_id: DbId,
     current_session_db_id: DbId,
 ) -> anyhow::Result<DbId> {
     let record = PlaybackRecord::from_playback(playback);
     let playback_db_id = db
-        .exec_mut(QueryBuilder::insert().element(&record).query())?
+        .exec_outside(QueryBuilder::insert().element(&record).query())?
         .ids()[0];
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from("playbacks")
@@ -481,15 +486,15 @@ pub fn insert(
 }
 
 fn insert_tagged_edge(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     from: DbId,
     to: DbId,
     key: &str,
 ) -> Result<(), DbError> {
     let edge_id = db
-        .exec_mut(QueryBuilder::insert().edges().from(from).to(to).query())?
+        .exec_outside(QueryBuilder::insert().edges().from(from).to(to).query())?
         .ids()[0];
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .values_uniform([(key, 1_u64).into()])
             .ids(edge_id)
@@ -499,12 +504,12 @@ fn insert_tagged_edge(
 }
 
 fn remove_tagged_edge(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     playback_db_id: DbId,
     key: &str,
 ) -> Result<(), DbError> {
     if let Some((edge_id, _)) = tagged_edge(db, playback_db_id, key)? {
-        db.exec_mut(QueryBuilder::remove().ids(edge_id).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(edge_id).query())?;
     }
     Ok(())
 }
@@ -572,7 +577,7 @@ fn source_entity(db: &impl DbAccess, playback_db_id: DbId) -> anyhow::Result<Opt
 
 /// Links the playback to the entity `source` names, which must exist as its kind.
 fn link_source_entity(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     playback_db_id: DbId,
     source: Option<&QueueSource>,
 ) -> anyhow::Result<()> {
@@ -590,7 +595,7 @@ fn link_source_entity(
 }
 
 /// Moves the queue sources naming the entity `from` onto `to`, as merging `from` into `to` does.
-pub fn retarget_sources(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<()> {
+pub fn retarget_sources(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow::Result<()> {
     super::graph::retarget_inbound(db, "Playback", from, to)
 }
 
@@ -1017,7 +1022,7 @@ pub fn holds_session(
 }
 
 pub fn link_current_session(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     playback_db_id: DbId,
     current_session_db_id: DbId,
     updated_at_ms: u64,
@@ -1084,7 +1089,7 @@ fn previous_session_from_edge(edge: &agdb::DbElement) -> anyhow::Result<Previous
 
 /// Replaces the playback's previous session, or clears it with `None`.
 pub fn set_previous_session(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     playback_db_id: DbId,
     previous: Option<PreviousSession>,
 ) -> anyhow::Result<()> {
@@ -1093,7 +1098,7 @@ pub fn set_previous_session(
         return Ok(());
     };
     let edge_id = db
-        .exec_mut(
+        .exec_outside(
             QueryBuilder::insert()
                 .edges()
                 .from(playback_db_id)
@@ -1101,7 +1106,7 @@ pub fn set_previous_session(
                 .query(),
         )?
         .ids()[0];
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .values_uniform([
                 (PREVIOUS_SESSION_EDGE_KEY, 1_u64).into(),
@@ -1115,11 +1120,11 @@ pub fn set_previous_session(
 }
 
 pub fn touch(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     playback_db_id: DbId,
     updated_at_ms: u64,
 ) -> anyhow::Result<()> {
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .values_uniform([("updated_at_ms", updated_at_ms).into()])
             .ids(playback_db_id)
@@ -1139,17 +1144,8 @@ pub struct QueueReplacement {
     pub clear_current_session: bool,
 }
 
-#[cfg(test)]
-pub(crate) fn replace_queue(
-    db: &mut DbAny,
-    playback_db_id: DbId,
-    replacement: QueueReplacement,
-) -> Result<Playback, ReplaceQueueError> {
-    db.transaction_mut(|t| replace_queue_in_transaction(t, playback_db_id, replacement))
-}
-
-pub fn replace_queue_in_transaction(
-    db: &mut impl DbAccess,
+pub fn replace_queue(
+    db: &mut impl OutsideCatalogMut,
     playback_db_id: DbId,
     replacement: QueueReplacement,
 ) -> Result<Playback, ReplaceQueueError> {
@@ -1193,13 +1189,13 @@ pub fn replace_queue_in_transaction(
         cleared.push(LIST_SOURCE_KEY);
     }
     playback.updated_at_ms = updated_at_ms;
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .element(PlaybackRecord::from_playback(&playback))
             .query(),
     )?;
     if !cleared.is_empty() {
-        db.exec_mut(
+        db.exec_outside(
             QueryBuilder::remove()
                 .values(cleared)
                 .ids(playback_db_id)
@@ -1216,7 +1212,11 @@ pub fn replace_queue_in_transaction(
 
 /// Swaps the track `from` for `to` in every saved queue that holds it, in both its orders, as a new
 /// revision, both public ids.
-pub fn retarget_queue_track(db: &mut impl DbAccess, from: &str, to: &str) -> anyhow::Result<()> {
+pub fn retarget_queue_track(
+    db: &mut impl OutsideCatalogMut,
+    from: &str,
+    to: &str,
+) -> anyhow::Result<()> {
     let records = db.exec(
         QueryBuilder::select()
             .values([
@@ -1274,7 +1274,7 @@ pub fn retarget_queue_track(db: &mut impl DbAccess, from: &str, to: &str) -> any
             swap(&mut unshuffled_track_ids);
             values.push((UNSHUFFLED_TRACK_IDS_KEY, unshuffled_track_ids).into());
         }
-        db.exec_mut(
+        db.exec_outside(
             QueryBuilder::insert()
                 .values_uniform(values)
                 .ids(element.id)
@@ -1284,16 +1284,15 @@ pub fn retarget_queue_track(db: &mut impl DbAccess, from: &str, to: &str) -> any
     Ok(())
 }
 
-pub fn delete(db: &mut DbAny, playback_db_id: DbId) -> anyhow::Result<()> {
-    db.transaction_mut(|t| delete_in_transaction(t, playback_db_id))
-}
-
-pub fn delete_in_transaction(db: &mut impl DbAccess, playback_db_id: DbId) -> anyhow::Result<()> {
-    db.exec_mut(QueryBuilder::remove().ids(playback_db_id).query())?;
+pub fn delete(db: &mut impl OutsideCatalogMut, playback_db_id: DbId) -> anyhow::Result<()> {
+    db.exec_outside(QueryBuilder::remove().ids(playback_db_id).query())?;
     Ok(())
 }
 
-pub(crate) fn delete_for_user(db: &mut impl DbAccess, user_db_id: DbId) -> anyhow::Result<u64> {
+pub(crate) fn delete_for_user(
+    db: &mut impl OutsideCatalogMut,
+    user_db_id: DbId,
+) -> anyhow::Result<u64> {
     let mut count = 0_u64;
     loop {
         let playback_ids = db
@@ -1314,7 +1313,7 @@ pub(crate) fn delete_for_user(db: &mut impl DbAccess, user_db_id: DbId) -> anyho
         }
         count = count.saturating_add(playback_ids.len() as u64);
         for id in playback_ids {
-            delete_in_transaction(db, id)?;
+            delete(db, id)?;
         }
     }
     Ok(count)
@@ -1323,6 +1322,7 @@ pub(crate) fn delete_for_user(db: &mut impl DbAccess, user_db_id: DbId) -> anyho
 #[cfg(test)]
 mod tests {
     use crate::nanoid;
+    use agdb::DbAny;
 
     use super::*;
     use crate::{
@@ -1366,7 +1366,7 @@ mod tests {
         Ok((db, user_id, session_id))
     }
 
-    fn insert_session(db: &mut DbAny, user_id: DbId) -> anyhow::Result<DbId> {
+    fn insert_session(db: &mut impl DbAccessMut, user_id: DbId) -> anyhow::Result<DbId> {
         let track_id = insert_track(db, "Other")?;
         crate::playback_sessions::create(
             db,
@@ -1568,7 +1568,7 @@ mod tests {
 
     #[test]
     fn global_reported_expiry_keeps_live_contexts_and_accounting() -> anyhow::Result<()> {
-        let (mut db, user_id, session_id) = setup()?;
+        let (db, user_id, session_id) = setup()?;
         let now_ms = REPORTED_PLAYBACK_RETENTION_MS + 2;
         let (expired, live) = db.transaction_mut(|t| -> anyhow::Result<_> {
             let live = insert_reported(t, user_id, "reporter", "live", session_id, now_ms)?;
@@ -1590,7 +1590,7 @@ mod tests {
 
     #[test]
     fn reported_expiry_waits_for_the_current_play_live_window() -> anyhow::Result<()> {
-        let (mut db, user_id, session_id) = setup()?;
+        let (db, user_id, session_id) = setup()?;
         let now_ms = REPORTED_PLAYBACK_RETENTION_MS + 2;
         let mut session = crate::playback_sessions::get_by_id(&db, session_id)?.unwrap();
         session.live_until_ms = now_ms;
@@ -1639,7 +1639,7 @@ mod tests {
     #[test]
     fn reported_expiry_waits_for_the_retention_after_the_current_play_last_changed()
     -> anyhow::Result<()> {
-        let (mut db, user_id, session_id) = setup()?;
+        let (db, user_id, session_id) = setup()?;
         let paused_at = REPORTED_PLAYBACK_RETENTION_MS + 10;
         let mut session = crate::playback_sessions::get_by_id(&db, session_id)?.unwrap();
         session.state = PlaybackState::Paused;
@@ -1904,7 +1904,10 @@ mod tests {
         playback
     }
 
-    fn stored_unshuffled(db: &DbAny, playback_id: DbId) -> anyhow::Result<Option<Vec<String>>> {
+    fn stored_unshuffled(
+        db: &impl DbAccess,
+        playback_id: DbId,
+    ) -> anyhow::Result<Option<Vec<String>>> {
         Ok(get_by_id(db, playback_id)?
             .unwrap()
             .queue()
@@ -1913,7 +1916,7 @@ mod tests {
             .clone())
     }
 
-    fn has_unshuffled_key(db: &DbAny, playback_id: DbId) -> anyhow::Result<bool> {
+    fn has_unshuffled_key(db: &impl DbAccess, playback_id: DbId) -> anyhow::Result<bool> {
         Ok(db
             .exec(QueryBuilder::select().keys().ids(playback_id).query())?
             .elements[0]
@@ -2062,11 +2065,11 @@ mod tests {
         sourced
     }
 
-    fn public_id(db: &DbAny, db_id: DbId) -> anyhow::Result<String> {
+    fn public_id(db: &impl DbAccess, db_id: DbId) -> anyhow::Result<String> {
         Ok(crate::lookup::find_id_by_db_id(db, db_id)?.expect("public id"))
     }
 
-    fn stored_source(db: &DbAny, playback_id: DbId) -> anyhow::Result<Option<QueueSource>> {
+    fn stored_source(db: &impl DbAccess, playback_id: DbId) -> anyhow::Result<Option<QueueSource>> {
         Ok(get_by_id(db, playback_id)?
             .unwrap()
             .queue()
@@ -2076,7 +2079,7 @@ mod tests {
     }
 
     /// The entity the playback's source edge reaches, and whether it stores a list source.
-    fn stored_shape(db: &DbAny, playback_id: DbId) -> anyhow::Result<(Option<DbId>, bool)> {
+    fn stored_shape(db: &impl DbAccess, playback_id: DbId) -> anyhow::Result<(Option<DbId>, bool)> {
         Ok((
             tagged_edge(db, playback_id, SOURCE_EDGE_KEY)?.map(|(_, entity)| entity),
             crate::test_db::stored_keys(db, playback_id)?.contains(LIST_SOURCE_KEY),
@@ -2355,6 +2358,7 @@ mod tests {
                 created_request_id: None,
             },
             user_id,
+            &[],
         )?;
 
         let playbacks = list_projections_for_user(&db, user_id)?;

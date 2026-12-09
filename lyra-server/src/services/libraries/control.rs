@@ -9,8 +9,8 @@
 
 use std::collections::HashMap;
 
-use agdb::DbAny;
 use lyra_db::{
+    DbAccess,
     Library,
     Permission,
 };
@@ -71,7 +71,7 @@ impl From<LibraryControlError> for AuthError {
 /// from the principal, is not found. A request outlives the moment it was authorized, and a
 /// plugin may act for a user long after.
 pub(crate) fn managed_library(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     library_id: &str,
 ) -> Result<(Principal, Library), LibraryControlError> {
@@ -82,7 +82,7 @@ pub(crate) fn managed_library(
 }
 
 fn library_of(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     library_id: &str,
 ) -> Result<Option<Library>, LibraryControlError> {
@@ -100,8 +100,9 @@ pub(crate) async fn require_manage_libraries_on(
     library_id: &str,
 ) -> Result<Principal, AuthError> {
     let principal = require_authenticated(bearer).await?;
-    let db = STATE.db.read().await;
-    let (current, _) = managed_library(&db, &principal, library_id)?;
+    let (current, _) = STATE
+        .db
+        .read(|db| managed_library(db, &principal, library_id))?;
     Ok(current)
 }
 
@@ -186,12 +187,11 @@ pub(crate) struct SyncReader {
 
 impl SyncReader {
     pub(crate) async fn of(principal: Option<&Principal>) -> Result<Self, LibraryControlError> {
-        let db = STATE.db.read().await;
-        match principal {
+        STATE.db.read(|db| match principal {
             Some(principal) => {
-                let current = principal.recheck(&db)?;
+                let current = principal.recheck(db)?;
                 Ok(Self {
-                    libraries: access::libraries(&*db, &current)?,
+                    libraries: access::libraries(db, &current)?,
                     shows_details: lyra_db::roles::has_permission(
                         &current.permissions,
                         Permission::ManageLibraries,
@@ -199,10 +199,10 @@ impl SyncReader {
                 })
             }
             None => Ok(Self {
-                libraries: access::system_libraries(&*db, &super::system_context())?,
+                libraries: access::system_libraries(db, &super::system_context())?,
                 shows_details: true,
             }),
-        }
+        })
     }
 
     pub(crate) fn sees(&self, library_id: &str) -> bool {
@@ -303,13 +303,16 @@ pub(crate) async fn cancel_sync(
     principal: &Principal,
     library_id: &str,
 ) -> Result<SyncRunSummary, LibraryControlError> {
-    let (_, library) = managed_library(&*STATE.db.read().await, principal, library_id)?;
+    let (_, library) = STATE
+        .db
+        .read(|db| managed_library(db, principal, library_id))?;
     Ok(orchestrator::cancel_library_run(&library).await?)
 }
 
 #[cfg(test)]
 mod tests {
     use agdb::DbId;
+    use lyra_db::DbAccessMut;
 
     use super::*;
     use crate::services::testing::{
@@ -318,7 +321,11 @@ mod tests {
         user_principal,
     };
 
-    fn user_with(db: &mut DbAny, name: &str, permissions: Vec<Permission>) -> anyhow::Result<DbId> {
+    fn user_with(
+        db: &mut impl DbAccessMut,
+        name: &str,
+        permissions: Vec<Permission>,
+    ) -> anyhow::Result<DbId> {
         let user = lyra_db::users::create(db, &lyra_db::fixtures::test_user(name)?)?;
         let role = lyra_db::roles::create(
             db,
@@ -333,7 +340,11 @@ mod tests {
         Ok(user)
     }
 
-    fn library(db: &mut DbAny, name: &str, path: &str) -> anyhow::Result<(DbId, String)> {
+    fn library(
+        db: &mut impl DbAccessMut,
+        name: &str,
+        path: &str,
+    ) -> anyhow::Result<(DbId, String)> {
         let library = lyra_db::test_db::insert_library(db, name, path)?;
         let id = lyra_db::libraries::get_by_id(db, library)?
             .expect("library exists")
@@ -342,7 +353,10 @@ mod tests {
     }
 
     async fn managed(principal: &Principal, id: &str) -> Result<String, LibraryControlError> {
-        managed_library(&*STATE.db.read().await, principal, id).map(|(_, library)| library.id)
+        STATE
+            .db
+            .read(|db| managed_library(db, principal, id))
+            .map(|(_, library)| library.id)
     }
 
     #[tokio::test]
@@ -350,22 +364,24 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
-        let (manager, listener, shown, hidden) = {
-            let mut db = STATE.db.write().await;
-            let manager = user_with(&mut db, "manager", vec![Permission::ManageLibraries])?;
-            let listener = user_with(&mut db, "listener", Vec::new())?;
-            let (shown_db_id, shown) = library(&mut db, "Shown", "/control/shown")?;
-            let (_, hidden) = library(&mut db, "Hidden", "/control/hidden")?;
-            for user in [manager, listener] {
-                lyra_db::libraries::grant_access(
-                    &mut db,
-                    user,
-                    shown_db_id,
-                    lyra_db::libraries::AccessKind::ReadWrite,
-                )?;
-            }
-            (manager, listener, shown, hidden)
-        };
+        let (manager, listener, shown, hidden) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let manager = user_with(db, "manager", vec![Permission::ManageLibraries])?;
+                let listener = user_with(db, "listener", Vec::new())?;
+                let (shown_db_id, shown) = library(db, "Shown", "/control/shown")?;
+                let (_, hidden) = library(db, "Hidden", "/control/hidden")?;
+                for user in [manager, listener] {
+                    lyra_db::libraries::grant_access(
+                        db,
+                        user,
+                        shown_db_id,
+                        lyra_db::libraries::AccessKind::ReadWrite,
+                    )?;
+                }
+                Ok((manager, listener, shown, hidden))
+            })
+            .await?;
         let manager_principal = user_principal(manager).await?;
         let listener_principal = user_principal(listener).await?;
 
@@ -418,17 +434,20 @@ mod tests {
         assert_eq!(system.len(), 2, "the system sees every library");
 
         // The principal the caller holds keeps its grants, but the database's role decides.
-        {
-            let mut db = STATE.db.write().await;
-            let role = lyra_db::roles::get_role_for_user(&*db, manager)?.expect("manager role");
-            lyra_db::roles::update(
-                &mut *db,
-                &lyra_db::roles::Role {
-                    permissions: Vec::new(),
-                    ..role
-                },
-            )?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<()> {
+                let role = lyra_db::roles::get_role_for_user(db, manager)?.expect("manager role");
+                lyra_db::roles::update(
+                    db,
+                    &lyra_db::roles::Role {
+                        permissions: Vec::new(),
+                        ..role
+                    },
+                )?;
+                Ok(())
+            })
+            .await?;
         assert!(matches!(
             managed(&manager_principal, &shown).await,
             Err(LibraryControlError::Forbidden(_))
@@ -444,22 +463,24 @@ mod tests {
     async fn a_status_names_errors_and_subjects_only_to_managers() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
-        let (manager, listener, library) = {
-            let mut db = STATE.db.write().await;
-            let manager = user_with(&mut db, "manager", vec![Permission::ManageLibraries])?;
-            let listener = user_with(&mut db, "listener", Vec::new())?;
-            let (library_db_id, _) = library(&mut db, "Shown", "/control/shown")?;
-            for user in [manager, listener] {
-                lyra_db::libraries::grant_access(
-                    &mut db,
-                    user,
-                    library_db_id,
-                    lyra_db::libraries::AccessKind::ReadWrite,
-                )?;
-            }
-            let library = lyra_db::libraries::get_by_id(&*db, library_db_id)?.expect("library");
-            (manager, listener, library)
-        };
+        let (manager, listener, library) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let manager = user_with(db, "manager", vec![Permission::ManageLibraries])?;
+                let listener = user_with(db, "listener", Vec::new())?;
+                let (library_db_id, _) = library(db, "Shown", "/control/shown")?;
+                for user in [manager, listener] {
+                    lyra_db::libraries::grant_access(
+                        db,
+                        user,
+                        library_db_id,
+                        lyra_db::libraries::AccessKind::ReadWrite,
+                    )?;
+                }
+                let library = lyra_db::libraries::get_by_id(db, library_db_id)?.expect("library");
+                Ok((manager, listener, library))
+            })
+            .await?;
         let progress = orchestrator::begin_test_run(&library).await;
         progress
             .set_test_error("cannot read /control/shown/a")
@@ -513,16 +534,20 @@ mod tests {
     async fn an_admin_manages_a_library_created_after_its_request_began() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
-        let admin = user_with(
-            &mut *STATE.db.write().await,
-            "admin",
-            vec![Permission::Admin],
-        )?;
+        let admin = STATE
+            .db
+            .write(|db| user_with(db, "admin", vec![Permission::Admin]))
+            .await?;
         let principal = user_principal(admin).await?;
-        let (_, created) = library(&mut *STATE.db.write().await, "Later", "/control/later")?;
+        let (_, created) = STATE
+            .db
+            .write(|db| library(db, "Later", "/control/later"))
+            .await?;
 
         assert_eq!(managed(&principal, &created).await?, created);
-        let (current, _) = managed_library(&*STATE.db.read().await, &principal, &created)?;
+        let (current, _) = STATE
+            .db
+            .read(|db| managed_library(db, &principal, &created))?;
         assert!(current.accessible_library_ids.contains(&created));
         Ok(())
     }

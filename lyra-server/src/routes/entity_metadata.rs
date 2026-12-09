@@ -35,17 +35,18 @@ async fn get_entity_metadata(
     Path(id): Path<String>,
 ) -> Result<Json<MetadataSnapshot>, AppError> {
     let principal = require_manage_metadata(bearer_credential(&headers)).await?;
-    let db = STATE.db.read().await;
-    let entity_id = access::metadata_entity(&*db, &principal, &id)?
-        .ok_or_else(|| AppError::not_found(format!("Entity not found: {id}")))?;
-    editing::get_snapshot(&db, entity_id)
-        .map(Json)
-        .map_err(|error| match error {
-            MetadataEditingError::EntityNotFound(id) => {
-                AppError::not_found(format!("Entity not found: {id}"))
-            }
-            other => AppError::from(anyhow::Error::new(other)),
-        })
+    STATE.db.read(|db| -> Result<_, AppError> {
+        let entity_id = access::metadata_entity(db, &principal, &id)?
+            .ok_or_else(|| AppError::not_found(format!("Entity not found: {id}")))?;
+        editing::get_snapshot(db, entity_id)
+            .map(Json)
+            .map_err(|error| match error {
+                MetadataEditingError::EntityNotFound(id) => {
+                    AppError::not_found(format!("Entity not found: {id}"))
+                }
+                other => AppError::from(anyhow::Error::new(other)),
+            })
+    })
 }
 
 #[cfg(feature = "docgen")]
@@ -85,7 +86,10 @@ mod tests {
             },
         },
     };
-    use lyra_db::nanoid;
+    use lyra_db::{
+        DbAccess,
+        nanoid,
+    };
     use tower::ServiceExt;
 
     use super::*;
@@ -140,88 +144,88 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
 
-        let public_id = |db: &agdb::DbAny, id: agdb::DbId| -> anyhow::Result<String> {
+        let public_id = |db: &lyra_db::DbWrite<'_, '_>, id: agdb::DbId| -> anyhow::Result<String> {
             let element = db
                 .exec(agdb::QueryBuilder::select().values(["id"]).ids(id).query())?
                 .elements
                 .remove(0);
             Ok(element.values[0].value.string()?.clone())
         };
-        let (user_id, ids, release_id, outsider_id) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_id = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("entity-metadata-reference-manager")?,
-            )?;
-            let role_name = format!("metadata-manager-{}", nanoid());
-            lyra_db::roles::create(
-                &mut db,
-                &lyra_db::roles::Role {
-                    db_id: None,
-                    id: nanoid(),
-                    name: role_name.clone(),
-                    permissions: vec![lyra_db::Permission::ManageMetadata],
-                },
-            )?;
-            lyra_db::roles::ensure_user_has_role(&mut db, user_id, &role_name)?;
+        let (user_id, ids, release_id, outsider_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_id = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("entity-metadata-reference-manager")?,
+                )?;
+                let role_name = format!("metadata-manager-{}", nanoid());
+                lyra_db::roles::create(
+                    db,
+                    &lyra_db::roles::Role {
+                        db_id: None,
+                        id: nanoid(),
+                        name: role_name.clone(),
+                        permissions: vec![lyra_db::Permission::ManageMetadata],
+                    },
+                )?;
+                lyra_db::roles::ensure_user_has_role(db, user_id, &role_name)?;
 
-            let visible_library_id =
-                insert_library(&mut db, "Visible Metadata", "/tmp/metadata-route-visible")?;
-            let other_library_id =
-                insert_library(&mut db, "Other Metadata", "/tmp/metadata-route-other")?;
-            lyra_db::libraries::grant_access(
-                &mut db,
-                user_id,
-                visible_library_id,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-            let release_id = insert_release(&mut db, "Visible Release")?;
-            let other_release_id = insert_release(&mut db, "Other Release")?;
-            lyra_db::graph::ensure_owned_edge(&mut db, visible_library_id, release_id)?;
-            lyra_db::graph::ensure_owned_edge(&mut db, other_library_id, other_release_id)?;
-            let character_id = insert_artist(&mut db, "Character")?;
-            let actor_id = insert_artist(&mut db, "Uncredited Actor")?;
-            let outsider_id = insert_artist(&mut db, "Outsider")?;
-            connect_artist(&mut db, release_id, character_id)?;
-            connect_artist(&mut db, other_release_id, outsider_id)?;
-            lyra_db::artists::relations::link(
-                &mut db,
-                actor_id,
-                character_id,
-                lyra_db::ArtistRelationType::VoiceActor,
-                None,
-            )?;
-            let label_id = lyra_db::labels::resolve(
-                &mut db,
-                &lyra_db::labels::ResolveLabel {
-                    name: "Outside Label",
-                    external_id: None,
-                },
-            )?;
-            db.transaction_mut(|t| {
-                lyra_db::labels::sync_release_label_links_inside_tx(
-                    t,
+                let visible_library_id =
+                    insert_library(db, "Visible Metadata", "/tmp/metadata-route-visible")?;
+                let other_library_id =
+                    insert_library(db, "Other Metadata", "/tmp/metadata-route-other")?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    user_id,
+                    visible_library_id,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+                let release_id = insert_release(db, "Visible Release")?;
+                let other_release_id = insert_release(db, "Other Release")?;
+                lyra_db::graph::ensure_owned_edge(db, visible_library_id, release_id)?;
+                lyra_db::graph::ensure_owned_edge(db, other_library_id, other_release_id)?;
+                let character_id = insert_artist(db, "Character")?;
+                let actor_id = insert_artist(db, "Uncredited Actor")?;
+                let outsider_id = insert_artist(db, "Outsider")?;
+                connect_artist(db, release_id, character_id)?;
+                connect_artist(db, other_release_id, outsider_id)?;
+                lyra_db::artists::relations::link(
+                    db,
+                    actor_id,
+                    character_id,
+                    lyra_db::ArtistRelationType::VoiceActor,
+                    None,
+                )?;
+                let label_id = lyra_db::labels::resolve(
+                    db,
+                    &lyra_db::labels::ResolveLabel {
+                        name: "Outside Label",
+                        external_id: None,
+                    },
+                )?;
+                lyra_db::labels::sync_release_label_links(
+                    db,
                     other_release_id,
                     &[lyra_db::labels::LabelLinkInput {
                         label_id,
                         catalog_number: None,
                     }],
-                )
-            })?;
-            let ids = [
-                character_id,
-                actor_id,
-                outsider_id,
-                label_id,
-                release_id,
-                other_release_id,
-            ]
-            .map(|id| public_id(&db, id))
-            .into_iter()
-            .collect::<anyhow::Result<Vec<_>>>()?;
-            (user_id, ids, release_id, outsider_id)
-        };
+                )?;
+                let ids = [
+                    character_id,
+                    actor_id,
+                    outsider_id,
+                    label_id,
+                    release_id,
+                    other_release_id,
+                ]
+                .map(|id| public_id(db, id))
+                .into_iter()
+                .collect::<anyhow::Result<Vec<_>>>()?;
+                Ok((user_id, ids, release_id, outsider_id))
+            })
+            .await?;
         let [character, actor, outsider, label, release, other_release] =
             <[String; 6]>::try_from(ids).expect("six ids");
         let session = crate::services::testing::create_session(user_id, Default::default()).await?;
@@ -269,14 +273,13 @@ mod tests {
         )
         .await?;
         assert_eq!(status, StatusCode::OK, "{body}");
-        {
-            let db = STATE.db.read().await;
-            let credited: Vec<agdb::DbId> = lyra_db::artists::get(&*db, release_id)?
-                .into_iter()
-                .filter_map(|artist| artist.db_id.map(agdb::DbId::from))
-                .collect();
-            assert_eq!(credited, vec![outsider_id]);
-        }
+        let credited: Vec<agdb::DbId> = STATE
+            .db
+            .read(|db| lyra_db::artists::get(db, release_id))?
+            .into_iter()
+            .filter_map(|artist| artist.db_id.map(agdb::DbId::from))
+            .collect();
+        assert_eq!(credited, vec![outsider_id]);
 
         // So can a label only another library's releases carry.
         let (status, body) = send(

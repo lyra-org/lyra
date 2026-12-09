@@ -3,12 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::HashMap;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use crate::services::entities::{
     CreditedArtistProjectionInfo,
@@ -27,21 +26,21 @@ pub(super) fn project(artists: Vec<ResolvedCreditedArtist>) -> Vec<CreditedArtis
 }
 
 pub(super) fn fetch_release(
-    db: &DbAny,
+    db: &impl DbAccess,
     release_id: DbId,
 ) -> anyhow::Result<Vec<CreditedArtistProjectionInfo>> {
     Ok(project(resolve_release_credited_artists(db, release_id)?))
 }
 
 pub(super) fn fetch_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_id: DbId,
 ) -> anyhow::Result<Vec<CreditedArtistProjectionInfo>> {
     Ok(project(resolve_track_credited_artists(db, track_id)?))
 }
 
 pub(super) fn prefetch_by_owner(
-    db: &DbAny,
+    db: &impl DbAccess,
     release_ids: &[DbId],
     track_ids: &[DbId],
     releases_by_track: Option<&HashMap<DbId, Vec<Release>>>,

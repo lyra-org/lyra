@@ -8,6 +8,8 @@
 //! or folds the members of one by itself again. A dismissal left with fewer than two members says
 //! nothing, so the write removing a member collects it.
 
+use crate::DbAccessMut;
+
 use std::collections::BTreeSet;
 
 use agdb::{
@@ -58,7 +60,7 @@ pub fn dismissed(db: &impl DbAccess, members: &[DbId]) -> anyhow::Result<bool> {
 }
 
 /// Records that `members`, two or more, are distinct, unless a dismissal already names them all.
-pub fn dismiss(db: &mut impl DbAccess, members: &[DbId], now_ms: u64) -> anyhow::Result<()> {
+pub fn dismiss(db: &mut impl DbAccessMut, members: &[DbId], now_ms: u64) -> anyhow::Result<()> {
     let members = members.iter().copied().collect::<BTreeSet<_>>();
     anyhow::ensure!(members.len() > 1, "a dismissal names at least two entities");
     let members = members.into_iter().collect::<Vec<_>>();
@@ -86,7 +88,7 @@ pub fn dismiss(db: &mut impl DbAccess, members: &[DbId], now_ms: u64) -> anyhow:
 }
 
 /// Removes the dismissals naming every one of `members`. Returns whether there was one.
-pub fn restore(db: &mut impl DbAccess, members: &[DbId]) -> anyhow::Result<bool> {
+pub fn restore(db: &mut impl DbAccessMut, members: &[DbId]) -> anyhow::Result<bool> {
     let covering = covering(db, members)?;
     if covering.is_empty() {
         return Ok(false);
@@ -98,7 +100,7 @@ pub fn restore(db: &mut impl DbAccess, members: &[DbId]) -> anyhow::Result<bool>
 /// Hands the dismissals naming `from` to `to`, as `from` merges into it: each names `to` in its
 /// place, but one naming both, which the merge overrides, only loses `from`, and one naming what
 /// another already names goes.
-pub fn hand_over(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<()> {
+pub fn hand_over(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow::Result<()> {
     let mut dismissals = of_member(db, from)?;
     let mut repeated = Vec::new();
     for &dismissal in &dismissals {
@@ -146,7 +148,7 @@ pub(crate) fn around(db: &impl DbAccess, ids: &[DbId]) -> anyhow::Result<Vec<DbI
 }
 
 /// Removes the dismissals among `dismissals` left naming fewer than two members.
-pub(crate) fn collect(db: &mut impl DbAccess, dismissals: &[DbId]) -> anyhow::Result<()> {
+pub(crate) fn collect(db: &mut impl DbAccessMut, dismissals: &[DbId]) -> anyhow::Result<()> {
     let mut emptied = Vec::new();
     for &dismissal in dismissals {
         if !super::graph::is_kind(db, dismissal, "Dismissal")? {
@@ -187,7 +189,7 @@ mod tests {
             "dismissing again adds none"
         );
 
-        db.transaction_mut(|t| crate::metadata::cascade_remove_entities_in_txn(t, &[second]))?;
+        db.transaction_mut(|t| crate::metadata::cascade_remove_entities(t, &[second]))?;
         assert!(of_member(&db, first)?.is_empty(), "one member says nothing");
 
         db.transaction_mut(|t| dismiss(t, &[first, third], 3))?;

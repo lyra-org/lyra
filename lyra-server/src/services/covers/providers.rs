@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::{
     collections::HashMap,
     time::{
@@ -11,10 +13,7 @@ use std::{
     },
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use anyhow::{
     Context,
     Result,
@@ -473,14 +472,14 @@ fn cover_handler_context(context: &Value, bypass_cache: bool) -> Value {
 
 /// Every provider's ids on the entity, keyed by scheme, as cover handlers see them.
 pub(crate) fn cover_external_ids(
-    db: &DbAny,
+    db: &impl DbAccess,
     entity_id: DbId,
     schemes: &IdSchemes,
 ) -> Result<ExternalIdsByScheme> {
     Ok(schemes.resolve(&lyra_db::external_ids::get_for_entity(db, entity_id)?))
 }
 
-pub(crate) fn library_for_release(db: &DbAny, release_id: DbId) -> Result<Option<Library>> {
+pub(crate) fn library_for_release(db: &impl DbAccess, release_id: DbId) -> Result<Option<Library>> {
     Ok(lyra_db::libraries::get_by_release(db, release_id)?
         .into_iter()
         .next())
@@ -888,27 +887,26 @@ pub(crate) async fn search_release_cover_candidates(
     bypass_cache: bool,
 ) -> Result<Vec<super::ProviderCoverSearchResult>> {
     let schemes = id_schemes().await;
-    let (release_id, provider_contexts) = {
-        let db = db.read().await;
+    let (release_id, provider_contexts) = db.read(|db| -> Result<_> {
         let not_found = || anyhow!("release not found: {release_public_id}");
         let release_id =
-            lyra_db::lookup::find_node_id_by_id(&*db, release_public_id)?.ok_or_else(not_found)?;
-        let release = lyra_db::releases::get_by_id(&db, release_id)?.ok_or_else(not_found)?;
-        let tracks = lyra_db::tracks::get_direct(&db, release_id)?;
-        let artists = lyra_db::artists::get(&db, release_id)?;
-        let library = library_for_release(&db, release_id)?;
-        let external_ids = cover_external_ids(&db, release_id, &schemes)?;
+            lyra_db::lookup::find_node_id_by_id(db, release_public_id)?.ok_or_else(not_found)?;
+        let release = lyra_db::releases::get_by_id(db, release_id)?.ok_or_else(not_found)?;
+        let tracks = lyra_db::tracks::get_direct(db, release_id)?;
+        let artists = lyra_db::artists::get(db, release_id)?;
+        let library = library_for_release(db, release_id)?;
+        let external_ids = cover_external_ids(db, release_id, &schemes)?;
         let context =
             release_context_value(&release, &tracks, &artists, &external_ids, library.as_ref())?;
 
-        let provider_contexts = active_providers(&db)?
+        let provider_contexts = active_providers(db)?
             .only(provider_filter)
             .into_iter()
             .map(|provider| (provider.provider_id, context.clone()))
             .collect();
 
-        (release_id, provider_contexts)
-    };
+        Ok((release_id, provider_contexts))
+    })?;
 
     search_cover_candidates_for_contexts(
         EntityType::Release,
@@ -926,23 +924,22 @@ pub(crate) async fn search_artist_cover_candidates(
     bypass_cache: bool,
 ) -> Result<Vec<super::ProviderCoverSearchResult>> {
     let schemes = id_schemes().await;
-    let (artist_id, provider_contexts) = {
-        let db = db.read().await;
+    let (artist_id, provider_contexts) = db.read(|db| -> Result<_> {
         let not_found = || anyhow!("artist not found: {artist_public_id}");
         let artist_id =
-            lyra_db::lookup::find_node_id_by_id(&*db, artist_public_id)?.ok_or_else(not_found)?;
-        let artist = lyra_db::artists::get_by_id(&db, artist_id)?.ok_or_else(not_found)?;
-        let external_ids = cover_external_ids(&db, artist_id, &schemes)?;
+            lyra_db::lookup::find_node_id_by_id(db, artist_public_id)?.ok_or_else(not_found)?;
+        let artist = lyra_db::artists::get_by_id(db, artist_id)?.ok_or_else(not_found)?;
+        let external_ids = cover_external_ids(db, artist_id, &schemes)?;
         let context = artist_context_value(&artist, &external_ids)?;
 
-        let provider_contexts = active_providers(&db)?
+        let provider_contexts = active_providers(db)?
             .only(provider_filter)
             .into_iter()
             .map(|provider| (provider.provider_id, context.clone()))
             .collect();
 
-        (artist_id, provider_contexts)
-    };
+        Ok((artist_id, provider_contexts))
+    })?;
 
     search_cover_candidates_for_contexts(
         EntityType::Artist,
@@ -956,6 +953,7 @@ pub(crate) async fn search_artist_cover_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lyra_db::DbAccessMut;
     use lyra_db::IdSource;
     use lyra_db::fixtures::{
         insert_artist,
@@ -967,7 +965,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn upsert_id(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         entity_id: DbId,
         provider_id: &str,
         id_type: &str,

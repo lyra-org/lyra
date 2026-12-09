@@ -3,7 +3,6 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::DbAny;
 use base64::{
     Engine,
     alphabet,
@@ -306,8 +305,8 @@ pub(crate) struct RemovedTrackSweep(Option<u64>);
 impl RemovedTrackSweep {
     /// Waits until the sweep has ended the sessions and taken the jobs of the removed tracks out
     /// of the registries, so none serves them; stopping their encodes and removing their files
-    /// may still run. Call it with no database guard held. The sweep runs whether or not this
-    /// is awaited.
+    /// may still run. Call it without holding the turn to write, which the sweep waits for. The
+    /// sweep runs whether or not this is awaited.
     pub(crate) async fn wait(self) {
         let Some(request) = self.0 else {
             return;
@@ -321,14 +320,16 @@ impl RemovedTrackSweep {
 }
 
 /// Ends the sessions and tears down the jobs whose track or source is gone from the server's
-/// database, as a write that removes tracks leaves them. Call it under that write's guard, or
-/// after the write: the sweep runs in a task of its own, which reads the database once the
-/// write is over, sees every write made under the same guard, and runs to the end whatever
+/// database, as a write that removes tracks leaves them. Call it in that write or while holding
+/// its turn, or after the write: the sweep runs in a task of its own, which reads the database
+/// once the turn is given up, sees every write made with it, and runs to the end whatever
 /// becomes of the caller, so a cancelled caller never leaves a session serving a removed track.
 /// Requests made while a sweep waits to begin or runs share the one sweep that follows it.
 /// Registration checks the same, so no job for a removed track registers after the write. A
 /// write to another database leaves the jobs as they are.
-pub(crate) fn teardown_hls_jobs_of_removed_tracks(db: &DbAny) -> RemovedTrackSweep {
+pub(crate) fn teardown_hls_jobs_of_removed_tracks(
+    db: &(impl lyra_db::DbAccess + ?Sized),
+) -> RemovedTrackSweep {
     if !crate::services::STATE
         .get()
         .is_some_and(|state| state.db.get().holds(db))
@@ -378,17 +379,17 @@ async fn sweep_removed_tracks() {
     }
 }
 
-/// Checks the registered jobs under the database's read lock alone, leaving the job registry to
+/// Checks the registered jobs once the writes before it are done, leaving the job registry to
 /// segment requests meanwhile, then ends the sessions and tears down the jobs found gone.
 async fn remove_jobs_of_removed_tracks() {
     let keys = HLS_JOBS.read().await.keys().cloned().collect::<Vec<_>>();
     if keys.is_empty() {
         return;
     }
-    let gone = {
-        let db = crate::services::STATE.db.read().await;
+    drop(crate::services::STATE.db.writer().await);
+    let gone = crate::services::STATE.db.read(|db| {
         keys.into_iter()
-            .filter(|key| match job_source_exists(&*db, key) {
+            .filter(|key| match job_source_exists(db, key) {
                 Ok(exists) => !exists,
                 Err(err) => {
                     tracing::warn!(error = %err, "checking an HLS job's track failed");
@@ -396,7 +397,7 @@ async fn remove_jobs_of_removed_tracks() {
                 }
             })
             .collect::<HashSet<_>>()
-    };
+    });
     if gone.is_empty() {
         return;
     }
@@ -588,12 +589,17 @@ async fn attach_to_registered_job(
     job_key: &HlsJobKey,
     session: &NewHlsSession,
 ) -> Result<bool, HlsError> {
-    let db = crate::services::STATE.db.read().await;
+    // Held through attaching, so a removal of the track or its source commits either before the
+    // check or after the session is attached, where its sweep finds the session.
+    let _turn = crate::services::STATE.db.writer().await;
     let mut jobs = HLS_JOBS.write().await;
     let Some(job) = jobs.get_mut(job_key).filter(|job| !job.failed()) else {
         return Ok(false);
     };
-    if !job_source_exists(&*db, job_key)? {
+    if !crate::services::STATE
+        .db
+        .read(|db| job_source_exists(db, job_key))?
+    {
         return Err(HlsError::JobNotFound);
     }
     attach_session(job, job_key, session, &mut *HLS_SESSIONS.write().await);
@@ -632,9 +638,16 @@ async fn register_hls_job(
     _creation: CreationGuard,
 ) -> Result<bool, HlsError> {
     let (teardown, joined) = {
-        let db = crate::services::STATE.db.read().await;
-        if !matches!(job_source_exists(&*db, &job_key), Ok(true)) {
-            drop(db);
+        // Held through registering, so a removal of the track or its source commits either
+        // before the check or after the job is registered, where its sweep finds the job.
+        let turn = crate::services::STATE.db.writer().await;
+        if !matches!(
+            crate::services::STATE
+                .db
+                .read(|db| job_source_exists(db, &job_key)),
+            Ok(true)
+        ) {
+            drop(turn);
             teardown_hls_jobs([job]).await;
             return Err(HlsError::JobNotFound);
         }
@@ -642,7 +655,7 @@ async fn register_hls_job(
         // Shutdown begins before it drains the registry under this lock, so a job registered
         // once it has begun would outlive the drain.
         if crate::services::shutdown::token().is_cancelled() {
-            drop((jobs, db));
+            drop((jobs, turn));
             teardown_hls_jobs([job]).await;
             return Err(HlsError::ShuttingDown);
         }
@@ -730,16 +743,23 @@ pub(crate) mod test_helpers {
     /// Stores nodes with the public ids of `job_key`'s track and source, so jobs for it may take
     /// sessions.
     pub(crate) async fn insert_test_source(job_key: &HlsJobKey) {
-        let mut db = crate::services::STATE.db.write().await;
-        for id in [job_key.track_public_id(), &job_key.source.source_public_id] {
-            db.exec_mut(
-                agdb::QueryBuilder::insert()
-                    .nodes()
-                    .values([[("id", id).into()]])
-                    .query(),
-            )
-            .expect("node inserted");
-        }
+        use lyra_db::DbAccessMut;
+
+        crate::services::STATE
+            .db
+            .write(|db| {
+                for id in [job_key.track_public_id(), &job_key.source.source_public_id] {
+                    db.exec_mut(
+                        agdb::QueryBuilder::insert()
+                            .nodes()
+                            .values([[("id", id).into()]])
+                            .query(),
+                    )?;
+                }
+                Ok::<_, agdb::DbError>(())
+            })
+            .await
+            .expect("nodes inserted");
     }
 
     pub(crate) fn public_session(id: &str, playlist_segment_count: u64) -> NewHlsSession {
@@ -1171,8 +1191,9 @@ mod tests {
         let (kept, kept_session) = register_test_session("track-pub-609", "source-pub-6091").await;
 
         {
-            let db = crate::services::STATE.db.write().await;
-            teardown_hls_jobs_of_removed_tracks(&db);
+            crate::services::STATE
+                .db
+                .read(|db| teardown_hls_jobs_of_removed_tracks(db));
         }
 
         for (progress, session_id, _, _) in &jobs {
@@ -1198,12 +1219,17 @@ mod tests {
         reset_hls_state_for_test().await;
         let (job, session) = register_test_session("track-pub-610", "source-pub-6101").await;
 
-        let db = crate::services::STATE.db.write().await;
-        let mut sweeps = vec![teardown_hls_jobs_of_removed_tracks(&db)];
+        let turn = crate::services::STATE.db.writer().await;
+        let sweep = || {
+            crate::services::STATE
+                .db
+                .read(|db| teardown_hls_jobs_of_removed_tracks(db))
+        };
+        let mut sweeps = vec![sweep()];
         tokio::task::yield_now().await;
-        sweeps.extend((0..2).map(|_| teardown_hls_jobs_of_removed_tracks(&db)));
+        sweeps.extend((0..2).map(|_| sweep()));
         assert_eq!(HLS_JOB_TASKS.len(), 1, "a task was started per removal");
-        drop(db);
+        drop(turn);
         tokio::time::timeout(
             Duration::from_secs(60),
             futures::future::join_all(sweeps.into_iter().map(RemovedTrackSweep::wait)),
@@ -1227,7 +1253,9 @@ mod tests {
         let (job, session) = register_test_session("track-pub-611", "source-pub-6111").await;
 
         let reading = HLS_JOBS.read().await;
-        let sweep = teardown_hls_jobs_of_removed_tracks(&*crate::services::STATE.db.write().await);
+        let sweep = crate::services::STATE
+            .db
+            .read(|db| teardown_hls_jobs_of_removed_tracks(db));
         tokio::time::timeout(Duration::from_secs(60), sweep.wait())
             .await
             .expect("the sweep ended while the registry was being read");
@@ -1259,7 +1287,7 @@ mod tests {
         let (encode, control) = test_encode();
         let job = build_driven_test_job(dir.clone(), encode);
 
-        let db = crate::services::STATE.db.write().await;
+        let turn = crate::services::STATE.db.writer().await;
         let registration = HLS_JOB_TASKS.spawn(register_hls_job(
             job_key.clone(),
             job,
@@ -1283,7 +1311,7 @@ mod tests {
         .await
         .expect("the drain waited on the job tasks in time");
         assert!(!registration.is_finished());
-        drop(db);
+        drop(turn);
         tokio::time::timeout(Duration::from_secs(60), drain)
             .await
             .expect("the drain ended in time");

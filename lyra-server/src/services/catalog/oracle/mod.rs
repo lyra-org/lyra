@@ -6,6 +6,8 @@
 //! The scanning pipeline the index replaced, reading every candidate from the database, kept to
 //! check the index against. Search follows the index's rules, matched text by text.
 
+use lyra_db::DbAccess;
+
 mod artists;
 mod compare;
 mod genres;
@@ -80,13 +82,13 @@ pub(super) use lyra_db::{
 
 pub(crate) trait Old: Catalog {
     fn old_candidates(
-        db: &DbAny,
+        db: &impl DbAccess,
         viewer: &Viewer,
         filter: &Self::Filter,
     ) -> Result<Vec<DbId>, CatalogError>;
 
     fn old_rows(
-        db: &DbAny,
+        db: &impl DbAccess,
         viewer: &Viewer,
         filter: &Self::Filter,
         ids: Vec<DbId>,
@@ -95,7 +97,7 @@ pub(crate) trait Old: Catalog {
 
     /// The chains the random key keeps together: those on releases the viewer sees.
     fn old_shuffle_units(
-        _db: &DbAny,
+        _db: &impl DbAccess,
         _viewer: &Viewer,
         _ids: &[DbId],
     ) -> anyhow::Result<HashMap<DbId, ShuffleUnit>> {
@@ -106,7 +108,7 @@ pub(crate) trait Old: Catalog {
 trait OldCredit {
     fn matching(
         &self,
-        db: &DbAny,
+        db: &impl DbAccess,
         reach: impl Fn(HashSet<DbId>, CreditRole) -> anyhow::Result<HashSet<DbId>>,
     ) -> anyhow::Result<HashSet<DbId>>;
 }
@@ -116,7 +118,7 @@ impl OldCredit for ArtistCredit {
     /// owners to.
     fn matching(
         &self,
-        db: &DbAny,
+        db: &impl DbAccess,
         reach: impl Fn(HashSet<DbId>, CreditRole) -> anyhow::Result<HashSet<DbId>>,
     ) -> anyhow::Result<HashSet<DbId>> {
         let artists = lyra_db::graph::existing_ids(db, &self.artists, "Artist")?;
@@ -170,7 +172,7 @@ impl OldCredit for ArtistCredit {
 }
 
 /// The releases in the viewer's libraries, or `None` when the viewer sees every release.
-fn visible_releases(viewer: &Viewer, db: &DbAny) -> anyhow::Result<Option<HashSet<DbId>>> {
+fn visible_releases(viewer: &Viewer, db: &impl DbAccess) -> anyhow::Result<Option<HashSet<DbId>>> {
     let Some(principal) = viewer.restricted() else {
         return Ok(None);
     };
@@ -183,7 +185,7 @@ fn visible_releases(viewer: &Viewer, db: &DbAny) -> anyhow::Result<Option<HashSe
 }
 
 /// Whether the viewer can see every one of `libraries`.
-fn sees_libraries(viewer: &Viewer, db: &DbAny, libraries: &[DbId]) -> anyhow::Result<bool> {
+fn sees_libraries(viewer: &Viewer, db: &impl DbAccess, libraries: &[DbId]) -> anyhow::Result<bool> {
     let Some(principal) = viewer.restricted() else {
         return Ok(true);
     };
@@ -195,7 +197,7 @@ fn sees_libraries(viewer: &Viewer, db: &DbAny, libraries: &[DbId]) -> anyhow::Re
 /// The releases the viewer can see, narrowed to `library`, to `releases` and to releases in any
 /// of `genres` when each is given. Ids that name nothing are dropped.
 pub(crate) fn scoped_releases(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     library: Option<DbId>,
     releases: Option<&[DbId]>,
@@ -240,13 +242,13 @@ pub(crate) fn scoped_releases(
     Ok(scoped)
 }
 
-pub(crate) fn all_releases(db: &DbAny) -> anyhow::Result<Vec<DbId>> {
+pub(crate) fn all_releases(db: &impl DbAccess) -> anyhow::Result<Vec<DbId>> {
     lyra_db::roots::member_ids(db, lyra_db::roots::Root::Releases)
 }
 
 /// The owners of kind `Owner` that credit any of `artists`.
 pub(crate) fn credited_owners<Owner: agdb::DbType>(
-    db: &DbAny,
+    db: &impl DbAccess,
     artists: &[DbId],
 ) -> anyhow::Result<HashSet<DbId>> {
     let mut owners = HashSet::new();
@@ -259,7 +261,7 @@ pub(crate) fn credited_owners<Owner: agdb::DbType>(
 }
 
 pub(crate) fn tracks_of_releases(
-    db: &DbAny,
+    db: &impl DbAccess,
     releases: impl IntoIterator<Item = DbId>,
 ) -> anyhow::Result<HashSet<DbId>> {
     let mut tracks = HashSet::new();
@@ -270,7 +272,7 @@ pub(crate) fn tracks_of_releases(
 }
 
 pub(crate) fn releases_of_tracks(
-    db: &DbAny,
+    db: &impl DbAccess,
     tracks: impl IntoIterator<Item = DbId>,
 ) -> anyhow::Result<HashSet<DbId>> {
     let mut releases = HashSet::new();
@@ -291,7 +293,7 @@ pub(crate) struct TrackTotals {
 
 /// Totals over each owner's tracks. Durations and listens are read only when asked for.
 pub(crate) fn track_totals(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     tracks_by_owner: &HashMap<DbId, HashSet<DbId>>,
     durations: bool,
@@ -342,7 +344,7 @@ pub(crate) fn track_totals(
 
 /// The viewer's ratings of `ids`, read only when `wanted`.
 pub(crate) fn ratings(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     ids: &[DbId],
     wanted: bool,
@@ -356,7 +358,7 @@ pub(crate) fn ratings(
 
 /// When the viewer first favorited each favorite of `kind`, read only when `wanted`.
 fn favorited_at(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     ids: &[DbId],
     kind: FavoriteKind,
@@ -379,7 +381,7 @@ fn timestamp_value(ms: i64) -> Option<SortValue> {
 
 /// The rating filter as the scanning pipeline applied it.
 fn restrict_rating(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     rating: lyra_db::ratings::RatingFilter,
     candidates: &mut Candidates,
@@ -413,7 +415,7 @@ pub(crate) struct Kept {
 /// What a query asking for `available` keeps, read track by track: the tracks that can play, or
 /// can't, and the releases holding one of them, with a release of no tracks counting as
 /// available. `None` when the query asks for neither.
-pub(crate) fn kept(db: &DbAny, available: Option<bool>) -> anyhow::Result<Option<Kept>> {
+pub(crate) fn kept(db: &impl DbAccess, available: Option<bool>) -> anyhow::Result<Option<Kept>> {
     let Some(available) = available else {
         return Ok(None);
     };
@@ -443,7 +445,7 @@ pub(crate) fn kept(db: &DbAny, available: Option<bool>) -> anyhow::Result<Option
 
 /// The tag filter as the scanning pipeline applied it, keeping entities of `kind`.
 fn restrict_tags(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     tags: &[String],
     kind: &str,
@@ -463,7 +465,7 @@ fn restrict_tags(
 
 /// The ids `matching` keeps, as the scanning pipeline found them.
 fn matched<C: Old>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     matching: &Match<C>,
     kind: &str,
@@ -590,7 +592,12 @@ impl Row {
 
 /// The texts a search reaches beyond an entity's names: an artist's or genre's aliases, a
 /// release's artists, and a track's artists, release and release artists.
-fn related_texts(db: &DbAny, viewer: &Viewer, kind: &str, id: DbId) -> anyhow::Result<Vec<String>> {
+fn related_texts(
+    db: &impl DbAccess,
+    viewer: &Viewer,
+    kind: &str,
+    id: DbId,
+) -> anyhow::Result<Vec<String>> {
     let artist_texts = |owners: &[DbId]| -> anyhow::Result<Vec<String>> {
         let mut texts = Vec::new();
         for artist in lyra_db::credits::credited_artist_ids(db, owners)? {
@@ -666,7 +673,7 @@ fn seen(visible: &Option<HashSet<DbId>>, release: DbId) -> bool {
 /// How `row` matches `needle`, matched text by text: the best tier its name or sort name
 /// reaches, or [`Tier::Related`] when the words match only across all its texts.
 fn tier(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     kind: &str,
     needle: &Needle,
@@ -735,7 +742,7 @@ pub(crate) struct Reads {
 
 /// `reads` must come from queries for the same viewer and filter.
 pub(crate) fn order<C: Old>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     query: &Query<C>,
     kind: &str,

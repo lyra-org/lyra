@@ -3,8 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use agdb::{
-    DbAny,
     DbElement,
     DbId,
     QueryBuilder,
@@ -58,12 +59,8 @@ pub(crate) fn get(
         .find(|row| row.provider_id == provider_id && row.version == version))
 }
 
-pub fn upsert(db: &mut DbAny, node_id: DbId, row: &ProviderCustomFields) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| -> anyhow::Result<DbId> { upsert_inside_tx(t, node_id, row) })
-}
-
-pub(crate) fn upsert_inside_tx(
-    db: &mut impl DbAccess,
+pub fn upsert(
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     row: &ProviderCustomFields,
 ) -> anyhow::Result<DbId> {
@@ -108,7 +105,7 @@ pub(crate) fn upsert_inside_tx(
 }
 
 pub fn remove(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     provider_id: &str,
     version: u64,
@@ -125,7 +122,7 @@ pub fn remove(
 }
 
 pub fn copy_between_entities(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     from_node_id: DbId,
     to_node_id: DbId,
 ) -> anyhow::Result<bool> {
@@ -145,7 +142,7 @@ pub fn copy_between_entities(
 
         let mut row_to_upsert = row.clone();
         row_to_upsert.db_id = None;
-        let row_db_id = upsert_inside_tx(db, to_node_id, &row_to_upsert)?;
+        let row_db_id = upsert(db, to_node_id, &row_to_upsert)?;
         row_to_upsert.db_id = Some(row_db_id.into());
         existing_by_key.insert((row.provider_id.clone(), row.version), row_to_upsert);
         wrote = true;
@@ -158,13 +155,14 @@ pub fn copy_between_entities(
 mod tests {
     use super::*;
     use crate::test_db::TestDb;
+    use agdb::DbAny;
     use agdb::QueryBuilder;
 
     fn new_test_db() -> anyhow::Result<DbAny> {
         Ok(TestDb::new()?.into_inner())
     }
 
-    fn insert_entity(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn insert_entity(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         Ok(db
             .exec_mut(QueryBuilder::insert().nodes().count(1).query())?
             .ids()[0])

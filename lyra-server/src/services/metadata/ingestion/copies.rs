@@ -8,15 +8,14 @@
 //! and only its primary source's tags author it: a copy that isn't the primary updates its own
 //! source and nothing else.
 
+use lyra_db::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
 };
 
-use agdb::{
-    DbAnyTransactionMut,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::track_sources::{
     CUE_SOURCE_KIND,
     primary::{
@@ -57,7 +56,7 @@ impl Copies {
 /// on one track stay together, and the tracks a fold's copies are on merge into the oldest. Copies
 /// stay apart when a dismissal names them, or sources of the tracks they are on.
 pub(super) fn fold(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     mut tracks: Vec<TrackIngest>,
 ) -> anyhow::Result<Vec<Copies>> {
     let mut sources: HashMap<String, DbId> = HashMap::new();
@@ -131,7 +130,7 @@ pub(super) fn fold(
 }
 
 fn settle(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     mut members: Vec<TrackIngest>,
     sources: &HashMap<String, DbId>,
     batch_sources: &HashSet<DbId>,

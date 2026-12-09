@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccess;
+
 use agdb::{
     CountComparison,
     DbElement,
@@ -211,7 +213,7 @@ impl CreditSet {
 fn links_from(result: agdb::QueryResult) -> anyhow::Result<Vec<CreditLink>> {
     result
         .elements
-        .iter()
+        .into_iter()
         .filter(|element| element.id.0 < 0)
         .map(|element| {
             Ok(CreditLink {
@@ -229,7 +231,7 @@ pub(crate) const CREDITED: &str = "credited";
 
 /// Inserts a credit edge. Every credit insert goes through here.
 pub fn link(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     owner_id: DbId,
     artist_id: DbId,
     credit: &Credit,
@@ -252,7 +254,7 @@ pub fn link(
 }
 
 fn set_credited(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     artist_id: DbId,
     credited: bool,
 ) -> anyhow::Result<()> {
@@ -267,7 +269,7 @@ fn set_credited(
 
 /// Recomputes the credited flag of each artist in `artist_ids` that still exists.
 pub(crate) fn recompute_credited(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     artist_ids: &[DbId],
 ) -> anyhow::Result<()> {
     for artist_id in
@@ -412,7 +414,7 @@ pub fn owner_ids_by_artist<Owner: DbType>(
 }
 
 pub fn replace_for_owner(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     owner_id: DbId,
     desired: &[CreditLinkInput],
 ) -> anyhow::Result<()> {
@@ -452,9 +454,8 @@ mod tests {
     use super::*;
     use crate::fixtures::*;
     use crate::test_db::*;
-    use agdb::DbAny;
 
-    fn links(db: &DbAny, owner: DbId) -> anyhow::Result<Vec<CreditLink>> {
+    fn links(db: &impl DbAccess, owner: DbId) -> anyhow::Result<Vec<CreditLink>> {
         let mut links = links_for_owner(db, owner)?;
         links.sort_unstable_by_key(|link| link.edge_id.0);
         Ok(links)
@@ -532,7 +533,7 @@ mod tests {
         connect_credit(&mut db, release, removed, CreditType::Artist, None, 0)?;
         connect_credit(&mut db, release, kept, CreditType::Artist, None, 1)?;
 
-        db.transaction_mut(|tx| crate::metadata::cascade_remove_entities_in_txn(tx, &[removed]))?;
+        db.transaction_mut(|tx| crate::metadata::cascade_remove_entities(tx, &[removed]))?;
 
         let remaining = links_for_owner(&db, release)?;
         assert_eq!(remaining.len(), 1);
@@ -540,7 +541,7 @@ mod tests {
         Ok(())
     }
 
-    fn credited(db: &DbAny, artist: DbId) -> anyhow::Result<bool> {
+    fn credited(db: &impl DbAccess, artist: DbId) -> anyhow::Result<bool> {
         Ok(crate::artists::get_by_id(db, artist)?.is_some_and(|artist| artist.credited))
     }
 

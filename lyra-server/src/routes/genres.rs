@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use agdb::DbId;
 #[cfg(feature = "docgen")]
 use aide::transform::TransformOperation;
@@ -190,7 +192,7 @@ fn genre_to_summary(genre: genres::Genre) -> GenreSummary {
 
 /// The totals of each of `ids` the viewer can see under `filter`.
 fn genre_totals(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     viewer: &catalog::Viewer,
     filter: &GenreFilter,
     ids: Vec<DbId>,
@@ -233,7 +235,7 @@ fn genre_to_response(
 /// The genre `id` names, or `None` when it names no genre or only one on releases the viewer
 /// cannot see, so a hidden genre answers like a missing one.
 pub(super) fn visible_genre_db_id(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     viewer: &catalog::Viewer,
     id: &str,
 ) -> Result<Option<DbId>, AppError> {
@@ -268,58 +270,60 @@ async fn list_genres(
     let inc = parse_genre_inc(inc)?;
     let search_term = super::parse_text_query(query);
 
-    let db = &*STATE.db.read().await;
-    let library_scope = crate::services::auth::access::resolve_optional_library_filter(
-        db,
-        &principal,
-        library_id.as_deref(),
-    )?;
-    let sort = super::parse_catalog_sort(sort_by, sort_order)?;
-    let viewer = catalog::Viewer::user(db, principal.clone())?;
-    let filter = GenreFilter {
-        ids: ids.resolve(db)?,
-        library: library_scope,
-        available,
-        ..GenreFilter::default()
-    };
-    let mut query = catalog::Query::<Genres>::new(filter.clone());
-    query.matching.search = search_term;
-    query.sort = sort;
-    let page = page_request.catalog(db, &viewer, query)?;
-    let totals = genre_totals(
-        db,
-        &viewer,
-        &filter,
-        page.items
-            .iter()
-            .filter_map(|listed| listed.item.db_id.clone().map(DbId::from))
-            .collect(),
-    )?;
-    let covers = if inc.covers {
-        let targets = page
-            .items
-            .iter()
-            .map(|listed| CoverTarget::Genre(&listed.item))
-            .collect::<Vec<_>>();
-        route_covers::resolve_covers(
+    let response = STATE.db.read(|db| -> Result<_, AppError> {
+        let library_scope = crate::services::auth::access::resolve_optional_library_filter(
             db,
-            &CoverFilter::new(&viewer).in_library(library_scope),
-            &targets,
-        )?
-    } else {
-        HashMap::new()
-    };
+            &principal,
+            library_id.as_deref(),
+        )?;
+        let sort = super::parse_catalog_sort(sort_by, sort_order)?;
+        let viewer = catalog::Viewer::user(db, principal.clone())?;
+        let filter = GenreFilter {
+            ids: ids.resolve(db)?,
+            library: library_scope,
+            available,
+            ..GenreFilter::default()
+        };
+        let mut query = catalog::Query::<Genres>::new(filter.clone());
+        query.matching.search = search_term;
+        query.sort = sort;
+        let page = page_request.catalog(db, &viewer, query)?;
+        let totals = genre_totals(
+            db,
+            &viewer,
+            &filter,
+            page.items
+                .iter()
+                .filter_map(|listed| listed.item.db_id.clone().map(DbId::from))
+                .collect(),
+        )?;
+        let covers = if inc.covers {
+            let targets = page
+                .items
+                .iter()
+                .map(|listed| CoverTarget::Genre(&listed.item))
+                .collect::<Vec<_>>();
+            route_covers::resolve_covers(
+                db,
+                &CoverFilter::new(&viewer).in_library(library_scope),
+                &targets,
+            )?
+        } else {
+            HashMap::new()
+        };
 
-    let availability = crate::services::catalog::Availability::of(db)?;
-    Ok(Json(page.map(|listed| {
-        let genre = listed.item;
-        let genre_db_id = genre.db_id.clone().map(DbId::from);
-        let mut response = genre_to_response(&availability, &totals, genre);
-        if inc.covers {
-            response.cover = route_covers::cover_field(&covers, true, genre_db_id);
-        }
-        response
-    })))
+        let availability = crate::services::catalog::Availability::of(db)?;
+        Ok(page.map(|listed| {
+            let genre = listed.item;
+            let genre_db_id = genre.db_id.clone().map(DbId::from);
+            let mut response = genre_to_response(&availability, &totals, genre);
+            if inc.covers {
+                response.cover = route_covers::cover_field(&covers, true, genre_db_id);
+            }
+            response
+        }))
+    })?;
+    Ok(Json(response))
 }
 
 async fn get_genre(
@@ -330,50 +334,55 @@ async fn get_genre(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     let inc = parse_genre_inc(query.inc)?;
 
-    let db = &*STATE.db.read().await;
-    let not_found = || AppError::not_found(format!("Genre not found: {id}"));
-    let viewer = catalog::Viewer::user(db, principal.clone())?;
-    let genre_db_id = visible_genre_db_id(db, &viewer, &id)?.ok_or_else(not_found)?;
-    let genre = genres::get_by_id(db, genre_db_id)?.ok_or_else(not_found)?;
+    let response = STATE.db.read(|db| -> Result<_, AppError> {
+        let not_found = || AppError::not_found(format!("Genre not found: {id}"));
+        let viewer = catalog::Viewer::user(db, principal.clone())?;
+        let genre_db_id = visible_genre_db_id(db, &viewer, &id)?.ok_or_else(not_found)?;
+        let genre = genres::get_by_id(db, genre_db_id)?.ok_or_else(not_found)?;
 
-    let parents = if inc.parents {
-        Some(
-            genres::get_parents(db, genre_db_id)?
-                .into_iter()
-                .map(genre_to_summary)
-                .collect(),
-        )
-    } else {
-        None
-    };
+        let parents = if inc.parents {
+            Some(
+                genres::get_parents(db, genre_db_id)?
+                    .into_iter()
+                    .map(genre_to_summary)
+                    .collect(),
+            )
+        } else {
+            None
+        };
 
-    let children = if inc.children {
-        Some(
-            genres::get_children(db, genre_db_id)?
-                .into_iter()
-                .map(genre_to_summary)
-                .collect(),
-        )
-    } else {
-        None
-    };
-    let cover = if inc.covers {
-        let covers =
-            route_covers::resolve_principal_covers(db, &principal, &[CoverTarget::Genre(&genre)])?;
-        route_covers::cover_field(&covers, true, Some(genre_db_id))
-    } else {
-        None
-    };
+        let children = if inc.children {
+            Some(
+                genres::get_children(db, genre_db_id)?
+                    .into_iter()
+                    .map(genre_to_summary)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let cover = if inc.covers {
+            let covers = route_covers::resolve_principal_covers(
+                db,
+                &principal,
+                &[CoverTarget::Genre(&genre)],
+            )?;
+            route_covers::cover_field(&covers, true, Some(genre_db_id))
+        } else {
+            None
+        };
 
-    let totals = genre_totals(db, &viewer, &GenreFilter::default(), vec![genre_db_id])?;
-    let mut response = genre_to_response(
-        &crate::services::catalog::Availability::of(db)?,
-        &totals,
-        genre,
-    );
-    response.parents = parents;
-    response.children = children;
-    response.cover = cover;
+        let totals = genre_totals(db, &viewer, &GenreFilter::default(), vec![genre_db_id])?;
+        let mut response = genre_to_response(
+            &crate::services::catalog::Availability::of(db)?,
+            &totals,
+            genre,
+        );
+        response.parents = parents;
+        response.children = children;
+        response.cover = cover;
+        Ok(response)
+    })?;
     Ok(Json(response))
 }
 
@@ -407,7 +416,6 @@ pub(crate) fn genre_openapi_routes() -> aide::axum::ApiRouter {
 
 #[cfg(test)]
 mod tests {
-    use agdb::DbAny;
     use axum::{
         http::{
             HeaderMap,
@@ -416,6 +424,7 @@ mod tests {
         },
         response::IntoResponse,
     };
+    use lyra_db::DbAccessMut;
 
     use crate::{
         plugins::testing::init_library_test_state,
@@ -435,18 +444,20 @@ mod tests {
     }
 
     async fn create_admin_headers(username: &str) -> anyhow::Result<HeaderMap> {
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user(username)?)?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            user_db_id
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user(username)?)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                Ok(user_db_id)
+            })
+            .await?;
 
         create_headers_for_user(user_db_id).await
     }
@@ -465,26 +476,24 @@ mod tests {
     }
 
     fn insert_cover_for_release(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         release_db_id: DbId,
         cover_id: &str,
     ) -> anyhow::Result<lyra_db::Cover> {
-        db.transaction_mut(|t| {
-            lyra_db::covers::upsert(
-                t,
-                release_db_id,
-                lyra_db::covers::CoverSource::Local,
-                lyra_db::Cover {
-                    db_id: None,
-                    id: cover_id.to_string(),
-                    path: crate::services::testing::existing_cover_path(),
-                    mime_type: "image/jpeg".to_string(),
-                    hash: "a".repeat(64),
-                    blurhash: None,
-                    provider_id: None,
-                },
-            )
-        })
+        lyra_db::covers::upsert(
+            db,
+            release_db_id,
+            lyra_db::covers::CoverSource::Local,
+            lyra_db::Cover {
+                db_id: None,
+                id: cover_id.to_string(),
+                path: crate::services::testing::existing_cover_path(),
+                mime_type: "image/jpeg".to_string(),
+                hash: "a".repeat(64),
+                blurhash: None,
+                provider_id: None,
+            },
+        )
         .map(|upserted| upserted.cover)
     }
 
@@ -493,23 +502,25 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let visible_library_id = {
-            let mut db = STATE.db.write().await;
-            let visible_library =
-                insert_library(&mut db, "Visible Genres", "/tmp/lyra-visible-genres")?;
-            let hidden_library =
-                insert_library(&mut db, "Hidden Genres", "/tmp/lyra-hidden-genres")?;
-            let visible_release = insert_test_release(&mut db, "Visible Rock")?;
-            let hidden_release = insert_test_release(&mut db, "Hidden Jazz")?;
-            connect(&mut db, visible_library, visible_release)?;
-            connect(&mut db, hidden_library, hidden_release)?;
-            lyra_db::genres::sync_release_genres(&mut *db, visible_release, &["Rock".to_string()])?;
-            lyra_db::genres::sync_release_genres(&mut *db, hidden_release, &["Jazz".to_string()])?;
+        let visible_library_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let visible_library =
+                    insert_library(db, "Visible Genres", "/tmp/lyra-visible-genres")?;
+                let hidden_library =
+                    insert_library(db, "Hidden Genres", "/tmp/lyra-hidden-genres")?;
+                let visible_release = insert_test_release(db, "Visible Rock")?;
+                let hidden_release = insert_test_release(db, "Hidden Jazz")?;
+                connect(db, visible_library, visible_release)?;
+                connect(db, hidden_library, hidden_release)?;
+                lyra_db::genres::sync_release_genres(db, visible_release, &["Rock".to_string()])?;
+                lyra_db::genres::sync_release_genres(db, hidden_release, &["Jazz".to_string()])?;
 
-            lyra_db::libraries::get_by_id(&db, visible_library)?
-                .ok_or_else(|| anyhow::anyhow!("visible library missing"))?
-                .id
-        };
+                Ok(lyra_db::libraries::get_by_id(db, visible_library)?
+                    .ok_or_else(|| anyhow::anyhow!("visible library missing"))?
+                    .id)
+            })
+            .await?;
         let headers = create_admin_headers("genre-scope-admin").await?;
 
         let Json(genres) = list_genres(
@@ -540,20 +551,21 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let library_id = {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Genre Search", "/tmp/lyra-genre-search")?;
-            for genre_name in ["Ambient", "Acid Jazz", "Rock"] {
-                let release =
-                    insert_test_release(&mut db, &format!("{genre_name} Search Release"))?;
-                connect(&mut db, library, release)?;
-                lyra_db::genres::sync_release_genres(&mut *db, release, &[genre_name.to_string()])?;
-            }
+        let library_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = insert_library(db, "Genre Search", "/tmp/lyra-genre-search")?;
+                for genre_name in ["Ambient", "Acid Jazz", "Rock"] {
+                    let release = insert_test_release(db, &format!("{genre_name} Search Release"))?;
+                    connect(db, library, release)?;
+                    lyra_db::genres::sync_release_genres(db, release, &[genre_name.to_string()])?;
+                }
 
-            lyra_db::libraries::get_by_id(&db, library)?
-                .ok_or_else(|| anyhow::anyhow!("genre search library missing"))?
-                .id
-        };
+                Ok(lyra_db::libraries::get_by_id(db, library)?
+                    .ok_or_else(|| anyhow::anyhow!("genre search library missing"))?
+                    .id)
+            })
+            .await?;
         let headers = create_admin_headers("genre-search-admin").await?;
 
         let Json(first_page) = list_genres(
@@ -633,7 +645,7 @@ mod tests {
     }
 
     fn insert_genre_release(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         library: DbId,
         genre_name: &str,
     ) -> anyhow::Result<DbId> {
@@ -648,22 +660,24 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let ids = {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Genre Ids", "/tmp/lyra-genre-ids")?;
-            let mut public_id = |name: &str| -> anyhow::Result<String> {
-                let release = insert_genre_release(&mut db, library, name)?;
-                Ok(lyra_db::genres::get_for_release(&*db, release)?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("genre missing"))?
-                    .id)
-            };
-            let rock = public_id("Rock")?;
-            let ambient = public_id("Ambient")?;
-            public_id("Jazz")?;
-            format!("{rock},{ambient},{rock},{}", lyra_db::nanoid())
-        };
+        let ids = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = insert_library(db, "Genre Ids", "/tmp/lyra-genre-ids")?;
+                let mut public_id = |name: &str| -> anyhow::Result<String> {
+                    let release = insert_genre_release(db, library, name)?;
+                    Ok(lyra_db::genres::get_for_release(db, release)?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("genre missing"))?
+                        .id)
+                };
+                let rock = public_id("Rock")?;
+                let ambient = public_id("Ambient")?;
+                public_id("Jazz")?;
+                Ok(format!("{rock},{ambient},{rock},{}", lyra_db::nanoid()))
+            })
+            .await?;
         let headers = create_admin_headers("genre-ids-admin").await?;
 
         let uri: axum::http::Uri = format!("/?ids={ids}").parse()?;
@@ -681,14 +695,17 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            let granted = insert_library(&mut db, "Granted Genres", "/tmp/lyra-granted-genres")?;
-            let other = insert_library(&mut db, "Other Genres", "/tmp/lyra-other-genres")?;
-            insert_genre_release(&mut db, granted, "Techno")?;
-            insert_genre_release(&mut db, other, "Ambient")?;
-            insert_genre_release(&mut db, other, "Jazz")?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let granted = insert_library(db, "Granted Genres", "/tmp/lyra-granted-genres")?;
+                let other = insert_library(db, "Other Genres", "/tmp/lyra-other-genres")?;
+                insert_genre_release(db, granted, "Techno")?;
+                insert_genre_release(db, other, "Ambient")?;
+                insert_genre_release(db, other, "Jazz")?;
+                Ok(())
+            })
+            .await?;
         let headers = create_admin_headers("genre-default-admin").await?;
 
         assert_eq!(
@@ -707,36 +724,39 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Genre Ties", "/tmp/lyra-genre-ties")?;
-            let mut genres = Vec::new();
-            for genre_name in ["Jazz", "Metal", "Rock"] {
-                let release = insert_genre_release(&mut db, library, genre_name)?;
-                genres.push(
-                    lyra_db::genres::get_for_release(&*db, release)?
-                        .into_iter()
-                        .find_map(|genre| genre.db_id.map(DbId::from))
-                        .ok_or_else(|| anyhow::anyhow!("genre missing"))?,
-                );
-            }
-            for (genre_db_id, (name, id)) in genres.into_iter().zip([
-                ("Rock", "genre-tie-m"),
-                ("ROCK", "genre-tie-z"),
-                ("Rock", "genre-tie-a"),
-            ]) {
-                db.exec_mut(
-                    agdb::QueryBuilder::insert()
-                        .values_uniform([
-                            ("name", name).into(),
-                            ("scan_name", "rock").into(),
-                            ("id", id).into(),
-                        ])
-                        .ids(genre_db_id)
-                        .query(),
-                )?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = insert_library(db, "Genre Ties", "/tmp/lyra-genre-ties")?;
+                let mut genres = Vec::new();
+                for genre_name in ["Jazz", "Metal", "Rock"] {
+                    let release = insert_genre_release(db, library, genre_name)?;
+                    genres.push(
+                        lyra_db::genres::get_for_release(db, release)?
+                            .into_iter()
+                            .find_map(|genre| genre.db_id.map(DbId::from))
+                            .ok_or_else(|| anyhow::anyhow!("genre missing"))?,
+                    );
+                }
+                for (genre_db_id, (name, id)) in genres.into_iter().zip([
+                    ("Rock", "genre-tie-m"),
+                    ("ROCK", "genre-tie-z"),
+                    ("Rock", "genre-tie-a"),
+                ]) {
+                    db.exec_mut(
+                        agdb::QueryBuilder::insert()
+                            .values_uniform([
+                                ("name", name).into(),
+                                ("scan_name", "rock").into(),
+                                ("id", id).into(),
+                            ])
+                            .ids(genre_db_id)
+                            .query(),
+                    )?;
+                }
+                Ok(())
+            })
+            .await?;
         let headers = create_admin_headers("genre-tie-admin").await?;
 
         let Json(genres) = list_genres(
@@ -765,13 +785,16 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Genre Relevance", "/tmp/lyra-genre-relevance")?;
-            for name in ["A Blue", "Blue"] {
-                insert_genre_release(&mut db, library, name)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = insert_library(db, "Genre Relevance", "/tmp/lyra-genre-relevance")?;
+                for name in ["A Blue", "Blue"] {
+                    insert_genre_release(db, library, name)?;
+                }
+                Ok(())
+            })
+            .await?;
         let headers = create_admin_headers("genre-relevance-admin").await?;
 
         assert_eq!(
@@ -786,31 +809,30 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            let user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("genre-listener")?)?;
-            let visible_library =
-                insert_library(&mut db, "Accessible Genres", "/tmp/lyra-accessible-genres")?;
-            let hidden_library = insert_library(
-                &mut db,
-                "Inaccessible Genres",
-                "/tmp/lyra-inaccessible-genres",
-            )?;
-            let visible_release = insert_test_release(&mut db, "Accessible Rock")?;
-            let hidden_release = insert_test_release(&mut db, "Inaccessible Jazz")?;
-            connect(&mut db, visible_library, visible_release)?;
-            connect(&mut db, hidden_library, hidden_release)?;
-            lyra_db::libraries::grant_access(
-                &mut *db,
-                user_db_id,
-                visible_library,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-            lyra_db::genres::sync_release_genres(&mut *db, visible_release, &["Rock".to_string()])?;
-            lyra_db::genres::sync_release_genres(&mut *db, hidden_release, &["Jazz".to_string()])?;
-            user_db_id
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("genre-listener")?)?;
+                let visible_library =
+                    insert_library(db, "Accessible Genres", "/tmp/lyra-accessible-genres")?;
+                let hidden_library =
+                    insert_library(db, "Inaccessible Genres", "/tmp/lyra-inaccessible-genres")?;
+                let visible_release = insert_test_release(db, "Accessible Rock")?;
+                let hidden_release = insert_test_release(db, "Inaccessible Jazz")?;
+                connect(db, visible_library, visible_release)?;
+                connect(db, hidden_library, hidden_release)?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    user_db_id,
+                    visible_library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+                lyra_db::genres::sync_release_genres(db, visible_release, &["Rock".to_string()])?;
+                lyra_db::genres::sync_release_genres(db, hidden_release, &["Jazz".to_string()])?;
+                Ok(user_db_id)
+            })
+            .await?;
         let headers = create_headers_for_user(user_db_id).await?;
 
         let Json(genres) = list_genres(
@@ -841,52 +863,54 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let (user_db_id, genre_id, first_library_id) = {
-            let mut db = STATE.db.write().await;
-            let user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("genre-totals")?)?;
-            let first = insert_library(&mut db, "Genre Totals First", "/tmp/lyra-genre-first")?;
-            let second = insert_library(&mut db, "Genre Totals Second", "/tmp/lyra-genre-second")?;
-            let hidden = insert_library(&mut db, "Genre Totals Hidden", "/tmp/lyra-genre-hidden")?;
-            for library in [first, second] {
-                lyra_db::libraries::grant_access(
-                    &mut *db,
-                    user_db_id,
-                    library,
-                    lyra_db::libraries::AccessKind::ReadWrite,
-                )?;
-            }
-            let mut genre_id = None;
-            for (library, title, durations) in [
-                (first, "First Rock", &[1_000, 2_000][..]),
-                (second, "Second Rock", &[3_000][..]),
-                (hidden, "Hidden Rock", &[9_000][..]),
-            ] {
-                let release = insert_test_release(&mut db, title)?;
-                connect(&mut db, library, release)?;
-                for (index, duration) in durations.iter().enumerate() {
-                    let track = insert_track(&mut db, &format!("{title} {index}"))?;
-                    connect(&mut db, release, track)?;
-                    let mut stored = lyra_db::tracks::get_by_id(&db, track)?
-                        .ok_or_else(|| anyhow::anyhow!("track missing"))?;
-                    stored.duration_ms = Some(*duration);
-                    lyra_db::tracks::update(&mut db, &stored)?;
+        let (user_db_id, genre_id, first_library_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("genre-totals")?)?;
+                let first = insert_library(db, "Genre Totals First", "/tmp/lyra-genre-first")?;
+                let second = insert_library(db, "Genre Totals Second", "/tmp/lyra-genre-second")?;
+                let hidden = insert_library(db, "Genre Totals Hidden", "/tmp/lyra-genre-hidden")?;
+                for library in [first, second] {
+                    lyra_db::libraries::grant_access(
+                        db,
+                        user_db_id,
+                        library,
+                        lyra_db::libraries::AccessKind::ReadWrite,
+                    )?;
                 }
-                lyra_db::genres::sync_release_genres(&mut *db, release, &["Rock".to_string()])?;
-                genre_id = lyra_db::genres::get_for_release(&*db, release)?
-                    .into_iter()
-                    .next()
-                    .map(|genre| genre.id);
-            }
-            let first_library_id = lyra_db::libraries::get_by_id(&db, first)?
-                .ok_or_else(|| anyhow::anyhow!("library missing"))?
-                .id;
-            (
-                user_db_id,
-                genre_id.ok_or_else(|| anyhow::anyhow!("genre missing"))?,
-                first_library_id,
-            )
-        };
+                let mut genre_id = None;
+                for (library, title, durations) in [
+                    (first, "First Rock", &[1_000, 2_000][..]),
+                    (second, "Second Rock", &[3_000][..]),
+                    (hidden, "Hidden Rock", &[9_000][..]),
+                ] {
+                    let release = insert_test_release(db, title)?;
+                    connect(db, library, release)?;
+                    for (index, duration) in durations.iter().enumerate() {
+                        let track = insert_track(db, &format!("{title} {index}"))?;
+                        connect(db, release, track)?;
+                        let mut stored = lyra_db::tracks::get_by_id(db, track)?
+                            .ok_or_else(|| anyhow::anyhow!("track missing"))?;
+                        stored.duration_ms = Some(*duration);
+                        lyra_db::tracks::update(db, &stored)?;
+                    }
+                    lyra_db::genres::sync_release_genres(db, release, &["Rock".to_string()])?;
+                    genre_id = lyra_db::genres::get_for_release(db, release)?
+                        .into_iter()
+                        .next()
+                        .map(|genre| genre.id);
+                }
+                let first_library_id = lyra_db::libraries::get_by_id(db, first)?
+                    .ok_or_else(|| anyhow::anyhow!("library missing"))?
+                    .id;
+                Ok((
+                    user_db_id,
+                    genre_id.ok_or_else(|| anyhow::anyhow!("genre missing"))?,
+                    first_library_id,
+                ))
+            })
+            .await?;
         let headers = create_headers_for_user(user_db_id).await?;
         let list = |library_id: Option<String>| {
             list_genres(
@@ -934,54 +958,50 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let (user_db_id, visible_genre_id, hidden_genre_id) = {
-            let mut db = STATE.db.write().await;
-            let user_db_id = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("genre-detail-user")?,
-            )?;
-            let visible_library = insert_library(
-                &mut db,
-                "Visible Genre Detail",
-                "/tmp/lyra-visible-genre-detail",
-            )?;
-            let hidden_library = insert_library(
-                &mut db,
-                "Hidden Genre Detail",
-                "/tmp/lyra-hidden-genre-detail",
-            )?;
-            let visible_release = insert_test_release(&mut db, "Visible Genre Detail Release")?;
-            let hidden_release = insert_test_release(&mut db, "Hidden Genre Detail Release")?;
-            connect(&mut db, visible_library, visible_release)?;
-            connect(&mut db, hidden_library, hidden_release)?;
-            lyra_db::libraries::grant_access(
-                &mut *db,
-                user_db_id,
-                visible_library,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-            lyra_db::genres::sync_release_genres(
-                &mut *db,
-                visible_release,
-                &["Visible Detail Genre".to_string()],
-            )?;
-            lyra_db::genres::sync_release_genres(
-                &mut *db,
-                hidden_release,
-                &["Hidden Detail Genre".to_string()],
-            )?;
-            let visible_genre_id = lyra_db::genres::get_for_release(&*db, visible_release)?
-                .into_iter()
-                .find(|genre| genre.name == "Visible Detail Genre")
-                .ok_or_else(|| anyhow::anyhow!("visible genre missing"))?
-                .id;
-            let hidden_genre_id = lyra_db::genres::get_for_release(&*db, hidden_release)?
-                .into_iter()
-                .find(|genre| genre.name == "Hidden Detail Genre")
-                .ok_or_else(|| anyhow::anyhow!("hidden genre missing"))?
-                .id;
-            (user_db_id, visible_genre_id, hidden_genre_id)
-        };
+        let (user_db_id, visible_genre_id, hidden_genre_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("genre-detail-user")?,
+                )?;
+                let visible_library =
+                    insert_library(db, "Visible Genre Detail", "/tmp/lyra-visible-genre-detail")?;
+                let hidden_library =
+                    insert_library(db, "Hidden Genre Detail", "/tmp/lyra-hidden-genre-detail")?;
+                let visible_release = insert_test_release(db, "Visible Genre Detail Release")?;
+                let hidden_release = insert_test_release(db, "Hidden Genre Detail Release")?;
+                connect(db, visible_library, visible_release)?;
+                connect(db, hidden_library, hidden_release)?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    user_db_id,
+                    visible_library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+                lyra_db::genres::sync_release_genres(
+                    db,
+                    visible_release,
+                    &["Visible Detail Genre".to_string()],
+                )?;
+                lyra_db::genres::sync_release_genres(
+                    db,
+                    hidden_release,
+                    &["Hidden Detail Genre".to_string()],
+                )?;
+                let visible_genre_id = lyra_db::genres::get_for_release(db, visible_release)?
+                    .into_iter()
+                    .find(|genre| genre.name == "Visible Detail Genre")
+                    .ok_or_else(|| anyhow::anyhow!("visible genre missing"))?
+                    .id;
+                let hidden_genre_id = lyra_db::genres::get_for_release(db, hidden_release)?
+                    .into_iter()
+                    .find(|genre| genre.name == "Hidden Detail Genre")
+                    .ok_or_else(|| anyhow::anyhow!("hidden genre missing"))?
+                    .id;
+                Ok((user_db_id, visible_genre_id, hidden_genre_id))
+            })
+            .await?;
         let headers = create_headers_for_user(user_db_id).await?;
 
         let Json(visible_genre) = get_genre(
@@ -1025,25 +1045,27 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let (user_db_id, cover_id) = {
-            let mut db = STATE.db.write().await;
-            let user_db_id = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("genre-random-cover")?,
-            )?;
-            let library = insert_library(&mut db, "Genre Random", "/tmp/lyra-genre-random")?;
-            let release = insert_test_release(&mut db, "Random Rock")?;
-            connect(&mut db, library, release)?;
-            lyra_db::libraries::grant_access(
-                &mut *db,
-                user_db_id,
-                library,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-            lyra_db::genres::sync_release_genres(&mut *db, release, &["Rock".to_string()])?;
-            let cover_id = insert_cover_for_release(&mut db, release, "genre-random-cover")?.id;
-            (user_db_id, cover_id)
-        };
+        let (user_db_id, cover_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("genre-random-cover")?,
+                )?;
+                let library = insert_library(db, "Genre Random", "/tmp/lyra-genre-random")?;
+                let release = insert_test_release(db, "Random Rock")?;
+                connect(db, library, release)?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    user_db_id,
+                    library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+                lyra_db::genres::sync_release_genres(db, release, &["Rock".to_string()])?;
+                let cover_id = insert_cover_for_release(db, release, "genre-random-cover")?.id;
+                Ok((user_db_id, cover_id))
+            })
+            .await?;
         let headers = create_headers_for_user(user_db_id).await?;
 
         let Json(genres) = list_genres(
@@ -1078,37 +1100,39 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let (user_db_id, expected_cover_id) = {
-            let mut db = STATE.db.write().await;
-            let user_db_id = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("genre-personal-cover")?,
-            )?;
-            let library = insert_library(&mut db, "Genre Personal", "/tmp/lyra-genre-personal")?;
-            let release_a = insert_test_release(&mut db, "Personal A")?;
-            let release_b = insert_test_release(&mut db, "Personal B")?;
-            let track_a = insert_track(&mut db, "Personal A Track")?;
-            let track_b = insert_track(&mut db, "Personal B Track")?;
-            connect(&mut db, library, release_a)?;
-            connect(&mut db, library, release_b)?;
-            lyra_db::fixtures::link_track(&mut db, release_a, track_a)?;
-            lyra_db::fixtures::link_track(&mut db, release_b, track_b)?;
-            lyra_db::libraries::grant_access(
-                &mut *db,
-                user_db_id,
-                library,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-            lyra_db::genres::sync_release_genres(&mut *db, release_a, &["Rock".to_string()])?;
-            lyra_db::genres::sync_release_genres(&mut *db, release_b, &["Rock".to_string()])?;
-            insert_cover_for_release(&mut db, release_a, "genre-personal-a")?;
-            let expected_cover_id =
-                insert_cover_for_release(&mut db, release_b, "genre-personal-b")?.id;
-            lyra_db::fixtures::insert_listen(&mut db, user_db_id, track_b, 1_000)?;
-            lyra_db::fixtures::insert_listen(&mut db, user_db_id, track_b, 2_000)?;
-            lyra_db::fixtures::insert_listen(&mut db, user_db_id, track_b, 3_000)?;
-            (user_db_id, expected_cover_id)
-        };
+        let (user_db_id, expected_cover_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("genre-personal-cover")?,
+                )?;
+                let library = insert_library(db, "Genre Personal", "/tmp/lyra-genre-personal")?;
+                let release_a = insert_test_release(db, "Personal A")?;
+                let release_b = insert_test_release(db, "Personal B")?;
+                let track_a = insert_track(db, "Personal A Track")?;
+                let track_b = insert_track(db, "Personal B Track")?;
+                connect(db, library, release_a)?;
+                connect(db, library, release_b)?;
+                lyra_db::fixtures::link_track(db, release_a, track_a)?;
+                lyra_db::fixtures::link_track(db, release_b, track_b)?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    user_db_id,
+                    library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+                lyra_db::genres::sync_release_genres(db, release_a, &["Rock".to_string()])?;
+                lyra_db::genres::sync_release_genres(db, release_b, &["Rock".to_string()])?;
+                insert_cover_for_release(db, release_a, "genre-personal-a")?;
+                let expected_cover_id =
+                    insert_cover_for_release(db, release_b, "genre-personal-b")?.id;
+                lyra_db::fixtures::insert_listen(db, user_db_id, track_b, 1_000)?;
+                lyra_db::fixtures::insert_listen(db, user_db_id, track_b, 2_000)?;
+                lyra_db::fixtures::insert_listen(db, user_db_id, track_b, 3_000)?;
+                Ok((user_db_id, expected_cover_id))
+            })
+            .await?;
         let headers = create_headers_for_user(user_db_id).await?;
 
         let Json(genres) = list_genres(
@@ -1142,50 +1166,54 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let (request_user_db_id, expected_cover_id) = {
-            let mut db = STATE.db.write().await;
-            let request_user_db_id = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("genre-instance-request")?,
-            )?;
-            let library = insert_library(&mut db, "Genre Instance", "/tmp/lyra-genre-instance")?;
-            let release_a = insert_test_release(&mut db, "Instance A")?;
-            let release_b = insert_test_release(&mut db, "Instance B")?;
-            let track_a = insert_track(&mut db, "Instance A Track")?;
-            let track_b = insert_track(&mut db, "Instance B Track")?;
-            connect(&mut db, library, release_a)?;
-            connect(&mut db, library, release_b)?;
-            lyra_db::fixtures::link_track(&mut db, release_a, track_a)?;
-            lyra_db::fixtures::link_track(&mut db, release_b, track_b)?;
-            lyra_db::libraries::grant_access(
-                &mut *db,
-                request_user_db_id,
-                library,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-            lyra_db::genres::sync_release_genres(&mut *db, release_a, &["Rock".to_string()])?;
-            lyra_db::genres::sync_release_genres(&mut *db, release_b, &["Rock".to_string()])?;
-            insert_cover_for_release(&mut db, release_a, "genre-instance-a")?;
-            let expected_cover_id =
-                insert_cover_for_release(&mut db, release_b, "genre-instance-b")?.id;
-
-            for user_idx in 0..3 {
-                let user_db_id = lyra_db::users::create(
-                    &mut db,
-                    &lyra_db::fixtures::test_user(&format!("genre-instance-listener-{user_idx}"))?,
+        let (request_user_db_id, expected_cover_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let request_user_db_id = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("genre-instance-request")?,
                 )?;
-                for listen_idx in 0..4 {
-                    lyra_db::fixtures::insert_listen(
-                        &mut db,
-                        user_db_id,
-                        track_b,
-                        1_000 + (user_idx * 10 + listen_idx) as u64,
-                    )?;
-                }
-            }
+                let library = insert_library(db, "Genre Instance", "/tmp/lyra-genre-instance")?;
+                let release_a = insert_test_release(db, "Instance A")?;
+                let release_b = insert_test_release(db, "Instance B")?;
+                let track_a = insert_track(db, "Instance A Track")?;
+                let track_b = insert_track(db, "Instance B Track")?;
+                connect(db, library, release_a)?;
+                connect(db, library, release_b)?;
+                lyra_db::fixtures::link_track(db, release_a, track_a)?;
+                lyra_db::fixtures::link_track(db, release_b, track_b)?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    request_user_db_id,
+                    library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+                lyra_db::genres::sync_release_genres(db, release_a, &["Rock".to_string()])?;
+                lyra_db::genres::sync_release_genres(db, release_b, &["Rock".to_string()])?;
+                insert_cover_for_release(db, release_a, "genre-instance-a")?;
+                let expected_cover_id =
+                    insert_cover_for_release(db, release_b, "genre-instance-b")?.id;
 
-            (request_user_db_id, expected_cover_id)
-        };
+                for user_idx in 0..3 {
+                    let user_db_id = lyra_db::users::create(
+                        db,
+                        &lyra_db::fixtures::test_user(&format!(
+                            "genre-instance-listener-{user_idx}"
+                        ))?,
+                    )?;
+                    for listen_idx in 0..4 {
+                        lyra_db::fixtures::insert_listen(
+                            db,
+                            user_db_id,
+                            track_b,
+                            1_000 + (user_idx * 10 + listen_idx) as u64,
+                        )?;
+                    }
+                }
+
+                Ok((request_user_db_id, expected_cover_id))
+            })
+            .await?;
         let headers = create_headers_for_user(request_user_db_id).await?;
 
         let Json(genres) = list_genres(
@@ -1219,37 +1247,33 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            let user_db_id = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("genre-hidden-cover")?,
-            )?;
-            let visible_library = insert_library(
-                &mut db,
-                "Genre Visible Covers",
-                "/tmp/lyra-genre-visible-covers",
-            )?;
-            let hidden_library = insert_library(
-                &mut db,
-                "Genre Hidden Covers",
-                "/tmp/lyra-genre-hidden-covers",
-            )?;
-            let visible_release = insert_test_release(&mut db, "Visible Rock")?;
-            let hidden_release = insert_test_release(&mut db, "Hidden Rock")?;
-            connect(&mut db, visible_library, visible_release)?;
-            connect(&mut db, hidden_library, hidden_release)?;
-            lyra_db::libraries::grant_access(
-                &mut *db,
-                user_db_id,
-                visible_library,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-            lyra_db::genres::sync_release_genres(&mut *db, visible_release, &["Rock".to_string()])?;
-            lyra_db::genres::sync_release_genres(&mut *db, hidden_release, &["Rock".to_string()])?;
-            insert_cover_for_release(&mut db, hidden_release, "genre-hidden-cover")?;
-            user_db_id
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("genre-hidden-cover")?,
+                )?;
+                let visible_library =
+                    insert_library(db, "Genre Visible Covers", "/tmp/lyra-genre-visible-covers")?;
+                let hidden_library =
+                    insert_library(db, "Genre Hidden Covers", "/tmp/lyra-genre-hidden-covers")?;
+                let visible_release = insert_test_release(db, "Visible Rock")?;
+                let hidden_release = insert_test_release(db, "Hidden Rock")?;
+                connect(db, visible_library, visible_release)?;
+                connect(db, hidden_library, hidden_release)?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    user_db_id,
+                    visible_library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+                lyra_db::genres::sync_release_genres(db, visible_release, &["Rock".to_string()])?;
+                lyra_db::genres::sync_release_genres(db, hidden_release, &["Rock".to_string()])?;
+                insert_cover_for_release(db, hidden_release, "genre-hidden-cover")?;
+                Ok(user_db_id)
+            })
+            .await?;
         let headers = create_headers_for_user(user_db_id).await?;
 
         let Json(genres) = list_genres(

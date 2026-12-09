@@ -29,7 +29,7 @@ tokio::task_local! {
 }
 
 /// How many tracks one write removes; agdb's edge removal grows with what a hub gained since, so
-/// a purge holds the write lock a batch at a time.
+/// a purge holds its write turn a batch at a time.
 const BATCH: usize = 256;
 
 /// Removes what `plan` names: its tracks a batch at a time, each batch under a write of its own,
@@ -53,24 +53,21 @@ pub(crate) async fn apply(
         .await;
     for batch in plan.tracks.chunks(BATCH) {
         progress.check_cancelled()?;
-        {
-            let mut db_write = db.write().await;
+        db.write(|db| -> anyhow::Result<()> {
             let present = batch
                 .iter()
                 .copied()
-                .filter(|track| {
-                    lyra_db::tracks::get_by_id(&*db_write, *track).is_ok_and(|t| t.is_some())
-                })
+                .filter(|track| lyra_db::tracks::get_by_id(db, *track).is_ok_and(|t| t.is_some()))
                 .collect::<Vec<_>>();
-            db_write.transaction_mut(|t| -> anyhow::Result<()> {
-                let shapes =
-                    lyra_db::releases::Shapes::of_releases_holding(t, present.iter().copied())?;
-                lyra_db::metadata::cascade_remove_entities_in_txn(t, &present)?;
-                crate::services::metadata::ingestion::forget_reshaped(t, shapes)
-            })?;
-            crate::services::covers::discard_listed_cover_files(&*db_write);
-            crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db_write);
-        }
+            let shapes =
+                lyra_db::releases::Shapes::of_releases_holding(db, present.iter().copied())?;
+            lyra_db::metadata::cascade_remove_entities(db, &present)?;
+            crate::services::metadata::ingestion::forget_reshaped(db, shapes)?;
+            crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(db);
+            Ok(())
+        })
+        .await?;
+        db.read(|db| crate::services::covers::discard_listed_cover_files(db));
         for _ in batch {
             let work_id = progress
                 .start_work(SyncStageKey::Purge, SyncWorkDetails::new("purge_track"))
@@ -78,20 +75,23 @@ pub(crate) async fn apply(
             progress.complete_work(work_id, SyncStageKey::Purge).await;
         }
     }
-    let (removed, released) = {
-        let mut db_write = db.write().await;
-        let removed = lyra_db::entries::remove_missing(&mut db_write, library, &plan.entries)?;
-        // Requested under the guard, the sweep sees the release's write too, and still runs
-        // should the release fail.
-        crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db_write);
-        #[cfg(test)]
-        if FAIL_RELEASE.try_with(|()| ()).is_ok() {
-            anyhow::bail!("releasing the rejected files fails");
-        }
-        let released = lyra_db::entries::release_rejected(&mut db_write, library, &plan.released)?;
-        crate::services::covers::discard_listed_cover_files(&*db_write);
-        (removed, released)
-    };
+    let removed = db
+        .write(|db| -> anyhow::Result<_> {
+            let removed = lyra_db::entries::remove_missing(db, library, &plan.entries)?;
+            // Requested in the write, the sweep runs once it commits, whatever becomes of the
+            // release.
+            crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(db);
+            Ok(removed)
+        })
+        .await?;
+    #[cfg(test)]
+    if FAIL_RELEASE.try_with(|()| ()).is_ok() {
+        anyhow::bail!("releasing the rejected files fails");
+    }
+    let released = db
+        .write(|db| lyra_db::entries::release_rejected(db, library, &plan.released))
+        .await?;
+    db.read(|db| crate::services::covers::discard_listed_cover_files(db));
     tracing::info!(
         library_db_id = ?library.db_id,
         purged_tracks = plan.tracks.len(),
@@ -110,18 +110,17 @@ pub(crate) async fn purge(
     scope: &PurgeScope,
     progress: &SyncRunProgress,
 ) -> anyhow::Result<usize> {
-    let plan = {
-        let db_read = db.read().await;
-        lyra_db::entries::purge_plan(&db_read, library, scope).map_err(|err| match err {
+    let plan = db
+        .read(|db| lyra_db::entries::purge_plan(db, library, scope))
+        .map_err(|err| match err {
             PurgePlanError::Db(err) => err,
             other => anyhow::anyhow!(other),
-        })?
-    };
+        })?;
     let purged = apply(db, library, plan, progress).await?;
     let collected = crate::services::metadata::cleanup::collect_unreferenced_artists(db).await?;
     #[cfg(test)]
     if !collected.held_back {
-        lyra_db::orphans::testing::assert_drained(&*db.read().await)?;
+        db.read(|db| lyra_db::orphans::testing::assert_drained(db))?;
     }
     #[cfg(not(test))]
     let _ = collected;

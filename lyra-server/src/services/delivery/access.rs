@@ -34,10 +34,10 @@ pub(crate) fn authorize_track_purpose(
     }
 }
 
-/// How a request reached a track. A credential's holder is read as they stand under the guard
+/// How a request reached a track. A credential's holder is read as they stand in the read
 /// that resolves the track's source, where their library access and what the request's purpose
 /// requires are checked. A media token was bound to the track's public id when it was issued; its
-/// holder is checked like a credential's under that guard, and it only serves the source file it
+/// holder is checked like a credential's in that read, and it only serves the source file it
 /// was issued against. A public plugin route serves any track, as its protocol does; it carries
 /// whom its transcodes are accounted to, and nothing else.
 #[derive(Debug)]
@@ -79,7 +79,7 @@ impl TrackAccess {
     }
 }
 
-/// The holder's principal as it stands now, read under the caller's guard. Refused once the user
+/// The holder's principal as it stands now, read in the caller's read or write. Refused once the user
 /// is gone or the credential no longer authenticates them.
 pub(super) fn require_live_principal(
     db: &impl lyra_db::DbAccess,
@@ -99,18 +99,19 @@ pub(crate) async fn require_session_access(
     let HlsSessionHolder::Credential(holder) = holder else {
         return Ok(());
     };
-    let db = &*STATE.db.read().await;
-    let not_found = || DeliveryError::not_found("HLS session not found");
-    let principal = require_live_principal(db, holder)?;
-    let track_db_id =
-        lyra_db::lookup::find_node_id_by_id(db, track_public_id)?.ok_or_else(not_found)?;
-    crate::services::auth::access::require_entity_accessible(
-        db,
-        &principal,
-        track_db_id,
-        not_found,
-    )?;
-    Ok(())
+    STATE.db.read(|db| {
+        let not_found = || DeliveryError::not_found("HLS session not found");
+        let principal = require_live_principal(db, holder)?;
+        let track_db_id =
+            lyra_db::lookup::find_node_id_by_id(db, track_public_id)?.ok_or_else(not_found)?;
+        crate::services::auth::access::require_entity_accessible(
+            db,
+            &principal,
+            track_db_id,
+            not_found,
+        )?;
+        Ok(())
+    })
 }
 
 /// The access a plugin response serves a track under: its caller's credential, checked where the

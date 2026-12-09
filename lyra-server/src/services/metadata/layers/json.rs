@@ -191,7 +191,7 @@ pub(crate) fn fields_from_json(value: Value) -> lyra_db::metadata::layers::Layer
 /// names.
 #[cfg(test)]
 pub(crate) fn resolved_fields_from_json(
-    db: &mut impl DbAccess,
+    db: &mut impl lyra_db::DbAccessMut,
     value: Value,
 ) -> lyra_db::metadata::layers::LayerFields {
     lyra_db::metadata::layers::resolve_inputs(db, inputs_from_json(value))

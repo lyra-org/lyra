@@ -20,7 +20,6 @@ use std::{
 };
 
 use agdb::{
-    DbAny,
     DbAnyTransactionMut,
     DbError,
     DbValue,
@@ -32,6 +31,7 @@ use super::bootstrap::{
     DbConfig,
     DbKind,
 };
+use crate::DbAccess;
 
 mod cue_segment_cuts;
 mod he_aac_sources;
@@ -99,7 +99,7 @@ enum Found {
 }
 
 impl Migration {
-    pub(crate) fn plan(&self, db: &DbAny) -> anyhow::Result<Plan> {
+    pub(crate) fn plan(&self, db: &impl DbAccess) -> anyhow::Result<Plan> {
         let current = Version::parse(self.current)?;
         let previous = self.previous.map(Version::parse).transpose()?;
         let (found, steps) = match read_stamp(db)? {
@@ -146,7 +146,7 @@ impl Migration {
     }
 
     /// Fails unless the database opens as it is, with no stamp to write.
-    pub(crate) fn ensure_current(&self, db: &DbAny) -> anyhow::Result<()> {
+    pub(crate) fn ensure_current(&self, db: &impl DbAccess) -> anyhow::Result<()> {
         match self.plan(db)? {
             Plan::Open => Ok(()),
             Plan::Stamp { from: None } => anyhow::bail!("database is empty"),
@@ -413,7 +413,7 @@ fn sync_directory(path: &Path) {
 #[cfg(not(unix))]
 fn sync_directory(_path: &Path) {}
 
-fn read_stamp(db: &DbAny) -> anyhow::Result<Found> {
+fn read_stamp(db: &impl DbAccess) -> anyhow::Result<Found> {
     if db.exec(QueryBuilder::select().node_count().query())?.result == 0 {
         return Ok(Found::Empty);
     }
@@ -467,6 +467,7 @@ mod tests {
         bootstrap,
         test_db::TestDb,
     };
+    use agdb::DbAny;
 
     const PREVIOUS: &str = "0.0.2";
     const CURRENT: &str = "0.0.3-dev.2";
@@ -582,7 +583,7 @@ mod tests {
         Ok(db)
     }
 
-    fn stamp_of(db: &DbAny) -> anyhow::Result<Option<(String, Option<u64>)>> {
+    fn stamp_of(db: &impl DbAccess) -> anyhow::Result<Option<(String, Option<u64>)>> {
         Ok(match read_stamp(db)? {
             Found::Stamp { version, steps } => Some((version, steps?)),
             Found::Empty | Found::Unstamped => None,
@@ -593,7 +594,7 @@ mod tests {
         Some((version.to_string(), Some(steps)))
     }
 
-    fn has_alias(db: &DbAny, alias: &str) -> anyhow::Result<bool> {
+    fn has_alias(db: &impl DbAccess, alias: &str) -> anyhow::Result<bool> {
         let aliases = db.exec(QueryBuilder::select().aliases().query())?;
         Ok(aliases.elements.iter().any(|element| {
             element
@@ -603,7 +604,7 @@ mod tests {
         }))
     }
 
-    fn has_index(db: &DbAny, name: &str) -> anyhow::Result<bool> {
+    fn has_index(db: &impl DbAccess, name: &str) -> anyhow::Result<bool> {
         let result = db.exec(QueryBuilder::select().indexes().query())?;
         Ok(result.elements.iter().any(|element| {
             element
@@ -613,7 +614,7 @@ mod tests {
         }))
     }
 
-    fn ran(db: &DbAny) -> anyhow::Result<Vec<String>> {
+    fn ran(db: &impl DbAccess) -> anyhow::Result<Vec<String>> {
         let result = db.exec(QueryBuilder::select().ids(STAMP_ALIAS).query())?;
         Ok(result.elements[0]
             .values
@@ -864,9 +865,11 @@ mod tests {
             let original = std::fs::read(&config.path)?;
 
             let created = bootstrap::create_with(&config, &build(CURRENT, A))?;
-            let db = created.db.try_read()?;
-            assert_eq!(stamp_of(&db)?, stamp(CURRENT, 1));
-            assert_eq!(ran(&db)?, ["step_a"]);
+            created.db.read(|db| -> anyhow::Result<()> {
+                assert_eq!(stamp_of(db)?, stamp(CURRENT, 1));
+                assert_eq!(ran(db)?, ["step_a"]);
+                Ok(())
+            })?;
 
             let backup = dir.path().join("lyra.db.from-0.0.2.steps-0");
             assert_eq!(std::fs::read(&backup)?, original);
@@ -954,23 +957,21 @@ mod tests {
         let backup = |n: &str| dir.path().join(format!("lyra.db.from-0.0.2.steps-0{n}"));
         drop(bootstrap::create_with(&config, &build(PREVIOUS, NONE))?);
         let first = std::fs::read(&config.path)?;
-        assert!(bootstrap::create_with(&config, &build(CURRENT, FAILING)).is_err());
-        // agdb's rollback leaves the file's bytes changed, though not its data.
-        let rolled_back = std::fs::read(&config.path)?;
         for _ in 0..3 {
             assert!(bootstrap::create_with(&config, &build(CURRENT, FAILING)).is_err());
         }
+        assert_eq!(std::fs::read(&config.path)?, first, "rolled back");
         assert_eq!(std::fs::read(backup(""))?, first);
-        assert_eq!(std::fs::read(backup(".1"))?, rolled_back);
-        assert!(!backup(".2").exists());
+        assert!(!backup(".1").exists());
 
-        let mut db = bootstrap::open(DbKind::File, config.path.to_string_lossy().as_ref())?;
+        let db = bootstrap::open(DbKind::File, config.path.to_string_lossy().as_ref())?;
         db.exec_mut(QueryBuilder::insert().nodes().count(1).query())?;
         drop(db);
         let used_again = std::fs::read(&config.path)?;
         assert!(bootstrap::create_with(&config, &build(CURRENT, FAILING)).is_err());
         assert_eq!(std::fs::read(backup(""))?, first);
-        assert_eq!(std::fs::read(backup(".2"))?, used_again);
+        assert_eq!(std::fs::read(backup(".1"))?, used_again);
+        assert!(!backup(".2").exists());
         Ok(())
     }
 
@@ -1116,7 +1117,7 @@ mod tests {
     }
 
     /// Every node with its values, except the stamp.
-    fn user_data(db: &DbAny) -> anyhow::Result<Vec<agdb::DbElement>> {
+    fn user_data(db: &impl DbAccess) -> anyhow::Result<Vec<agdb::DbElement>> {
         let stamp = db.exec(QueryBuilder::select().ids(STAMP_ALIAS).query())?;
         let mut nodes = db
             .exec(
@@ -1133,7 +1134,7 @@ mod tests {
     }
 
     fn with_user_data(version: &str, steps: Option<u64>) -> anyhow::Result<DbAny> {
-        let mut db = seeded(version, steps)?;
+        let db = seeded(version, steps)?;
         db.transaction_mut(|t| -> anyhow::Result<()> {
             let track = t.exec_mut(
                 QueryBuilder::insert()
@@ -1169,7 +1170,11 @@ mod tests {
         Ok(())
     }
 
-    fn set_value(db: &mut DbAny, key: &str, value: DbValue) -> anyhow::Result<()> {
+    fn set_value(
+        db: &mut impl crate::DbAccessMut,
+        key: &str,
+        value: DbValue,
+    ) -> anyhow::Result<()> {
         db.exec_mut(
             QueryBuilder::insert()
                 .values_uniform([(key, value).into()])

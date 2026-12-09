@@ -3,9 +3,10 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use agdb::{
     CountComparison,
-    DbAnyTransactionMut,
     DbElement,
     DbId,
     QueryBuilder,
@@ -52,7 +53,7 @@ pub fn get_by_id(db: &impl DbAccess, cue_track_id: DbId) -> anyhow::Result<Optio
 }
 
 pub fn upsert(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     cue_sheet_id: DbId,
     cue_entry_id: DbId,
     track_no: u32,
@@ -73,7 +74,7 @@ pub fn upsert(
 
     let cue_track_id = match existing_id {
         Some(existing_id) => {
-            super::super::replace_element_in_transaction(
+            super::super::replace_element(
                 db,
                 existing_id,
                 [("index00_frames", cue_track.index00_frames.is_none())],
@@ -178,7 +179,7 @@ mod tests {
     use super::*;
     use crate::test_db::new_test_db;
 
-    fn insert_entry(db: &mut agdb::DbAny, public_id: &str) -> anyhow::Result<DbId> {
+    fn insert_entry(db: &mut impl DbAccessMut, public_id: &str) -> anyhow::Result<DbId> {
         Ok(db
             .exec_mut(
                 QueryBuilder::insert()

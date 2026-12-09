@@ -6,6 +6,8 @@
 //! A viewer limited to some libraries must not learn anything about releases in the others:
 //! not through filters, sort values, shuffles or lookups.
 
+use lyra_db::DbAccess;
+
 use std::collections::HashSet;
 
 use agdb::{
@@ -122,7 +124,7 @@ fn split() -> anyhow::Result<Split> {
 
 /// The ids a query finds, checked against the total its first page reports.
 fn found<C: super::pipeline::Catalog>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     query: &Query<C>,
 ) -> anyhow::Result<Vec<DbId>> {

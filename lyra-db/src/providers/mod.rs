@@ -3,10 +3,14 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    DbAccess,
+    DbAccessMut,
+};
+
 pub mod external_ids;
 
 use agdb::{
-    DbAny,
     DbElement,
     DbId,
     QueryBuilder,
@@ -56,7 +60,10 @@ pub fn get(db: &impl super::DbAccess) -> anyhow::Result<Vec<ProviderConfig>> {
     Ok(providers)
 }
 
-pub fn get_by_provider_id(db: &DbAny, provider_id: &str) -> anyhow::Result<Option<ProviderConfig>> {
+pub fn get_by_provider_id(
+    db: &impl DbAccess,
+    provider_id: &str,
+) -> anyhow::Result<Option<ProviderConfig>> {
     let providers: Vec<ProviderConfig> = db
         .exec(
             QueryBuilder::select()
@@ -75,7 +82,7 @@ pub fn get_by_provider_id(db: &DbAny, provider_id: &str) -> anyhow::Result<Optio
     Ok(providers.into_iter().next())
 }
 
-pub fn upsert(db: &mut DbAny, provider: &ProviderConfig) -> anyhow::Result<DbId> {
+pub fn upsert(db: &mut impl DbAccessMut, provider: &ProviderConfig) -> anyhow::Result<DbId> {
     let existing = get_by_provider_id(db, &provider.provider_id)?;
     let mut to_save = provider.clone();
     if let Some(ref e) = existing {
@@ -104,7 +111,7 @@ pub fn upsert(db: &mut DbAny, provider: &ProviderConfig) -> anyhow::Result<DbId>
 }
 
 /// Registers a provider at the end of the order unless it is already stored.
-pub fn register(db: &mut DbAny, provider_id: &str) -> anyhow::Result<()> {
+pub fn register(db: &mut impl DbAccessMut, provider_id: &str) -> anyhow::Result<()> {
     if get_by_provider_id(db, provider_id)?.is_some() {
         return Ok(());
     }
@@ -124,7 +131,7 @@ pub fn register(db: &mut DbAny, provider_id: &str) -> anyhow::Result<()> {
 /// Moves a provider to `position`, clamped to the end, and renumbers the rest
 /// without gaps. Returns `false` when the provider does not exist.
 pub fn move_to(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     provider_id: &str,
     position: u32,
 ) -> anyhow::Result<bool> {
@@ -153,7 +160,7 @@ pub fn move_to(
 
 /// Returns `false` when the provider does not exist.
 pub fn set_enabled(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     provider_id: &str,
     enabled: bool,
 ) -> anyhow::Result<bool> {
@@ -183,6 +190,7 @@ mod tests {
     use super::*;
     use crate::test_db::TestDb;
     use agdb::CountComparison;
+    use agdb::DbAny;
 
     fn new_test_db() -> anyhow::Result<DbAny> {
         Ok(TestDb::with_root_aliases(&["providers"])?.into_inner())
@@ -197,7 +205,7 @@ mod tests {
         }
     }
 
-    fn outgoing_edge_count(db: &DbAny, alias: &str) -> anyhow::Result<u64> {
+    fn outgoing_edge_count(db: &impl DbAccess, alias: &str) -> anyhow::Result<u64> {
         let from = db.exec(QueryBuilder::select().ids(alias).query())?.ids()[0];
         let qr = db.exec(
             QueryBuilder::search()
@@ -235,7 +243,7 @@ mod tests {
         Ok(())
     }
 
-    fn order(db: &DbAny) -> anyhow::Result<Vec<(String, u32)>> {
+    fn order(db: &impl DbAccess) -> anyhow::Result<Vec<(String, u32)>> {
         Ok(get(db)?
             .into_iter()
             .map(|provider| (provider.provider_id, provider.position))

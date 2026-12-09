@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::{
     BTreeMap,
     HashSet,
@@ -12,7 +14,6 @@ use agdb::DbId;
 use anyhow::Context;
 
 use crate::{
-    DbAccess,
     MetadataField,
     artists::ArtistType,
     genres,
@@ -198,7 +199,7 @@ pub fn normalize_value(
 
 impl FieldInput {
     /// The value this input names, finding or creating its genres and labels.
-    pub fn resolve(self, db: &mut impl DbAccess) -> anyhow::Result<FieldValue> {
+    pub fn resolve(self, db: &mut impl DbAccessMut) -> anyhow::Result<FieldValue> {
         Ok(match self {
             Self::Value(value) => value,
             Self::Genres(names) => FieldValue::Genres(genres::resolve_names(db, &names)?),
@@ -208,7 +209,10 @@ impl FieldInput {
 }
 
 /// Finds or creates the genres and labels `inputs` name.
-pub fn resolve_inputs(db: &mut impl DbAccess, inputs: FieldInputs) -> anyhow::Result<LayerFields> {
+pub fn resolve_inputs(
+    db: &mut impl DbAccessMut,
+    inputs: FieldInputs,
+) -> anyhow::Result<LayerFields> {
     inputs
         .into_iter()
         .map(|(field, input)| Ok((field, input.map(|input| input.resolve(db)).transpose()?)))

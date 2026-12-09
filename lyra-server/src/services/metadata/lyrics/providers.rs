@@ -6,6 +6,8 @@
 //! Lyrics provider dispatcher. Handlers MUST resolve cooldown / known-miss
 //! / known-instrumental without awaiting HTTP — they run sequentially.
 
+use lyra_db::DbAccess;
+
 use std::{
     sync::Arc,
     time::Duration,
@@ -258,7 +260,7 @@ pub(crate) async fn dispatch_for_track_identity(
         return Ok(LyricsDispatchOutcome::default());
     }
 
-    let providers = active_providers(&*STATE.db.read().await)?;
+    let providers = STATE.db.read(|db| active_providers(db))?;
     let provider_ids: Vec<Arc<str>> = {
         let registry = provider_registry().read_owned().await;
         providers
@@ -393,13 +395,12 @@ async fn call_lyrics_handler<C: RuntimeCalls>(
     } else {
         spec.timeout
     };
+    if STATE
+        .db
+        .read(|db| lyra_db::tracks::get_by_id(db, track_db_id))?
+        .is_none_or(|track| track.id != track_public_id)
     {
-        let db = STATE.db.read().await;
-        if lyra_db::tracks::get_by_id(&*db, track_db_id)?
-            .is_none_or(|track| track.id != track_public_id)
-        {
-            return Ok(None);
-        }
+        return Ok(None);
     }
     let request = MetadataRefreshRequest {
         handler: spec.handler,
@@ -508,23 +509,27 @@ async fn record_hit(
         }
     };
 
-    let mut db = STATE.db.write().await;
-    let current_track = lyra_db::tracks::get_by_id(&*db, track_db_id)?;
-    if current_track
-        .as_ref()
-        .is_none_or(|track| track.id != track_public_id)
-    {
-        tracing::debug!(
-            provider = provider_id,
-            track_db_id = track_db_id.0,
-            track_public_id,
-            "lyrics handler result dropped: track identity changed during dispatch"
-        );
-        return Ok(());
-    }
-    upload::upsert_plugin_lyrics(&mut db, track_db_id, lyrics_input, lyrics_id, provider_id)
-        .map_err(|err| anyhow::anyhow!("upsert_plugin_lyrics failed: {err}"))?;
-    Ok(())
+    STATE
+        .db
+        .write(|db| {
+            let current_track = lyra_db::tracks::get_by_id(db, track_db_id)?;
+            if current_track
+                .as_ref()
+                .is_none_or(|track| track.id != track_public_id)
+            {
+                tracing::debug!(
+                    provider = provider_id,
+                    track_db_id = track_db_id.0,
+                    track_public_id,
+                    "lyrics handler result dropped: track identity changed during dispatch"
+                );
+                return Ok(());
+            }
+            upload::upsert_plugin_lyrics(db, track_db_id, lyrics_input, lyrics_id, provider_id)
+                .map_err(|err| anyhow::anyhow!("upsert_plugin_lyrics failed: {err}"))?;
+            Ok(())
+        })
+        .await
 }
 
 fn require_matches(context: &LyricsTrackContext, require: &ProviderRequireSpec) -> bool {
@@ -560,24 +565,25 @@ async fn build_track_context(
     track_db_id: DbId,
     _now_ms: u64,
 ) -> Result<Option<(LyricsTrackContext, Vec<String>, LocalTrackContext, String)>> {
-    // Collect everything we need under one short read lock; defer all CPU-side
-    // shaping (string trimming, HashMap building) until after the lock drops
-    // so concurrent dispatches don't pin readers across owned-data work.
+    // Collect everything we need in one read; defer all CPU-side shaping
+    // (string trimming, HashMap building) until after it.
     let schemes = id_schemes().await;
-    let (track, artists, release, external_ids_raw, libraries) = {
-        let db = STATE.db.read().await;
-        let Some(track) = lyra_db::tracks::get_by_id(&db, track_db_id)? else {
+    let read = STATE.db.read(|db| -> Result<_> {
+        let Some(track) = lyra_db::tracks::get_by_id(db, track_db_id)? else {
             return Ok(None);
         };
-        let artists = lyra_db::artists::get(&db, track_db_id)?;
-        let release = lyra_db::releases::get_by_track(&db, track_db_id)?
+        let artists = lyra_db::artists::get(db, track_db_id)?;
+        let release = lyra_db::releases::get_by_track(db, track_db_id)?
             .into_iter()
             .next();
-        let external_ids_raw = lyra_db::providers::external_ids::get_for_entity(&db, track_db_id)?;
-        let libraries = lyra_db::libraries::get_for_entity(&db, track_db_id)
+        let external_ids_raw = lyra_db::providers::external_ids::get_for_entity(db, track_db_id)?;
+        let libraries = lyra_db::libraries::get_for_entity(db, track_db_id)
             .ok()
             .unwrap_or_default();
-        (track, artists, release, external_ids_raw, libraries)
+        Ok(Some((track, artists, release, external_ids_raw, libraries)))
+    })?;
+    let Some((track, artists, release, external_ids_raw, libraries)) = read else {
+        return Ok(None);
     };
 
     let primary_artist = artists
@@ -617,7 +623,7 @@ async fn build_track_context(
 /// Whether the track has lyrics a rescan leaves alone: manual or provider ones, or local ones
 /// with meaningful synced lines. Plain local text still asks the providers.
 fn has_lyrics(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     track_db_id: DbId,
     providers: &crate::services::providers::ActiveProviders,
     duration_ms: Option<u64>,
@@ -633,22 +639,21 @@ fn has_lyrics(
 
 /// `force_refresh = true` includes tracks that already have preferred lyrics.
 pub(crate) async fn rescan(force_refresh: bool, cancel: CancellationToken) -> Result<()> {
-    let track_ids: Vec<(DbId, String)> = {
-        let db = STATE.db.read().await;
-        let tracks: Vec<lyra_db::tracks::Track> = roots::members(&*db, Root::Tracks)?;
-        let providers = crate::services::providers::active_providers(&*db)?;
+    let track_ids: Vec<(DbId, String)> = STATE.db.read(|db| -> Result<_> {
+        let tracks: Vec<lyra_db::tracks::Track> = roots::members(db, Root::Tracks)?;
+        let providers = crate::services::providers::active_providers(db)?;
         let mut filtered = Vec::with_capacity(tracks.len());
         for track in tracks {
             let Some(track_db_id) = track.db_id.clone().map(DbId::from) else {
                 continue;
             };
-            if !force_refresh && has_lyrics(&db, track_db_id, &providers, track.duration_ms)? {
+            if !force_refresh && has_lyrics(db, track_db_id, &providers, track.duration_ms)? {
                 continue;
             }
             filtered.push((track_db_id, track.id));
         }
-        filtered
-    };
+        Ok(filtered)
+    })?;
 
     if track_ids.is_empty() {
         return Ok(());
@@ -695,6 +700,7 @@ mod tests {
         FakePluginDispatch,
         FakeResponse,
     };
+    use lyra_db::DbAccessMut;
 
     use tokio::sync::Semaphore;
 
@@ -824,17 +830,19 @@ mod tests {
     }
 
     async fn install_track_in_state_db(title: &str, artist: &str, duration_ms: u64) -> DbId {
-        let mut db = STATE.db.write().await;
-        let track_id = lyra_db::fixtures::insert_track(&mut db, title).expect("insert track");
-        let mut track = lyra_db::tracks::get_by_id(&db, track_id)
-            .expect("get_by_id")
-            .expect("track");
-        track.duration_ms = Some(duration_ms);
-        db.exec_mut(agdb::QueryBuilder::insert().element(&track).query())
-            .expect("update track");
-        let artist_id = lyra_db::fixtures::insert_artist(&mut db, artist).expect("insert artist");
-        lyra_db::fixtures::connect(&mut db, track_id, artist_id).expect("connect");
-        track_id
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let track_id = lyra_db::fixtures::insert_track(db, title)?;
+                let mut track = lyra_db::tracks::get_by_id(db, track_id)?.expect("track");
+                track.duration_ms = Some(duration_ms);
+                db.exec_mut(agdb::QueryBuilder::insert().element(&track).query())?;
+                let artist_id = lyra_db::fixtures::insert_artist(db, artist)?;
+                lyra_db::fixtures::connect(db, track_id, artist_id)?;
+                Ok(track_id)
+            })
+            .await
+            .expect("install track")
     }
 
     async fn initialize_test_runtime() -> anyhow::Result<Arc<FakePluginDispatch>> {
@@ -864,7 +872,10 @@ mod tests {
         provider_id: &str,
         handler: ProviderLyricsSpec,
     ) -> CancellationToken {
-        lyra_db::providers::register(&mut *STATE.db.write().await, provider_id)
+        STATE
+            .db
+            .write(|db| lyra_db::providers::register(db, provider_id))
+            .await
             .expect("register provider");
         let registry = provider_registry();
         let mut registry = registry.write().await;
@@ -883,7 +894,10 @@ mod tests {
         let track_id = install_track_in_state_db("Disabled Track", "Artist", 180_000).await;
         let callback = dispatch.add(FakeResponse::Error("upstream 503".to_string()));
         install_handler_for_test("disabled", handler(callback)).await;
-        lyra_db::providers::set_enabled(&mut *STATE.db.write().await, "disabled", false)?;
+        STATE
+            .db
+            .write(|db| lyra_db::providers::set_enabled(db, "disabled", false))
+            .await?;
 
         dispatch_for_track(track_id, true, TransitionWait::interactive()).await?;
         assert!(dispatch.calls(callback).is_empty());
@@ -953,12 +967,14 @@ mod tests {
         let track_id = install_track_in_state_db("Original", "Artist", 180_000).await;
         let callback = dispatch.add(miss());
         install_handler_for_test("snapshot", handler(callback)).await;
-        let mut original = {
-            let mut db = STATE.db.write().await;
-            let track = lyra_db::tracks::get_by_id(&*db, track_id)?.unwrap();
-            db.exec_mut(agdb::QueryBuilder::remove().ids(track_id).query())?;
-            track
-        };
+        let mut original = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let track = lyra_db::tracks::get_by_id(db, track_id)?.unwrap();
+                db.exec_mut(agdb::QueryBuilder::remove().ids(track_id).query())?;
+                Ok(track)
+            })
+            .await?;
 
         dispatch_for_track_identity(
             track_id,
@@ -970,13 +986,12 @@ mod tests {
         let original_public_id = original.id.clone();
         original.db_id = None;
         original.id = "replacement-public-id".into();
-        {
-            let mut db = STATE.db.write().await;
-            let replacement_id = db
-                .exec_mut(agdb::QueryBuilder::insert().element(&original).query())?
-                .ids()[0];
-            assert_eq!(replacement_id, track_id);
-        }
+        let replacement_id = STATE
+            .db
+            .write(|db| db.exec_mut(agdb::QueryBuilder::insert().element(&original).query()))
+            .await?
+            .ids()[0];
+        assert_eq!(replacement_id, track_id);
         let outcome = dispatch_for_track_identity(
             track_id,
             Some(&original_public_id),
@@ -1007,14 +1022,15 @@ mod tests {
         });
         dispatch.wait_for_calls(callback, 1).await;
         assert!(
-            STATE.db.get().try_write().is_ok(),
-            "handler must run with no database lock held"
+            STATE.db.get().try_writer().is_some(),
+            "handler must run with no write holding its turn"
         );
         release.add_permits(1);
         running.await??;
 
-        let db = STATE.db.read().await;
-        let lyrics = lyra_db::lyrics::get_visible_for_track(&*db, track_id, None)?;
+        let lyrics = STATE
+            .db
+            .read(|db| lyra_db::lyrics::get_visible_for_track(db, track_id, None))?;
         assert!(
             lyrics
                 .iter()
@@ -1039,35 +1055,38 @@ mod tests {
             dispatch_for_track(track_id, false, TransitionWait::interactive()).await
         });
         dispatch.wait_for_calls(callback, 1).await;
-        let replacement_public_id = {
-            let mut db = STATE.db.write().await;
-            let mut replacement = lyra_db::tracks::get_by_id(&*db, track_id)?
-                .ok_or_else(|| anyhow::anyhow!("original track missing"))?;
-            replacement.db_id = None;
-            replacement.id = "replacement-track-public-id".to_string();
-            replacement.track_title = "Replacement Track".to_string();
-            db.exec_mut(agdb::QueryBuilder::remove().ids(track_id).query())?;
-            let replacement_id = db
-                .exec_mut(agdb::QueryBuilder::insert().element(&replacement).query())?
-                .ids()[0];
-            assert_eq!(
-                replacement_id, track_id,
-                "test requires agdb to reuse the deleted track's numeric ID"
-            );
-            replacement.id
-        };
+        let replacement_public_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let mut replacement = lyra_db::tracks::get_by_id(db, track_id)?
+                    .ok_or_else(|| anyhow::anyhow!("original track missing"))?;
+                replacement.db_id = None;
+                replacement.id = "replacement-track-public-id".to_string();
+                replacement.track_title = "Replacement Track".to_string();
+                db.exec_mut(agdb::QueryBuilder::remove().ids(track_id).query())?;
+                let replacement_id = db
+                    .exec_mut(agdb::QueryBuilder::insert().element(&replacement).query())?
+                    .ids()[0];
+                assert_eq!(
+                    replacement_id, track_id,
+                    "test requires agdb to reuse the deleted track's numeric ID"
+                );
+                Ok(replacement.id)
+            })
+            .await?;
         release.add_permits(1);
         running.await??;
 
-        let db = STATE.db.read().await;
-        let current = lyra_db::tracks::get_by_id(&*db, track_id)?
-            .ok_or_else(|| anyhow::anyhow!("replacement track missing"))?;
-        assert_eq!(current.id, replacement_public_id);
-        assert!(
-            lyra_db::lyrics::get_visible_for_track(&*db, track_id, None)?.is_empty(),
-            "stale provider result must not be written to the replacement track"
-        );
-        Ok(())
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            let current = lyra_db::tracks::get_by_id(db, track_id)?
+                .ok_or_else(|| anyhow::anyhow!("replacement track missing"))?;
+            assert_eq!(current.id, replacement_public_id);
+            assert!(
+                lyra_db::lyrics::get_visible_for_track(db, track_id, None)?.is_empty(),
+                "stale provider result must not be written to the replacement track"
+            );
+            Ok(())
+        })
     }
 
     #[tokio::test]

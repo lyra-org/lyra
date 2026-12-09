@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::HashMap;
 
 #[cfg(feature = "docgen")]
@@ -97,13 +99,15 @@ async fn post_mix(
         })
         .collect();
 
-    // Hydrated under a guard of its own, so tracks deleted or hidden since the mix drop here.
-    let db = &*STATE.db.read().await;
-    let viewer = Viewer::user(db, principal.clone())?;
-    let tracks = filter_visible_tracks(db, &viewer, tracks)?;
-    let details = track_service::list_details_for_tracks(db, &viewer, includes.service, tracks)?;
-    let chains = TrackChains::of(db, details.iter().map(|detail| &detail.track))?;
-    let responses = route_tracks::track_responses(db, &principal, details, includes, &chains)?;
+    // Hydrated in a read of its own, so tracks deleted or hidden since the mix drop here.
+    let responses = STATE.db.read(|db| -> Result<_, AppError> {
+        let viewer = Viewer::user(db, principal.clone())?;
+        let tracks = filter_visible_tracks(db, &viewer, tracks)?;
+        let details =
+            track_service::list_details_for_tracks(db, &viewer, includes.service, tracks)?;
+        let chains = TrackChains::of(db, details.iter().map(|detail| &detail.track))?;
+        route_tracks::track_responses(db, &principal, details, includes, &chains)
+    })?;
     Ok(Json(
         responses
             .into_iter()
@@ -116,9 +120,9 @@ async fn post_mix(
 }
 
 /// Keeps the mixer's tracks that still exist under their public id and that the viewer sees,
-/// checked under the guard that hydrates them.
+/// checked in the read that hydrates them.
 fn filter_visible_tracks(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     tracks: Vec<lyra_db::Track>,
 ) -> anyhow::Result<Vec<lyra_db::Track>> {
@@ -243,48 +247,50 @@ mod tests {
 
     async fn catalog(_test_dir: &tempfile::TempDir) -> anyhow::Result<Catalog> {
         crate::plugins::testing::init_library_test_state(_test_dir.path().to_path_buf()).await?;
-        let (user_db_id, artist, hidden_track) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("mix-viewer")?)?;
-            let visible_library = insert_library(&mut db, "Visible Mix", "/tmp/lyra-visible-mix")?;
-            let hidden_library = insert_library(&mut db, "Hidden Mix", "/tmp/lyra-hidden-mix")?;
-            lyra_db::libraries::grant_access(
-                &mut *db,
-                user_db_id,
-                visible_library,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
+        let (user_db_id, artist, hidden_track) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("mix-viewer")?)?;
+                let visible_library = insert_library(db, "Visible Mix", "/tmp/lyra-visible-mix")?;
+                let hidden_library = insert_library(db, "Hidden Mix", "/tmp/lyra-hidden-mix")?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    user_db_id,
+                    visible_library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
 
-            let artist = insert_artist(&mut db, "Release Credit Mix Artist")?;
-            let visible_release = insert_release(&mut db, "Visible Mix Release")?;
-            let hidden_release = insert_release(&mut db, "Hidden Mix Release")?;
-            connect(&mut db, visible_library, visible_release)?;
-            connect(&mut db, hidden_library, hidden_release)?;
-            connect_artist(&mut db, visible_release, artist)?;
-            connect_artist(&mut db, hidden_release, artist)?;
+                let artist = insert_artist(db, "Release Credit Mix Artist")?;
+                let visible_release = insert_release(db, "Visible Mix Release")?;
+                let hidden_release = insert_release(db, "Hidden Mix Release")?;
+                connect(db, visible_library, visible_release)?;
+                connect(db, hidden_library, hidden_release)?;
+                connect_artist(db, visible_release, artist)?;
+                connect_artist(db, hidden_release, artist)?;
 
-            for index in 0..55 {
-                let track = insert_track(&mut db, &format!("Visible Track {index:02}"))?;
-                lyra_db::fixtures::link_track(&mut db, visible_release, track)?;
-            }
-            let mut hidden_track = None;
-            for index in 0..60 {
-                let track = insert_track(&mut db, &format!("Hidden Track {index:02}"))?;
-                lyra_db::fixtures::link_track(&mut db, hidden_release, track)?;
-                hidden_track.get_or_insert(track);
-            }
-            let public_id = |id| {
-                lyra_db::lookup::find_id_by_db_id(&*db, id)
-                    .map(|id| id.expect("entity has a public id"))
-            };
-            (
-                user_db_id,
-                public_id(artist)?,
-                public_id(hidden_track.expect("a hidden track"))?,
-            )
-        };
+                for index in 0..55 {
+                    let track = insert_track(db, &format!("Visible Track {index:02}"))?;
+                    lyra_db::fixtures::link_track(db, visible_release, track)?;
+                }
+                let mut hidden_track = None;
+                for index in 0..60 {
+                    let track = insert_track(db, &format!("Hidden Track {index:02}"))?;
+                    lyra_db::fixtures::link_track(db, hidden_release, track)?;
+                    hidden_track.get_or_insert(track);
+                }
+                let public_id = |id| {
+                    lyra_db::lookup::find_id_by_db_id(db, id)
+                        .map(|id| id.expect("entity has a public id"))
+                };
+                Ok((
+                    user_db_id,
+                    public_id(artist)?,
+                    public_id(hidden_track.expect("a hidden track"))?,
+                ))
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         Ok(Catalog {

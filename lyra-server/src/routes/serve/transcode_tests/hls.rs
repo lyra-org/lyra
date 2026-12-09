@@ -1033,28 +1033,37 @@ async fn store_file_length(
     track: Track,
     file_duration_ms: u64,
 ) -> anyhow::Result<()> {
-    let mut db = STATE.db.write().await;
-    let track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, library.id(track))?
-        .ok_or_else(|| anyhow::anyhow!("no track"))?;
-    let sources = db
-        .exec(
-            agdb::QueryBuilder::search()
-                .from(track_db_id)
-                .where_()
-                .neighbor()
-                .and()
-                .key("db_element_id")
-                .value("TrackSource")
-                .query(),
-        )?
-        .ids();
-    db.exec_mut(
-        agdb::QueryBuilder::insert()
-            .values_uniform([("file_duration_ms", file_duration_ms).into()])
-            .ids(sources)
-            .query(),
-    )?;
-    Ok(())
+    use lyra_db::{
+        DbAccess,
+        DbAccessMut,
+    };
+
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<()> {
+            let track_db_id = lyra_db::lookup::find_node_id_by_id(db, library.id(track))?
+                .ok_or_else(|| anyhow::anyhow!("no track"))?;
+            let sources = db
+                .exec(
+                    agdb::QueryBuilder::search()
+                        .from(track_db_id)
+                        .where_()
+                        .neighbor()
+                        .and()
+                        .key("db_element_id")
+                        .value("TrackSource")
+                        .query(),
+                )?
+                .ids();
+            db.exec_mut(
+                agdb::QueryBuilder::insert()
+                    .values_uniform([("file_duration_ms", file_duration_ms).into()])
+                    .ids(sources)
+                    .query(),
+            )?;
+            Ok(())
+        })
+        .await
 }
 
 /// A file found shorter than its stored length is encoded filled out to it, so each segment its

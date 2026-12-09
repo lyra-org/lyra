@@ -99,7 +99,7 @@ pub struct Catalog {
 }
 
 /// Reads in parallel: the reads share `db` and agdb reads take it by reference.
-pub fn read(db: &(impl DbAccess + Sync)) -> anyhow::Result<Catalog> {
+pub fn read(db: &impl DbAccess) -> anyhow::Result<Catalog> {
     std::thread::scope(|scope| {
         let tracks = scope.spawn(|| nodes(db, roots::member_ids(db, Root::Tracks)?, "Track"));
         let release_edges = scope.spawn(|| member_edges(db, Root::Releases));
@@ -309,11 +309,7 @@ fn library_ids(db: &impl DbAccess) -> anyhow::Result<Vec<DbId>> {
 
 /// The `kind` nodes among `ids`, with their values. Reading the ids first and their values by id
 /// costs a fraction of a search that selects values as it filters.
-fn nodes(
-    db: &(impl DbAccess + Sync),
-    mut ids: Vec<DbId>,
-    kind: &str,
-) -> anyhow::Result<Vec<DbElement>> {
+fn nodes(db: &impl DbAccess, mut ids: Vec<DbId>, kind: &str) -> anyhow::Result<Vec<DbElement>> {
     ids.sort_unstable();
     Ok(select(db, ids)?
         .into_iter()
@@ -322,7 +318,7 @@ fn nodes(
 }
 
 /// The elements `ids`, with their values, read in ordered chunks across threads.
-fn select(db: &(impl DbAccess + Sync), ids: Vec<DbId>) -> anyhow::Result<Vec<DbElement>> {
+fn select(db: &impl DbAccess, ids: Vec<DbId>) -> anyhow::Result<Vec<DbElement>> {
     const CHUNK: usize = 8_192;
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -381,7 +377,7 @@ fn triples(edges: Vec<DbElement>) -> Vec<(DbId, DbId, DbId)> {
 
 /// The credits among `edges`, given as `(edge, from, to)`, that lead to one of `artists`.
 fn credit_edges(
-    db: &(impl DbAccess + Sync),
+    db: &impl DbAccess,
     edges: &[(DbId, DbId, DbId)],
     artists: &HashSet<DbId>,
 ) -> anyhow::Result<Vec<CatalogCredit>> {

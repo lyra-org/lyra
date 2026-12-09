@@ -73,19 +73,22 @@ impl LabelsModule {
             return Ok(None);
         }
         let db = crate::plugins::db::get(&vm)?;
-        let mut db = db.write().await;
-        if !caller.manages_libraries_now(&db)? {
-            return Ok(None);
-        }
-        let label_id = lyra_db::labels::resolve(
-            &mut db,
-            &ResolveLabel {
-                name: &request.name,
-                external_id: request.external_id_ref(),
-            },
-        )
-        .map_err(crate::plugins::runtime_error)?;
-        ids::public_id(&*db, label_id).map(Some)
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                if !caller.manages_libraries_now(db)? {
+                    return Ok(None);
+                }
+                let label_id = lyra_db::labels::resolve(
+                    db,
+                    &ResolveLabel {
+                        name: &request.name,
+                        external_id: request.external_id_ref(),
+                    },
+                )
+                .map_err(crate::plugins::runtime_error)?;
+                Ok(ids::public_id(db, label_id).map(Some)?)
+            })
+            .await?)
     }
 
     #[harmony(returns(Option<LabelInfo>))]
@@ -93,13 +96,14 @@ impl LabelsModule {
         label_id: String,
         #[context] db: Db,
     ) -> luau::runtime::Result<Option<luau::OwnedTable>> {
-        let db = db.read().await;
-        let Some(label_id) = ids::db_id(&*db, &label_id)? else {
-            return Ok(None);
-        };
-        let label =
-            lyra_db::labels::get_by_id(&db, label_id).map_err(crate::plugins::runtime_error)?;
-        Ok(label.map(label_info_table))
+        db.read(|db| {
+            let Some(label_id) = ids::db_id(db, &label_id)? else {
+                return Ok(None);
+            };
+            let label =
+                lyra_db::labels::get_by_id(db, label_id).map_err(crate::plugins::runtime_error)?;
+            Ok(label.map(label_info_table))
+        })
     }
 
     #[harmony(
@@ -110,16 +114,17 @@ impl LabelsModule {
         release_ids: UniqueIds,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let (db, viewer) = db.read().await?;
-        let releases = Resolved::of(&*db, release_ids.0)?;
-        let readable = viewer.visible(&db, releases.db_ids().to_vec())?;
-        let labels = lyra_db::labels::get_for_releases_many(&db, &readable)
-            .map_err(crate::plugins::runtime_error)?;
-        Ok(releases.keyed(
-            labels
-                .into_iter()
-                .map(|(release_id, labels)| (release_id, label_release_array(labels))),
-        ))
+        db.read(|db, viewer| {
+            let releases = Resolved::of(db, release_ids.0)?;
+            let readable = viewer.visible(db, releases.db_ids().to_vec())?;
+            let labels = lyra_db::labels::get_for_releases_many(db, &readable)
+                .map_err(crate::plugins::runtime_error)?;
+            Ok(releases.keyed(
+                labels
+                    .into_iter()
+                    .map(|(release_id, labels)| (release_id, label_release_array(labels))),
+            ))
+        })
     }
 
     #[harmony(
@@ -130,15 +135,16 @@ impl LabelsModule {
         label_id: String,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let (db, viewer) = db.read().await?;
-        let Some(label_id) = ids::db_id(&*db, &label_id)? else {
-            return Ok(luau::OwnedTable::new());
-        };
-        let release_ids = lyra_db::labels::get_releases(&db, label_id)?;
-        let release_ids = viewer
-            .visible(&db, release_ids)
-            .map_err(crate::plugins::runtime_error)?;
-        ids::public_id_list(&*db, &release_ids)
+        db.read(|db, viewer| {
+            let Some(label_id) = ids::db_id(db, &label_id)? else {
+                return Ok(luau::OwnedTable::new());
+            };
+            let release_ids = lyra_db::labels::get_releases(db, label_id)?;
+            let release_ids = viewer
+                .visible(db, release_ids)
+                .map_err(crate::plugins::runtime_error)?;
+            ids::public_id_list(db, &release_ids)
+        })
     }
 
     #[harmony(
@@ -149,14 +155,16 @@ impl LabelsModule {
         label_ids: UniqueIds,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let (db, viewer) = db.read().await?;
-        let labels = Resolved::of(&*db, label_ids.0)?;
-        let mut releases = Vec::new();
-        for (label_id, release_ids) in lyra_db::labels::get_releases_many(&db, labels.db_ids())? {
-            let release_ids = viewer.visible(&db, release_ids)?;
-            releases.push((label_id, ids::public_id_list(&*db, &release_ids)?));
-        }
-        Ok(labels.keyed(releases))
+        db.read(|db, viewer| {
+            let labels = Resolved::of(db, label_ids.0)?;
+            let mut releases = Vec::new();
+            for (label_id, release_ids) in lyra_db::labels::get_releases_many(db, labels.db_ids())?
+            {
+                let release_ids = viewer.visible(db, release_ids)?;
+                releases.push((label_id, ids::public_id_list(db, &release_ids)?));
+            }
+            Ok(labels.keyed(releases))
+        })
     }
 }
 

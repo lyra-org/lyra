@@ -3,15 +3,17 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::{
+    DbAccess,
+    Writer,
+};
+
 use std::collections::{
     HashMap,
     HashSet,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use serde::{
     Deserialize,
     Serialize,
@@ -47,6 +49,7 @@ pub(crate) use reported::{
     report_reported_playback,
 };
 pub(crate) use reporting::{
+    WrittenReport,
     cleanup_evicted_playbacks,
     pause_disconnected_connection,
 };
@@ -291,10 +294,10 @@ fn require_play_creates_no_playback(
 /// has a playback created with the same play gets [`PlaybackError::AlreadyCreated`], before the
 /// queue or the playback limit is checked.
 pub(crate) fn create_playback(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     principal: &Principal,
     request: CreatePlaybackRequest,
-) -> Result<PlaybackUpdate, PlaybackError> {
+) -> Result<WrittenReport, PlaybackError> {
     let CreatePlaybackRequest {
         id,
         play_id,
@@ -304,14 +307,14 @@ pub(crate) fn create_playback(
         now_ms,
         reporting_connection,
     } = request;
-    let transition = db.transaction_mut(|t| {
-        let user_db_id = principal.require(t).map_err(anyhow::Error::from)?;
-        require_play_creates_no_playback(t, user_db_id, &play_id)?;
+    let transition = {
+        let user_db_id = principal.require(db).map_err(anyhow::Error::from)?;
+        require_play_creates_no_playback(db, user_db_id, &play_id)?;
         let ValidatedQueue {
             snapshot,
             current_track_db_id,
-        } = validate_queue(t, principal, queue)?;
-        if lyra_db::playbacks::count_for_user_up_to_limit(t, user_db_id)?
+        } = validate_queue(db, principal, queue)?;
+        if lyra_db::playbacks::count_for_user_up_to_limit(db, user_db_id)?
             >= lyra_db::playbacks::MAX_PLAYBACKS_PER_USER
         {
             return Err(PlaybackError::LimitReached);
@@ -331,8 +334,8 @@ pub(crate) fn create_playback(
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
-        let session = playback_sessions::start_playback_in_transaction(
-            t,
+        let session = playback_sessions::start_playback(
+            db,
             playback_sessions::StartPlaybackRequest {
                 play_id,
                 track_db_id: current_track_db_id,
@@ -345,30 +348,25 @@ pub(crate) fn create_playback(
             },
         )?;
         let playback_db_id = lyra_db::playbacks::insert(
-            t,
+            db,
             &playback,
             user_db_id,
             session.playback.playback_session_id,
         )?;
         playback.db_id = Some(playback_db_id);
-        Ok::<_, PlaybackError>(reporting::Transition {
+        reporting::Transition {
             playback,
             session,
             displaced_session: None,
-        })
-    })?;
-    Ok(reporting::finish(
-        db,
-        transition,
-        reporting_connection.as_ref(),
-        now_ms,
-    ))
+        }
+    };
+    Ok(WrittenReport::new(transition, reporting_connection, now_ms))
 }
 
 pub(crate) fn report_progress(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     request: ReportProgressRequest,
-) -> Result<PlaybackUpdate, PlaybackError> {
+) -> Result<WrittenReport, PlaybackError> {
     let ReportProgressRequest {
         playback_db_id,
         play_id,
@@ -382,12 +380,12 @@ pub(crate) fn report_progress(
         reporting_connection,
     } = request;
 
-    let transition = db.transaction_mut(|t| {
-        if lyra_db::playbacks::get_owner_id(t, playback_db_id)? != Some(user_db_id) {
+    let transition = {
+        if lyra_db::playbacks::get_owner_id(db, playback_db_id)? != Some(user_db_id) {
             return Err(PlaybackError::NotFound);
         }
         let mut playback =
-            lyra_db::playbacks::get_by_id(t, playback_db_id)?.ok_or(PlaybackError::NotFound)?;
+            lyra_db::playbacks::get_by_id(db, playback_db_id)?.ok_or(PlaybackError::NotFound)?;
         let current_revision = playback
             .queue()
             .ok_or(PlaybackError::QueueUnavailable)?
@@ -399,11 +397,12 @@ pub(crate) fn report_progress(
             });
         }
         let queue = queue_from_playback(&playback)?;
-        if require_full_queue_access && !tracks_accessible_to_user(t, user_db_id, &queue.track_ids)?
+        if require_full_queue_access
+            && !tracks_accessible_to_user(db, user_db_id, &queue.track_ids)?
         {
             return Err(PlaybackError::NotFound);
         }
-        if lyra_db::lookup::find_node_id_by_id(t, queue.current_track_id())?
+        if lyra_db::lookup::find_node_id_by_id(db, queue.current_track_id())?
             != Some(current_track_db_id)
         {
             return Err(PlaybackError::Internal(anyhow::anyhow!(
@@ -412,8 +411,8 @@ pub(crate) fn report_progress(
             )));
         }
 
-        let current = match lyra_db::playbacks::get_current_session_id(t, playback_db_id)? {
-            Some(session_id) => lyra_db::playback_sessions::get_by_id(t, session_id)?
+        let current = match lyra_db::playbacks::get_current_session_id(db, playback_db_id)? {
+            Some(session_id) => lyra_db::playback_sessions::get_by_id(db, session_id)?
                 .map(|session| (session_id, session)),
             None => None,
         };
@@ -426,9 +425,9 @@ pub(crate) fn report_progress(
                 ));
             }
             Some((session_id, current)) if saved::is_saved_session(&current) => {
-                lyra_db::playback_sessions::delete(t, session_id)?;
+                lyra_db::playback_sessions::delete(db, session_id)?;
                 let session = start_progress_session(
-                    t,
+                    db,
                     &play_id,
                     current_track_db_id,
                     user_db_id,
@@ -437,7 +436,7 @@ pub(crate) fn report_progress(
                     now_ms,
                 )?;
                 lyra_db::playbacks::link_current_session(
-                    t,
+                    db,
                     playback_db_id,
                     session.playback.playback_session_id,
                     now_ms,
@@ -445,8 +444,8 @@ pub(crate) fn report_progress(
                 (session, None)
             }
             Some((_, current)) if current.play_id == play_id => {
-                let session = playback_sessions::report_playback_in_transaction(
-                    t,
+                let session = playback_sessions::report_playback(
+                    db,
                     playback_sessions::ReportPlaybackRequest {
                         user_db_id,
                         mutation,
@@ -461,7 +460,7 @@ pub(crate) fn report_progress(
                         playback.id
                     )));
                 }
-                lyra_db::playbacks::touch(t, playback_db_id, now_ms)?;
+                lyra_db::playbacks::touch(db, playback_db_id, now_ms)?;
                 (session, None)
             }
             current => {
@@ -469,14 +468,12 @@ pub(crate) fn report_progress(
                     Some((session_id, current)) => Some(DetachedSession {
                         playback_session_id: session_id,
                         playback_session_public_id: current.id.clone(),
-                        update: playback_sessions::pause_playback_in_transaction(
-                            t, current, user_db_id, now_ms,
-                        )?,
+                        update: playback_sessions::pause_playback(db, current, user_db_id, now_ms)?,
                     }),
                     None => None,
                 };
                 let session = start_progress_session(
-                    t,
+                    db,
                     &play_id,
                     current_track_db_id,
                     user_db_id,
@@ -485,7 +482,7 @@ pub(crate) fn report_progress(
                     now_ms,
                 )?;
                 lyra_db::playbacks::link_current_session(
-                    t,
+                    db,
                     playback_db_id,
                     session.playback.playback_session_id,
                     now_ms,
@@ -495,23 +492,18 @@ pub(crate) fn report_progress(
         };
 
         playback.updated_at_ms = now_ms;
-        Ok::<_, PlaybackError>(reporting::Transition {
+        reporting::Transition {
             playback,
             session,
             displaced_session,
-        })
-    })?;
-    Ok(reporting::finish(
-        db,
-        transition,
-        reporting_connection.as_ref(),
-        now_ms,
-    ))
+        }
+    };
+    Ok(WrittenReport::new(transition, reporting_connection, now_ms))
 }
 
 /// Starts the session of a play a progress report begins, playing unless it says otherwise.
 fn start_progress_session(
-    t: &mut impl lyra_db::DbAccess,
+    t: &mut impl lyra_db::OutsideCatalogMut,
     play_id: &str,
     track_db_id: DbId,
     user_db_id: DbId,
@@ -529,7 +521,7 @@ fn start_progress_session(
             ),
         ));
     }
-    Ok(playback_sessions::start_playback_in_transaction(
+    Ok(playback_sessions::start_playback(
         t,
         playback_sessions::StartPlaybackRequest {
             play_id: play_id.to_string(),
@@ -548,9 +540,9 @@ fn start_progress_session(
 }
 
 pub(crate) fn compensate_failed_handoff_progress(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     request: CompensateProgressRequest,
-) -> Result<Option<PlaybackUpdate>, PlaybackError> {
+) -> Result<Option<WrittenReport>, PlaybackError> {
     let CompensateProgressRequest {
         playback_db_id,
         playback_public_id,
@@ -568,46 +560,44 @@ pub(crate) fn compensate_failed_handoff_progress(
         playback_session_id,
         &expected_session.id,
         || {
-            db.transaction_mut(|t| {
-                let Some(mut playback) = current_handoff_playback(
-                    t,
-                    playback_db_id,
-                    &playback_public_id,
-                    queue_revision,
-                    user_db_id,
-                    &expected_session,
-                )?
-                else {
-                    return Ok::<_, PlaybackError>(None);
-                };
-                if !matches!(
-                    expected_session.state,
-                    lyra_db::PlaybackState::Playing | lyra_db::PlaybackState::Buffering
-                ) {
-                    return Ok(None);
-                }
-                let Some(session) = playback_sessions::pause_playback_in_transaction(
-                    t,
-                    expected_session.clone(),
-                    user_db_id,
-                    now_ms,
-                )?
-                else {
-                    return Ok(None);
-                };
-                playback.updated_at_ms = session.playback.playback.updated_at_ms;
-                lyra_db::playbacks::touch(t, playback_db_id, playback.updated_at_ms)?;
-                Ok(Some(reporting::Transition {
-                    playback,
-                    session,
-                    displaced_session: None,
-                }))
-            })
+            let Some(mut playback) = current_handoff_playback(
+                db,
+                playback_db_id,
+                &playback_public_id,
+                queue_revision,
+                user_db_id,
+                &expected_session,
+            )?
+            else {
+                return Ok::<_, PlaybackError>(None);
+            };
+            if !matches!(
+                expected_session.state,
+                lyra_db::PlaybackState::Playing | lyra_db::PlaybackState::Buffering
+            ) {
+                return Ok(None);
+            }
+            let Some(session) = playback_sessions::pause_playback(
+                db,
+                expected_session.clone(),
+                user_db_id,
+                now_ms,
+            )?
+            else {
+                return Ok(None);
+            };
+            playback.updated_at_ms = session.playback.playback.updated_at_ms;
+            lyra_db::playbacks::touch(db, playback_db_id, playback.updated_at_ms)?;
+            Ok(Some(reporting::Transition {
+                playback,
+                session,
+                displaced_session: None,
+            }))
         },
     ) else {
         return Ok(None);
     };
-    Ok(compensated?.map(|transition| reporting::finish(db, transition, None, now_ms)))
+    Ok(compensated?.map(|transition| WrittenReport::new(transition, None, now_ms)))
 }
 
 pub(crate) fn current_handoff_playback(
@@ -691,7 +681,7 @@ fn get_current_session(
 }
 
 fn detail_from_playback(
-    db: &DbAny,
+    db: &impl DbAccess,
     playback: lyra_db::playbacks::Playback,
 ) -> Result<PlaybackDetail, PlaybackError> {
     let playback_db_id = playback
@@ -716,7 +706,7 @@ fn detail_from_playback(
 }
 
 pub(crate) fn get_owned_detail(
-    db: &DbAny,
+    db: &impl DbAccess,
     playback_db_id: DbId,
     user_db_id: DbId,
     now_ms: u64,
@@ -741,7 +731,7 @@ pub(crate) fn get_owned_detail(
 }
 
 pub(crate) fn get_visible_detail(
-    db: &DbAny,
+    db: &impl DbAccess,
     playback_db_id: DbId,
     principal: &Principal,
     now_ms: u64,
@@ -765,7 +755,7 @@ pub(crate) fn get_visible_detail(
 }
 
 pub(crate) fn get_owned_projection(
-    db: &DbAny,
+    db: &impl DbAccess,
     playback_db_id: DbId,
     user_db_id: DbId,
     now_ms: u64,
@@ -790,7 +780,7 @@ pub(crate) fn get_owned_projection(
 }
 
 pub(crate) fn list_visible_projections(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     active_only: bool,
     now_ms: u64,
@@ -805,7 +795,7 @@ pub(crate) fn list_visible_projections(
 
 /// [`list_visible_projections`], each with the database id of its current track session.
 pub(crate) fn list_visible_projections_with_current(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     active_only: bool,
     now_ms: u64,
@@ -818,7 +808,7 @@ pub(crate) fn list_visible_projections_with_current(
 /// the viewer can't see leaves out the playback, except the viewer's own queue-backed playback,
 /// which is kept without its current session.
 pub(crate) fn list_projections_with_current(
-    db: &DbAny,
+    db: &impl DbAccess,
     owner_db_id: DbId,
     viewer_db_id: DbId,
     active_only: bool,
@@ -1227,34 +1217,40 @@ pub(crate) fn plan_handoff_queue(
 }
 
 impl HandoffPlan {
-    /// Stores the planned playable queue, under the guard the plan was checked under. When it drops
-    /// the current track, that track's play is paused and detached as any queue replacement leaves
-    /// it, and the target starts a new play.
-    pub(crate) fn commit(self, db: &mut DbAny) -> Result<HandoffQueue, PlaybackError> {
-        let Some(playable) = self.playable else {
-            return Ok(HandoffQueue {
-                revision: self.revision,
-                play_id: self.play_id,
-                pruned: None,
-            });
-        };
-        let replaced = replace_queue(
-            db,
-            self.playback_db_id,
-            self.user_db_id,
-            self.revision,
-            playable,
-            self.now_ms,
-        )?;
-        Ok(HandoffQueue {
-            revision: replaced
-                .playback
-                .queue()
-                .ok_or(PlaybackError::QueueUnavailable)?
-                .revision,
-            play_id: self.play_id.filter(|_| replaced.detached_session.is_none()),
-            pruned: Some(replaced),
-        })
+    /// Stores the planned playable queue with `writer`, the turn the plan was checked under. When
+    /// it drops the current track, that track's play is paused and detached as any queue
+    /// replacement leaves it, and the target starts a new play.
+    pub(crate) fn commit(self, writer: &mut Writer) -> Result<HandoffQueue, PlaybackError> {
+        let handoff = writer.write_outside_catalog(|db| {
+            let Some(playable) = self.playable else {
+                return Ok(HandoffQueue {
+                    revision: self.revision,
+                    play_id: self.play_id,
+                    pruned: None,
+                });
+            };
+            let replaced = replace_queue(
+                db,
+                self.playback_db_id,
+                self.user_db_id,
+                self.revision,
+                playable,
+                self.now_ms,
+            )?;
+            Ok::<_, PlaybackError>(HandoffQueue {
+                revision: replaced
+                    .playback
+                    .queue()
+                    .ok_or(PlaybackError::QueueUnavailable)?
+                    .revision,
+                play_id: self.play_id.filter(|_| replaced.detached_session.is_none()),
+                pruned: Some(replaced),
+            })
+        })?;
+        if let Some(replaced) = &handoff.pruned {
+            replaced.announce_recorded_listen();
+        }
+        Ok(handoff)
     }
 }
 
@@ -1279,6 +1275,16 @@ pub(crate) struct ReplaceQueueUpdate {
     pub(crate) detached_session: Option<DetachedSession>,
 }
 
+impl ReplaceQueueUpdate {
+    /// Announces the listen detaching the current session recorded, if any; call right after
+    /// commit.
+    pub(crate) fn announce_recorded_listen(&self) {
+        if let Some(detached) = &self.detached_session {
+            detached.announce_recorded_listen();
+        }
+    }
+}
+
 fn replace_error(error: lyra_db::playbacks::ReplaceQueueError) -> PlaybackError {
     match error {
         lyra_db::playbacks::ReplaceQueueError::NotFound => PlaybackError::NotFound,
@@ -1301,7 +1307,7 @@ fn replace_error(error: lyra_db::playbacks::ReplaceQueueError) -> PlaybackError 
 }
 
 pub(crate) fn replace_queue(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     playback_db_id: DbId,
     user_db_id: DbId,
     expected_revision: u64,
@@ -1312,42 +1318,43 @@ pub(crate) fn replace_queue(
         snapshot,
         current_track_db_id,
     } = queue;
-    let (playback, detached_session) = db.transaction_mut(|t| {
-        if lyra_db::playbacks::get_owner_id(t, playback_db_id)? != Some(user_db_id) {
+    let (playback, detached_session) = {
+        if lyra_db::playbacks::get_owner_id(db, playback_db_id)? != Some(user_db_id) {
             return Err(PlaybackError::NotFound);
         }
-        let raw_session_id = lyra_db::playbacks::get_current_session_id(t, playback_db_id)?;
+        let raw_session_id = lyra_db::playbacks::get_current_session_id(db, playback_db_id)?;
         let clear_current_session = match raw_session_id {
             Some(session_id) => {
-                lyra_db::playback_sessions::get_track_id(t, session_id)?
+                lyra_db::playback_sessions::get_track_id(db, session_id)?
                     != Some(current_track_db_id)
-                    || lyra_db::playback_sessions::get_user_id(t, session_id)? != Some(user_db_id)
+                    || lyra_db::playback_sessions::get_user_id(db, session_id)? != Some(user_db_id)
             }
             None => false,
         };
         let detached_session = if clear_current_session {
             match raw_session_id {
-                Some(session_id) => match lyra_db::playback_sessions::get_by_id(t, session_id)? {
+                Some(session_id) => match lyra_db::playback_sessions::get_by_id(db, session_id)? {
                     Some(session) if saved::is_saved_session(&session) => {
-                        lyra_db::playback_sessions::delete(t, session_id)?;
+                        lyra_db::playback_sessions::delete(db, session_id)?;
                         None
                     }
                     Some(session) => {
-                        let update = if lyra_db::playback_sessions::get_user_id(t, session_id)?
+                        let update = if lyra_db::playback_sessions::get_user_id(db, session_id)?
                             != Some(user_db_id)
                         {
                             None
-                        } else if lyra_db::playback_sessions::get_track_id(t, session_id)?.is_some()
+                        } else if lyra_db::playback_sessions::get_track_id(db, session_id)?
+                            .is_some()
                         {
-                            playback_sessions::pause_playback_in_transaction(
-                                t,
+                            playback_sessions::pause_playback(
+                                db,
                                 session.clone(),
                                 user_db_id,
                                 now_ms,
                             )?
                         } else {
-                            playback_sessions::pause_trackless_playback_in_transaction(
-                                t,
+                            playback_sessions::pause_trackless_playback(
+                                db,
                                 session.clone(),
                                 user_db_id,
                                 now_ms,
@@ -1367,8 +1374,8 @@ pub(crate) fn replace_queue(
         } else {
             None
         };
-        let playback = lyra_db::playbacks::replace_queue_in_transaction(
-            t,
+        let playback = lyra_db::playbacks::replace_queue(
+            db,
             playback_db_id,
             lyra_db::playbacks::QueueReplacement {
                 expected_revision,
@@ -1382,11 +1389,8 @@ pub(crate) fn replace_queue(
             },
         )
         .map_err(replace_error)?;
-        Ok::<_, PlaybackError>((playback, detached_session))
-    })?;
-    if let Some(detached) = &detached_session {
-        detached.announce_recorded_listen();
-    }
+        (playback, detached_session)
+    };
     Ok(ReplaceQueueUpdate {
         playback,
         detached_session,
@@ -1397,47 +1401,112 @@ pub(crate) fn replace_queue(
 mod tests {
     use super::*;
     use agdb::QueryBuilder;
+    use lyra_db::DbAccessMut;
     use lyra_db::fixtures::{
         insert_track,
         test_user,
     };
     use lyra_db::test_db::new_test_db;
-    use std::cell::Cell;
+    use std::sync::atomic::{
+        AtomicUsize,
+        Ordering,
+    };
+
+    /// A test database shared as the server shares its own. Read or written directly, each write
+    /// is its own commit, as on a database no [`lyra_db::DbAsync`] shares.
+    pub(super) struct SharedTestDb(lyra_db::DbAsync);
+
+    impl SharedTestDb {
+        pub(super) fn new() -> anyhow::Result<Self> {
+            Ok(Self(lyra_db::DbAsync::new(new_test_db()?)))
+        }
+
+        /// The turn to write, which no other write of a test holds.
+        pub(super) fn writer(&self) -> Writer {
+            self.0
+                .try_writer()
+                .expect("a test writes one write at a time")
+        }
+
+        /// Runs `write` as one write keeping the turn, then `finish` with what it wrote and the
+        /// turn.
+        pub(super) fn write_then<T, U>(
+            &self,
+            write: impl FnOnce(&mut lyra_db::DbWrite<'_, '_>) -> Result<T, PlaybackError>,
+            finish: impl FnOnce(T, &mut Writer) -> U,
+        ) -> Result<U, PlaybackError> {
+            let mut writer = self.writer();
+            let written = writer.write(write)?;
+            Ok(finish(written, &mut writer))
+        }
+    }
+
+    impl lyra_db::DbAccess for SharedTestDb {
+        fn exec_wrapped(
+            &self,
+            query: &mut dyn lyra_db::WrappedQuery,
+        ) -> Result<agdb::QueryResult, agdb::DbError> {
+            self.0.read(|db| db.exec_wrapped(query))
+        }
+    }
+
+    impl DbAccessMut for SharedTestDb {
+        fn exec_mut<T: agdb::QueryMut>(
+            &mut self,
+            query: T,
+        ) -> Result<agdb::QueryResult, agdb::DbError> {
+            self.writer().write(|db| db.exec_mut(query))
+        }
+    }
+
+    fn create(
+        db: &SharedTestDb,
+        principal: &Principal,
+        request: CreatePlaybackRequest,
+    ) -> Result<PlaybackUpdate, PlaybackError> {
+        db.write_then(
+            |db| create_playback(db, principal, request),
+            WrittenReport::finish,
+        )
+    }
+
+    fn report(
+        db: &SharedTestDb,
+        request: ReportProgressRequest,
+    ) -> Result<PlaybackUpdate, PlaybackError> {
+        db.write_then(|db| report_progress(db, request), WrittenReport::finish)
+    }
 
     struct CountingDb<'a> {
-        db: &'a DbAny,
-        reads: Cell<usize>,
+        db: &'a dyn lyra_db::DbAccess,
+        reads: AtomicUsize,
     }
 
     impl CountingDb<'_> {
-        fn new(db: &DbAny) -> CountingDb<'_> {
+        fn new(db: &dyn lyra_db::DbAccess) -> CountingDb<'_> {
             CountingDb {
                 db,
-                reads: Cell::new(0),
+                reads: AtomicUsize::new(0),
             }
         }
 
         fn reads(&self) -> usize {
-            self.reads.get()
+            self.reads.load(Ordering::Relaxed)
         }
     }
 
     impl lyra_db::DbAccess for CountingDb<'_> {
-        fn exec<T: agdb::Query>(&self, query: T) -> Result<agdb::QueryResult, agdb::DbError> {
-            self.reads.set(self.reads.get() + 1);
-            self.db.exec(query)
-        }
-
-        fn exec_mut<T: agdb::QueryMut>(
-            &mut self,
-            _query: T,
+        fn exec_wrapped(
+            &self,
+            query: &mut dyn lyra_db::WrappedQuery,
         ) -> Result<agdb::QueryResult, agdb::DbError> {
-            unreachable!("queue validation is read-only")
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.db.exec_wrapped(query)
         }
     }
 
-    fn setup() -> anyhow::Result<(DbAny, DbId, DbId, DbId, String, String)> {
-        let mut db = new_test_db()?;
+    fn setup() -> anyhow::Result<(SharedTestDb, DbId, DbId, DbId, String, String)> {
+        let mut db = SharedTestDb::new()?;
         let user_db_id = lyra_db::users::create(&mut db, &test_user("durable-playback")?)?;
         let first_track_db_id = insert_track(&mut db, "First")?;
         let second_track_db_id = insert_track(&mut db, "Second")?;
@@ -1455,7 +1524,7 @@ mod tests {
         ))
     }
 
-    fn make_admin(db: &mut DbAny, user_db_id: DbId) -> anyhow::Result<()> {
+    fn make_admin(db: &mut impl DbAccessMut, user_db_id: DbId) -> anyhow::Result<()> {
         lyra_db::roles::ensure_builtin_roles(db)?;
         lyra_db::roles::ensure_user_has_role(db, user_db_id, lyra_db::roles::BUILTIN_ADMIN_ROLE)
     }
@@ -1463,7 +1532,7 @@ mod tests {
     /// A listener granted one library, with two of its tracks and one track of a library they
     /// aren't granted.
     struct ScopedListener {
-        db: DbAny,
+        db: SharedTestDb,
         user_db_id: DbId,
         visible_library_id: String,
         tracks: [(DbId, String); 2],
@@ -1471,7 +1540,7 @@ mod tests {
     }
 
     fn scoped_listener() -> anyhow::Result<ScopedListener> {
-        let mut db = new_test_db()?;
+        let mut db = SharedTestDb::new()?;
         let user_db_id = lyra_db::users::create(&mut db, &test_user("listener")?)?;
         let visible = lyra_db::test_db::insert_library(&mut db, "Visible", "/tmp/lyra-visible")?;
         let hidden = lyra_db::test_db::insert_library(&mut db, "Hidden", "/tmp/lyra-hidden")?;
@@ -1502,7 +1571,7 @@ mod tests {
 
     /// Stores a queue-backed playback of `track_ids` whose current session plays `session_track`.
     pub(super) fn store_queue_playback(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         user_db_id: DbId,
         track_ids: &[&str],
         current_index: u64,
@@ -1544,11 +1613,9 @@ mod tests {
             updated_at_ms: 1,
             created_play_id: None,
         };
-        let playback_db_id = db.transaction_mut(|t| {
-            let session_db_id =
-                playback_sessions::insert_session(t, &mut session, session_track, user_db_id)?;
-            lyra_db::playbacks::insert(t, &playback, user_db_id, session_db_id)
-        })?;
+        let session_db_id =
+            playback_sessions::insert_session(db, &mut session, session_track, user_db_id)?;
+        let playback_db_id = lyra_db::playbacks::insert(db, &playback, user_db_id, session_db_id)?;
         Ok(lyra_db::playbacks::get_by_id(db, playback_db_id)?.expect("stored playback"))
     }
 
@@ -1641,10 +1708,10 @@ mod tests {
     fn initial_reported_position_is_not_counted_as_observed_activity() -> anyhow::Result<()> {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state()?;
-        let (mut db, user_db_id, _, _, first_track_id, _) = setup()?;
+        let (db, user_db_id, _, _, first_track_id, _) = setup()?;
         let principal = crate::services::testing::admin_principal(&db, user_db_id);
-        let update = create_playback(
-            &mut db,
+        let update = create(
+            &db,
             &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),
@@ -1673,7 +1740,7 @@ mod tests {
     fn a_play_creates_one_playback_whatever_a_repeat_asks_for() -> anyhow::Result<()> {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state()?;
-        let (mut db, user_db_id, _, _, track_id, _) = setup()?;
+        let (db, user_db_id, _, _, track_id, _) = setup()?;
         let principal = crate::services::testing::admin_principal(&db, user_db_id);
         let play_id = lyra_db::nanoid();
         let request = |queue| CreatePlaybackRequest {
@@ -1685,8 +1752,8 @@ mod tests {
             now_ms: 1,
             reporting_connection: None,
         };
-        let created = create_playback(
-            &mut db,
+        let created = create(
+            &db,
             &principal,
             request(QueueSnapshot::single(track_id.clone())),
         )?;
@@ -1698,7 +1765,7 @@ mod tests {
                 ..QueueSnapshot::single(String::new())
             },
         ] {
-            match create_playback(&mut db, &principal, request(queue)) {
+            match create(&db, &principal, request(queue)) {
                 Err(PlaybackError::AlreadyCreated {
                     play_id: repeated,
                     playback_id,
@@ -1720,13 +1787,13 @@ mod tests {
     fn a_play_continued_without_the_flag_keeps_counting_as_declared() -> anyhow::Result<()> {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state()?;
-        let (mut db, user_db_id, track_db_id, _, track_id, _) = setup()?;
+        let (db, user_db_id, track_db_id, _, track_id, _) = setup()?;
         // A realistic time; listens need starts after 2010.
         let t0 = 1_800_000_000_000;
         let play_id = lyra_db::nanoid();
         let principal = crate::services::testing::admin_principal(&db, user_db_id);
-        let created = create_playback(
-            &mut db,
+        let created = create(
+            &db,
             &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),
@@ -1762,7 +1829,7 @@ mod tests {
         };
 
         // As a handoff target continues the play it was handed, without the flag.
-        let continued = report_progress(&mut db, progress(None, t0 + 60_000))?;
+        let continued = report(&db, progress(None, t0 + 60_000))?;
         assert_eq!(
             continued.session.playback_session_id,
             created.session.playback_session_id
@@ -1772,7 +1839,7 @@ mod tests {
         assert!(lyra_db::listens::find_by_play_id(&db, user_db_id, &play_id)?.is_none());
 
         assert!(matches!(
-            report_progress(&mut db, progress(Some(true), t0 + 70_000)),
+            report(&db, progress(Some(true), t0 + 70_000)),
             Err(PlaybackError::Session(
                 playback_sessions::PlaybackServiceError::CountsAsListenConflict { .. }
             ))
@@ -1788,8 +1855,8 @@ mod tests {
         make_admin(&mut db, user_db_id)?;
         let play_id = lyra_db::nanoid();
         let principal = crate::services::testing::admin_principal(&db, user_db_id);
-        let created = create_playback(
-            &mut db,
+        let created = create(
+            &db,
             &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),
@@ -1808,8 +1875,8 @@ mod tests {
             "a live play is continued"
         );
 
-        report_progress(
-            &mut db,
+        report(
+            &db,
             ReportProgressRequest {
                 playback_db_id: created.playback.db_id.expect("persisted playback"),
                 play_id,
@@ -1843,7 +1910,7 @@ mod tests {
             ..
         } = scoped_listener()?;
         let paused = lyra_db::PlaybackState::Paused;
-        let view = |db: &DbAny, playback: &lyra_db::playbacks::Playback| {
+        let view = |db: &SharedTestDb, playback: &lyra_db::playbacks::Playback| {
             playable_queue(db, user_db_id, access::PlaylistView::Role, playback, 10)
                 .map(|queue| queue.map(|queue| (queue.snapshot, queue.position_ms, queue.pruned)))
         };
@@ -1958,19 +2025,20 @@ mod tests {
             ..
         } = scoped_listener()?;
         let playing = lyra_db::PlaybackState::Playing;
-        let stored_queue = |db: &DbAny, playback: &lyra_db::playbacks::Playback| {
+        let stored_queue = |db: &SharedTestDb, playback: &lyra_db::playbacks::Playback| {
             let playback = lyra_db::playbacks::get_by_id(db, playback.db_id.unwrap())?
                 .expect("stored playback");
             let queue = playback.queue().expect("queue-backed").clone();
             anyhow::Ok((queue.revision, queue.track_ids, queue.current_index))
         };
-        let current_session = |db: &DbAny, playback: &lyra_db::playbacks::Playback| {
+        let current_session = |db: &SharedTestDb, playback: &lyra_db::playbacks::Playback| {
             lyra_db::playbacks::get_current_session_id(db, playback.db_id.unwrap())
         };
 
         let whole =
             store_queue_playback(&mut db, user_db_id, &[&one, &two], 1, two_db_id, playing, 0)?;
-        let handoff = plan_handoff_queue(&db, user_db_id, &whole.id, 3, 10)?.commit(&mut db)?;
+        let handoff =
+            plan_handoff_queue(&db, user_db_id, &whole.id, 3, 10)?.commit(&mut db.writer())?;
         assert_eq!(
             handoff.revision, 3,
             "a playable queue is handed off as it is"
@@ -1991,7 +2059,8 @@ mod tests {
         let play_id = lyra_db::playback_sessions::get_by_id(&db, session_id.unwrap())?
             .unwrap()
             .play_id;
-        let handoff = plan_handoff_queue(&db, user_db_id, &kept.id, 3, 10)?.commit(&mut db)?;
+        let handoff =
+            plan_handoff_queue(&db, user_db_id, &kept.id, 3, 10)?.commit(&mut db.writer())?;
         assert_eq!(
             handoff.revision, 4,
             "the playable queue is the next revision"
@@ -2035,7 +2104,8 @@ mod tests {
             0,
         )?;
         let session_id = current_session(&db, &dropped)?.expect("a current session");
-        let handoff = plan_handoff_queue(&db, user_db_id, &dropped.id, 3, 10)?.commit(&mut db)?;
+        let handoff =
+            plan_handoff_queue(&db, user_db_id, &dropped.id, 3, 10)?.commit(&mut db.writer())?;
         assert_eq!(handoff.revision, 4);
         assert_eq!(handoff.play_id, None, "the target starts a new play");
         let detached = handoff
@@ -2135,8 +2205,8 @@ mod tests {
         )?;
         let playback_db_id = stored.db_id.expect("persisted playback");
         let ids = |ids: &[&String]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
-        db.transaction_mut(|t| {
-            lyra_db::playbacks::replace_queue_in_transaction(
+        db.writer().write(|t| {
+            lyra_db::playbacks::replace_queue(
                 t,
                 playback_db_id,
                 lyra_db::playbacks::QueueReplacement {
@@ -2218,8 +2288,8 @@ mod tests {
             second_track_id,
         ) = setup()?;
         let principal = crate::services::testing::admin_principal(&db, user_db_id);
-        let created = create_playback(
-            &mut db,
+        let created = create(
+            &db,
             &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),
@@ -2268,8 +2338,8 @@ mod tests {
         crate::services::testing::init_default_test_state()?;
         let (mut db, user_db_id, _, second_track_db_id, first_track_id, second_track_id) = setup()?;
         let principal = crate::services::testing::admin_principal(&db, user_db_id);
-        let created = create_playback(
-            &mut db,
+        let created = create(
+            &db,
             &principal,
             CreatePlaybackRequest {
                 id: lyra_db::nanoid(),

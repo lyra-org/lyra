@@ -5,6 +5,11 @@
 
 //! Merging one release into another, and which of several a merge keeps.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::{
     cmp::Ordering,
     collections::{
@@ -13,11 +18,7 @@ use std::{
     },
 };
 
-use agdb::{
-    DbAny,
-    DbAnyTransactionMut,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::graph::RetargetLookup;
 
 use crate::services::metadata::{
@@ -26,7 +27,7 @@ use crate::services::metadata::{
 };
 
 pub(crate) fn select_release_merge_winner(
-    db: &DbAny,
+    db: &impl DbAccess,
     release_ids: &[DbId],
 ) -> anyhow::Result<DbId> {
     let mut winner = release_ids
@@ -71,8 +72,8 @@ pub(crate) fn select_release_merge_winner(
 /// Merges `loser` into `winner`, returning the merge for the transaction's owner to record once
 /// it has committed; `None` when they are one release. The dismissals naming `loser` name `winner`
 /// in its place.
-pub(crate) fn merge_release_into_inside_tx(
-    db: &mut DbAnyTransactionMut<'_>,
+pub(crate) fn merge_release_into(
+    db: &mut impl DbAccessMut,
     winner: DbId,
     loser: DbId,
 ) -> anyhow::Result<Option<Merge>> {
@@ -99,14 +100,14 @@ pub(crate) fn merge_release_into_inside_tx(
         let _ = lyra_db::releases::unlink_track(db, loser, track_db_id)?;
     }
 
-    lyra_db::external_ids::absorb_inside_tx(db, winner, loser)?;
+    lyra_db::external_ids::absorb(db, winner, loser)?;
     // A barcode links and separates releases as their IDs do, so the winner keeps the loser's.
     if let Some(barcode) = lyra_db::releases::get_by_id(db, loser)?.and_then(|loser| loser.barcode)
         && let Some(mut kept) = lyra_db::releases::get_by_id(db, winner)?
         && kept.barcode.is_none()
     {
         kept.barcode = Some(barcode);
-        lyra_db::releases::update_in_transaction(db, &kept)?;
+        lyra_db::releases::update(db, &kept)?;
     }
 
     let mut winner_layers_by_source = HashMap::new();
@@ -116,7 +117,7 @@ pub(crate) fn merge_release_into_inside_tx(
     for layer in lyra_db::metadata::layers::get_for_entity(db, loser)? {
         if layer.source_id == MANUAL_SOURCE_ID {
             // The winner's manual edits win; the loser's fill what they leave out.
-            lyra_db::metadata::layers::fill_inside_tx(db, loser, winner, MANUAL_SOURCE_ID)?;
+            lyra_db::metadata::layers::fill(db, loser, winner, MANUAL_SOURCE_ID)?;
             continue;
         }
         let should_upsert = winner_layers_by_source
@@ -126,11 +127,11 @@ pub(crate) fn merge_release_into_inside_tx(
             continue;
         }
 
-        lyra_db::metadata::layers::copy_inside_tx(db, loser, winner, &layer.source_id)?;
+        lyra_db::metadata::layers::copy(db, loser, winner, &layer.source_id)?;
         winner_layers_by_source.insert(layer.source_id.clone(), layer);
     }
-    lyra_db::labels::migrate_release_labels_inside_tx(db, winner, loser)?;
-    crate::services::metadata::merging::apply_merged_metadata_to_entity_inside_tx(db, winner)?;
+    lyra_db::labels::migrate_release_labels(db, winner, loser)?;
+    crate::services::metadata::merging::apply_merged_metadata_to_entity(db, winner)?;
 
     lyra_db::metadata::custom_fields::copy_between_entities(db, loser, winner)?;
     lyra_db::favorites::retarget(db, loser, winner, RetargetLookup::Target)?;
@@ -142,7 +143,7 @@ pub(crate) fn merge_release_into_inside_tx(
 
     // The winner keeps its own covers and takes the loser's for the sources it lacks.
     lyra_db::covers::adopt_missing(db, winner, loser)?;
-    lyra_db::metadata::cascade_remove_entities_in_txn(db, &[loser])?;
+    lyra_db::metadata::cascade_remove_entities(db, &[loser])?;
     crate::services::covers::discard_listed_cover_files(db);
 
     Ok(Some(merge))
@@ -161,7 +162,6 @@ pub(crate) fn release_library_ids(
 
 #[cfg(test)]
 mod tests {
-    use agdb::DbAny;
     use serde_json::json;
 
     use super::*;
@@ -171,10 +171,8 @@ mod tests {
     };
     use lyra_db::test_db::new_test_db;
 
-    fn merge_release_into(db: &mut DbAny, winner: DbId, loser: DbId) -> anyhow::Result<()> {
-        db.transaction_mut(|transaction| {
-            merge_release_into_inside_tx(transaction, winner, loser).map(|_| ())
-        })?;
+    fn merge_and_check(db: &mut impl DbAccessMut, winner: DbId, loser: DbId) -> anyhow::Result<()> {
+        merge_release_into(db, winner, loser)?;
         lyra_db::orphans::testing::assert_artists_tracked(db)
     }
 
@@ -211,7 +209,7 @@ mod tests {
             crate::services::metadata::merging::apply_merged_metadata_to_entity(&mut db, release)?;
         }
 
-        merge_release_into(&mut db, winner, loser)?;
+        merge_and_check(&mut db, winner, loser)?;
 
         let labels = lyra_db::labels::get_for_release(&db, winner)?;
         assert_eq!(labels.len(), 1);
@@ -281,7 +279,7 @@ mod tests {
         )]));
         layers::upsert(&mut db, loser, &layer)?;
 
-        merge_release_into(&mut db, winner, loser)?;
+        merge_and_check(&mut db, winner, loser)?;
 
         let winner_layer = layers::layer_id(&db, winner, "provider")?.expect("winner layer");
         let credited: Vec<DbId> = edges::credits(&db, winner_layer)?
@@ -346,7 +344,7 @@ mod tests {
             )?;
         }
 
-        merge_release_into(&mut db, winner, loser)?;
+        merge_and_check(&mut db, winner, loser)?;
 
         let mut roles: Vec<lyra_db::CreditType> = lyra_db::credits::links_for_owner(&db, winner)?
             .into_iter()
@@ -369,7 +367,7 @@ mod tests {
         stored.barcode = Some("012345678905".to_string());
         lyra_db::releases::update(&mut db, &stored)?;
 
-        merge_release_into(&mut db, winner, loser)?;
+        merge_and_check(&mut db, winner, loser)?;
 
         let merged = lyra_db::releases::get_by_id(&db, winner)?.expect("winner");
         assert_eq!(merged.barcode.as_deref(), Some("012345678905"));

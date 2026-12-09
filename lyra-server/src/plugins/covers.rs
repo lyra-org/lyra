@@ -197,15 +197,16 @@ impl CoversModule {
 
 /// The kind of the item `id` names, if the caller can see it and users choose its cover.
 async fn owner_kind(db: &ViewerDb, id: &str) -> luau::runtime::Result<Option<CoverOwnerKind>> {
-    let (db, viewer) = db.read().await?;
-    let Some(db_id) = ids::visible_db_id(&db, &viewer, id)? else {
-        return Ok(None);
-    };
-    Ok(match ids::kind(&db, db_id)?.as_deref() {
-        Some("Release") => Some(CoverOwnerKind::Release),
-        Some("Artist") => Some(CoverOwnerKind::Artist),
-        Some("Playlist") => Some(CoverOwnerKind::Playlist),
-        _ => None,
+    db.read(|db, viewer| {
+        let Some(db_id) = ids::visible_db_id(db, &viewer, id)? else {
+            return Ok(None);
+        };
+        Ok(match ids::kind(db, db_id)?.as_deref() {
+            Some("Release") => Some(CoverOwnerKind::Release),
+            Some("Artist") => Some(CoverOwnerKind::Artist),
+            Some("Playlist") => Some(CoverOwnerKind::Playlist),
+            _ => None,
+        })
     })
 }
 
@@ -224,13 +225,12 @@ async fn covers(
     listens: Listens,
     require_file: bool,
 ) -> luau::runtime::Result<luau::OwnedTable> {
-    let (ids, found, owners, candidates) = {
-        let (db, viewer) = db.read().await?;
-        let ids = Resolved::of(&*db, ids.0.clone())?;
+    let (ids, found, owners, candidates) = db.read(|db, viewer| {
+        let ids = Resolved::of(db, ids.0.clone())?;
         let filter = CoverFilter::new(&viewer).listening(listens);
-        let found = lookup::resolve(&db, &filter, ids.db_ids())?;
+        let found = lookup::resolve(db, &filter, ids.db_ids())?;
         let candidates = if require_file {
-            stale::candidates_of(&*db, &found)?
+            stale::candidates_of(db, &found)?
         } else {
             Vec::new()
         };
@@ -238,9 +238,9 @@ async fn covers(
             .values()
             .map(|cover| cover.owner_db_id)
             .collect::<Vec<_>>();
-        let owners = crate::plugins::ids::public_ids(&*db, &owner_ids)?;
-        (ids, found, owners, candidates)
-    };
+        let owners = crate::plugins::ids::public_ids(db, &owner_ids)?;
+        Ok((ids, found, owners, candidates))
+    })?;
     let (found, stale_covers) = if require_file {
         stale::keep_present(found, candidates).await?
     } else {
@@ -255,9 +255,9 @@ async fn covers(
     }
     let table = ids.keyed(covers);
     if !stale_covers.is_empty() {
-        let handle = db.handle();
-        let mut db = handle.write().await;
-        stale::remove_stale(&mut db, &stale_covers)?;
+        db.handle()
+            .write(|db| stale::remove_stale(db, &stale_covers))
+            .await?;
     }
     Ok(table)
 }

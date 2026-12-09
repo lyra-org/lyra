@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::{
     any::Any,
     collections::{
@@ -1169,8 +1171,9 @@ pub(crate) async fn get_sync_run(run_id: &str) -> anyhow::Result<Option<SyncRunS
     } {
         return Ok(Some(summary));
     }
-    let db = STATE.db.read().await;
-    lyra_db::sync_runs::get_by_id(&db, run_id)?
+    STATE
+        .db
+        .read(|db| lyra_db::sync_runs::get_by_id(db, run_id))?
         .map(record_to_summary)
         .transpose()
 }
@@ -1256,7 +1259,7 @@ pub(crate) async fn start_library_sync(
     .await
 }
 
-fn still_exists(db: &agdb::DbAny, library: Library) -> anyhow::Result<Library> {
+fn still_exists(db: &impl DbAccess, library: Library) -> anyhow::Result<Library> {
     let current = library
         .db_id
         .map(|id| lyra_db::libraries::get_by_id(db, id))
@@ -1275,7 +1278,7 @@ fn still_exists(db: &agdb::DbAny, library: Library) -> anyhow::Result<Library> {
 pub(crate) async fn start_library_run<E: From<anyhow::Error>>(
     db: DbAsync,
     run: LibraryRun,
-    resolve: impl FnOnce(&agdb::DbAny) -> Result<Library, E>,
+    resolve: impl FnOnce(&lyra_db::DbRead<'_, '_>) -> Result<Library, E>,
 ) -> Result<SyncRunStartResponse, E> {
     start_resolved_run(db, |db| Ok((resolve(db)?, run))).await
 }
@@ -1283,10 +1286,10 @@ pub(crate) async fn start_library_run<E: From<anyhow::Error>>(
 /// [`start_library_run`] with the run `resolve` picks as well, under the same lock.
 pub(crate) async fn start_resolved_run<E: From<anyhow::Error>>(
     db: DbAsync,
-    resolve: impl FnOnce(&agdb::DbAny) -> Result<(Library, LibraryRun), E>,
+    resolve: impl FnOnce(&lyra_db::DbRead<'_, '_>) -> Result<(Library, LibraryRun), E>,
 ) -> Result<SyncRunStartResponse, E> {
     let _start_guard = SYNC_START_LOCK.lock().await;
-    let (library, run) = resolve(&*db.read().await)?;
+    let (library, run) = db.read(resolve)?;
     Ok(start_locked(db, library, run).await?)
 }
 
@@ -1618,8 +1621,7 @@ async fn filtered_run_for_library(
     {
         return Ok(Some(active));
     }
-    let db_read = db.read().await;
-    for record in lyra_db::sync_runs::list_for_library(&db_read, library_id)? {
+    for record in db.read(|db| lyra_db::sync_runs::list_for_library(db, library_id))? {
         if !kind_matches(SyncRunKind::from_str(&record.kind)?) {
             continue;
         }
@@ -1637,9 +1639,9 @@ pub(crate) async fn recent_runs_for_library(
 ) -> anyhow::Result<Vec<SyncRunSummary>> {
     let db = STATE.db.get();
     reconcile_interrupted_runs(&db).await?;
-    // Holding the database across both reads keeps a run's end and its successor's start from
+    // Holding the turn to write across both reads keeps a run's end and its successor's start from
     // falling between them. A run's live state is then at least as new as its stored record.
-    let db_read = db.read().await;
+    let turn = db.writer().await;
     let live: Vec<SyncRunSummary> = sync_run_states()
         .read_owned()
         .await
@@ -1647,7 +1649,9 @@ pub(crate) async fn recent_runs_for_library(
         .filter(|state| state.library_id == library_id)
         .map(SyncRunState::summary)
         .collect();
-    let stored = lyra_db::sync_runs::list_for_library(&db_read, library_id)?
+    let stored = db.read(|db| lyra_db::sync_runs::list_for_library(db, library_id))?;
+    drop(turn);
+    let stored = stored
         .into_iter()
         .take(LISTED_RUNS)
         .map(record_to_summary)
@@ -1675,8 +1679,9 @@ fn listed_runs(stored: Vec<SyncRunSummary>, live: Vec<SyncRunSummary>) -> Vec<Sy
 
 /// The stored failures of the run `run_id` names, oldest first.
 pub(crate) async fn sync_run_failures(run_id: &str) -> anyhow::Result<Vec<SyncRunFailure>> {
-    let db = STATE.db.read().await;
-    lyra_db::sync_runs::failures_for_run(&db, run_id)?
+    STATE
+        .db
+        .read(|db| lyra_db::sync_runs::failures_for_run(db, run_id))?
         .into_iter()
         .map(record_to_failure)
         .collect()
@@ -1684,8 +1689,9 @@ pub(crate) async fn sync_run_failures(run_id: &str) -> anyhow::Result<Vec<SyncRu
 
 /// The stored skipped files of the run `run_id` names, oldest first.
 pub(crate) async fn sync_run_skipped_files(run_id: &str) -> anyhow::Result<Vec<SyncSkippedFile>> {
-    let db = STATE.db.read().await;
-    lyra_db::sync_runs::skipped_files_for_run(&db, run_id)?
+    STATE
+        .db
+        .read(|db| lyra_db::sync_runs::skipped_files_for_run(db, run_id))?
         .into_iter()
         .map(record_to_skipped_file)
         .collect()
@@ -1719,7 +1725,8 @@ async fn next_run_sequence(db: &DbAsync, library_id: &str) -> anyhow::Result<u64
         .filter(|state| state.library_id == library_id)
         .map(|state| state.sequence)
         .max();
-    let stored = lyra_db::sync_runs::list_for_library(&*db.read().await, library_id)?
+    let stored = db
+        .read(|db| lyra_db::sync_runs::list_for_library(db, library_id))?
         .into_iter()
         .map(|record| record.sequence)
         .max();
@@ -1733,8 +1740,7 @@ async fn active_or_latest_run_for_library(
     if let Some(active) = active_run_for_library(db, library_id).await? {
         return Ok(Some(active));
     }
-    let db_read = db.read().await;
-    lyra_db::sync_runs::latest_for_library(&db_read, library_id)?
+    db.read(|db| lyra_db::sync_runs::latest_for_library(db, library_id))?
         .map(record_to_summary)
         .transpose()
 }
@@ -1752,8 +1758,7 @@ async fn active_run_for_library(
     } {
         return Ok(Some(summary));
     }
-    let db_read = db.read().await;
-    lyra_db::sync_runs::active_for_library(&db_read, library_id)?
+    db.read(|db| lyra_db::sync_runs::active_for_library(db, library_id))?
         .map(record_to_summary)
         .transpose()
 }
@@ -1836,58 +1841,55 @@ async fn drain_within(timeout: Duration) {
 }
 
 async fn reconcile_interrupted_runs(db: &DbAsync) -> anyhow::Result<()> {
-    // Updates sync run records only.
-    let mut db_write = db.write_outside_catalog().await;
-    // Read under the write lock: a run is registered before its first record is written, which
-    // takes the lock, so every stored run that is live is seen live. The run states are never
-    // locked while waiting for the database.
+    let mut writer = db.writer().await;
+    // Read holding the turn to write: a run is registered before its first record is written,
+    // which takes the turn, so every stored run that is live is seen live. The run states are
+    // never locked while waiting for the database.
     let live_run_ids = {
         let states = sync_run_states().read_owned().await;
         states.keys().cloned().collect::<Vec<_>>()
     };
-    let records = lyra_db::sync_runs::list(&db_write)?;
-    for mut record in records {
-        if live_run_ids.iter().any(|id| id == &record.id) {
-            continue;
+    writer.write_outside_catalog(|db| {
+        let records = lyra_db::sync_runs::list(db)?;
+        for mut record in records {
+            if live_run_ids.iter().any(|id| id == &record.id) {
+                continue;
+            }
+            if !matches!(
+                record.status.as_str(),
+                "queued" | "planning" | "running" | "cancelling"
+            ) {
+                continue;
+            }
+            let now_ms = now_unix_ms();
+            record.status = SyncRunStatus::Failed.as_str().to_string();
+            record.finished_at_ms = Some(now_ms);
+            record.updated_at_ms = now_ms;
+            record.error = Some("server stopped before run completed".to_string());
+            record.cancellation_requested = false;
+            record.current_stage = None;
+            record.current_subject = None;
+            record.active_units = 0;
+            record.sequence = record.sequence.saturating_add(1);
+            lyra_db::sync_runs::update(db, &record)?;
         }
-        if !matches!(
-            record.status.as_str(),
-            "queued" | "planning" | "running" | "cancelling"
-        ) {
-            continue;
-        }
-        let now_ms = now_unix_ms();
-        record.status = SyncRunStatus::Failed.as_str().to_string();
-        record.finished_at_ms = Some(now_ms);
-        record.updated_at_ms = now_ms;
-        record.error = Some("server stopped before run completed".to_string());
-        record.cancellation_requested = false;
-        record.current_stage = None;
-        record.current_subject = None;
-        record.active_units = 0;
-        record.sequence = record.sequence.saturating_add(1);
-        lyra_db::sync_runs::update(&mut db_write, &record)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 async fn prune_runs(db: &DbAsync, library_id: &str) -> anyhow::Result<()> {
-    // Removes sync run records only.
-    let mut db_write = db.write_outside_catalog().await;
-    lyra_db::sync_runs::prune_for_library(&mut db_write, library_id, RUNS_KEPT_AT_START)
+    db.write_outside_catalog(|db| {
+        lyra_db::sync_runs::prune_for_library(db, library_id, RUNS_KEPT_AT_START)
+    })
+    .await
 }
 
 async fn persist_record(db: &DbAsync, record: lyra_db::sync_runs::SyncRunRecord, items: RunItems) {
-    let result = {
-        // Writes sync run records only.
-        let mut db_write = db.write_outside_catalog().await;
-        lyra_db::sync_runs::persist(
-            &mut db_write,
-            &record,
-            items.failure.as_ref(),
-            &items.skipped_files,
-        )
-    };
+    let result = db
+        .write_outside_catalog(|db| {
+            lyra_db::sync_runs::persist(db, &record, items.failure.as_ref(), &items.skipped_files)
+        })
+        .await;
     if let Err(err) = result {
         tracing::warn!(run_id = %record.id, error = %err, "failed to persist sync run summary");
     }
@@ -1974,6 +1976,8 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
 
+    use lyra_db::DbAccessMut;
+
     use super::*;
     use crate::services::{
         catalog::index::snapshot,
@@ -1992,9 +1996,13 @@ mod tests {
     }
 
     async fn test_library() -> anyhow::Result<Library> {
-        let mut db = STATE.db.write().await;
-        let library = lyra_db::test_db::insert_library(&mut db, "Music", "/runs")?;
-        Ok(lyra_db::libraries::get_by_id(&db, library)?.expect("library exists"))
+        STATE
+            .db
+            .write(|db| {
+                let library = lyra_db::test_db::insert_library(db, "Music", "/runs")?;
+                Ok(lyra_db::libraries::get_by_id(db, library)?.expect("library exists"))
+            })
+            .await
     }
 
     async fn stored_status(run_id: &str) -> anyhow::Result<SyncRunInfo> {
@@ -2005,15 +2013,17 @@ mod tests {
     async fn persisting_run_records_keeps_the_catalog_index() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
-        let library_id = {
-            let mut db = STATE.db.write().await;
-            let library = lyra_db::test_db::insert_library(&mut db, "Music", "/runs")?;
-            lyra_db::fixtures::insert_release(&mut db, "Kept")?;
-            lyra_db::libraries::get_by_id(&db, library)?
-                .expect("library exists")
-                .id
-        };
-        let before = snapshot(&*STATE.db.read().await)?;
+        let library_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = lyra_db::test_db::insert_library(db, "Music", "/runs")?;
+                lyra_db::fixtures::insert_release(db, "Kept")?;
+                Ok(lyra_db::libraries::get_by_id(db, library)?
+                    .expect("library exists")
+                    .id)
+            })
+            .await?;
+        let before = STATE.db.read(|db| snapshot(db))?;
 
         let db = STATE.db.get();
         let mut state = SyncRunState::new(SyncRunKind::Sync, library_id, 10_000, 0);
@@ -2022,16 +2032,19 @@ mod tests {
         state.sequence += 1;
         persist_record(&db, state.record(None)?, RunItems::default()).await;
         reconcile_interrupted_runs(&db).await?;
-        assert_eq!(lyra_db::sync_runs::list(&*db.read().await)?.len(), 1);
+        assert_eq!(db.read(|db| lyra_db::sync_runs::list(db))?.len(), 1);
         assert!(std::sync::Arc::ptr_eq(
             &before,
-            &snapshot(&*STATE.db.read().await)?
+            &STATE.db.read(|db| snapshot(db))?
         ));
 
-        lyra_db::fixtures::insert_release(&mut *STATE.db.write().await, "Added")?;
+        STATE
+            .db
+            .write(|db| lyra_db::fixtures::insert_release(db, "Added"))
+            .await?;
         assert!(!std::sync::Arc::ptr_eq(
             &before,
-            &snapshot(&*STATE.db.read().await)?
+            &STATE.db.read(|db| snapshot(db))?
         ));
         Ok(())
     }
@@ -2043,7 +2056,7 @@ mod tests {
         let library = test_library().await?;
         let db = STATE.db.get();
 
-        let mut held = db.write_outside_catalog().await;
+        let mut held = db.writer().await;
         let reconcile = tokio::spawn({
             let db = db.clone();
             async move { reconcile_interrupted_runs(&db).await }
@@ -2057,12 +2070,13 @@ mod tests {
             .write_owned()
             .await
             .insert(run_id.clone(), state);
-        lyra_db::sync_runs::create(&mut held, &record)?;
+        held.write_outside_catalog(|db| lyra_db::sync_runs::create(db, &record))?;
         drop(held);
         reconcile.await??;
 
-        let stored =
-            lyra_db::sync_runs::get_by_id(&*db.read().await, &run_id)?.expect("run stored");
+        let stored = db
+            .read(|db| lyra_db::sync_runs::get_by_id(db, &run_id))?
+            .expect("run stored");
         assert_eq!(stored.status, "queued");
         sync_run_states().write_owned().await.remove(&run_id);
         Ok(())
@@ -2083,8 +2097,9 @@ mod tests {
 
         persist_record(&db, late, RunItems::default()).await;
 
-        let stored =
-            lyra_db::sync_runs::get_by_id(&*db.read().await, &state.run_id)?.expect("run stored");
+        let stored = db
+            .read(|db| lyra_db::sync_runs::get_by_id(db, &state.run_id))?
+            .expect("run stored");
         assert_eq!(stored.status, "succeeded");
         assert_eq!(stored.sequence, 2);
         Ok(())
@@ -2159,12 +2174,13 @@ mod tests {
             tokio::task::yield_now().await;
         }
         // Holds back the run's first record until its start is gone.
-        let held = db.write_outside_catalog().await;
+        let held = db.writer().await;
         drop(start);
         drop(held);
 
         tokio::time::timeout(Duration::from_secs(5), wait_for_running_library_syncs()).await?;
-        let latest = lyra_db::sync_runs::latest_for_library(&*db.read().await, &library.id)?
+        let latest = db
+            .read(|db| lyra_db::sync_runs::latest_for_library(db, &library.id))?
             .expect("run stored");
         assert_eq!(latest.status, "succeeded");
         Ok(())
@@ -2189,7 +2205,7 @@ mod tests {
         .await;
         assert!(started.is_err());
         assert!(sync_run_states().read_owned().await.is_empty());
-        assert!(lyra_db::sync_runs::list(&*STATE.db.read().await)?.is_empty());
+        assert!(STATE.db.read(|db| lyra_db::sync_runs::list(db))?.is_empty());
         Ok(())
     }
 
@@ -2274,12 +2290,12 @@ mod tests {
     }
 
     async fn run_ids(library_id: &str) -> anyhow::Result<Vec<String>> {
-        Ok(
-            lyra_db::sync_runs::list_for_library(&*STATE.db.read().await, library_id)?
-                .into_iter()
-                .map(|run| run.id)
-                .collect(),
-        )
+        Ok(STATE
+            .db
+            .read(|db| lyra_db::sync_runs::list_for_library(db, library_id))?
+            .into_iter()
+            .map(|run| run.id)
+            .collect())
     }
 
     async fn fail_units(progress: &SyncRunProgress, count: usize, message: &str) {
@@ -2403,7 +2419,10 @@ mod tests {
         assert!(kept.iter().any(|id| id == "sync-60"));
         assert!(kept.iter().any(|id| id == "sync-12"));
         assert!(!kept.iter().any(|id| id == "sync-11"));
-        assert!(lyra_db::sync_runs::failures_for_run(&*db.read().await, "sync-11")?.is_empty());
+        assert!(
+            db.read(|db| lyra_db::sync_runs::failures_for_run(db, "sync-11"))?
+                .is_empty()
+        );
         assert_eq!(sync_run_failures("sync-12").await?.len(), 1);
         assert_eq!(run_ids(&other.id).await?, ["other"]);
         Ok(())
@@ -2475,16 +2494,20 @@ mod tests {
         let db = STATE.db.get();
         let record = stored_run(&library.id, "run", SyncRunKind::Sync, 1)?;
         persist_record(&db, record.clone(), RunItems::default()).await;
-        let run_db_id = lyra_db::sync_runs::get_by_id(&*db.read().await, "run")?
+        let run_db_id = db
+            .read(|db| lyra_db::sync_runs::get_by_id(db, "run"))?
             .and_then(|run| run.db_id)
             .expect("run stored");
         // A stored run that no longer reads fails the write at its existence check.
-        db.write().await.exec_mut(
-            agdb::QueryBuilder::remove()
-                .values(vec![agdb::DbValue::from("status")])
-                .ids(run_db_id)
-                .query(),
-        )?;
+        db.write(|db| {
+            db.exec_mut(
+                agdb::QueryBuilder::remove()
+                    .values(vec![agdb::DbValue::from("status")])
+                    .ids(run_db_id)
+                    .query(),
+            )
+        })
+        .await?;
 
         let newer = lyra_db::sync_runs::SyncRunRecord {
             sequence: 2,
@@ -2507,15 +2530,15 @@ mod tests {
         .await;
 
         let neighbors = db
-            .read()
-            .await
-            .exec(
-                agdb::QueryBuilder::search()
-                    .from(run_db_id)
-                    .where_()
-                    .neighbor()
-                    .query(),
-            )?
+            .read(|db| {
+                db.exec(
+                    agdb::QueryBuilder::search()
+                        .from(run_db_id)
+                        .where_()
+                        .neighbor()
+                        .query(),
+                )
+            })?
             .elements
             .len();
         assert_eq!(neighbors, 0, "the failure did not outlive its failed write");

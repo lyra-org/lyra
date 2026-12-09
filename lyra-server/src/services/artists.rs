@@ -3,15 +3,14 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::{
     HashMap,
     HashSet,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use crate::services::catalog::{
     Viewer,
@@ -48,7 +47,7 @@ pub(crate) struct ArtistDetails {
 }
 
 pub(crate) fn get_relations(
-    db: &DbAny,
+    db: &impl DbAccess,
     artist_db_id: DbId,
 ) -> anyhow::Result<Vec<ResolvedRelation>> {
     let mut resolved = Vec::new();
@@ -81,7 +80,7 @@ pub(crate) fn get_relations(
 }
 
 pub(crate) fn get_relations_many(
-    db: &DbAny,
+    db: &impl DbAccess,
     artist_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<ResolvedRelation>>> {
     let mut relations_by_artist_id = HashMap::new();
@@ -99,9 +98,9 @@ pub(crate) fn get_relations_many(
 }
 
 /// The details of `artists`; the relations include reads the catalog index, so the caller must
-/// not hold a catalog write guard.
+/// not call it from a write that already wrote.
 pub(crate) fn list_details_for_artists(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     includes: ArtistIncludes,
     artists: Vec<Artist>,
@@ -134,7 +133,7 @@ pub(crate) fn list_details_for_artists(
 }
 
 pub(crate) fn get_details(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     artist_db_id: DbId,
     includes: ArtistIncludes,
@@ -162,6 +161,7 @@ mod tests {
         },
         pipeline::Catalog,
     };
+    use lyra_db::DbAccessMut;
     use lyra_db::artists::relations::link as link_artist_relation;
     use lyra_db::fixtures::{
         connect,
@@ -177,7 +177,7 @@ mod tests {
     };
 
     /// The artists a system query with `filter` returns.
-    fn credited_names(db: &DbAny, filter: ArtistFilter) -> anyhow::Result<Vec<Artist>> {
+    fn credited_names(db: &impl DbAccess, filter: ArtistFilter) -> anyhow::Result<Vec<Artist>> {
         let query = catalog::Query::<Artists>::new(filter);
         let ids = catalog::order(db, &catalog::Viewer::System, &query)?;
         Ok(Artists::hydrate(db, &ids)?
@@ -188,7 +188,7 @@ mod tests {
 
     /// One page of a system browse with `filter`: its names and the total.
     fn browse(
-        db: &DbAny,
+        db: &impl DbAccess,
         filter: ArtistFilter,
         offset: u64,
         limit: u64,
@@ -205,7 +205,7 @@ mod tests {
     }
 
     fn set_artist_type(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         artist_db_id: DbId,
         artist_type: lyra_db::ArtistType,
     ) -> anyhow::Result<()> {

@@ -6,15 +6,14 @@
 //! The cover each item shows, for REST responses and plugins alike. Covers are read from the
 //! stored records alone, never from the files; whoever serves the image checks its file.
 
+use lyra_db::DbAccess;
+
 use std::collections::{
     HashMap,
     HashSet,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use super::{
     ResolvedCover,
@@ -51,9 +50,9 @@ impl CoverTarget<'_> {
 /// own cover; a track its own, else that of the first of its releases, by public id, that `filter`
 /// lets through; a playlist its own, else its display cover; a genre its display cover. Display
 /// covers are picked among the releases `filter` lets through. Targets without a cover are absent.
-/// A track's fallback reads the catalog index, so the caller must not hold a catalog write guard.
+/// A track's fallback reads the catalog index, so the caller must not call it from a write that already wrote.
 pub(crate) fn resolve(
-    db: &DbAny,
+    db: &impl DbAccess,
     filter: &CoverFilter<'_>,
     targets: &[CoverTarget<'_>],
 ) -> anyhow::Result<HashMap<DbId, ResolvedCover>> {
@@ -127,7 +126,7 @@ pub(crate) fn resolve(
 
 /// Whether `db_id` has a cover of its own, which then goes into `covers`.
 fn own_cover(
-    db: &DbAny,
+    db: &impl DbAccess,
     covers: &mut HashMap<DbId, ResolvedCover>,
     db_id: DbId,
 ) -> anyhow::Result<bool> {

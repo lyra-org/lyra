@@ -3,9 +3,13 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    ExecOutside,
+    OutsideCatalogMut,
+};
+
 use crate::nanoid;
 use agdb::{
-    DbAny,
     DbElement,
     DbId,
     QueryBuilder,
@@ -26,7 +30,7 @@ pub struct ServerSettings {
     pub(crate) id: String,
 }
 
-pub fn find_with<A: DbAccess>(db: &A) -> anyhow::Result<Option<ServerSettings>> {
+pub fn find<A: DbAccess>(db: &A) -> anyhow::Result<Option<ServerSettings>> {
     let mut nodes: Vec<ServerSettings> = db
         .exec(
             QueryBuilder::select()
@@ -47,58 +51,60 @@ pub fn find_with<A: DbAccess>(db: &A) -> anyhow::Result<Option<ServerSettings>> 
     }
 }
 
-pub fn ensure(db: &mut DbAny) -> anyhow::Result<ServerSettings> {
-    db.transaction_mut(|t| -> anyhow::Result<ServerSettings> {
-        if let Some(found) = find_with(t)? {
-            return Ok(found);
-        }
+pub fn ensure(db: &mut impl OutsideCatalogMut) -> anyhow::Result<ServerSettings> {
+    if let Some(found) = find(db)? {
+        return Ok(found);
+    }
 
-        let id = nanoid();
-        let node = ServerSettings {
-            db_id: None,
-            id: id.clone(),
-        };
-        let db_id = t
-            .exec_mut(QueryBuilder::insert().element(&node).query())?
-            .ids()[0];
-        t.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from("server")
-                .to(db_id)
-                .query(),
-        )?;
+    let id = nanoid();
+    let node = ServerSettings {
+        db_id: None,
+        id: id.clone(),
+    };
+    let db_id = db
+        .exec_outside(QueryBuilder::insert().element(&node).query())?
+        .ids()[0];
+    db.exec_outside(
+        QueryBuilder::insert()
+            .edges()
+            .from("server")
+            .to(db_id)
+            .query(),
+    )?;
 
-        Ok(ServerSettings {
-            db_id: Some(db_id.into()),
-            id,
-        })
+    Ok(ServerSettings {
+        db_id: Some(db_id.into()),
+        id,
     })
 }
 
 fn parent_id<A: DbAccess>(db: &A) -> anyhow::Result<DbId> {
-    find_with(db)?
+    find(db)?
         .and_then(|node| node.db_id)
         .map(DbId::from)
         .ok_or_else(|| anyhow!("server settings node missing; restart the server to recreate it"))
 }
 
-pub fn get_all_with<A: DbAccess>(db: &A) -> anyhow::Result<Vec<SettingEntry>> {
-    super::get_all_settings_with(db, parent_id(db)?)
+pub fn get_all<A: DbAccess>(db: &A) -> anyhow::Result<Vec<SettingEntry>> {
+    super::get_all_settings(db, parent_id(db)?)
 }
 
-pub fn upsert_with<A: DbAccess>(db: &mut A, key: String, value: String) -> anyhow::Result<DbId> {
+pub fn upsert<A: OutsideCatalogMut>(
+    db: &mut A,
+    key: String,
+    value: String,
+) -> anyhow::Result<DbId> {
     let parent_id = parent_id(db)?;
-    super::upsert_setting_with(db, parent_id, key, value)
+    super::upsert_setting(db, parent_id, key, value)
 }
 
-pub fn remove_with<A: DbAccess>(db: &mut A, key: &str) -> anyhow::Result<()> {
+pub fn remove<A: OutsideCatalogMut>(db: &mut A, key: &str) -> anyhow::Result<()> {
     let parent_id = parent_id(db)?;
-    super::remove_setting_with(db, parent_id, key)
+    super::remove_setting(db, parent_id, key)
 }
 
-pub fn clear_with<A: DbAccess>(db: &mut A) -> anyhow::Result<()> {
-    let entry_ids: Vec<DbId> = get_all_with(db)?
+pub fn clear<A: OutsideCatalogMut>(db: &mut A) -> anyhow::Result<()> {
+    let entry_ids: Vec<DbId> = get_all(db)?
         .into_iter()
         .map(|entry| {
             entry.db_id.map(DbId::from).ok_or_else(|| {
@@ -108,7 +114,7 @@ pub fn clear_with<A: DbAccess>(db: &mut A) -> anyhow::Result<()> {
         .collect::<anyhow::Result<_>>()?;
 
     if !entry_ids.is_empty() {
-        db.exec_mut(QueryBuilder::remove().ids(&entry_ids).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(&entry_ids).query())?;
     }
 
     Ok(())
@@ -121,9 +127,9 @@ mod tests {
         server as server_info,
         settings::{
             SettingEntry,
-            get_all_settings_with,
+            get_all_settings,
             plugins,
-            upsert_setting_with,
+            upsert_setting,
         },
         test_db::new_test_db,
     };
@@ -147,7 +153,7 @@ mod tests {
 
         assert_eq!(first.id, second.id);
         assert_eq!(parent_id(&first), parent_id(&second));
-        assert_eq!(find_with(&db)?.map(|node| node.id), Some(first.id));
+        assert_eq!(find(&db)?.map(|node| node.id), Some(first.id));
         Ok(())
     }
 
@@ -159,7 +165,7 @@ mod tests {
         ensure(&mut db)?;
 
         assert_eq!(server_info::get(&db)?.map(|node| node.id), Some(info.id));
-        assert!(find_with(&db)?.is_some());
+        assert!(find(&db)?.is_some());
         Ok(())
     }
 
@@ -167,15 +173,15 @@ mod tests {
     fn server_and_plugin_entries_do_not_leak() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let server_parent = parent_id(&ensure(&mut db)?);
-        let plugin = db.transaction_mut(|t| plugins::get_or_create_with(t, "demo"))?;
+        let plugin = db.transaction_mut(|t| plugins::get_or_create(t, "demo"))?;
         let plugin_parent = DbId::from(plugin.db_id.expect("plugin settings db_id"));
 
-        upsert_setting_with(&mut db, server_parent, "shared".into(), "\"server\"".into())?;
-        upsert_setting_with(&mut db, server_parent, "server_only".into(), "1".into())?;
-        upsert_setting_with(&mut db, plugin_parent, "shared".into(), "\"plugin\"".into())?;
-        upsert_setting_with(&mut db, plugin_parent, "plugin_only".into(), "2".into())?;
+        upsert_setting(&mut db, server_parent, "shared".into(), "\"server\"".into())?;
+        upsert_setting(&mut db, server_parent, "server_only".into(), "1".into())?;
+        upsert_setting(&mut db, plugin_parent, "shared".into(), "\"plugin\"".into())?;
+        upsert_setting(&mut db, plugin_parent, "plugin_only".into(), "2".into())?;
 
-        let server_entries = get_all_settings_with(&db, server_parent)?;
+        let server_entries = get_all_settings(&db, server_parent)?;
         assert_eq!(entry_keys(&server_entries), vec!["server_only", "shared"]);
         assert!(
             server_entries
@@ -183,7 +189,7 @@ mod tests {
                 .all(|entry| entry.value != "\"plugin\"")
         );
 
-        let plugin_entries = get_all_settings_with(&db, plugin_parent)?;
+        let plugin_entries = get_all_settings(&db, plugin_parent)?;
         assert_eq!(entry_keys(&plugin_entries), vec!["plugin_only", "shared"]);
         assert!(
             plugin_entries
@@ -191,8 +197,8 @@ mod tests {
                 .all(|entry| entry.value != "\"server\"")
         );
 
-        db.transaction_mut(|t| plugins::remove_with(t, "demo"))?;
-        assert_eq!(get_all_settings_with(&db, server_parent)?.len(), 2);
+        db.transaction_mut(|t| plugins::remove(t, "demo"))?;
+        assert_eq!(get_all_settings(&db, server_parent)?.len(), 2);
         Ok(())
     }
 
@@ -202,15 +208,15 @@ mod tests {
         let node = ensure(&mut db)?;
         let parent = parent_id(&node);
 
-        upsert_setting_with(&mut db, parent, "a".into(), "1".into())?;
-        upsert_setting_with(&mut db, parent, "b".into(), "2".into())?;
-        clear_with(&mut db)?;
+        upsert_setting(&mut db, parent, "a".into(), "1".into())?;
+        upsert_setting(&mut db, parent, "b".into(), "2".into())?;
+        clear(&mut db)?;
 
-        assert!(get_all_with(&db)?.is_empty());
-        assert_eq!(find_with(&db)?.map(|found| found.id), Some(node.id));
+        assert!(get_all(&db)?.is_empty());
+        assert_eq!(find(&db)?.map(|found| found.id), Some(node.id));
 
-        upsert_setting_with(&mut db, parent, "c".into(), "3".into())?;
-        assert_eq!(entry_keys(&get_all_with(&db)?), vec!["c"]);
+        upsert_setting(&mut db, parent, "c".into(), "3".into())?;
+        assert_eq!(entry_keys(&get_all(&db)?), vec!["c"]);
         Ok(())
     }
 }

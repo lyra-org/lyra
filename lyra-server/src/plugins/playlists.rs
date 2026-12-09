@@ -3,12 +3,13 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 #[cfg(feature = "docgen")]
 use std::collections::HashMap;
 use std::collections::HashSet;
 
 use agdb::{
-    DbAny,
     DbId,
     QueryId,
 };
@@ -305,28 +306,29 @@ impl PlaylistsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let user_db_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let ids = Resolved::of(&*db, ids.0)?;
-        let mut found = Vec::with_capacity(ids.db_ids().len());
-        for &playlist_db_id in ids.db_ids() {
-            if !access::playlist_visible_to_listener(&*db, user_db_id, playlist_db_id)? {
-                continue;
+        db.read(|db| {
+            let user_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+            let ids = Resolved::of(db, ids.0)?;
+            let mut found = Vec::with_capacity(ids.db_ids().len());
+            for &playlist_db_id in ids.db_ids() {
+                if !access::playlist_visible_to_listener(db, user_db_id, playlist_db_id)? {
+                    continue;
+                }
+                if let Some(playlist) = lyra_db::playlists::get_by_id(db, playlist_db_id)? {
+                    found.push((playlist_db_id, playlist));
+                }
             }
-            if let Some(playlist) = lyra_db::playlists::get_by_id(&*db, playlist_db_id)? {
-                found.push((playlist_db_id, playlist));
-            }
-        }
-        let values = records(&db, found)?
-            .into_iter()
-            .map(|(playlist_db_id, record)| {
-                Ok((
-                    playlist_db_id,
-                    harmony_luau::serializable_to_luau_owned(record)?,
-                ))
-            })
-            .collect::<luau::runtime::Result<Vec<_>>>()?;
-        Ok(ids.keyed(values))
+            let values = records(db, found)?
+                .into_iter()
+                .map(|(playlist_db_id, record)| {
+                    Ok((
+                        playlist_db_id,
+                        harmony_luau::serializable_to_luau_owned(record)?,
+                    ))
+                })
+                .collect::<luau::runtime::Result<Vec<_>>>()?;
+            Ok(ids.keyed(values))
+        })
     }
 
     #[harmony(
@@ -343,73 +345,74 @@ impl PlaylistsModule {
         if let Some(data) = query.personal() {
             scopes.require(data)?;
         }
-        let db = db.read().await;
-        crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let empty = || {
-            catalog::page_table(Page::<PlaylistRecord> {
-                items: Vec::new(),
-                total: 0,
+        db.read(|db| {
+            crate::plugins::auth::require_user_db_id(&principal, db)?;
+            let empty = || {
+                catalog::page_table(Page::<PlaylistRecord> {
+                    items: Vec::new(),
+                    total: 0,
+                    offset: query.offset,
+                })
+            };
+            let owner = match &query.owner_id {
+                None => None,
+                Some(owner_id) => match accounts::get_by_public_id(db, owner_id)
+                    .map_err(crate::plugins::runtime_error)?
+                    .and_then(|user| user.db_id)
+                {
+                    Some(owner_db_id) => Some(owner_db_id),
+                    None => return empty(),
+                },
+            };
+            let ids = query
+                .ids
+                .clone()
+                .map(|ids| {
+                    Resolved::of(db, ids)
+                        .map(|ids| ids.db_ids().iter().copied().collect::<HashSet<_>>())
+                })
+                .transpose()?;
+            let exclude_ids = Resolved::of(db, query.exclude_ids.clone())?
+                .db_ids()
+                .iter()
+                .copied()
+                .collect::<HashSet<_>>();
+            let (playlists, _) = playlist_service::list_visible(
+                db,
+                &principal,
+                playlist_service::PlaylistFilter {
+                    owner,
+                    favorite: query.favorite,
+                    ids,
+                    exclude_ids,
+                    owned: true,
+                },
+                &query.sort,
+                query.search.as_deref(),
+            )
+            .map_err(crate::plugins::runtime_error)?;
+            let total = playlists.len() as u64;
+            let start = usize::try_from(query.offset).unwrap_or(usize::MAX);
+            let page = playlists
+                .into_iter()
+                .skip(start)
+                .take(query.limit.map_or(usize::MAX, |limit| {
+                    usize::try_from(limit).unwrap_or(usize::MAX)
+                }))
+                .filter_map(|playlist| {
+                    let playlist_db_id = playlist.db_id.clone().map(DbId::from)?;
+                    Some((playlist_db_id, playlist))
+                })
+                .collect::<Vec<_>>();
+            let items = records(db, page)?
+                .into_iter()
+                .map(|(_, record)| record)
+                .collect();
+            catalog::page_table(Page {
+                items,
+                total,
                 offset: query.offset,
             })
-        };
-        let owner = match &query.owner_id {
-            None => None,
-            Some(owner_id) => match accounts::get_by_public_id(&*db, owner_id)
-                .map_err(crate::plugins::runtime_error)?
-                .and_then(|user| user.db_id)
-            {
-                Some(owner_db_id) => Some(owner_db_id),
-                None => return empty(),
-            },
-        };
-        let ids = query
-            .ids
-            .clone()
-            .map(|ids| {
-                Resolved::of(&*db, ids)
-                    .map(|ids| ids.db_ids().iter().copied().collect::<HashSet<_>>())
-            })
-            .transpose()?;
-        let exclude_ids = Resolved::of(&*db, query.exclude_ids.clone())?
-            .db_ids()
-            .iter()
-            .copied()
-            .collect::<HashSet<_>>();
-        let (playlists, _) = playlist_service::list_visible(
-            &db,
-            &principal,
-            playlist_service::PlaylistFilter {
-                owner,
-                favorite: query.favorite,
-                ids,
-                exclude_ids,
-                owned: true,
-            },
-            &query.sort,
-            query.search.as_deref(),
-        )
-        .map_err(crate::plugins::runtime_error)?;
-        let total = playlists.len() as u64;
-        let start = usize::try_from(query.offset).unwrap_or(usize::MAX);
-        let page = playlists
-            .into_iter()
-            .skip(start)
-            .take(query.limit.map_or(usize::MAX, |limit| {
-                usize::try_from(limit).unwrap_or(usize::MAX)
-            }))
-            .filter_map(|playlist| {
-                let playlist_db_id = playlist.db_id.clone().map(DbId::from)?;
-                Some((playlist_db_id, playlist))
-            })
-            .collect::<Vec<_>>();
-        let items = records(&db, page)?
-            .into_iter()
-            .map(|(_, record)| record)
-            .collect();
-        catalog::page_table(Page {
-            items,
-            total,
-            offset: query.offset,
         })
     }
 
@@ -422,29 +425,30 @@ impl PlaylistsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let user_db_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let playlists = Resolved::of(&*db, playlist_ids.0)?;
-        let mut visible = Vec::with_capacity(playlists.db_ids().len());
-        for &playlist_db_id in playlists.db_ids() {
-            if access::playlist_visible_to_listener(&*db, user_db_id, playlist_db_id)? {
-                visible.push(playlist_db_id);
+        db.read(|db| {
+            let user_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+            let playlists = Resolved::of(db, playlist_ids.0)?;
+            let mut visible = Vec::with_capacity(playlists.db_ids().len());
+            for &playlist_db_id in playlists.db_ids() {
+                if access::playlist_visible_to_listener(db, user_db_id, playlist_db_id)? {
+                    visible.push(playlist_db_id);
+                }
             }
-        }
-        let mut links = playlist_service::get_tracks_many(&db, &visible)?;
-        let mut values = Vec::with_capacity(visible.len());
-        for playlist_db_id in visible {
-            let entries = visible_entries(
-                &db,
-                &principal,
-                links.remove(&playlist_db_id).unwrap_or_default(),
-            )?;
-            values.push((
-                playlist_db_id,
-                harmony_luau::serializable_to_luau_owned(entries)?,
-            ));
-        }
-        Ok(playlists.keyed(values))
+            let mut links = playlist_service::get_tracks_many(db, &visible)?;
+            let mut values = Vec::with_capacity(visible.len());
+            for playlist_db_id in visible {
+                let entries = visible_entries(
+                    db,
+                    &principal,
+                    links.remove(&playlist_db_id).unwrap_or_default(),
+                )?;
+                values.push((
+                    playlist_db_id,
+                    harmony_luau::serializable_to_luau_owned(entries)?,
+                ));
+            }
+            Ok(playlists.keyed(values))
+        })
     }
 
     #[harmony(
@@ -457,24 +461,27 @@ impl PlaylistsModule {
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::Value> {
         check_id_count("track ids", request.track_ids.len())?;
-        let mut db = db.write().await;
-        let user_db_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let track_db_ids = accessible_tracks(&db, &principal, &request.track_ids)?;
-        let (_, playlist) = playlist_service::create(
-            &mut db,
-            &playlist_service::CreatePlaylistRequest {
-                user_db_id,
-                name: request.name,
-                description: request.description,
-                is_public: request.is_public,
-                created_at_ms: request.created_at_ms,
-                updated_at_ms: request.updated_at_ms,
-                track_db_ids,
-                request_id: None,
-            },
-        )
-        .map_err(crate::plugins::runtime_error)?;
-        owned_record(&principal, playlist)
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+                let track_db_ids = accessible_tracks(db, &principal, &request.track_ids)?;
+                let (_, playlist) = playlist_service::create(
+                    db,
+                    &playlist_service::CreatePlaylistRequest {
+                        user_db_id,
+                        name: request.name,
+                        description: request.description,
+                        is_public: request.is_public,
+                        created_at_ms: request.created_at_ms,
+                        updated_at_ms: request.updated_at_ms,
+                        track_db_ids,
+                        request_id: None,
+                    },
+                )
+                .map_err(crate::plugins::runtime_error)?;
+                Ok(owned_record(&principal, playlist)?)
+            })
+            .await?)
     }
 
     #[harmony(
@@ -487,15 +494,20 @@ impl PlaylistsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::Value> {
-        let mut db = db.write().await;
-        let Some(playlist_db_id) = owned_playlist(&db, &principal, &playlist_id)? else {
-            return Ok(luau::Value::Nil);
-        };
-        let request = fields.into_service_request(QueryId::Id(playlist_db_id));
-        match playlist_service::update(&mut db, &request).map_err(crate::plugins::runtime_error)? {
-            Some(playlist) => owned_record(&principal, playlist),
-            None => Ok(luau::Value::Nil),
-        }
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let Some(playlist_db_id) = owned_playlist(db, &principal, &playlist_id)? else {
+                    return Ok(luau::Value::Nil);
+                };
+                let request = fields.into_service_request(QueryId::Id(playlist_db_id));
+                match playlist_service::update(db, &request)
+                    .map_err(crate::plugins::runtime_error)?
+                {
+                    Some(playlist) => Ok(owned_record(&principal, playlist)?),
+                    None => Ok(luau::Value::Nil),
+                }
+            })
+            .await?)
     }
 
     #[harmony(
@@ -509,20 +521,23 @@ impl PlaylistsModule {
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::Value> {
         check_id_count("track ids", request.track_ids.len())?;
-        let mut db = db.write().await;
-        let Some(playlist_db_id) = owned_playlist(&db, &principal, &playlist_id)? else {
-            return Ok(luau::Value::Nil);
-        };
-        let track_db_ids = accessible_tracks(&db, &principal, &request.track_ids)?;
-        let update = request
-            .fields
-            .into_service_request(QueryId::Id(playlist_db_id));
-        match playlist_service::replace(&mut db, &update, &track_db_ids)
-            .map_err(crate::plugins::runtime_error)?
-        {
-            Some(playlist) => owned_record(&principal, playlist),
-            None => Ok(luau::Value::Nil),
-        }
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let Some(playlist_db_id) = owned_playlist(db, &principal, &playlist_id)? else {
+                    return Ok(luau::Value::Nil);
+                };
+                let track_db_ids = accessible_tracks(db, &principal, &request.track_ids)?;
+                let update = request
+                    .fields
+                    .into_service_request(QueryId::Id(playlist_db_id));
+                match playlist_service::replace(db, &update, &track_db_ids)
+                    .map_err(crate::plugins::runtime_error)?
+                {
+                    Some(playlist) => Ok(owned_record(&principal, playlist)?),
+                    None => Ok(luau::Value::Nil),
+                }
+            })
+            .await?)
     }
 
     #[harmony(
@@ -538,25 +553,28 @@ impl PlaylistsModule {
     ) -> luau::runtime::Result<luau::Value> {
         let position = options.and_then(|options| options.position);
         check_id_count("track ids", track_ids.0.len())?;
-        let mut db = db.write().await;
-        let Some(playlist_db_id) = owned_playlist(&db, &principal, &playlist_id)? else {
-            return Ok(luau::Value::Nil);
-        };
-        let track_ids = accessible_tracks(&db, &principal, &track_ids.0)?
-            .into_iter()
-            .map(QueryId::Id)
-            .collect::<Vec<_>>();
-        let entry_ids = playlist_service::add_tracks(
-            &mut db,
-            QueryId::Id(playlist_db_id),
-            &track_ids,
-            position,
-        )
-        .map_err(crate::plugins::runtime_error)?
-        .into_iter()
-        .map(|link| link.entry_id)
-        .collect::<Vec<_>>();
-        harmony_luau::serializable_to_luau_owned(entry_ids)
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let Some(playlist_db_id) = owned_playlist(db, &principal, &playlist_id)? else {
+                    return Ok(luau::Value::Nil);
+                };
+                let track_ids = accessible_tracks(db, &principal, &track_ids.0)?
+                    .into_iter()
+                    .map(QueryId::Id)
+                    .collect::<Vec<_>>();
+                let entry_ids = playlist_service::add_tracks(
+                    db,
+                    QueryId::Id(playlist_db_id),
+                    &track_ids,
+                    position,
+                )
+                .map_err(crate::plugins::runtime_error)?
+                .into_iter()
+                .map(|link| link.entry_id)
+                .collect::<Vec<_>>();
+                Ok(harmony_luau::serializable_to_luau_owned(entry_ids)?)
+            })
+            .await?)
     }
 
     #[harmony(
@@ -570,20 +588,23 @@ impl PlaylistsModule {
     ) -> luau::runtime::Result<bool> {
         let entry_ids = entry_ids.0;
         check_id_count("entry ids", entry_ids.len())?;
-        let mut db = db.write().await;
-        let Some(playlist_db_id) = owned_playlist(&db, &principal, &playlist_id)? else {
-            return Ok(false);
-        };
-        let held = playlist_service::get_tracks(&db, QueryId::Id(playlist_db_id))?
-            .into_iter()
-            .map(|link| link.entry_id)
-            .collect::<HashSet<_>>();
-        if !entry_ids.iter().all(|entry_id| held.contains(entry_id)) {
-            return Ok(false);
-        }
-        playlist_service::remove_tracks(&mut db, playlist_db_id, &entry_ids)
-            .map_err(crate::plugins::runtime_error)?;
-        Ok(true)
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let Some(playlist_db_id) = owned_playlist(db, &principal, &playlist_id)? else {
+                    return Ok(false);
+                };
+                let held = playlist_service::get_tracks(db, QueryId::Id(playlist_db_id))?
+                    .into_iter()
+                    .map(|link| link.entry_id)
+                    .collect::<HashSet<_>>();
+                if !entry_ids.iter().all(|entry_id| held.contains(entry_id)) {
+                    return Ok(false);
+                }
+                playlist_service::remove_tracks(db, playlist_db_id, &entry_ids)
+                    .map_err(crate::plugins::runtime_error)?;
+                Ok(true)
+            })
+            .await?)
     }
 
     #[harmony(
@@ -596,15 +617,18 @@ impl PlaylistsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<bool> {
-        let mut db = db.write().await;
-        let Some(playlist_db_id) = owned_playlist(&db, &principal, &playlist_id)? else {
-            return Ok(false);
-        };
-        if playlist_service::find_entry(&db, playlist_db_id, &entry_id)?.is_none() {
-            return Ok(false);
-        }
-        playlist_service::move_track(&mut db, playlist_db_id, &entry_id, position.0)?;
-        Ok(true)
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let Some(playlist_db_id) = owned_playlist(db, &principal, &playlist_id)? else {
+                    return Ok(false);
+                };
+                if playlist_service::find_entry(db, playlist_db_id, &entry_id)?.is_none() {
+                    return Ok(false);
+                }
+                playlist_service::move_track(db, playlist_db_id, &entry_id, position.0)?;
+                Ok(true)
+            })
+            .await?)
     }
 
     #[harmony(
@@ -615,19 +639,22 @@ impl PlaylistsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<bool> {
-        let mut db = db.write().await;
-        let user_db_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let Some(playlist_db_id) = crate::plugins::ids::db_id(&*db, &playlist_id)? else {
-            return Ok(false);
-        };
-        if !access::playlist_visible_to_listener(&*db, user_db_id, playlist_db_id)?
-            || !access::playlist_deletable(&*db, &principal, playlist_db_id)?
-        {
-            return Ok(false);
-        }
-        let deleted = playlist_service::delete(&mut db, QueryId::Id(playlist_db_id), None)
-            .map_err(crate::plugins::runtime_error)?;
-        Ok(deleted.is_some())
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+                let Some(playlist_db_id) = crate::plugins::ids::db_id(db, &playlist_id)? else {
+                    return Ok(false);
+                };
+                if !access::playlist_visible_to_listener(db, user_db_id, playlist_db_id)?
+                    || !access::playlist_deletable(db, &principal, playlist_db_id)?
+                {
+                    return Ok(false);
+                }
+                let deleted = playlist_service::delete(db, QueryId::Id(playlist_db_id), None)
+                    .map_err(crate::plugins::runtime_error)?;
+                Ok(deleted.is_some())
+            })
+            .await?)
     }
 }
 
@@ -638,7 +665,7 @@ fn check_id_count(what: &'static str, count: usize) -> luau::runtime::Result<()>
 /// The records of these playlists with their owners, in order. Playlists without an owner, which
 /// the caller never sees, are left out.
 fn records(
-    db: &DbAny,
+    db: &impl DbAccess,
     playlists: Vec<(DbId, lyra_db::Playlist)>,
 ) -> luau::runtime::Result<Vec<(DbId, PlaylistRecord)>> {
     let playlist_db_ids = playlists
@@ -666,9 +693,9 @@ fn owned_record(
     ))
 }
 
-/// The caller's playlist `playlist_id`, checked under `db`'s guard.
+/// The caller's playlist `playlist_id`, checked in `db`'s read or write.
 fn owned_playlist(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     playlist_id: &str,
 ) -> luau::runtime::Result<Option<DbId>> {
@@ -680,7 +707,7 @@ fn owned_playlist(
 
 /// The tracks `track_ids` name, in order, raising when one is missing or inaccessible.
 fn accessible_tracks(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     track_ids: &[String],
 ) -> luau::runtime::Result<Vec<DbId>> {
@@ -720,7 +747,7 @@ fn playlist_position(value: luau::Value, name: &str) -> luau::runtime::Result<u6
 
 /// The entries whose tracks the caller can see, with the tracks' public ids.
 fn visible_entries(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     links: Vec<playlist_service::PlaylistTrackLink>,
 ) -> luau::runtime::Result<Vec<PlaylistEntry>> {

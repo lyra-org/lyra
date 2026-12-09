@@ -5,18 +5,19 @@
 
 //! Inserts catalog entities and users directly, for data that tests run against.
 
+use crate::DbAccessMut;
+
 use super::roots::{
     self,
     Root,
 };
 use crate::nanoid;
 use agdb::{
-    DbAny,
     DbId,
     QueryBuilder,
 };
 
-pub fn insert_track(db: &mut DbAny, title: &str) -> anyhow::Result<DbId> {
+pub fn insert_track(db: &mut impl DbAccessMut, title: &str) -> anyhow::Result<DbId> {
     let track = super::tracks::Track {
         db_id: None,
         id: nanoid(),
@@ -39,7 +40,7 @@ pub fn insert_track(db: &mut DbAny, title: &str) -> anyhow::Result<DbId> {
     Ok(track_id)
 }
 
-pub fn insert_release(db: &mut DbAny, title: &str) -> anyhow::Result<DbId> {
+pub fn insert_release(db: &mut impl DbAccessMut, title: &str) -> anyhow::Result<DbId> {
     let release = super::releases::Release {
         db_id: None,
         id: nanoid(),
@@ -63,7 +64,7 @@ pub fn insert_release(db: &mut DbAny, title: &str) -> anyhow::Result<DbId> {
 }
 
 /// An artist nothing references yet, a candidate for collection as a created one is.
-pub fn insert_artist(db: &mut DbAny, name: &str) -> anyhow::Result<DbId> {
+pub fn insert_artist(db: &mut impl DbAccessMut, name: &str) -> anyhow::Result<DbId> {
     let artist = super::artists::Artist {
         db_id: None,
         id: nanoid(),
@@ -88,7 +89,7 @@ pub fn insert_artist(db: &mut DbAny, name: &str) -> anyhow::Result<DbId> {
 /// A whole-track listen of the track by the user, started at `started_at_ms`, counted towards
 /// genre display covers as recording one does.
 pub fn insert_listen(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
     track_db_id: DbId,
     started_at_ms: u64,
@@ -101,11 +102,9 @@ pub fn insert_listen(
         played_ms: Some(180_000),
         created_at_ms: started_at_ms,
     };
-    db.transaction_mut(|t| {
-        let listen_db_id = super::listens::insert(t, &listen, track_db_id, user_db_id)?;
-        super::covers::display::record_genre_listen(t, track_db_id, user_db_id, started_at_ms)?;
-        Ok(listen_db_id)
-    })
+    let listen_db_id = super::listens::insert(db, &listen, track_db_id, user_db_id)?;
+    super::covers::display::record_genre_listen(db, track_db_id, user_db_id, started_at_ms)?;
+    Ok(listen_db_id)
 }
 
 /// A valid argon2 hash that no test password matches.
@@ -120,20 +119,28 @@ pub fn test_user(username: &str) -> anyhow::Result<super::users::User> {
     })
 }
 
-pub fn connect(db: &mut DbAny, from: DbId, to: DbId) -> anyhow::Result<()> {
+pub fn connect(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow::Result<()> {
     db.exec_mut(QueryBuilder::insert().edges().from(from).to(to).query())?;
     Ok(())
 }
 
 /// Makes the release hold the track, as [`link_track`](super::releases::link_track) stores it,
 /// without offering the release's cover to playlists.
-pub fn link_track(db: &mut DbAny, release_db_id: DbId, track_db_id: DbId) -> anyhow::Result<()> {
+pub fn link_track(
+    db: &mut impl DbAccessMut,
+    release_db_id: DbId,
+    track_db_id: DbId,
+) -> anyhow::Result<()> {
     super::graph::ensure_owned_edge(db, release_db_id, track_db_id)?;
     Ok(())
 }
 
 /// An audio file entry named `name`, held by `parent`, a library or directory entry.
-pub fn insert_file_entry(db: &mut DbAny, parent: DbId, name: &str) -> anyhow::Result<DbId> {
+pub fn insert_file_entry(
+    db: &mut impl DbAccessMut,
+    parent: DbId,
+    name: &str,
+) -> anyhow::Result<DbId> {
     let entry = super::entries::Entry {
         db_id: None,
         id: nanoid(),
@@ -160,33 +167,31 @@ pub fn insert_file_entry(db: &mut DbAny, parent: DbId, name: &str) -> anyhow::Re
 
 /// A primary embedded-tags source of `track` playing `entry`, keyed `key`.
 pub fn insert_track_source(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     track: DbId,
     entry: DbId,
     key: &str,
 ) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| {
-        super::track_sources::upsert(
-            t,
-            track,
-            entry,
-            super::track_sources::TrackSourceUpsert {
-                source_kind: "embedded_tags".to_string(),
-                source_key: key.to_string(),
-                is_primary: true,
-                start_ms: None,
-                end_ms: None,
-                format: Default::default(),
-                gain: Default::default(),
-            },
-            None,
-        )
-    })
+    super::track_sources::upsert(
+        db,
+        track,
+        entry,
+        super::track_sources::TrackSourceUpsert {
+            source_kind: "embedded_tags".to_string(),
+            source_key: key.to_string(),
+            is_primary: true,
+            start_ms: None,
+            end_ms: None,
+            format: Default::default(),
+            gain: Default::default(),
+        },
+        None,
+    )
 }
 
 #[cfg(any(test, feature = "testing"))]
 pub fn connect_credit(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     owner: DbId,
     artist: DbId,
     credit_type: super::CreditType,
@@ -210,7 +215,7 @@ pub fn connect_credit(
 /// session of that track.
 #[cfg(any(test, feature = "testing"))]
 pub fn insert_sourced_playback(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
     source: super::playbacks::QueueSource,
 ) -> anyhow::Result<DbId> {
@@ -266,7 +271,7 @@ pub fn insert_sourced_playback(
 /// What the playback's queue plays from.
 #[cfg(any(test, feature = "testing"))]
 pub fn queue_source(
-    db: &DbAny,
+    db: &impl crate::DbAccess,
     playback_db_id: DbId,
 ) -> anyhow::Result<Option<super::playbacks::QueueSource>> {
     Ok(super::playbacks::get_by_id(db, playback_db_id)?

@@ -449,16 +449,16 @@ async fn finish_committed_progress_observed(
     after_db_lock: impl FnOnce(),
 ) -> bool {
     let finish = {
-        // Durable playback mutations acquire the DB before invalidating the
-        // registry. Retaining this read guard through binding makes that order
-        // total: either the handoff finishes first or its reference is stale.
-        let db = STATE.db.read().await;
-        let current = owner_db_id(&*db, &applied.user_public_id).and_then(|user_db_id| {
-            let Some(user_db_id) = user_db_id else {
+        // Durable playback mutations write before invalidating the registry. Holding the turn
+        // to write through binding makes that order total: either the handoff finishes first or
+        // its reference is stale.
+        let turn = STATE.db.writer().await;
+        let current = STATE.db.read(|db| {
+            let Some(user_db_id) = owner_db_id(db, &applied.user_public_id)? else {
                 return Ok(None);
             };
             playbacks::current_handoff_playback(
-                &*db,
+                db,
                 applied.playback_db_id,
                 &applied.playback_public_id,
                 applied.queue_revision,
@@ -475,7 +475,9 @@ async fn finish_committed_progress_observed(
             }
         };
         after_db_lock();
-        registry::finish_handoff_progress(token, applied, invalid_reference).await
+        let finish = registry::finish_handoff_progress(token, applied, invalid_reference).await;
+        drop(turn);
+        finish
     };
     match finish {
         registry::FinishProgress::Completed => true,
@@ -483,11 +485,11 @@ async fn finish_committed_progress_observed(
             let now_ms = playback_sessions::now_ms()
                 .unwrap_or(applied.expected_session.updated_at_ms)
                 .max(applied.expected_session.updated_at_ms);
-            let update = {
-                let mut db = STATE.db.write().await;
-                match owner_db_id(&*db, &applied.user_public_id) {
+            let mut writer = STATE.db.writer().await;
+            let update = writer
+                .write_outside_catalog(|db| match owner_db_id(db, &applied.user_public_id) {
                     Ok(Some(user_db_id)) => playbacks::compensate_failed_handoff_progress(
-                        &mut db,
+                        db,
                         playbacks::CompensateProgressRequest {
                             playback_db_id: applied.playback_db_id,
                             playback_public_id: applied.playback_public_id.clone(),
@@ -499,8 +501,9 @@ async fn finish_committed_progress_observed(
                     ),
                     Ok(None) => Ok(None),
                     Err(error) => Err(error),
-                }
-            };
+                })
+                .map(|report| report.map(|report| report.finish(&mut writer)));
+            drop(writer);
             match update {
                 Ok(Some(update)) => {
                     playback_sessions::dispatch_playback_update(&update.session, update.event);
@@ -598,16 +601,18 @@ pub(crate) async fn dispatch_and_wait(
     let now_ms =
         playback_sessions::now_ms().map_err(|error| ControlError::Handoff(error.to_string()))?;
     // Held from the check through queueing the command, so no queue change lands in between.
-    let mut db = STATE.db.write_outside_catalog().await;
-    let plan = match owner_db_id(&*db, &target.user_public_id) {
-        Ok(Some(user_db_id)) => {
-            playbacks::plan_handoff_queue(&*db, user_db_id, playback_id, queue_revision, now_ms)
-                .map_err(|error| error.to_string())
-        }
-        Ok(None) => Err("user not found".to_string()),
-        Err(error) => Err(error.to_string()),
-    }
-    .map_err(ControlError::Handoff)?;
+    let mut writer = STATE.db.writer().await;
+    let plan = STATE
+        .db
+        .read(|db| match owner_db_id(db, &target.user_public_id) {
+            Ok(Some(user_db_id)) => {
+                playbacks::plan_handoff_queue(db, user_db_id, playback_id, queue_revision, now_ms)
+                    .map_err(|error| error.to_string())
+            }
+            Ok(None) => Err("user not found".to_string()),
+            Err(error) => Err(error.to_string()),
+        })
+        .map_err(ControlError::Handoff)?;
     let (handoff_token, completion_rx, timeout_cancel, detached_update) =
         registry::dispatch_handoff(
             source.map(|source| source.connection_id),
@@ -615,7 +620,9 @@ pub(crate) async fn dispatch_and_wait(
             target.user_public_id.clone(),
             playback_id.to_string(),
             || {
-                let handoff = plan.commit(&mut db).map_err(|error| error.to_string())?;
+                let handoff = plan
+                    .commit(&mut writer)
+                    .map_err(|error| error.to_string())?;
                 let detached = handoff
                     .pruned
                     .and_then(|pruned| pruned.detached_session)
@@ -634,7 +641,7 @@ pub(crate) async fn dispatch_and_wait(
             },
         )
         .await?;
-    drop(db);
+    drop(writer);
     if let Some(update) = detached_update {
         playback_sessions::dispatch_playback_update(&update.playback, update.event);
     }
@@ -651,27 +658,32 @@ mod tests {
     use super::*;
 
     async fn durable_applied_progress() -> anyhow::Result<AppliedProgress> {
-        let mut db = STATE.db.write().await;
-        let user = lyra_db::fixtures::test_user("handoff-user")?;
-        let user_public_id = user.id.clone();
-        let user_db_id = lyra_db::users::create(&mut db, &user)?;
-        let track_db_id = lyra_db::fixtures::insert_track(&mut db, "Handoff Track")?;
-        let track_public_id = lyra_db::lookup::find_id_by_db_id(&db, track_db_id)?
-            .expect("test track must have a public ID");
-        let principal = crate::services::testing::admin_principal(&*db, user_db_id);
-        let update = playbacks::create_playback(
-            &mut db,
-            &principal,
-            playbacks::CreatePlaybackRequest {
-                id: "playback".to_string(),
-                play_id: lyra_db::nanoid(),
-                client_name: None,
-                queue: playbacks::QueueSnapshot::single(track_public_id),
-                mutation: playback_sessions::PlaybackMutation::default(),
-                now_ms: 1,
-                reporting_connection: None,
-            },
-        )?;
+        let mut writer = STATE.db.writer().await;
+        let (user_public_id, report) = writer.write(|db| -> anyhow::Result<_> {
+            let user = lyra_db::fixtures::test_user("handoff-user")?;
+            let user_public_id = user.id.clone();
+            let user_db_id = lyra_db::users::create(db, &user)?;
+            let track_db_id = lyra_db::fixtures::insert_track(db, "Handoff Track")?;
+            let track_public_id = lyra_db::lookup::find_id_by_db_id(db, track_db_id)?
+                .expect("test track must have a public ID");
+            let principal = crate::services::testing::admin_principal(db, user_db_id);
+            let report = playbacks::create_playback(
+                db,
+                &principal,
+                playbacks::CreatePlaybackRequest {
+                    id: "playback".to_string(),
+                    play_id: lyra_db::nanoid(),
+                    client_name: None,
+                    queue: playbacks::QueueSnapshot::single(track_public_id),
+                    mutation: playback_sessions::PlaybackMutation::default(),
+                    now_ms: 1,
+                    reporting_connection: None,
+                },
+            )?;
+            Ok((user_public_id, report))
+        })?;
+        let update = report.finish(&mut writer);
+        drop(writer);
         let queue_revision = update.playback.queue().unwrap().revision;
         Ok(AppliedProgress {
             user_public_id,
@@ -1106,20 +1118,22 @@ mod tests {
             completion_rx.await?.unwrap_err(),
             "playback changed while applying handoff progress"
         );
-        let db = STATE.db.read().await;
         assert!(
-            playbacks::current_handoff_playback(
-                &*db,
-                durable.playback_db_id,
-                &durable.playback_public_id,
-                durable.queue_revision,
-                lyra_db::users::find_db_id_by_public_id(&*db, &durable.user_public_id)?
-                    .expect("durable user exists"),
-                &durable.expected_session,
-            )?
-            .is_some()
+            STATE
+                .db
+                .read(|db| -> anyhow::Result<_> {
+                    Ok(playbacks::current_handoff_playback(
+                        db,
+                        durable.playback_db_id,
+                        &durable.playback_public_id,
+                        durable.queue_revision,
+                        lyra_db::users::find_db_id_by_public_id(db, &durable.user_public_id)?
+                            .expect("durable user exists"),
+                        &durable.expected_session,
+                    )?)
+                })?
+                .is_some()
         );
-        drop(db);
         let target_scope = crate::services::playbacks::bindings::ConnectionKey::new(
             &durable.user_public_id,
             "target-session",

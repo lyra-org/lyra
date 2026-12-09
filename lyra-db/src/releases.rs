@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -10,8 +12,6 @@ use std::collections::{
 
 use agdb::{
     CountComparison,
-    DbAny,
-    DbAnyTransactionMut,
     DbElement,
     DbError,
     DbId,
@@ -292,7 +292,7 @@ fn is_leap_year(year: u32) -> bool {
     (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
-pub fn get(db: &DbAny, from: DbId) -> anyhow::Result<Vec<Release>> {
+pub fn get(db: &impl DbAccess, from: DbId) -> anyhow::Result<Vec<Release>> {
     let releases: Vec<Release> = db
         .exec(
             QueryBuilder::select()
@@ -306,7 +306,7 @@ pub fn get(db: &DbAny, from: DbId) -> anyhow::Result<Vec<Release>> {
     Ok(releases)
 }
 
-pub fn get_direct(db: &DbAny, from: DbId) -> anyhow::Result<Vec<Release>> {
+pub fn get_direct(db: &impl DbAccess, from: DbId) -> anyhow::Result<Vec<Release>> {
     let releases: Vec<Release> = db
         .exec(
             QueryBuilder::select()
@@ -346,7 +346,7 @@ pub fn get_by_id(
 }
 
 pub fn link_track(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     release_db_id: DbId,
     track_db_id: DbId,
 ) -> anyhow::Result<()> {
@@ -363,7 +363,7 @@ pub fn link_track(
 /// Ends the track's place on the release. The release is returned as a candidate for the
 /// caller to collect, in case this was its last track.
 pub fn unlink_track(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     release_db_id: DbId,
     track_db_id: DbId,
 ) -> anyhow::Result<super::orphans::Candidates> {
@@ -389,7 +389,7 @@ pub struct TrackReleaseDelta {
 /// display-cover updates. The caller owns batching those updates for the wider
 /// operation from the returned logical membership delta.
 pub fn replace_track_release(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     release_db_id: DbId,
     track_db_id: DbId,
 ) -> anyhow::Result<TrackReleaseDelta> {
@@ -468,7 +468,7 @@ pub(crate) fn holding_track(
 
 /// The releases holding each track, keyed by every id given; ids that are not tracks map to none.
 pub fn get_by_tracks(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<Release>>> {
     const SMALL_TRACK_BATCH_THRESHOLD: usize = 32;
@@ -562,21 +562,13 @@ pub fn get_by_tracks(
 }
 
 /// Atomically aligns the stored row to `release`.
-#[cfg(any(test, feature = "testing"))]
-pub fn update(db: &mut DbAny, release: &Release) -> anyhow::Result<()> {
-    db.transaction_mut(|t| update_in_transaction(t, release))
-}
-
-pub fn update_in_transaction(
-    db: &mut DbAnyTransactionMut<'_>,
-    release: &Release,
-) -> anyhow::Result<()> {
+pub fn update(db: &mut impl DbAccessMut, release: &Release) -> anyhow::Result<()> {
     let release_db_id = release
         .db_id
         .clone()
         .map(DbId::from)
         .ok_or_else(|| anyhow::anyhow!("release update missing db_id"))?;
-    super::replace_element_in_transaction(
+    super::replace_element(
         db,
         release_db_id,
         [

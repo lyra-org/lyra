@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::{
     collections::HashMap,
     time::{
@@ -11,10 +16,7 @@ use std::{
     },
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use serde::Serialize;
 
@@ -86,25 +88,34 @@ fn change(
     )
 }
 
-/// Announces the change a committed write made, if it made one, to plugins, and to the user's
-/// sockets when the caller may see the track.
-fn announce(written: (MutationOutcome, Option<Change>)) -> MutationOutcome {
-    let (outcome, change) = written;
-    if let Some((update, bookmark)) = change {
-        if outcome == MutationOutcome::Applied {
-            channels::publish_event(
-                &update.user_id,
-                EventMessage::BookmarkChanged(BookmarkChanged {
-                    track_id: update.track_id.clone(),
-                    bookmark,
-                }),
-            );
+/// What a write did, to announce once it committed.
+#[must_use = "announce the change once its write committed"]
+pub(crate) struct Written {
+    outcome: MutationOutcome,
+    change: Option<Change>,
+}
+
+impl Written {
+    /// Announces the change the committed write made, if it made one, to plugins, and to the
+    /// user's sockets when the caller may see the track.
+    pub(crate) fn announce(self) -> MutationOutcome {
+        let Self { outcome, change } = self;
+        if let Some((update, bookmark)) = change {
+            if outcome == MutationOutcome::Applied {
+                channels::publish_event(
+                    &update.user_id,
+                    EventMessage::BookmarkChanged(BookmarkChanged {
+                        track_id: update.track_id.clone(),
+                        bookmark,
+                    }),
+                );
+            }
+            send_update("bookmark", |dispatch| {
+                dispatch.dispatch_bookmark_update(update)
+            });
         }
-        send_update("bookmark", |dispatch| {
-            dispatch.dispatch_bookmark_update(update)
-        });
+        outcome
     }
-    outcome
 }
 
 /// The largest position every client reads exactly, as a double holds integers.
@@ -147,67 +158,71 @@ impl BookmarkInput {
 }
 
 /// Sets the caller's bookmark of a track it can see, clamping the position to the track's
-/// duration when that is known, and announcing it.
+/// duration when that is known, to announce.
 pub(crate) fn set_for_principal(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     principal: &Principal,
     track_db_id: DbId,
     input: &BookmarkInput,
-) -> anyhow::Result<MutationOutcome> {
+) -> anyhow::Result<Written> {
     let now_ms = now_ms()?;
-    db.transaction_mut(|t| -> anyhow::Result<_> {
-        if !targetable_by_principal(t, principal, track_db_id)? {
-            return Ok((MutationOutcome::NotTargetable, None));
-        }
-        let duration_ms =
-            lyra_db::tracks::get_by_id(t, track_db_id)?.and_then(|track| track.duration_ms);
-        let position_ms = duration_ms.map_or(input.position_ms, |duration| {
-            input.position_ms.min(duration)
+    if !targetable_by_principal(db, principal, track_db_id)? {
+        return Ok(Written {
+            outcome: MutationOutcome::NotTargetable,
+            change: None,
         });
-        let bookmark = lyra_db::bookmarks::upsert(
-            t,
-            principal.require(t)?,
-            track_db_id,
-            position_ms,
-            input.comment.as_deref(),
-            now_ms,
-        )?;
-        let change = change(t, principal, track_db_id, Some(bookmark))?;
-        Ok((MutationOutcome::Applied, change))
+    }
+    let duration_ms =
+        lyra_db::tracks::get_by_id(db, track_db_id)?.and_then(|track| track.duration_ms);
+    let position_ms = duration_ms.map_or(input.position_ms, |duration| {
+        input.position_ms.min(duration)
+    });
+    let user_db_id = principal.require(db)?;
+    let bookmark = lyra_db::bookmarks::upsert(
+        db,
+        user_db_id,
+        track_db_id,
+        position_ms,
+        input.comment.as_deref(),
+        now_ms,
+    )?;
+    let change = change(db, principal, track_db_id, Some(bookmark))?;
+    Ok(Written {
+        outcome: MutationOutcome::Applied,
+        change,
     })
-    .map(announce)
 }
 
 /// Clears the caller's bookmark even of a track it can no longer see, so stored state can be
 /// removed after access changes. A hidden track still answers `NotTargetable`, so removal does
-/// not reveal that it exists. A bookmark that was cleared is announced to plugins, and to the
+/// not reveal that it exists. A bookmark that was cleared is to announce to plugins, and to the
 /// user's sockets only when the caller still sees the track.
 pub(crate) fn remove_for_principal(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     principal: &Principal,
     track_db_id: DbId,
-) -> anyhow::Result<MutationOutcome> {
-    db.transaction_mut(|t| -> anyhow::Result<_> {
-        if !is_track(t, track_db_id)? {
-            return Ok((MutationOutcome::NotTargetable, None));
-        }
-        let change = if lyra_db::bookmarks::remove(t, principal.require(t)?, track_db_id)? {
-            change(t, principal, track_db_id, None)?
-        } else {
-            None
-        };
-        let outcome = if targetable_by_principal(t, principal, track_db_id)? {
-            MutationOutcome::Applied
-        } else {
-            MutationOutcome::NotTargetable
-        };
-        Ok((outcome, change))
-    })
-    .map(announce)
+) -> anyhow::Result<Written> {
+    if !is_track(db, track_db_id)? {
+        return Ok(Written {
+            outcome: MutationOutcome::NotTargetable,
+            change: None,
+        });
+    }
+    let change = if lyra_db::bookmarks::remove(db, principal.require(db)?, track_db_id)? {
+        change(db, principal, track_db_id, None)?
+    } else {
+        None
+    };
+    let outcome = if targetable_by_principal(db, principal, track_db_id)? {
+        MutationOutcome::Applied
+    } else {
+        MutationOutcome::NotTargetable
+    };
+    Ok(Written { outcome, change })
 }
 
 pub(crate) fn get_for_principal(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     track_db_id: DbId,
 ) -> anyhow::Result<Option<Bookmark>> {
@@ -219,7 +234,7 @@ pub(crate) fn get_for_principal(
 
 /// The caller's bookmarks of the tracks it can see; tracks without one are absent.
 pub(crate) fn for_principal(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     track_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Bookmark>> {
@@ -258,6 +273,7 @@ fn now_ms() -> anyhow::Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agdb::DbAny;
     use std::collections::HashSet;
 
     use lyra_db::{
@@ -331,21 +347,21 @@ mod tests {
         let announced = || dispatch.bookmark_updates();
 
         // Nothing changes: a track that can't be bookmarked, and no bookmark to clear.
-        set_for_principal(db, &without_access, hidden, &input(1_000, None))?;
-        remove_for_principal(db, &principal, track)?;
+        set_for_principal(db, &without_access, hidden, &input(1_000, None))?.announce();
+        remove_for_principal(db, &principal, track)?.announce();
         assert_eq!(announced(), vec![]);
 
-        set_for_principal(db, &principal, track, &input(1_000, Some("a")))?;
+        set_for_principal(db, &principal, track, &input(1_000, Some("a")))?.announce();
         let first = get_for_principal(db, &principal, track)?.unwrap();
-        set_for_principal(db, &principal, track, &input(90_000, None))?;
+        set_for_principal(db, &principal, track, &input(90_000, None))?.announce();
         let second = get_for_principal(db, &principal, track)?.unwrap();
-        remove_for_principal(db, &principal, track)?;
+        remove_for_principal(db, &principal, track)?.announce();
         // A bookmark of a track the user no longer sees is still cleared, and announced to
         // plugins.
-        set_for_principal(db, &principal, hidden, &input(5_000, None))?;
+        set_for_principal(db, &principal, hidden, &input(5_000, None))?.announce();
         let hidden_bookmark = get_for_principal(db, &principal, hidden)?.unwrap();
         assert_eq!(
-            remove_for_principal(db, &without_access, hidden)?,
+            remove_for_principal(db, &without_access, hidden)?.announce(),
             MutationOutcome::NotTargetable
         );
 
@@ -423,11 +439,11 @@ mod tests {
 
         for target in [timed, untimed] {
             assert_eq!(
-                set_for_principal(db, principal, target, &input(500_000, None))?,
+                set_for_principal(db, principal, target, &input(500_000, None))?.announce(),
                 MutationOutcome::Applied,
             );
         }
-        set_for_principal(db, principal, timed, &input(500_000, None))?;
+        set_for_principal(db, principal, timed, &input(500_000, None))?.announce();
         assert_eq!(
             get_for_principal(db, principal, timed)?
                 .unwrap()
@@ -455,7 +471,7 @@ mod tests {
         } = &mut setup;
         lyra_db::bookmarks::upsert(db, *user, target, 1_000, Some("first"), 100)?;
 
-        set_for_principal(db, principal, target, &input(2_000, None))?;
+        set_for_principal(db, principal, target, &input(2_000, None))?.announce();
 
         let bookmark = get_for_principal(db, principal, target)?.unwrap();
         assert_eq!(bookmark.position_ms, 2_000);
@@ -485,25 +501,25 @@ mod tests {
 
         for target in [release, artist, hidden, other_user, DbId(999_999_999)] {
             assert_eq!(
-                set_for_principal(db, principal, target, &input(0, None))?,
+                set_for_principal(db, principal, target, &input(0, None))?.announce(),
                 MutationOutcome::NotTargetable,
             );
         }
         for target in [release, artist, other_user, DbId(999_999_999)] {
             assert_eq!(
-                remove_for_principal(db, principal, target)?,
+                remove_for_principal(db, principal, target)?.announce(),
                 MutationOutcome::NotTargetable
             );
         }
         lyra_db::bookmarks::upsert(db, *user, hidden, 5, None, 100)?;
-        set_for_principal(db, principal, visible, &input(10, Some("note")))?;
+        set_for_principal(db, principal, visible, &input(10, Some("note")))?.announce();
 
         let found = for_principal(db, principal, &[visible, hidden, release])?;
         assert_eq!(found.keys().copied().collect::<Vec<_>>(), vec![visible]);
         assert_eq!(found[&visible].comment.as_deref(), Some("note"));
         assert!(get_for_principal(db, principal, hidden)?.is_none());
         assert_eq!(
-            remove_for_principal(db, principal, hidden)?,
+            remove_for_principal(db, principal, hidden)?.announce(),
             MutationOutcome::NotTargetable
         );
         assert!(lyra_db::bookmarks::get(db, *user, hidden)?.is_none());
@@ -521,7 +537,7 @@ mod tests {
         lyra_db::bookmarks::upsert(db, *user, removed, 1, None, 100)?;
         lyra_db::bookmarks::upsert(db, bob, kept, 2, None, 100)?;
 
-        lyra_db::metadata::cascade_remove_entities_in_txn(db, &[removed])?;
+        lyra_db::metadata::cascade_remove_entities(db, &[removed])?;
         assert_eq!(
             lyra_db::bookmarks::target_ids(db, *user)?,
             HashSet::from([kept])

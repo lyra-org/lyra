@@ -3,8 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use agdb::{
-    DbAnyTransactionMut,
     DbElement,
     DbId,
     DbType,
@@ -77,7 +78,7 @@ pub(super) trait LayerElement: DbType<ValueType = Self> + PartialEq + Sized {
     fn to_layer(&self, db: &impl DbAccess) -> anyhow::Result<MetadataLayer>;
     /// Writes the relationship fields as edges. Returns false when unchanged.
     fn save_edges(
-        db: &mut DbAnyTransactionMut<'_>,
+        db: &mut impl DbAccessMut,
         layer_id: DbId,
         layer: &MetadataLayer,
     ) -> anyhow::Result<bool>;
@@ -163,7 +164,7 @@ impl LayerElement for ReleaseLayer {
     }
 
     fn save_edges(
-        db: &mut DbAnyTransactionMut<'_>,
+        db: &mut impl DbAccessMut,
         layer_id: DbId,
         layer: &MetadataLayer,
     ) -> anyhow::Result<bool> {
@@ -250,7 +251,7 @@ impl LayerElement for TrackLayer {
     }
 
     fn save_edges(
-        db: &mut DbAnyTransactionMut<'_>,
+        db: &mut impl DbAccessMut,
         layer_id: DbId,
         layer: &MetadataLayer,
     ) -> anyhow::Result<bool> {
@@ -318,7 +319,7 @@ impl LayerElement for ArtistLayer {
     }
 
     fn save_edges(
-        db: &mut DbAnyTransactionMut<'_>,
+        db: &mut impl DbAccessMut,
         layer_id: DbId,
         layer: &MetadataLayer,
     ) -> anyhow::Result<bool> {
@@ -384,7 +385,7 @@ fn read_relations(
 }
 
 fn save_credits(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     layer_id: DbId,
     layer: &MetadataLayer,
 ) -> anyhow::Result<bool> {

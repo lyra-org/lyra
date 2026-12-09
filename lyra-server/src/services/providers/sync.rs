@@ -87,10 +87,7 @@ impl Drop for ProviderSyncLock {
 }
 
 async fn run_provider_sync_inner(provider_id: &str) -> Result<(), ProviderServiceError> {
-    let libraries = {
-        let db = STATE.db.read().await;
-        lyra_db::libraries::get(&db)?
-    };
+    let libraries = STATE.db.read(|db| lyra_db::libraries::get(db))?;
 
     let library_db_ids: Vec<_> = libraries
         .into_iter()
@@ -306,7 +303,10 @@ mod tests {
             gate.clone(),
             Box::new(FakeResponse::Value(serde_json::Value::Null)),
         ));
-        lyra_db::providers::register(&mut *STATE.db.write().await, "held")?;
+        STATE
+            .db
+            .write(|db| lyra_db::providers::register(db, "held"))
+            .await?;
         let registry = provider_registry();
         let mut registry = registry.write().await;
         registry.register(
@@ -323,15 +323,18 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         let _shutdown = ShutdownResetGuard;
         let (dispatch, handler, gate) = install_held_provider().await?;
-        {
-            let mut db = STATE.db.write().await;
-            let library = lyra_db::test_db::insert_library(&mut db, "Library", "/library")?;
-            for index in 0..3 {
-                let release =
-                    lyra_db::fixtures::insert_release(&mut db, &format!("Release {index}"))?;
-                lyra_db::fixtures::connect(&mut db, library, release)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = lyra_db::test_db::insert_library(db, "Library", "/library")?;
+                for index in 0..3 {
+                    let release =
+                        lyra_db::fixtures::insert_release(db, &format!("Release {index}"))?;
+                    lyra_db::fixtures::connect(db, library, release)?;
+                }
+                Ok(())
+            })
+            .await?;
 
         let sync = tokio::spawn(async { run_provider_sync("held").await });
         dispatch.wait_for_calls(handler, 1).await;
@@ -350,18 +353,21 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         let _shutdown = ShutdownResetGuard;
         let (dispatch, handler, gate) = install_held_provider().await?;
-        {
-            let mut db = STATE.db.write().await;
-            for index in 0..5 {
-                let library = lyra_db::test_db::insert_library(
-                    &mut db,
-                    &format!("Library {index}"),
-                    &format!("/library-{index}"),
-                )?;
-                let release = lyra_db::fixtures::insert_release(&mut db, "Release")?;
-                lyra_db::fixtures::connect(&mut db, library, release)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                for index in 0..5 {
+                    let library = lyra_db::test_db::insert_library(
+                        db,
+                        &format!("Library {index}"),
+                        &format!("/library-{index}"),
+                    )?;
+                    let release = lyra_db::fixtures::insert_release(db, "Release")?;
+                    lyra_db::fixtures::connect(db, library, release)?;
+                }
+                Ok(())
+            })
+            .await?;
 
         let sync = tokio::spawn(async { run_provider_sync("held").await });
         // Four refreshes hold every permit, one of them calling the provider, leaving the fifth

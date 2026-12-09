@@ -330,10 +330,10 @@ mod tests {
     }
 
     async fn session_user(username: &str) -> anyhow::Result<(agdb::DbId, String)> {
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::test_db::insert_user(&mut db, username)?
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| lyra_db::test_db::insert_user(db, username))
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         Ok((user_db_id, session.token))
@@ -356,10 +356,10 @@ mod tests {
     async fn reauth_closes_on_revoked_api_key() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::test_db::insert_user(&mut db, "socket-key-owner")?
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| lyra_db::test_db::insert_user(db, "socket-key-owner"))
+            .await?;
         let principal = crate::services::testing::user_principal(user_db_id).await?;
         let key = crate::services::auth::api_keys::create_api_key(&principal, "socket")
             .await
@@ -389,15 +389,18 @@ mod tests {
             Some(lyra_db::roles::BUILTIN_ADMIN_ROLE)
         );
 
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                Ok(())
+            })
+            .await?;
         assert!(reauth.check().await);
 
         let after = reauth
@@ -419,10 +422,13 @@ mod tests {
         let (user_db_id, token) = session_user("socket-deleted").await?;
         let mut reauth = socket_reauth(&token).await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::delete_user(&mut db, user_db_id)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::delete_user(db, user_db_id)?;
+                Ok(())
+            })
+            .await?;
         assert!(!reauth.check().await);
         Ok(())
     }
@@ -431,13 +437,13 @@ mod tests {
     async fn reauth_closes_when_the_credential_resolves_to_another_user() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::ensure_default_user(
-                &mut db,
-                lyra_db::fixtures::UNUSABLE_PASSWORD_HASH,
-            )?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::ensure_default_user(db, lyra_db::fixtures::UNUSABLE_PASSWORD_HASH)?;
+                Ok(())
+            })
+            .await?;
         let (_, token) = session_user("socket-collapsed").await?;
         let mut reauth = socket_reauth(&token).await?;
 

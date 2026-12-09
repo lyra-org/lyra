@@ -3,10 +3,13 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use agdb::{
     CountComparison,
-    DbAny,
-    DbAnyTransactionMut,
     DbElement,
     DbId,
     DbSerialize,
@@ -111,33 +114,31 @@ const DEFAULT_SEEDED_KEY: &str = "default_repository_seeded";
 
 /// Subscribes `default` once per database, unless its origin is already
 /// subscribed. Later calls are no-ops, so removing it survives restarts.
-pub fn seed_default(db: &mut DbAny, default: &PluginRepository) -> anyhow::Result<()> {
-    db.transaction_mut(|t| {
-        let root = t.exec(QueryBuilder::select().ids("plugin_repositories").query())?;
-        if root.elements[0]
-            .values
-            .iter()
-            .any(|kv| kv.key == DEFAULT_SEEDED_KEY.into())
-        {
-            return Ok(());
-        }
-        if get_by_origin(t, &default.origin)?.is_none() {
-            create(t, default, &[])?;
-        }
-        t.exec_mut(
-            QueryBuilder::insert()
-                .values_uniform([(DEFAULT_SEEDED_KEY, true).into()])
-                .ids("plugin_repositories")
-                .query(),
-        )?;
-        Ok(())
-    })
+pub fn seed_default(db: &mut impl DbAccessMut, default: &PluginRepository) -> anyhow::Result<()> {
+    let root = db.exec(QueryBuilder::select().ids("plugin_repositories").query())?;
+    if root.elements[0]
+        .values
+        .iter()
+        .any(|kv| kv.key == DEFAULT_SEEDED_KEY.into())
+    {
+        return Ok(());
+    }
+    if get_by_origin(db, &default.origin)?.is_none() {
+        create(db, default, &[])?;
+    }
+    db.exec_mut(
+        QueryBuilder::insert()
+            .values_uniform([(DEFAULT_SEEDED_KEY, true).into()])
+            .ids("plugin_repositories")
+            .query(),
+    )?;
+    Ok(())
 }
 
 /// Stores a new subscription with its plugin entries. Atomic when `db` is
 /// a transaction.
 pub fn create(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     record: &PluginRepository,
     entries: &[PluginRepositoryEntry],
 ) -> anyhow::Result<DbId> {
@@ -167,22 +168,20 @@ pub fn create(
 /// subscription `record` was read from is gone, so its `db_id` may name
 /// another element now.
 pub fn update(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     record: &PluginRepository,
     entries: &[PluginRepositoryEntry],
 ) -> anyhow::Result<bool> {
     let repo_db_id = record
         .db_id
         .ok_or_else(|| anyhow::anyhow!("cannot update plugin repository without db_id"))?;
-    db.transaction_mut(|t| {
-        if get_by_id(t, &record.id)?.and_then(|stored| stored.db_id) != Some(repo_db_id) {
-            return Ok(false);
-        }
-        update_in_transaction(t, record)?;
-        remove_entries(t, repo_db_id)?;
-        insert_entries(t, repo_db_id, entries)?;
-        Ok(true)
-    })
+    if get_by_id(db, &record.id)?.and_then(|stored| stored.db_id) != Some(repo_db_id) {
+        return Ok(false);
+    }
+    update_row(db, record)?;
+    remove_entries(db, repo_db_id)?;
+    insert_entries(db, repo_db_id, entries)?;
+    Ok(true)
 }
 
 /// The plugin entries stored on a subscription, in the order they were
@@ -208,7 +207,7 @@ pub fn entries(
 }
 
 fn insert_entries(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     repo_db_id: DbId,
     entries: &[PluginRepositoryEntry],
 ) -> anyhow::Result<()> {
@@ -237,7 +236,7 @@ fn insert_entries(
     Ok(())
 }
 
-fn remove_entries(db: &mut impl super::DbAccess, repo_db_id: DbId) -> anyhow::Result<()> {
+fn remove_entries(db: &mut impl super::DbAccessMut, repo_db_id: DbId) -> anyhow::Result<()> {
     db.exec_mut(
         QueryBuilder::remove()
             .search()
@@ -253,14 +252,14 @@ fn remove_entries(db: &mut impl super::DbAccess, repo_db_id: DbId) -> anyhow::Re
     Ok(())
 }
 
-pub(crate) fn update_in_transaction(
-    db: &mut DbAnyTransactionMut<'_>,
+pub(crate) fn update_row(
+    db: &mut impl DbAccessMut,
     record: &PluginRepository,
 ) -> anyhow::Result<()> {
     let repo_db_id = record
         .db_id
         .ok_or_else(|| anyhow::anyhow!("cannot update plugin repository without db_id"))?;
-    super::replace_element_in_transaction(
+    super::replace_element(
         db,
         repo_db_id,
         [
@@ -331,18 +330,17 @@ pub fn get_by_origin(
 }
 
 /// Removes a subscription and its plugin entries.
-pub fn remove(db: &mut DbAny, db_id: DbId) -> anyhow::Result<()> {
-    db.transaction_mut(|t| {
-        remove_entries(t, db_id)?;
-        t.exec_mut(QueryBuilder::remove().ids(db_id).query())?;
-        Ok(())
-    })
+pub fn remove(db: &mut impl DbAccessMut, db_id: DbId) -> anyhow::Result<()> {
+    remove_entries(db, db_id)?;
+    db.exec_mut(QueryBuilder::remove().ids(db_id).query())?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_db::new_test_db;
+    use agdb::DbAny;
 
     #[test]
     fn default_repository_is_seeded_once_and_removal_survives_reopening() -> anyhow::Result<()> {
@@ -354,19 +352,21 @@ mod tests {
         };
         let default = repository("https://example.com/plugins");
         let created = super::super::bootstrap::create(&config)?;
-        let id = {
-            let mut db = created.db.try_write()?;
-            seed_default(&mut db, &default)?;
-            let repositories = list(&*db)?;
-            assert_eq!(repositories.len(), 1);
-            assert_eq!(repositories[0].origin, default.origin);
-            repositories[0].db_id.unwrap()
-        };
-        remove(&mut *created.db.try_write()?, id)?;
+        let writer = || created.db.try_writer().expect("no other writer");
+        writer().write(|db| seed_default(db, &default))?;
+        let repositories = created.db.read(|db| list(db))?;
+        assert_eq!(repositories.len(), 1);
+        assert_eq!(repositories[0].origin, default.origin);
+        let id = repositories[0].db_id.unwrap();
+        writer().write(|db| remove(db, id))?;
         drop(created);
         let reopened = super::super::bootstrap::create(&config)?;
-        seed_default(&mut *reopened.db.try_write()?, &default)?;
-        assert!(list(&*reopened.db.try_read()?)?.is_empty());
+        reopened
+            .db
+            .try_writer()
+            .expect("no other writer")
+            .write(|db| seed_default(db, &default))?;
+        assert!(reopened.db.read(|db| list(db))?.is_empty());
         Ok(())
     }
 
@@ -482,7 +482,10 @@ mod tests {
         }
     }
 
-    fn sorted_entries(db: &DbAny, repo_db_id: DbId) -> anyhow::Result<Vec<(String, String)>> {
+    fn sorted_entries(
+        db: &impl DbAccess,
+        repo_db_id: DbId,
+    ) -> anyhow::Result<Vec<(String, String)>> {
         let mut listed: Vec<_> = entries(db, repo_db_id)?
             .into_iter()
             .map(|entry| (entry.plugin_id, entry.version.unwrap_or_default()))

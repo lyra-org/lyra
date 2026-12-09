@@ -94,13 +94,24 @@ async fn put_favorite(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     validate_target_id(&target_id)?;
 
-    let mut db = STATE.db.write().await;
-    let Some(target_db_id) = lyra_db::lookup::find_node_id_by_id(&*db, &target_id)? else {
-        principal.require(&db)?;
+    let outcome = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let Some(target_db_id) = lyra_db::lookup::find_node_id_by_id(db, &target_id)? else {
+                principal.require(db)?;
+                return Ok(None);
+            };
+            Ok(Some(favorite_service::add_for_principal(
+                db,
+                &principal,
+                target_db_id,
+            )?))
+        })
+        .await?;
+    let Some(outcome) = outcome else {
         return Err(target_not_found(&target_id));
     };
-    let outcome = favorite_service::add_for_principal(&mut db, &principal, target_db_id)?;
-    mutation_response(outcome, &target_id)
+    mutation_response(outcome.announce(), &target_id)
 }
 
 async fn delete_favorite(
@@ -110,11 +121,19 @@ async fn delete_favorite(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     validate_target_id(&target_id)?;
 
-    let mut db = STATE.db.write().await;
-    principal.require(&db)?;
-    let target_db_id = resolve_target(&*db, &target_id, || target_not_found(&target_id))?;
-    let outcome = favorite_service::remove_for_principal(&mut db, &principal, target_db_id)?;
-    mutation_response(outcome, &target_id)
+    let outcome = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            principal.require(db)?;
+            let target_db_id = resolve_target(db, &target_id, || target_not_found(&target_id))?;
+            Ok(favorite_service::remove_for_principal(
+                db,
+                &principal,
+                target_db_id,
+            )?)
+        })
+        .await?;
+    mutation_response(outcome.announce(), &target_id)
 }
 
 fn mutation_response(
@@ -139,14 +158,17 @@ async fn get_favorite_state(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     validate_target_id(&target_id)?;
 
-    let db = STATE.db.read().await;
-    let favorited = match lyra_db::lookup::find_node_id_by_id(&*db, &target_id)? {
-        Some(target_db_id) => favorite_service::has_for_principal(&db, &principal, target_db_id)?,
-        None => {
-            principal.require(&db)?;
-            false
-        }
-    };
+    let favorited = STATE.db.read(|db| -> Result<_, AppError> {
+        Ok(match lyra_db::lookup::find_node_id_by_id(db, &target_id)? {
+            Some(target_db_id) => {
+                favorite_service::has_for_principal(db, &principal, target_db_id)?
+            }
+            None => {
+                principal.require(db)?;
+                false
+            }
+        })
+    })?;
     Ok(Json(FavoriteStateResponse { favorited }))
 }
 
@@ -164,17 +186,19 @@ async fn check_favorites(
         )));
     }
 
-    let db = STATE.db.read().await;
     let mut favorited: HashMap<String, bool> = request
         .target_ids
         .iter()
         .map(|target_id| (target_id.clone(), false))
         .collect();
     let target_ids: Vec<&str> = favorited.keys().map(String::as_str).collect();
-    let resolved = lyra_db::lookup::find_node_ids_by_ids(&*db, &target_ids)?;
-    let target_db_ids: Vec<DbId> = resolved.values().copied().collect();
-    let favorited_db_ids =
-        favorite_service::favorited_at_for_principal(&db, &principal, &target_db_ids)?;
+    let (resolved, favorited_db_ids) = STATE.db.read(|db| -> Result<_, AppError> {
+        let resolved = lyra_db::lookup::find_node_ids_by_ids(db, &target_ids)?;
+        let target_db_ids: Vec<DbId> = resolved.values().copied().collect();
+        let favorited_db_ids =
+            favorite_service::favorited_at_for_principal(db, &principal, &target_db_ids)?;
+        Ok((resolved, favorited_db_ids))
+    })?;
     for (target_id, target_db_id) in resolved {
         if favorited_db_ids.contains_key(&target_db_id) {
             favorited.insert(target_id, true);
@@ -312,27 +336,29 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
 
-        let (user_db_id, track_id, user_id) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("favorites-route-admin")?,
-            )?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            let library = insert_library(&mut db, "Favorites", "/tmp/lyra-favorites-route")?;
-            let track = insert_track(&mut db, "Favorite Track")?;
-            connect(&mut db, library, track)?;
-            (
-                user_db_id,
-                lyra_db::lookup::find_id_by_db_id(&db, track)?.unwrap(),
-                lyra_db::lookup::find_id_by_db_id(&db, user_db_id)?.unwrap(),
-            )
-        };
+        let (user_db_id, track_id, user_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("favorites-route-admin")?,
+                )?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                let library = insert_library(db, "Favorites", "/tmp/lyra-favorites-route")?;
+                let track = insert_track(db, "Favorite Track")?;
+                connect(db, library, track)?;
+                Ok((
+                    user_db_id,
+                    lyra_db::lookup::find_id_by_db_id(db, track)?.unwrap(),
+                    lyra_db::lookup::find_id_by_db_id(db, user_db_id)?.unwrap(),
+                ))
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         let auth = format!("Bearer {}", session.token);
@@ -415,40 +441,42 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
 
-        let (viewer, visible_id, hidden_id) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let viewer = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("favorites-route-viewer")?,
-            )?;
-            let visible_library =
-                insert_library(&mut db, "Visible", "/tmp/lyra-favorites-route-visible")?;
-            let hidden_library =
-                insert_library(&mut db, "Hidden", "/tmp/lyra-favorites-route-hidden")?;
-            lyra_db::libraries::grant_access(
-                &mut *db,
-                viewer,
-                visible_library,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-            let visible = insert_track(&mut db, "Visible Track")?;
-            let hidden = insert_track(&mut db, "Hidden Track")?;
-            connect(&mut db, visible_library, visible)?;
-            connect(&mut db, hidden_library, hidden)?;
-            lyra_db::favorites::add(
-                &mut db,
-                viewer,
-                hidden,
-                lyra_db::favorites::FavoriteKind::Track,
-                1,
-            )?;
-            (
-                viewer,
-                lyra_db::lookup::find_id_by_db_id(&db, visible)?.unwrap(),
-                lyra_db::lookup::find_id_by_db_id(&db, hidden)?.unwrap(),
-            )
-        };
+        let (viewer, visible_id, hidden_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let viewer = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("favorites-route-viewer")?,
+                )?;
+                let visible_library =
+                    insert_library(db, "Visible", "/tmp/lyra-favorites-route-visible")?;
+                let hidden_library =
+                    insert_library(db, "Hidden", "/tmp/lyra-favorites-route-hidden")?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    viewer,
+                    visible_library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+                let visible = insert_track(db, "Visible Track")?;
+                let hidden = insert_track(db, "Hidden Track")?;
+                connect(db, visible_library, visible)?;
+                connect(db, hidden_library, hidden)?;
+                lyra_db::favorites::add(
+                    db,
+                    viewer,
+                    hidden,
+                    lyra_db::favorites::FavoriteKind::Track,
+                    1,
+                )?;
+                Ok((
+                    viewer,
+                    lyra_db::lookup::find_id_by_db_id(db, visible)?.unwrap(),
+                    lyra_db::lookup::find_id_by_db_id(db, hidden)?.unwrap(),
+                ))
+            })
+            .await?;
         let session = crate::services::testing::create_session(viewer, Default::default()).await?;
         let auth = format!("Bearer {}", session.token);
         let routes = me_favorite_routes();
@@ -490,9 +518,11 @@ mod tests {
             StatusCode::NOT_FOUND,
             "a hidden target answers like a missing one",
         );
-        let db = STATE.db.read().await;
-        let hidden = lyra_db::lookup::find_node_id_by_id(&*db, &hidden_id)?.unwrap();
-        assert!(!lyra_db::favorites::has(&*db, viewer, hidden)?);
+        let hidden_favorited = STATE.db.read(|db| -> anyhow::Result<_> {
+            let hidden = lyra_db::lookup::find_node_id_by_id(db, &hidden_id)?.unwrap();
+            lyra_db::favorites::has(db, viewer, hidden)
+        })?;
+        assert!(!hidden_favorited);
         Ok(())
     }
 
@@ -501,13 +531,12 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("favorites-check-user")?,
-            )?
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("favorites-check-user")?)
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         let mut headers = HeaderMap::new();

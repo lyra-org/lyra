@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -138,7 +140,7 @@ pub struct RatingEdge {
 }
 
 pub fn upsert(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
     target_db_id: DbId,
     value: RatingValue,
@@ -253,7 +255,7 @@ fn list(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Vec<RatingEdge>>
 
 /// Idempotent.
 pub fn remove(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<bool> {
@@ -265,7 +267,7 @@ pub fn remove(
 }
 
 pub(crate) fn remove_outbound_for_user(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
 ) -> anyhow::Result<()> {
     let edge_ids: Vec<DbId> = read_outbound_rating_edges(db, user_db_id)?
@@ -279,7 +281,7 @@ pub(crate) fn remove_outbound_for_user(
 }
 
 pub(crate) fn remove_inbound_for_target(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     target_db_id: DbId,
 ) -> anyhow::Result<()> {
     let edge_ids: Vec<DbId> = read_inbound_rating_edges(db, target_db_id)?
@@ -295,7 +297,7 @@ pub(crate) fn remove_inbound_for_target(
 /// Moves the ratings of `from` onto `to`. A user who rated both keeps the rating they changed
 /// last, created at the earlier of the two times.
 pub fn retarget(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     from: DbId,
     to: DbId,
     lookup: RetargetLookup,
@@ -480,9 +482,8 @@ fn db_value_to_i64(value: &DbValue) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::test_db::new_test_db;
-    use agdb::DbAny;
 
-    fn create_node(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn create_node(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         Ok(db
             .exec_mut(QueryBuilder::insert().nodes().count(1).query())?
             .ids()[0])

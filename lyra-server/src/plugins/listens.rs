@@ -189,23 +189,24 @@ impl ListensModule {
         } else {
             None
         };
-        let (db, viewer) = db.read().await?;
-        let targets = crate::plugins::ids::Resolved::of(&*db, target_ids.0)?;
-        let stats = listen_service::stats(
-            &db,
-            &viewer,
-            targets.db_ids(),
-            unique_track_id_pairs.as_ref(),
-        )
-        .map_err(crate::plugins::catalog::error)?;
-        Ok(targets.keyed(stats.into_iter().map(|(id, stats)| {
-            let mut entry = luau::OwnedTable::with_capacity(0, 2);
-            entry.set_field("count", stats.count as i64);
-            if let Some(last_played_at_ms) = stats.last_played_at_ms {
-                entry.set_field("last_played_at_ms", last_played_at_ms as i64);
-            }
-            (id, entry)
-        })))
+        db.read(|db, viewer| {
+            let targets = crate::plugins::ids::Resolved::of(db, target_ids.0)?;
+            let stats = listen_service::stats(
+                db,
+                &viewer,
+                targets.db_ids(),
+                unique_track_id_pairs.as_ref(),
+            )
+            .map_err(crate::plugins::catalog::error)?;
+            Ok(targets.keyed(stats.into_iter().map(|(id, stats)| {
+                let mut entry = luau::OwnedTable::with_capacity(0, 2);
+                entry.set_field("count", stats.count as i64);
+                if let Some(last_played_at_ms) = stats.last_played_at_ms {
+                    entry.set_field("last_played_at_ms", last_played_at_ms as i64);
+                }
+                (id, entry)
+            })))
+        })
     }
 
     #[harmony(
@@ -218,11 +219,13 @@ impl ListensModule {
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
         let now_ms = playback_sessions::now_ms().map_err(crate::plugins::runtime_error)?;
-        let mut db = db.write_outside_catalog().await;
-        let user_db_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let outcomes =
-            listen_service::record_submitted(&mut db, &principal, user_db_id, plays.0, now_ms)?;
-        drop(db);
+        let outcomes = db
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
+                let user_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+                listen_service::record_submitted(db, &principal, user_db_id, plays.0, now_ms)
+            })
+            .await?
+            .announce();
         Ok(luau::OwnedTable::from_entries(outcomes.into_iter().map(
             |(play_id, outcome)| (play_id, ListenOutcome::from(&outcome)),
         )))

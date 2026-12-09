@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -45,7 +47,7 @@ pub struct Bookmark {
 /// Sets the user's bookmark of the target, keeping when it was first created, and returns it as
 /// stored. An empty comment is stored as none.
 pub fn upsert(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
     target_db_id: DbId,
     position_ms: u64,
@@ -85,7 +87,11 @@ pub fn upsert(
     Ok(bookmark)
 }
 
-fn write_values(db: &mut impl DbAccess, edge_id: DbId, bookmark: &Bookmark) -> anyhow::Result<()> {
+fn write_values(
+    db: &mut impl DbAccessMut,
+    edge_id: DbId,
+    bookmark: &Bookmark,
+) -> anyhow::Result<()> {
     let mut values = vec![
         (POSITION_KEY, bookmark.position_ms).into(),
         (CREATED_AT_KEY, bookmark.created_at_ms).into(),
@@ -153,7 +159,7 @@ pub fn target_ids(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<HashSe
 
 /// Idempotent.
 pub fn remove(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<bool> {
@@ -166,7 +172,7 @@ pub fn remove(
 
 /// Moves the bookmarks of `from` onto `to`. A user who bookmarked both keeps the bookmark they
 /// changed last, created at the earlier of the two times.
-pub fn retarget(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<()> {
+pub fn retarget(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow::Result<()> {
     for element in read_inbound_bookmark_edges(db, from)? {
         let Some(moved) = parse_bookmark(&element) else {
             continue;
@@ -211,7 +217,7 @@ pub fn retarget(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<
 }
 
 pub(crate) fn remove_outbound_for_user(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
 ) -> anyhow::Result<()> {
     let edge_ids: Vec<DbId> = read_outbound_bookmark_edges(db, user_db_id)?
@@ -225,7 +231,7 @@ pub(crate) fn remove_outbound_for_user(
 }
 
 pub(crate) fn remove_inbound_for_target(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     target_db_id: DbId,
 ) -> anyhow::Result<()> {
     let edge_ids: Vec<DbId> = read_inbound_bookmark_edges(db, target_db_id)?
@@ -329,9 +335,8 @@ fn parse_bookmark(element: &DbElement) -> Option<Bookmark> {
 mod tests {
     use super::*;
     use crate::test_db::new_test_db;
-    use agdb::DbAny;
 
-    fn create_node(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn create_node(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         Ok(db
             .exec_mut(QueryBuilder::insert().nodes().count(1).query())?
             .ids()[0])

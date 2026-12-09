@@ -165,14 +165,11 @@ async fn check_next(
     due: Due,
     now_ms: u64,
 ) -> bool {
-    let repositories = {
-        let db = STATE.db.read().await;
-        match repo_db::list(&*db) {
-            Ok(repositories) => repositories,
-            Err(error) => {
-                tracing::warn!(%error, "listing plugin repositories for update checks failed");
-                return false;
-            }
+    let repositories = match STATE.db.read(|db| repo_db::list(db)) {
+        Ok(repositories) => repositories,
+        Err(error) => {
+            tracing::warn!(%error, "listing plugin repositories for update checks failed");
+            return false;
         }
     };
     let refused = || {
@@ -333,7 +330,7 @@ pub(super) async fn check_subscription(
     install: bool,
 ) -> Result<UpdateReport, PluginRepoError> {
     let _check = CHECK_LOCK.lock().await;
-    let Some(repository) = repo_db::get_by_id(&*STATE.db.read().await, &repository.id)? else {
+    let Some(repository) = STATE.db.read(|db| repo_db::get_by_id(db, &repository.id))? else {
         return Ok(UpdateReport::default());
     };
     let spec = RepoSpec::parse(&repository.origin, repository.git_ref.as_deref())
@@ -361,12 +358,11 @@ pub(super) async fn check_subscription(
         .await
         .map_err(map_resolve_error)?;
     let [Subscription { repository, .. }] = subscribed;
-    if store_listed(
-        &mut *STATE.db.write().await,
-        repository,
-        &StoredListing::of(&listed.listing),
-    )?
-    .is_none()
+    if STATE
+        .db
+        .write(|db| store_listed(db, repository, &StoredListing::of(&listed.listing)))
+        .await?
+        .is_none()
     {
         return Ok(UpdateReport::default());
     }
@@ -598,7 +594,10 @@ mod tests {
 
     async fn subscribed(origin: &str) -> anyhow::Result<repo_db::PluginRepository> {
         subscribe(origin, &[]).await?;
-        Ok(repo_db::get_by_id(&*STATE.db.read().await, "catalog")?.expect("subscribed"))
+        Ok(STATE
+            .db
+            .read(|db| repo_db::get_by_id(db, "catalog"))?
+            .expect("subscribed"))
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -606,7 +605,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         RELOAD_PENDING.store(false, Ordering::Release);
         let forge = catalog_forge(
             HOST_REQUIREMENT,
@@ -637,7 +636,9 @@ mod tests {
         let record = load_managed_record(plugins_dir.path(), "changed")?;
         assert!(record.installed_automatically && record.installed_at.is_some());
         assert!(
-            repo_db::get_by_id(&*STATE.db.read().await, "catalog")?
+            STATE
+                .db
+                .read(|db| repo_db::get_by_id(db, "catalog"))?
                 .and_then(|repository| repository.refreshed_at_ms)
                 .is_some(),
             "the check counts as the subscription's refresh"
@@ -661,7 +662,7 @@ mod tests {
     async fn automatic_checks_skip_pinned_held_and_unknown_plugins_quietly() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let mut scoped: serde_json::Value = serde_json::from_str(&changed_at(HOST_REQUIREMENT))?;
         scoped["scopes"] = serde_json::json!(["lyra.metadata"]);
         let unknown =
@@ -728,10 +729,10 @@ mod tests {
                 }
                 _ => assert_eq!(installed.status, status, "{case}"),
             }
-            repo_db::remove(
-                &mut *STATE.db.write().await,
-                repository.db_id.expect("stored"),
-            )?;
+            STATE
+                .db
+                .write(|db| repo_db::remove(db, repository.db_id.expect("stored")))
+                .await?;
         }
         Ok(())
     }
@@ -744,7 +745,7 @@ mod tests {
                 .into_iter()
                 .collect(),
         )?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let forge = catalog_forge(
             HOST_REQUIREMENT,
             HOST_REQUIREMENT,
@@ -763,7 +764,10 @@ mod tests {
             now_ms(),
         )
         .await;
-        let repository = repo_db::get_by_id(&*STATE.db.read().await, "catalog")?.expect("stored");
+        let repository = STATE
+            .db
+            .read(|db| repo_db::get_by_id(db, "catalog"))?
+            .expect("stored");
         let report = check_subscription(&repository, plugins_dir.path(), false).await?;
 
         let available: Vec<_> = report
@@ -829,7 +833,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         RELOAD_PENDING.store(false, Ordering::Release);
         let forge = catalog_forge(
             HOST_REQUIREMENT,
@@ -899,7 +903,10 @@ mod tests {
     async fn checked_just_now(origin: &str) -> anyhow::Result<repo_db::PluginRepository> {
         let mut repository = subscribed(origin).await?;
         repository.refreshed_at_ms = Some(now_ms());
-        repo_db::update(&mut *STATE.db.write().await, &repository, &[])?;
+        STATE
+            .db
+            .write(|db| repo_db::update(db, &repository, &[]))
+            .await?;
         assert!(
             next_due(
                 [&repository],
@@ -929,7 +936,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         RELOAD_PENDING.store(false, Ordering::Release);
         let forge = catalog_forge(
             HOST_REQUIREMENT,
@@ -988,7 +995,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         RELOAD_PENDING.store(false, Ordering::Release);
         let forge = catalog_forge(
             HOST_REQUIREMENT,
@@ -1032,7 +1039,7 @@ mod tests {
                 .into_iter()
                 .collect(),
         )?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         RELOAD_PENDING.store(false, Ordering::Release);
         let forge = catalog_forge(
             HOST_REQUIREMENT,
@@ -1108,7 +1115,7 @@ mod tests {
         ];
         for (case, edit) in cases {
             crate::plugins::testing::init_default_test_state()?;
-            lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+            STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
             let forge = catalog_forge(
                 HOST_REQUIREMENT,
                 HOST_REQUIREMENT,
@@ -1128,7 +1135,10 @@ mod tests {
                 !check_early(plugins_dir.path(), &mut Retries::default(), now_ms()).await,
                 "{case}"
             );
-            let stored = repo_db::get_by_id(&*STATE.db.read().await, "catalog")?.expect("stored");
+            let stored = STATE
+                .db
+                .read(|db| repo_db::get_by_id(db, "catalog"))?
+                .expect("stored");
             assert_eq!(stored.refreshed_at_ms, repository.refreshed_at_ms, "{case}");
         }
         Ok(())
@@ -1138,7 +1148,7 @@ mod tests {
     async fn failed_early_checks_wait_out_their_backoff() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let unreachable = {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             format!("http://{}/o/r", listener.local_addr()?)

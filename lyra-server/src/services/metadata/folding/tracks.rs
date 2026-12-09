@@ -6,13 +6,14 @@
 //! Folding one track into another, and the operations on a track's copies: choosing its primary
 //! and splitting a copy off.
 
+use lyra_db::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
 };
 
 use agdb::{
-    DbAnyTransactionMut,
     DbId,
     QueryBuilder,
 };
@@ -38,7 +39,7 @@ use crate::services::metadata::{
     merge_journal::Merge,
     merging::{
         LayerKeys,
-        apply_merged_metadata_to_entity_inside_tx,
+        apply_merged_metadata_to_entity,
         apply_through_lock,
     },
 };
@@ -50,11 +51,7 @@ fn public_id(db: &impl DbAccess, id: DbId) -> anyhow::Result<String> {
 /// Moves what users attached to the track `from` onto `to`: favorites, ratings, tags,
 /// bookmarks, listens with their totals, playlist entries, queues and playback edges, and the
 /// lyrics and covers `to` has no slot of. Where both have one, a user's own on `to` is kept.
-pub(crate) fn move_user_data(
-    t: &mut DbAnyTransactionMut<'_>,
-    from: DbId,
-    to: DbId,
-) -> anyhow::Result<()> {
+pub(crate) fn move_user_data(t: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow::Result<()> {
     let (from_id, to_id) = (public_id(t, from)?, public_id(t, to)?);
     lyra_db::favorites::retarget(t, from, to, RetargetLookup::Target)?;
     lyra_db::ratings::retarget(t, from, to, RetargetLookup::Target)?;
@@ -72,7 +69,7 @@ pub(crate) fn move_user_data(
 
 /// Marks the files `sources` play for the next sync to read again, so the tags of a track's new
 /// primary author its scanned metadata.
-fn reread_sources(t: &mut DbAnyTransactionMut<'_>, sources: &[DbId]) -> anyhow::Result<()> {
+fn reread_sources(t: &mut impl DbAccessMut, sources: &[DbId]) -> anyhow::Result<()> {
     let mut entries = Vec::new();
     for &source in sources {
         entries.extend(lyra_db::track_sources::depended_entries(t, source)?);
@@ -82,7 +79,7 @@ fn reread_sources(t: &mut DbAnyTransactionMut<'_>, sources: &[DbId]) -> anyhow::
 
 /// Picks `track`'s primary again, unless one is pinned, and marks its file for the next sync to
 /// read when the pick changed.
-fn repick_primary(t: &mut DbAnyTransactionMut<'_>, track: DbId) -> anyhow::Result<()> {
+fn repick_primary(t: &mut impl DbAccessMut, track: DbId) -> anyhow::Result<()> {
     primary::repick_and_reread(t, &[track])
 }
 
@@ -96,7 +93,7 @@ fn repick_primary(t: &mut DbAnyTransactionMut<'_>, track: DbId) -> anyhow::Resul
 /// place the metadata gives it. A split that kept the copies apart is undone.
 /// `absorbed` is then removed.
 pub(crate) fn merge_tracks(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     kept: DbId,
     absorbed: DbId,
 ) -> anyhow::Result<Merge> {
@@ -125,12 +122,12 @@ pub(crate) fn merge_tracks(
     if primary_moved {
         take_file_fields(t, kept, absorbed)?;
     }
-    lyra_db::external_ids::absorb_inside_tx(t, kept, absorbed)?;
+    lyra_db::external_ids::absorb(t, kept, absorbed)?;
     lyra_db::metadata::custom_fields::copy_between_entities(t, absorbed, kept)?;
     move_user_data(t, absorbed, kept)?;
 
-    lyra_db::metadata::cascade_remove_entities_in_txn(t, &[absorbed])?;
-    apply_merged_metadata_to_entity_inside_tx(t, kept)?;
+    lyra_db::metadata::cascade_remove_entities(t, &[absorbed])?;
+    apply_merged_metadata_to_entity(t, kept)?;
     if let Some((disc, Some(number))) = place
         && let Some((now_disc, now_number)) = position(t, kept)?
     {
@@ -155,7 +152,7 @@ fn position(db: &impl DbAccess, track: DbId) -> anyhow::Result<Option<(u32, Opti
 
 /// Sets `values` as `track`'s manual values, so they hold whatever its other layers say.
 pub(super) fn set_manual_numbers(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     track: DbId,
     values: &[(MetadataField, u32)],
 ) -> anyhow::Result<()> {
@@ -165,7 +162,7 @@ pub(super) fn set_manual_numbers(
     for &(field, value) in values {
         layer.fields.insert(field, Some(FieldValue::Number(value)));
     }
-    lyra_db::metadata::layers::replace_inside_tx(t, track, &layer)?;
+    lyra_db::metadata::layers::replace(t, track, &layer)?;
     apply_through_lock(
         t,
         track,
@@ -180,14 +177,14 @@ pub(super) fn set_manual_numbers(
 /// Scanned metadata: the primary's copy authors it, the other's fills what it leaves out.
 /// Providers: the newer layer wins.
 fn combine_layers(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     kept: DbId,
     absorbed: DbId,
     primary_moved: bool,
 ) -> anyhow::Result<()> {
     use lyra_db::metadata::layers::{
-        copy_inside_tx,
-        fill_inside_tx,
+        copy,
+        fill,
         get_for_entity,
     };
 
@@ -197,18 +194,18 @@ fn combine_layers(
         .collect();
     for layer in get_for_entity(t, absorbed)? {
         match layer.source_id.as_str() {
-            MANUAL_SOURCE_ID => fill_inside_tx(t, absorbed, kept, MANUAL_SOURCE_ID)?,
+            MANUAL_SOURCE_ID => fill(t, absorbed, kept, MANUAL_SOURCE_ID)?,
             LOCAL_SOURCE_ID if primary_moved => {
-                fill_inside_tx(t, kept, absorbed, LOCAL_SOURCE_ID)?;
-                copy_inside_tx(t, absorbed, kept, LOCAL_SOURCE_ID)?;
+                fill(t, kept, absorbed, LOCAL_SOURCE_ID)?;
+                copy(t, absorbed, kept, LOCAL_SOURCE_ID)?;
             }
-            LOCAL_SOURCE_ID => fill_inside_tx(t, absorbed, kept, LOCAL_SOURCE_ID)?,
+            LOCAL_SOURCE_ID => fill(t, absorbed, kept, LOCAL_SOURCE_ID)?,
             source_id => {
                 if kept_layers
                     .get(source_id)
                     .is_none_or(|existing| layer.updated_at_ms > existing.updated_at_ms)
                 {
-                    copy_inside_tx(t, absorbed, kept, source_id)?;
+                    copy(t, absorbed, kept, source_id)?;
                 }
             }
         }
@@ -217,11 +214,7 @@ fn combine_layers(
 }
 
 /// Gives `kept` the length `absorbed`'s file has, once one of `absorbed`'s copies is the primary.
-fn take_file_fields(
-    t: &mut DbAnyTransactionMut<'_>,
-    kept: DbId,
-    absorbed: DbId,
-) -> anyhow::Result<()> {
+fn take_file_fields(t: &mut impl DbAccessMut, kept: DbId, absorbed: DbId) -> anyhow::Result<()> {
     let (Some(mut track), Some(from)) = (
         lyra_db::tracks::get_by_id(t, kept)?,
         lyra_db::tracks::get_by_id(t, absorbed)?,
@@ -235,7 +228,7 @@ fn take_file_fields(
         (Some(own), Some(other)) => Some(own.min(other)),
         (own, other) => own.or(other),
     };
-    lyra_db::tracks::update_in_transaction(t, &track)
+    lyra_db::tracks::update(t, &track)
 }
 
 /// Why a change to a track's copies can't apply.
@@ -249,7 +242,7 @@ pub(crate) enum CopyError {
     Internal(#[from] anyhow::Error),
 }
 
-fn sources_of(t: &DbAnyTransactionMut<'_>, track: DbId) -> anyhow::Result<HashSet<DbId>> {
+fn sources_of(t: &impl DbAccess, track: DbId) -> anyhow::Result<HashSet<DbId>> {
     Ok(neighbor_ids(t, track, "TrackSource")?.into_iter().collect())
 }
 
@@ -257,7 +250,7 @@ fn sources_of(t: &DbAnyTransactionMut<'_>, track: DbId) -> anyhow::Result<HashSe
 /// primary and picks it automatically again. A changed primary's file is read again by the next
 /// sync, whose tags then author the track's scanned metadata.
 pub(crate) fn pin_primary(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     track: DbId,
     source: Option<DbId>,
 ) -> Result<(), CopyError> {
@@ -290,7 +283,7 @@ pub(crate) fn pin_primary(
 /// the copies apart, so no scan or merge folds them together again. A release the new track
 /// changes the shape of forgets what providers resolved it to. Returns the new track.
 pub(crate) fn split_source(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     track: DbId,
     source: DbId,
     now_ms: u64,
@@ -321,7 +314,7 @@ pub(crate) fn split_source(
         lyra_db::releases::link_track(t, release, split_id)?;
     }
     if lyra_db::metadata::layers::find(t, track, LOCAL_SOURCE_ID)?.is_some() {
-        lyra_db::metadata::layers::copy_inside_tx(t, track, split_id, LOCAL_SOURCE_ID)?;
+        lyra_db::metadata::layers::copy(t, track, split_id, LOCAL_SOURCE_ID)?;
     }
 
     lyra_db::track_sources::move_to_track(t, &[source], track, split_id)?;
@@ -333,7 +326,7 @@ pub(crate) fn split_source(
         lyra_db::dismissals::dismiss(t, &[source, other], now_ms)?;
     }
 
-    apply_merged_metadata_to_entity_inside_tx(t, split_id)?;
+    apply_merged_metadata_to_entity(t, split_id)?;
     crate::services::metadata::ingestion::forget_reshaped(t, shapes)?;
     Ok(split_id)
 }
@@ -341,6 +334,7 @@ pub(crate) fn split_source(
 #[cfg(test)]
 mod tests {
     use agdb::DbAny;
+    use agdb::DbAnyTransactionMut;
     use lyra_db::{
         fixtures::{
             insert_file_entry,
@@ -410,14 +404,19 @@ mod tests {
             })
         }
 
-        /// Runs a change to copies, committing whatever it wrote before an error too.
+        /// Runs a change to copies in one transaction, which an error rolls back as it does a
+        /// write's.
         fn change<T>(
             &mut self,
             change: impl FnOnce(&mut DbAnyTransactionMut<'_>) -> Result<T, CopyError>,
         ) -> anyhow::Result<Result<T, CopyError>> {
-            Ok(self
+            match self
                 .db
-                .transaction_mut(|t| -> Result<_, agdb::DbError> { Ok(change(t)) })?)
+                .transaction_mut(|t| change(t).map_err(anyhow::Error::from))
+            {
+                Ok(value) => Ok(Ok(value)),
+                Err(error) => Ok(Err(error.downcast::<CopyError>()?)),
+            }
         }
 
         fn primary(&self, track: DbId) -> anyhow::Result<Option<(DbId, bool)>> {
@@ -438,8 +437,8 @@ mod tests {
                 1,
             );
             self.db.transaction_mut(|t| -> anyhow::Result<()> {
-                lyra_db::metadata::layers::replace_inside_tx(t, track, &layer)?;
-                apply_merged_metadata_to_entity_inside_tx(t, track)
+                lyra_db::metadata::layers::replace(t, track, &layer)?;
+                apply_merged_metadata_to_entity(t, track)
             })
         }
 
@@ -494,6 +493,7 @@ mod tests {
                 created_request_id: None,
             },
             user,
+            &[],
         )?;
         lyra_db::playlists::add_tracks(
             &mut copies.db,

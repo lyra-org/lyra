@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccessMut;
+
 mod artists;
 mod copies;
 mod grouping;
@@ -18,12 +20,7 @@ use std::{
     },
 };
 
-#[cfg(any(test, feature = "testing"))]
-use agdb::DbAny;
-use agdb::{
-    DbAnyTransactionMut,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::releases::Shapes;
 
 #[cfg(any(test, feature = "testing"))]
@@ -130,12 +127,12 @@ pub(crate) fn coalesce_group_tracks(
 /// sources it didn't yield. A scan applies its batches with [`apply_read_batch`] instead.
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn apply_whole_read(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     library_db_id: DbId,
     metadata: Vec<TrackMetadata>,
 ) -> anyhow::Result<MetadataApplyResult> {
     let yields = SourceYields::of(&metadata);
-    let result = db.transaction_mut(|t| apply_read_batch(t, library_db_id, metadata, &yields))?;
+    let result = apply_read_batch(db, library_db_id, metadata, &yields)?;
     crate::services::covers::discard_listed_cover_files(db);
     crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(db);
     Ok(result)
@@ -146,7 +143,7 @@ pub(crate) fn apply_whole_read(
 /// A release whose track positions the batch changes forgets what providers resolved it to, as
 /// [`forget_reshaped`] tells. The caller discards the cover files the write listed once it commits.
 pub(crate) fn apply_read_batch(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     library_db_id: DbId,
     metadata: Vec<TrackMetadata>,
     yields: &SourceYields,
@@ -212,11 +209,11 @@ pub(crate) fn apply_read_batch(
 /// keeping the IDs a user set: a write that changes which tracks take a release's positions has
 /// changed which release it is, so the refresh after it matches the release afresh.
 pub(crate) fn forget_reshaped(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::DbAccessMut,
     shapes: Shapes,
 ) -> anyhow::Result<()> {
     for release in shapes.changed(db)? {
-        if lyra_db::external_ids::forget_resolved_inside_tx(db, release)? {
+        if lyra_db::external_ids::forget_resolved(db, release)? {
             tracing::info!(
                 release = release.0,
                 "a release's tracks changed; its provider IDs are matched afresh"
@@ -234,8 +231,10 @@ mod tests {
         TrackMetadata,
         parse_metadata,
     };
+    use agdb::DbAny;
     use agdb::QueryBuilder;
     use anyhow::anyhow;
+    use lyra_db::DbAccess;
     use lyra_db::nanoid;
     use lyra_db::roots::{
         self,
@@ -282,12 +281,12 @@ mod tests {
     };
     use std::collections::BTreeMap;
 
-    fn insert_entry(db: &mut DbAny, path: &str) -> anyhow::Result<DbId> {
+    fn insert_entry(db: &mut impl DbAccessMut, path: &str) -> anyhow::Result<DbId> {
         insert_entry_with_kind(db, Path::new(path), lyra_db::entries::EntryKind::File)
     }
 
     fn insert_entry_with_kind(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         path: &Path,
         kind: lyra_db::entries::EntryKind,
     ) -> anyhow::Result<DbId> {
@@ -323,7 +322,7 @@ mod tests {
         Ok(qr.elements[0].id)
     }
 
-    fn insert_track(db: &mut DbAny, title: &str) -> anyhow::Result<DbId> {
+    fn insert_track(db: &mut impl DbAccessMut, title: &str) -> anyhow::Result<DbId> {
         let track = Track {
             db_id: None,
             id: nanoid(),
@@ -343,7 +342,7 @@ mod tests {
         Ok(qr.elements[0].id)
     }
 
-    fn insert_release(db: &mut DbAny, title: &str) -> anyhow::Result<DbId> {
+    fn insert_release(db: &mut impl DbAccessMut, title: &str) -> anyhow::Result<DbId> {
         let release = Release {
             db_id: None,
             id: nanoid(),
@@ -363,7 +362,7 @@ mod tests {
         Ok(qr.elements[0].id)
     }
 
-    fn insert_artist(db: &mut DbAny, name: &str) -> anyhow::Result<DbId> {
+    fn insert_artist(db: &mut impl DbAccessMut, name: &str) -> anyhow::Result<DbId> {
         let artist = Artist {
             db_id: None,
             id: nanoid(),
@@ -382,7 +381,7 @@ mod tests {
     }
 
     fn connect(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         from: impl Into<agdb::QueryId>,
         to: impl Into<agdb::QueryId>,
     ) -> anyhow::Result<()> {
@@ -391,28 +390,26 @@ mod tests {
     }
 
     fn connect_track_to_entry_source(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         track_db_id: DbId,
         entry_db_id: DbId,
     ) -> anyhow::Result<()> {
         let source_key = format!("entry:{}:embedded", entry_db_id.0);
-        db.transaction_mut(|t| {
-            lyra_db::track_sources::upsert(
-                t,
-                track_db_id,
-                entry_db_id,
-                lyra_db::track_sources::TrackSourceUpsert {
-                    source_kind: "embedded_tags".to_string(),
-                    source_key,
-                    is_primary: true,
-                    start_ms: None,
-                    end_ms: None,
-                    format: Default::default(),
-                    gain: Default::default(),
-                },
-                None,
-            )
-        })?;
+        lyra_db::track_sources::upsert(
+            db,
+            track_db_id,
+            entry_db_id,
+            lyra_db::track_sources::TrackSourceUpsert {
+                source_kind: "embedded_tags".to_string(),
+                source_key,
+                is_primary: true,
+                start_ms: None,
+                end_ms: None,
+                format: Default::default(),
+                gain: Default::default(),
+            },
+            None,
+        )?;
         Ok(())
     }
 
@@ -437,22 +434,22 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/assets/metadata/multi")
     }
 
-    fn select_tracks(db: &DbAny) -> anyhow::Result<Vec<Track>> {
+    fn select_tracks(db: &impl DbAccess) -> anyhow::Result<Vec<Track>> {
         let tracks: Vec<Track> = roots::members::<Track>(db, Root::Tracks)?;
         Ok(tracks)
     }
 
-    fn select_releases(db: &DbAny) -> anyhow::Result<Vec<Release>> {
+    fn select_releases(db: &impl DbAccess) -> anyhow::Result<Vec<Release>> {
         let releases: Vec<Release> = roots::members::<Release>(db, Root::Releases)?;
         Ok(releases)
     }
 
-    fn select_artists(db: &DbAny) -> anyhow::Result<Vec<Artist>> {
+    fn select_artists(db: &impl DbAccess) -> anyhow::Result<Vec<Artist>> {
         let artists: Vec<Artist> = roots::members::<Artist>(db, Root::Artists)?;
         Ok(artists)
     }
 
-    fn member_count(db: &DbAny, root: lyra_db::roots::Root) -> anyhow::Result<usize> {
+    fn member_count(db: &impl DbAccess, root: lyra_db::roots::Root) -> anyhow::Result<usize> {
         Ok(roots::member_ids(db, root)?.len())
     }
 
@@ -511,28 +508,30 @@ mod tests {
         }
     }
 
-    fn insert_release_cover(db: &mut DbAny, release_db_id: DbId, id: &str) -> anyhow::Result<()> {
-        db.transaction_mut(|t| {
-            lyra_db::covers::upsert(
-                t,
-                release_db_id,
-                lyra_db::covers::CoverSource::Local,
-                lyra_db::covers::Cover {
-                    db_id: None,
-                    id: id.to_string(),
-                    path: format!("/tmp/{id}.jpg"),
-                    mime_type: "image/jpeg".to_string(),
-                    hash: "a".repeat(64),
-                    blurhash: None,
-                    provider_id: None,
-                },
-            )?;
-            Ok(())
-        })
+    fn insert_release_cover(
+        db: &mut impl DbAccessMut,
+        release_db_id: DbId,
+        id: &str,
+    ) -> anyhow::Result<()> {
+        lyra_db::covers::upsert(
+            db,
+            release_db_id,
+            lyra_db::covers::CoverSource::Local,
+            lyra_db::covers::Cover {
+                db_id: None,
+                id: id.to_string(),
+                path: format!("/tmp/{id}.jpg"),
+                mime_type: "image/jpeg".to_string(),
+                hash: "a".repeat(64),
+                blurhash: None,
+                provider_id: None,
+            },
+        )?;
+        Ok(())
     }
 
     fn playlist_with_tracks(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         username: &str,
         track_db_ids: &[DbId],
     ) -> anyhow::Result<DbId> {
@@ -548,15 +547,15 @@ mod tests {
             revision: 1,
             created_request_id: None,
         };
-        let playlist_db_id = lyra_db::playlists::create(db, &playlist, user_db_id)?;
-        db.transaction_mut(|t| -> anyhow::Result<()> {
-            lyra_db::playlists::add_tracks(t, playlist_db_id, track_db_ids, None)?;
-            Ok(())
-        })?;
+        let playlist_db_id = lyra_db::playlists::create(db, &playlist, user_db_id, &[])?;
+        lyra_db::playlists::add_tracks(db, playlist_db_id, track_db_ids, None)?;
         Ok(playlist_db_id)
     }
 
-    fn playlist_cover_winner(db: &DbAny, playlist_db_id: DbId) -> anyhow::Result<Option<DbId>> {
+    fn playlist_cover_winner(
+        db: &impl DbAccess,
+        playlist_db_id: DbId,
+    ) -> anyhow::Result<Option<DbId>> {
         use lyra_db::covers::display::{
             DisplayCoverScope,
             DisplayCoverTargetKind,
@@ -582,7 +581,7 @@ mod tests {
     }
 
     async fn add_metadata(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         library: &Library,
         entries: Vec<DbId>,
     ) -> anyhow::Result<()> {
@@ -636,7 +635,7 @@ mod tests {
 
     /// Collects the artist candidates as a scan's end does, after holding the writes before it
     /// to having marked the artists they left.
-    fn collect_unreferenced_artists(db: &mut DbAny) -> anyhow::Result<()> {
+    fn collect_unreferenced_artists(db: &mut impl DbAccessMut) -> anyhow::Result<()> {
         lyra_db::orphans::testing::assert_artists_tracked(db)?;
         lyra_db::orphans::testing::drain_artists(db)?;
         Ok(())
@@ -644,34 +643,33 @@ mod tests {
 
     /// Removes `entry_db_id` as a purge does, collecting what `track_db_id` leaves once it has
     /// no file.
-    fn remove_entry(db: &mut DbAny, entry_db_id: DbId, track_db_id: DbId) -> anyhow::Result<()> {
-        db.transaction_mut(|t| -> anyhow::Result<()> {
-            let track_sources =
-                lyra_db::graph::inbound_neighbor_ids(t, entry_db_id, "TrackSource")?;
-            t.exec_mut(QueryBuilder::remove().ids(entry_db_id).query())?;
-            lyra_db::orphans::collect(
-                t,
-                lyra_db::orphans::Candidates {
-                    tracks: vec![track_db_id],
-                    track_sources,
-                    ..Default::default()
-                },
-            )?;
-            Ok(())
-        })
+    fn remove_entry(
+        db: &mut impl DbAccessMut,
+        entry_db_id: DbId,
+        track_db_id: DbId,
+    ) -> anyhow::Result<()> {
+        let track_sources = lyra_db::graph::inbound_neighbor_ids(db, entry_db_id, "TrackSource")?;
+        db.exec_mut(QueryBuilder::remove().ids(entry_db_id).query())?;
+        lyra_db::orphans::collect(
+            db,
+            lyra_db::orphans::Candidates {
+                tracks: vec![track_db_id],
+                track_sources,
+                ..Default::default()
+            },
+        )?;
+        Ok(())
     }
 
-    fn collect_releases(db: &mut DbAny, releases: &[DbId]) -> anyhow::Result<()> {
-        db.transaction_mut(|t| -> anyhow::Result<()> {
-            lyra_db::orphans::collect(
-                t,
-                lyra_db::orphans::Candidates {
-                    releases: releases.to_vec(),
-                    ..Default::default()
-                },
-            )?;
-            Ok(())
-        })
+    fn collect_releases(db: &mut impl DbAccessMut, releases: &[DbId]) -> anyhow::Result<()> {
+        lyra_db::orphans::collect(
+            db,
+            lyra_db::orphans::Candidates {
+                releases: releases.to_vec(),
+                ..Default::default()
+            },
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -734,7 +732,7 @@ mod tests {
         Ok(())
     }
 
-    fn provider_layer(db: &mut DbAny, node_id: DbId) -> anyhow::Result<DbId> {
+    fn provider_layer(db: &mut impl DbAccessMut, node_id: DbId) -> anyhow::Result<DbId> {
         lyra_db::metadata::layers::upsert(
             db,
             node_id,
@@ -815,9 +813,7 @@ mod tests {
             "a layer genre does not give a release tracks"
         );
 
-        db.transaction_mut(|t| {
-            lyra_db::metadata::layers::remove_inside_tx(t, track_db_id, "provider")
-        })?;
+        db.transaction_mut(|t| lyra_db::metadata::layers::remove(t, track_db_id, "provider"))?;
         collect_unreferenced_artists(&mut db)?;
 
         assert!(lyra_db::artists::get_by_id(&db, hidden_id)?.is_none());
@@ -1235,11 +1231,11 @@ mod tests {
         metadata
     }
 
-    fn artist_named(db: &DbAny, name: &str) -> anyhow::Result<Option<DbId>> {
+    fn artist_named(db: &impl DbAccess, name: &str) -> anyhow::Result<Option<DbId>> {
         lyra_db::lookup::find_id_by_index(db, "scan_name", name, "Artist")
     }
 
-    fn voice_actors_of(db: &DbAny, character_id: DbId) -> anyhow::Result<Vec<String>> {
+    fn voice_actors_of(db: &impl DbAccess, character_id: DbId) -> anyhow::Result<Vec<String>> {
         let mut names = Vec::new();
         for (_, actor_id) in lyra_db::artists::relations::get_relations_to(
             db,
@@ -1599,7 +1595,7 @@ mod tests {
         Ok(())
     }
 
-    fn two_disc_release(db: &mut DbAny) -> anyhow::Result<(DbId, Vec<TrackMetadata>)> {
+    fn two_disc_release(db: &mut impl DbAccessMut) -> anyhow::Result<(DbId, Vec<TrackMetadata>)> {
         let library =
             test_db::insert_test_library_node(db, "Two Discs", PathBuf::from("/music/two-discs"))?;
         let library_id = library.db_id.unwrap();
@@ -1631,7 +1627,7 @@ mod tests {
         Option<Vec<lyra_db::releases::SecondaryReleaseType>>,
     );
 
-    fn release_scan_fields(db: &DbAny) -> anyhow::Result<ReleaseScanFields> {
+    fn release_scan_fields(db: &impl DbAccess) -> anyhow::Result<ReleaseScanFields> {
         let release = select_releases(db)?
             .into_iter()
             .next()
@@ -1738,7 +1734,10 @@ mod tests {
         }
     }
 
-    fn artist_type_of(db: &DbAny, name: &str) -> anyhow::Result<Option<lyra_db::ArtistType>> {
+    fn artist_type_of(
+        db: &impl DbAccess,
+        name: &str,
+    ) -> anyhow::Result<Option<lyra_db::ArtistType>> {
         let artist_id = artist_named(db, name)?.ok_or_else(|| anyhow!("{name} missing"))?;
         Ok(lyra_db::artists::get_by_id(db, artist_id)?
             .ok_or_else(|| anyhow!("{name} missing"))?
@@ -1747,7 +1746,7 @@ mod tests {
 
     /// Scans each `(album, credited artist, relations)` as its own release, in order.
     fn scan_releases(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         releases: Vec<(&str, &str, Vec<lyra_metadata::ArtistRelationMetadata>)>,
     ) -> anyhow::Result<()> {
         let library =
@@ -1837,8 +1836,8 @@ mod tests {
                     "musicbrainz",
                     "artist_id"
                 )]),
-                &crate::services::metadata::merge_journal::MergeJournal::default(),
-            )?,
+            )?
+            .len(),
             1
         );
 
@@ -1898,7 +1897,6 @@ mod tests {
                 "musicbrainz",
                 "artist_id",
             )]),
-            &crate::services::metadata::merge_journal::MergeJournal::default(),
         )?;
 
         let local_name = |db: &DbAny| -> anyhow::Result<Option<Option<FieldValue>>> {
@@ -2019,7 +2017,7 @@ mod tests {
         }
     }
 
-    fn source_format_of(db: &DbAny, track: &Track) -> anyhow::Result<SourceFormat> {
+    fn source_format_of(db: &impl DbAccess, track: &Track) -> anyhow::Result<SourceFormat> {
         let track_db_id: DbId = track.db_id.clone().expect("track has db_id").into();
         let sources = lyra_db::track_sources::get_by_track(db, track_db_id)?;
         assert_eq!(sources.len(), 1);
@@ -2179,7 +2177,7 @@ mod tests {
     }
 
     /// One track's copies in a library: a FLAC and an MP3 of it in one folder.
-    fn insert_copies(db: &mut DbAny) -> anyhow::Result<(DbId, DbId, DbId)> {
+    fn insert_copies(db: &mut impl DbAccessMut) -> anyhow::Result<(DbId, DbId, DbId)> {
         let library =
             test_db::insert_test_library_node(db, "Album", PathBuf::from("/music/album"))?;
         let library_id = library.db_id.unwrap();
@@ -2190,7 +2188,9 @@ mod tests {
         Ok((library_id, flac, mp3))
     }
 
-    fn sources_of_only_track(db: &DbAny) -> anyhow::Result<(Track, Vec<lyra_db::TrackSource>)> {
+    fn sources_of_only_track(
+        db: &impl DbAccess,
+    ) -> anyhow::Result<(Track, Vec<lyra_db::TrackSource>)> {
         let tracks = select_tracks(db)?;
         assert_eq!(tracks.len(), 1, "the copies are one track");
         let track_id: DbId = tracks[0].db_id.clone().unwrap().into();
@@ -2361,7 +2361,7 @@ mod tests {
         Ok(())
     }
 
-    fn track_of_entry(db: &DbAny, entry: DbId) -> anyhow::Result<DbId> {
+    fn track_of_entry(db: &impl DbAccess, entry: DbId) -> anyhow::Result<DbId> {
         lyra_db::track_sources::get_track_id_by_source_key(
             db,
             &format!("entry:{}:embedded", entry.0),
@@ -4095,7 +4095,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
         Ok(())
     }
 
-    fn single_file_library(db: &mut DbAny, path: &str) -> anyhow::Result<(DbId, DbId)> {
+    fn single_file_library(db: &mut impl DbAccessMut, path: &str) -> anyhow::Result<(DbId, DbId)> {
         let library =
             test_db::insert_test_library_node(db, "Test Library", PathBuf::from("/music"))?;
         let library_db_id = library
@@ -4116,7 +4116,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
         meta
     }
 
-    fn only_release(db: &DbAny) -> anyhow::Result<DbId> {
+    fn only_release(db: &impl DbAccess) -> anyhow::Result<DbId> {
         Ok(select_releases(db)?
             .into_iter()
             .next()
@@ -4126,7 +4126,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             .into())
     }
 
-    fn only_track(db: &DbAny, release_db_id: DbId) -> anyhow::Result<DbId> {
+    fn only_track(db: &impl DbAccess, release_db_id: DbId) -> anyhow::Result<DbId> {
         Ok(lyra_db::tracks::get(db, release_db_id)?
             .into_iter()
             .next()
@@ -4136,14 +4136,18 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             .into())
     }
 
-    fn local_layer(db: &DbAny, node_id: DbId) -> anyhow::Result<MetadataLayer> {
+    fn local_layer(db: &impl DbAccess, node_id: DbId) -> anyhow::Result<MetadataLayer> {
         lyra_db::metadata::layers::get_for_entity(db, node_id)?
             .into_iter()
             .find(|layer| layer.source_id == LOCAL_SOURCE_ID)
             .ok_or_else(|| anyhow!("local layer missing"))
     }
 
-    fn upsert_provider(db: &mut DbAny, provider_id: &str, enabled: bool) -> anyhow::Result<()> {
+    fn upsert_provider(
+        db: &mut impl DbAccessMut,
+        provider_id: &str,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
         lyra_db::providers::upsert(
             db,
             &ProviderConfig {
@@ -4210,7 +4214,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             .collect()
     }
 
-    fn artist_sort_name(db: &DbAny, name: &str) -> anyhow::Result<Option<String>> {
+    fn artist_sort_name(db: &impl DbAccess, name: &str) -> anyhow::Result<Option<String>> {
         let artist_db_id = artist_named(db, name)?.ok_or_else(|| anyhow!("{name} missing"))?;
         Ok(lyra_db::artists::get_by_id(db, artist_db_id)?
             .ok_or_else(|| anyhow!("{name} missing"))?
@@ -4254,7 +4258,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
 
     /// Reads `raw` as a scan does and connects a file entry for it to the library.
     fn scanned_track(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         library_id: DbId,
         raw: lyra_metadata::RawTrackTags,
     ) -> anyhow::Result<TrackMetadata> {
@@ -4603,7 +4607,11 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
         Ok(())
     }
 
-    fn save_manual(db: &mut DbAny, node_id: DbId, fields: serde_json::Value) -> anyhow::Result<()> {
+    fn save_manual(
+        db: &mut impl DbAccessMut,
+        node_id: DbId,
+        fields: serde_json::Value,
+    ) -> anyhow::Result<()> {
         let fields = crate::services::metadata::layers::json::resolved_fields_from_json(db, fields);
         lyra_db::metadata::layers::upsert(
             db,
@@ -4664,7 +4672,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
 
         for node_id in [track_db_id, release_db_id] {
             db.transaction_mut(|t| {
-                lyra_db::metadata::layers::remove_inside_tx(t, node_id, MANUAL_SOURCE_ID)
+                lyra_db::metadata::layers::remove(t, node_id, MANUAL_SOURCE_ID)
             })?;
         }
         crate::services::metadata::merging::apply_merged_metadata_to_entity(&mut db, track_db_id)?;

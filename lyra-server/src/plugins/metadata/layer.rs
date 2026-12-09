@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::{
     collections::{
         BTreeMap,
@@ -208,73 +210,79 @@ impl MetadataLayer {
             .expect("metadata layer mutex poisoned")
             .clone();
         Ok(luau::ScheduledFuture::new(async move {
-            let mut db = db.write().await;
-            let generation = crate::services::STATE.generation();
-            let journal = &generation.merge_journal;
-            let target = layer.target(&db, journal)?;
-            let node_id = target.db_id;
-            let artist_id = |id: &str| {
-                // Not kinded, unlike a missing target: the release is live and partly written, so
-                // its refresh is reported as failed rather than skipped.
-                let not_an_artist =
-                    || crate::plugins::runtime_error(format!("artist_id {id} is not an artist"));
-                let artist = write_target(&db, journal, id)?.ok_or_else(not_an_artist)?;
-                if ids::kind(&db, artist.db_id)?.as_deref() != Some("Artist") {
-                    return Err(not_an_artist());
-                }
-                Ok(artist)
-            };
-            let mut relations = LayerRelations::new();
-            for (relation_type, entries) in layer.relations {
-                let mut inputs = Vec::with_capacity(entries.len());
-                for (id, attributes) in entries {
-                    let artist = artist_id(&id)?;
-                    // A merge can make a stale relation point at its own owner, which a
-                    // provider did not ask for; naming the owner itself is still refused.
-                    if artist.db_id == node_id
-                        && (artist.merged || target.merged)
-                        && id != layer.node_id
-                    {
-                        continue;
+            Ok(db
+                .write(|db| -> anyhow::Result<_> {
+                    let generation = crate::services::STATE.generation();
+                    let journal = &generation.merge_journal;
+                    let target = layer.target(db, journal)?;
+                    let node_id = target.db_id;
+                    let artist_id = |id: &str| {
+                        // Not kinded, unlike a missing target: the release is live and partly written,
+                        // so its refresh is reported as failed rather than skipped.
+                        let not_an_artist = || {
+                            crate::plugins::runtime_error(format!(
+                                "artist_id {id} is not an artist"
+                            ))
+                        };
+                        let artist = write_target(db, journal, id)?.ok_or_else(not_an_artist)?;
+                        if ids::kind(db, artist.db_id)?.as_deref() != Some("Artist") {
+                            return Err(not_an_artist());
+                        }
+                        Ok(artist)
+                    };
+                    let mut relations = LayerRelations::new();
+                    for (relation_type, entries) in layer.relations {
+                        let mut inputs = Vec::with_capacity(entries.len());
+                        for (id, attributes) in entries {
+                            let artist = artist_id(&id)?;
+                            // A merge can make a stale relation point at its own owner, which a
+                            // provider did not ask for; naming the owner itself is still refused.
+                            if artist.db_id == node_id
+                                && (artist.merged || target.merged)
+                                && id != layer.node_id
+                            {
+                                continue;
+                            }
+                            inputs.push(LayerRelationInput {
+                                artist_id: artist.db_id,
+                                attributes,
+                            });
+                        }
+                        relations.insert(relation_type, inputs);
                     }
-                    inputs.push(LayerRelationInput {
-                        artist_id: artist.db_id,
-                        attributes,
-                    });
-                }
-                relations.insert(relation_type, inputs);
-            }
-            let mut credits = LayerCredits::new();
-            for (role, entries) in layer.credits {
-                let inputs = entries
-                    .into_iter()
-                    .map(|(id, detail)| {
-                        Ok(LayerCreditInput {
-                            artist_id: artist_id(&id)?.db_id,
-                            detail,
-                        })
-                    })
-                    .collect::<luau::runtime::Result<Vec<_>>>()?;
-                credits.insert(role, inputs);
-            }
-            let write = if layer.replace {
-                crate::services::metadata::layers::replace_provider_layer
-            } else {
-                crate::services::metadata::layers::save_provider_layer
-            };
-            write(
-                &mut db,
-                node_id,
-                &layer.provider_id,
-                &ProviderValues {
-                    fields: layer.fields,
-                    relations,
-                    credits,
-                },
-                &layer.external_ids,
-                &layer.custom_fields,
-            )
-            .map_err(crate::plugins::runtime_error)
+                    let mut credits = LayerCredits::new();
+                    for (role, entries) in layer.credits {
+                        let inputs = entries
+                            .into_iter()
+                            .map(|(id, detail)| {
+                                Ok(LayerCreditInput {
+                                    artist_id: artist_id(&id)?.db_id,
+                                    detail,
+                                })
+                            })
+                            .collect::<luau::runtime::Result<Vec<_>>>()?;
+                        credits.insert(role, inputs);
+                    }
+                    let write = if layer.replace {
+                        crate::services::metadata::layers::replace_provider_layer
+                    } else {
+                        crate::services::metadata::layers::save_provider_layer
+                    };
+                    Ok(write(
+                        db,
+                        node_id,
+                        &layer.provider_id,
+                        &ProviderValues {
+                            fields: layer.fields,
+                            relations,
+                            credits,
+                        },
+                        &layer.external_ids,
+                        &layer.custom_fields,
+                    )
+                    .map_err(crate::plugins::runtime_error)?)
+                })
+                .await?)
         }))
     }
 
@@ -339,7 +347,7 @@ pub(super) struct WriteTarget {
 /// The node a provider write lands on; `None` when `id` names nothing, or a merge took it and the
 /// winner is gone too.
 pub(super) fn write_target(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     journal: &MergeJournal,
     id: &str,
 ) -> luau::runtime::Result<Option<WriteTarget>> {
@@ -362,7 +370,7 @@ impl LayerBuilderState {
     /// The release, track or artist the layer describes, checked against what the layer sets.
     fn target(
         &self,
-        db: &agdb::DbAny,
+        db: &impl DbAccess,
         journal: &MergeJournal,
     ) -> luau::runtime::Result<WriteTarget> {
         let not_an_entity =

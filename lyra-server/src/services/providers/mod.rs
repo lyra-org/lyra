@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use super::EntityType;
 
 /// Enabled providers in position order, built only by [`active_providers`].
@@ -232,7 +234,7 @@ pub(crate) fn node_is_entity(
 }
 
 /// The entity a refresh runs for: the node the caller named by `public_id` and `viewer` saw.
-/// The refresh checks it again under each guard it reads the entity with.
+/// The refresh checks it again in each read it reads the entity with.
 pub(crate) struct RefreshTarget {
     pub(crate) db_id: agdb::DbId,
     pub(crate) public_id: String,
@@ -241,7 +243,7 @@ pub(crate) struct RefreshTarget {
 
 impl RefreshTarget {
     /// Whether the node is still the entity named and the viewer still sees it.
-    pub(crate) fn holds(&self, db: &agdb::DbAny) -> anyhow::Result<bool> {
+    pub(crate) fn holds(&self, db: &impl DbAccess) -> anyhow::Result<bool> {
         Ok(node_is_entity(db, self.db_id, &self.public_id)? && self.viewer.sees(db, self.db_id)?)
     }
 }
@@ -258,9 +260,8 @@ pub(crate) struct EntityRefreshOptions {
 mod tests {
     use super::dedup::deduplicate_releases_by_external_id;
     use super::refresh::resolve_library_id_for_entity;
-    use crate::services::metadata::folding::merge_release_into_inside_tx;
+    use crate::services::metadata::folding::merge_release_into;
     use crate::services::metadata::id_links::DeclaredIds;
-    use crate::services::metadata::merge_journal::MergeJournal;
     use agdb::{
         DbAny,
         DbId,
@@ -276,6 +277,10 @@ mod tests {
         new_test_db,
     };
     use lyra_db::{
+        DbAccess,
+        DbAccessMut,
+    };
+    use lyra_db::{
         IdSource,
         external_ids,
         releases,
@@ -283,7 +288,10 @@ mod tests {
     };
     use std::collections::HashSet;
 
-    fn release_ids_for_library(db: &DbAny, library_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
+    fn release_ids_for_library(
+        db: &impl DbAccess,
+        library_db_id: DbId,
+    ) -> anyhow::Result<Vec<DbId>> {
         Ok(releases::get(db, library_db_id)?
             .into_iter()
             .filter_map(|release| release.db_id.map(Into::into))
@@ -397,7 +405,7 @@ mod tests {
             &unique_pairs,
             &HashSet::new(),
             None,
-            &MergeJournal::default(),
+            &mut Vec::new(),
         )?;
         assert_eq!(merged, 1);
 
@@ -458,7 +466,7 @@ mod tests {
             &DeclaredIds::unique([("musicbrainz", "release_id")]),
             &HashSet::new(),
             None,
-            &MergeJournal::default(),
+            &mut Vec::new(),
         )?;
         assert_eq!(merged, 1);
         let [winner] = release_ids_for_library(&db, library_db_id)?[..] else {
@@ -522,7 +530,7 @@ mod tests {
             declared,
             &HashSet::new(),
             None,
-            &MergeJournal::default(),
+            &mut Vec::new(),
         )?;
         Ok((db, releases[0], merged))
     }
@@ -612,7 +620,7 @@ mod tests {
                 &unique_pairs,
                 &HashSet::new(),
                 None,
-                &MergeJournal::default(),
+                &mut Vec::new(),
             )?,
             1
         );
@@ -677,7 +685,7 @@ mod tests {
                 &unique_pairs,
                 &HashSet::new(),
                 None,
-                &MergeJournal::default(),
+                &mut Vec::new(),
             )?,
             0
         );
@@ -688,7 +696,7 @@ mod tests {
                 &unique_pairs,
                 &HashSet::new(),
                 None,
-                &MergeJournal::default(),
+                &mut Vec::new(),
             )?,
             0
         );
@@ -728,7 +736,7 @@ mod tests {
                     &DeclaredIds::unique([("provider", "release_id")]),
                     &HashSet::new(),
                     None,
-                    &MergeJournal::default(),
+                    &mut Vec::new(),
                 )?,
                 0
             );
@@ -782,7 +790,7 @@ mod tests {
                 &unique,
                 &HashSet::new(),
                 None,
-                &MergeJournal::default(),
+                &mut Vec::new(),
             )?,
             1
         );
@@ -793,7 +801,7 @@ mod tests {
                 &unique,
                 &HashSet::new(),
                 None,
-                &MergeJournal::default(),
+                &mut Vec::new(),
             )?,
             0
         );
@@ -821,7 +829,7 @@ mod tests {
                 IdSource::Resolved,
             )?;
         }
-        db.transaction_mut(|t| merge_release_into_inside_tx(t, holder, merged))?;
+        db.transaction_mut(|t| merge_release_into(t, holder, merged))?;
 
         assert_eq!(
             deduplicate_releases_by_external_id(
@@ -830,7 +838,7 @@ mod tests {
                 &DeclaredIds::unique([("provider", "release_id")]),
                 &HashSet::new(),
                 None,
-                &MergeJournal::default(),
+                &mut Vec::new(),
             )?,
             1
         );
@@ -899,7 +907,7 @@ mod tests {
             &release_pairs,
             &track_pairs,
             None,
-            &MergeJournal::default(),
+            &mut Vec::new(),
         )?;
         assert_eq!(merged, 1);
         assert_eq!(release_ids_for_library(&db, library_db_id)?, [release_a]);
@@ -963,7 +971,7 @@ mod tests {
             &release_pairs,
             &track_pairs,
             None,
-            &MergeJournal::default(),
+            &mut Vec::new(),
         )?;
         assert_eq!(merged, 1);
         assert_eq!(release_ids_for_library(&db, library_db_id)?.len(), 1);
@@ -980,7 +988,7 @@ mod tests {
     /// `other_ids` lists by index; each release gets a track per recording ID.
     /// MusicBrainz ranks above `provider-a`, which ranks above `provider-b`.
     fn insert_bridged_releases(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         library_db_id: DbId,
         (first, second): (&str, &str),
         recordings: [&[&str]; 3],
@@ -1037,7 +1045,10 @@ mod tests {
         Ok(releases)
     }
 
-    fn deduplicate_bridged_releases(db: &mut DbAny, library_db_id: DbId) -> anyhow::Result<u32> {
+    fn deduplicate_bridged_releases(
+        db: &mut impl DbAccessMut,
+        library_db_id: DbId,
+    ) -> anyhow::Result<u32> {
         let release_pairs = DeclaredIds::unique(
             ["musicbrainz", "provider-a", "provider-b"]
                 .map(|provider_id| (provider_id, "release_id")),
@@ -1049,7 +1060,7 @@ mod tests {
             &release_pairs,
             &track_pairs,
             None,
-            &MergeJournal::default(),
+            &mut Vec::new(),
         )
     }
 
@@ -1246,7 +1257,7 @@ mod tests {
                 &release_pairs,
                 &HashSet::new(),
                 Some(&scope),
-                &MergeJournal::default(),
+                &mut Vec::new(),
             )?;
 
             assert_eq!(merged, 1, "{odd}");
@@ -1260,7 +1271,7 @@ mod tests {
     /// A release of `library` holding, on each disc `discs` names, tracks titled as it says, each
     /// with a file source of its own. Returns the release and its tracks, in order.
     fn numbered_release(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         library: DbId,
         title: &str,
         discs: &[(u32, &[&str])],
@@ -1286,7 +1297,7 @@ mod tests {
         Ok((release, held))
     }
 
-    fn set_release_id(db: &mut DbAny, release: DbId, value: &str) -> anyhow::Result<()> {
+    fn set_release_id(db: &mut impl DbAccessMut, release: DbId, value: &str) -> anyhow::Result<()> {
         external_ids::upsert(
             db,
             release,
@@ -1298,24 +1309,24 @@ mod tests {
         Ok(())
     }
 
-    fn set_barcode(db: &mut DbAny, release: DbId, barcode: &str) -> anyhow::Result<()> {
+    fn set_barcode(db: &mut impl DbAccessMut, release: DbId, barcode: &str) -> anyhow::Result<()> {
         let mut stored = releases::get_by_id(&*db, release)?.expect("release");
         stored.barcode = Some(barcode.to_string());
         releases::update(db, &stored)
     }
 
-    fn dedup(db: &mut DbAny, library: DbId) -> anyhow::Result<u32> {
+    fn dedup(db: &mut impl DbAccessMut, library: DbId) -> anyhow::Result<u32> {
         deduplicate_releases_by_external_id(
             db,
             library,
             &DeclaredIds::unique([("provider", "release_id")]),
             &HashSet::new(),
             None,
-            &MergeJournal::default(),
+            &mut Vec::new(),
         )
     }
 
-    fn source_count(db: &DbAny, track: DbId) -> anyhow::Result<usize> {
+    fn source_count(db: &impl DbAccess, track: DbId) -> anyhow::Result<usize> {
         Ok(lyra_db::graph::neighbor_ids(db, track, "TrackSource")?.len())
     }
 
@@ -1471,19 +1482,24 @@ mod tests {
         Ok(())
     }
 
-    fn set_id(db: &mut DbAny, release: DbId, id_type: &str, value: &str) -> anyhow::Result<()> {
+    fn set_id(
+        db: &mut impl DbAccessMut,
+        release: DbId,
+        id_type: &str,
+        value: &str,
+    ) -> anyhow::Result<()> {
         external_ids::upsert(db, release, "provider", id_type, value, IdSource::Resolved)?;
         Ok(())
     }
 
-    fn dedup_both_types(db: &mut DbAny, library: DbId) -> anyhow::Result<u32> {
+    fn dedup_both_types(db: &mut impl DbAccessMut, library: DbId) -> anyhow::Result<u32> {
         deduplicate_releases_by_external_id(
             db,
             library,
             &DeclaredIds::unique([("provider", "release_id"), ("provider", "catalog_id")]),
             &HashSet::new(),
             None,
-            &MergeJournal::default(),
+            &mut Vec::new(),
         )
     }
 

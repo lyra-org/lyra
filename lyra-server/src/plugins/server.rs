@@ -48,12 +48,12 @@ impl ServerModule {
 }
 
 pub(crate) async fn load_server_info() -> anyhow::Result<ServerInfo> {
-    let db = STATE.db.read().await;
-    let info = lyra_db::server::get(&db)
+    let info = STATE
+        .db
+        .read(|db| lyra_db::server::get(db))
         .map_err(|error| anyhow::anyhow!(error.to_string()))?
         .ok_or_else(|| anyhow::anyhow!("server info not initialized"))?;
 
-    drop(db);
     let setup = crate::services::setup::status().await?;
 
     let config = STATE.config();

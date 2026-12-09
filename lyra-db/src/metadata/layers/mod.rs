@@ -1,3 +1,4 @@
+use crate::DbAccessMut;
 pub mod edges;
 mod elements;
 mod values;
@@ -6,7 +7,6 @@ use std::collections::BTreeMap;
 
 use agdb::{
     CountComparison,
-    DbAnyTransactionMut,
     DbId,
     QueryBuilder,
 };
@@ -173,7 +173,7 @@ fn read<T: LayerElement>(
     db: &impl DbAccess,
     element: &agdb::DbElement,
 ) -> anyhow::Result<MetadataLayer> {
-    T::from_db_element(element)?.to_layer(db)
+    T::from_db_element(element.clone())?.to_layer(db)
 }
 
 /// Ids of every layer attached to an entity.
@@ -282,13 +282,8 @@ fn layer_ids_for_source<T: LayerElement>(
 
 /// Saves `layer` as its source's layer on the entity, replacing any previous
 /// one. Returns false when the stored layer already supplied the same values.
-#[cfg(any(test, feature = "testing"))]
-pub fn upsert(db: &mut agdb::DbAny, node_id: DbId, layer: &MetadataLayer) -> anyhow::Result<bool> {
-    db.transaction_mut(|t| upsert_inside_tx(t, node_id, layer))
-}
-
-pub fn upsert_inside_tx(
-    db: &mut DbAnyTransactionMut<'_>,
+pub fn upsert(
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     layer: &MetadataLayer,
 ) -> anyhow::Result<bool> {
@@ -309,16 +304,16 @@ pub fn upsert_inside_tx(
     save_any(db, node_id, &layer)
 }
 
-/// Saves `layer` as its source's whole layer: unlike [`upsert_inside_tx`], the
+/// Saves `layer` as its source's whole layer: unlike [`upsert`], the
 /// relation types and credit roles it does not supply go, and a layer that
 /// supplies nothing is removed.
-pub fn replace_inside_tx(
-    db: &mut DbAnyTransactionMut<'_>,
+pub fn replace(
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     layer: &MetadataLayer,
 ) -> anyhow::Result<()> {
     if layer.fields.is_empty() && layer.relations.is_empty() && layer.credits.is_empty() {
-        remove_inside_tx(db, node_id, &layer.source_id)?;
+        remove(db, node_id, &layer.source_id)?;
         return Ok(());
     }
     save_any(db, node_id, layer)?;
@@ -326,7 +321,7 @@ pub fn replace_inside_tx(
 }
 
 fn save_any(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     layer: &MetadataLayer,
 ) -> anyhow::Result<bool> {
@@ -335,7 +330,7 @@ fn save_any(
 }
 
 fn save<T: LayerElement>(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     layer: &MetadataLayer,
 ) -> anyhow::Result<bool> {
@@ -349,7 +344,7 @@ fn save<T: LayerElement>(
 }
 
 fn set_updated_at(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     layer_id: DbId,
     updated_at_ms: u64,
 ) -> anyhow::Result<()> {
@@ -392,8 +387,8 @@ fn load_one<T: LayerElement>(
 /// Fills the keys `to_node`'s layer from `source_id` does not supply with
 /// `from_node`'s, or copies `from_node`'s layer when `to_node` has none. A
 /// filled layer is as recent as the newer of the two.
-pub fn fill_inside_tx(
-    db: &mut DbAnyTransactionMut<'_>,
+pub fn fill(
+    db: &mut impl DbAccessMut,
     from_node: DbId,
     to_node: DbId,
     source_id: &str,
@@ -402,7 +397,7 @@ pub fn fill_inside_tx(
         return Ok(());
     };
     let Some(mut to) = find(db, to_node, source_id)? else {
-        return copy_inside_tx(db, from_node, to_node, source_id);
+        return copy(db, from_node, to_node, source_id);
     };
     to.updated_at_ms = to.updated_at_ms.max(from.updated_at_ms);
     for (field, value) in from.fields {
@@ -419,13 +414,13 @@ pub fn fill_inside_tx(
     for (credit_type, inputs) in from.credits {
         to.credits.entry(credit_type).or_insert(inputs);
     }
-    replace_inside_tx(db, to_node, &to)
+    replace(db, to_node, &to)
 }
 
 /// Stores `element` as its source's layer on the entity. Returns the layer's id
 /// and whether its values changed.
 fn store<T: LayerElement>(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     mut element: T,
 ) -> anyhow::Result<(DbId, bool)> {
@@ -449,12 +444,12 @@ fn store<T: LayerElement>(
 
     let stored = db.exec(QueryBuilder::select().ids(layer_id).query())?;
     if let Some(existing) = stored.elements.first()
-        && T::from_db_element(existing).is_ok_and(|existing| existing.same_values(&element))
+        && T::from_db_element(existing.clone()).is_ok_and(|existing| existing.same_values(&element))
     {
         return Ok((layer_id, false));
     }
     element.set_db_id(Some(layer_id));
-    super::super::replace_element_in_transaction(db, layer_id, element.optional_keys(), &element)?;
+    super::super::replace_element(db, layer_id, element.optional_keys(), &element)?;
     Ok((layer_id, true))
 }
 
@@ -494,8 +489,8 @@ pub(crate) fn owner_id(db: &impl DbAccess, layer_id: DbId) -> anyhow::Result<Opt
 /// Copies the layer `source_id` contributed to `from_node` onto `to_node`, as
 /// stored and with its relationship edges and update time, replacing that
 /// source's layer there.
-pub fn copy_inside_tx(
-    db: &mut DbAnyTransactionMut<'_>,
+pub fn copy(
+    db: &mut impl DbAccessMut,
     from_node: DbId,
     to_node: DbId,
     source_id: &str,
@@ -512,7 +507,7 @@ pub fn copy_inside_tx(
 /// Stores `from_layer`'s element on `to_node`. Returns the stored layer's id
 /// and the copied update time.
 fn copy_element<T: LayerElement>(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     from_layer: DbId,
     to_node: DbId,
 ) -> anyhow::Result<(DbId, u64)> {
@@ -520,7 +515,8 @@ fn copy_element<T: LayerElement>(
     let element = T::from_db_element(
         stored
             .elements
-            .first()
+            .into_iter()
+            .next()
             .context("copied metadata layer is gone")?,
     )?;
     let updated_at_ms = element.updated_at_ms();
@@ -529,11 +525,7 @@ fn copy_element<T: LayerElement>(
 
 /// Removes the layer `source_id` contributed to an entity. Returns false when
 /// there was none.
-pub fn remove_inside_tx(
-    db: &mut impl DbAccess,
-    node_id: DbId,
-    source_id: &str,
-) -> anyhow::Result<bool> {
+pub fn remove(db: &mut impl DbAccessMut, node_id: DbId, source_id: &str) -> anyhow::Result<bool> {
     let Some(layer_id) = layer_id(db, node_id, source_id)? else {
         return Ok(false);
     };
@@ -543,7 +535,7 @@ pub fn remove_inside_tx(
 
 /// Removes layers with their relationship edges, collecting labels only they referenced. The
 /// artists they referenced become candidates.
-pub(crate) fn remove_by_ids(db: &mut impl DbAccess, layer_ids: &[DbId]) -> anyhow::Result<()> {
+pub(crate) fn remove_by_ids(db: &mut impl DbAccessMut, layer_ids: &[DbId]) -> anyhow::Result<()> {
     if layer_ids.is_empty() {
         return Ok(());
     }
@@ -654,7 +646,7 @@ mod tests {
 
     /// A layer whose genres and labels resolve by name.
     fn resolved(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         source_id: &str,
         fields: Value,
         updated_at_ms: u64,
@@ -663,17 +655,17 @@ mod tests {
         MetadataLayer::new(source_id, fields, updated_at_ms)
     }
 
-    fn genre(db: &DbAny, name: &str) -> anyhow::Result<DbId> {
+    fn genre(db: &impl DbAccess, name: &str) -> anyhow::Result<DbId> {
         crate::genres::find_by_name(db, name)?.context("genre exists")
     }
 
-    fn only_layer(db: &DbAny, node_id: DbId) -> anyhow::Result<MetadataLayer> {
+    fn only_layer(db: &impl DbAccess, node_id: DbId) -> anyhow::Result<MetadataLayer> {
         let mut layers = get_for_entity(db, node_id)?;
         anyhow::ensure!(layers.len() == 1, "expected one layer, got {layers:?}");
         Ok(layers.remove(0))
     }
 
-    fn only_layer_keys(db: &DbAny, node_id: DbId) -> anyhow::Result<HashSet<String>> {
+    fn only_layer_keys(db: &impl DbAccess, node_id: DbId) -> anyhow::Result<HashSet<String>> {
         let ids = ids_for_entity(db, node_id)?;
         anyhow::ensure!(ids.len() == 1, "expected one layer, got {ids:?}");
         stored_keys(db, ids[0])
@@ -681,7 +673,7 @@ mod tests {
 
     /// Attaches a hand-written stored layer, bypassing write validation.
     fn insert_raw_layer(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         node_id: DbId,
         values: Vec<agdb::DbKeyValue>,
     ) -> anyhow::Result<()> {
@@ -779,7 +771,7 @@ mod tests {
         let jazz = resolved(&mut db, "provider", json!({"genres": ["Jazz"]}), 1);
         upsert(&mut db, to, &jazz)?;
 
-        db.transaction_mut(|t| copy_inside_tx(t, from, to, "provider"))?;
+        db.transaction_mut(|t| copy(t, from, to, "provider"))?;
 
         assert_eq!(only_layer(&db, to)?, only_layer(&db, from)?);
         Ok(())
@@ -798,7 +790,7 @@ mod tests {
             &layer("manual", json!({"release_title": "To"}), 1),
         )?;
 
-        db.transaction_mut(|t| fill_inside_tx(t, from, to, "manual"))?;
+        db.transaction_mut(|t| fill(t, from, to, "manual"))?;
 
         let filled = only_layer(&db, to)?;
         assert_eq!(
@@ -823,7 +815,7 @@ mod tests {
         upsert(&mut db, release_id, &jazz)?;
 
         let replaced = resolved(&mut db, "manual", json!({"genres": ["Rock"]}), 2);
-        db.transaction_mut(|t| replace_inside_tx(t, release_id, &replaced))?;
+        db.transaction_mut(|t| replace(t, release_id, &replaced))?;
 
         assert_eq!(only_layer(&db, release_id)?, replaced);
         Ok(())
@@ -1068,7 +1060,7 @@ mod tests {
         )?;
 
         assert!(ids_for_entity(&db, track_id)?.is_empty());
-        assert!(!db.transaction_mut(|t| remove_inside_tx(t, track_id, "provider"))?);
+        assert!(!db.transaction_mut(|t| remove(t, track_id, "provider"))?);
         upsert(&mut db, track_id, &layer("provider", json!({}), 1))?;
         assert_eq!(ids_for_entity(&db, track_id)?.len(), 1);
         Ok(())
@@ -1081,8 +1073,8 @@ mod tests {
         upsert(&mut db, release_id, &layer("first", json!({}), 1))?;
         upsert(&mut db, release_id, &layer("second", json!({}), 1))?;
 
-        assert!(db.transaction_mut(|t| remove_inside_tx(t, release_id, "first"))?);
-        assert!(!db.transaction_mut(|t| remove_inside_tx(t, release_id, "first"))?);
+        assert!(db.transaction_mut(|t| remove(t, release_id, "first"))?);
+        assert!(!db.transaction_mut(|t| remove(t, release_id, "first"))?);
 
         assert_eq!(only_layer(&db, release_id)?.source_id, "second");
         Ok(())

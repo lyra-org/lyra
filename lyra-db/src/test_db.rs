@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::{
     collections::HashSet,
     panic::Location,
@@ -56,7 +61,7 @@ impl TestDb {
 
     #[track_caller]
     pub fn with_root_aliases(aliases: &[&str]) -> anyhow::Result<Self> {
-        let mut db = Self::new()?;
+        let db = Self::new()?;
         db.db
             .transaction_mut(|t| super::bootstrap::initialize_root_aliases(t, aliases))?;
         Ok(db)
@@ -71,18 +76,19 @@ pub fn new_test_db() -> anyhow::Result<DbAny> {
     Ok(TestDb::initialized()?.into_inner())
 }
 
-pub fn insert_user(db: &mut DbAny, username: &str) -> anyhow::Result<DbId> {
+pub fn insert_user(db: &mut impl DbAccessMut, username: &str) -> anyhow::Result<DbId> {
     super::users::create(db, &test_user(username)?)
 }
 
 /// Deletes a user the way the users route does and creates `replacement`, asserting agdb hands
 /// the replacement the deleted user's `DbId`.
-pub fn recycle_user(db: &mut DbAny, user_db_id: DbId, replacement: &str) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        super::api_keys::delete_all_for_user(t, user_db_id)?;
-        super::users::delete_user(t, user_db_id)?;
-        Ok(())
-    })?;
+pub fn recycle_user(
+    db: &mut impl DbAccessMut,
+    user_db_id: DbId,
+    replacement: &str,
+) -> anyhow::Result<DbId> {
+    super::api_keys::delete_all_for_user(db, user_db_id)?;
+    super::users::delete_user(db, user_db_id)?;
     let replacement_db_id = insert_user(db, replacement)?;
     anyhow::ensure!(
         replacement_db_id == user_db_id,
@@ -91,7 +97,11 @@ pub fn recycle_user(db: &mut DbAny, user_db_id: DbId, replacement: &str) -> anyh
     Ok(replacement_db_id)
 }
 
-pub fn insert_library(db: &mut DbAny, name: &str, directory: &str) -> anyhow::Result<DbId> {
+pub fn insert_library(
+    db: &mut impl DbAccessMut,
+    name: &str,
+    directory: &str,
+) -> anyhow::Result<DbId> {
     let library = build_test_library(name, std::path::PathBuf::from(directory))?;
     let library_id = db
         .exec_mut(QueryBuilder::insert().element(&library).query())?
@@ -123,7 +133,7 @@ pub fn test_session(token_hash: &str) -> super::users::Session {
 /// Library node without the `from("libraries")` edge — for ingestion tests
 /// that need a graph entity unreachable from the root alias.
 pub fn insert_test_library_node(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     name: &str,
     path: std::path::PathBuf,
 ) -> anyhow::Result<super::libraries::Library> {
@@ -154,14 +164,14 @@ fn build_test_library(
 }
 
 /// Inserts an artist credited on a track of its own, so browsing reaches it.
-pub fn insert_credited_artist(db: &mut DbAny, name: &str) -> anyhow::Result<DbId> {
+pub fn insert_credited_artist(db: &mut impl DbAccessMut, name: &str) -> anyhow::Result<DbId> {
     let artist_id = insert_artist(db, name)?;
     let track_id = insert_track(db, "Credits")?;
     connect_credit(db, track_id, artist_id, super::CreditType::Artist, None, 0)?;
     Ok(artist_id)
 }
 
-pub fn connect_artist(db: &mut DbAny, owner: DbId, artist: DbId) -> anyhow::Result<()> {
+pub fn connect_artist(db: &mut impl DbAccessMut, owner: DbId, artist: DbId) -> anyhow::Result<()> {
     connect_credit(db, owner, artist, super::CreditType::Artist, None, 0)
 }
 
@@ -194,7 +204,7 @@ fn db_name() -> String {
 
 /// Key names actually stored on `db_id`, for asserting that an `update` removed
 /// the keys whose struct field is `None`.
-pub fn stored_keys(db: &DbAny, db_id: DbId) -> anyhow::Result<HashSet<String>> {
+pub fn stored_keys(db: &impl DbAccess, db_id: DbId) -> anyhow::Result<HashSet<String>> {
     Ok(db
         .exec(QueryBuilder::select().keys().ids(db_id).query())?
         .elements
@@ -206,7 +216,11 @@ pub fn stored_keys(db: &DbAny, db_id: DbId) -> anyhow::Result<HashSet<String>> {
 
 /// Hangs `node` off a track in a library the user can read, so only a search that walks past the
 /// user into the catalog reaches it.
-pub fn hang_in_users_library(db: &mut DbAny, user_db_id: DbId, node: DbId) -> anyhow::Result<()> {
+pub fn hang_in_users_library(
+    db: &mut impl DbAccessMut,
+    user_db_id: DbId,
+    node: DbId,
+) -> anyhow::Result<()> {
     let library = insert_library(db, &nanoid(), &format!("/tmp/lyra-{}", nanoid()))?;
     super::libraries::grant_access(
         db,

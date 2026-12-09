@@ -103,23 +103,24 @@ impl From<MixHandlerSpec> for MixHandlerResponse {
 }
 
 async fn mixers_response(listing: MixersListing) -> MixersResponse {
-    let db = STATE.db.read().await;
-    let mixers = listing
-        .mixers
-        .into_iter()
-        .map(|mixer| MixerResponse {
-            options: mixer
-                .plugin_id
-                .map(|plugin_id| option_responses(&db, plugin_id.as_ref(), &mixer.options))
-                .unwrap_or_default(),
-            blend: mixer.blend.map(Into::into),
-            path: mixer.path.map(Into::into),
-            mixer_id: mixer.config.mixer_id,
-            display_name: mixer.config.display_name,
-            position: mixer.config.position,
-            enabled: mixer.config.enabled,
-        })
-        .collect();
+    let mixers = STATE.db.read(|db| {
+        listing
+            .mixers
+            .into_iter()
+            .map(|mixer| MixerResponse {
+                options: mixer
+                    .plugin_id
+                    .map(|plugin_id| option_responses(db, plugin_id.as_ref(), &mixer.options))
+                    .unwrap_or_default(),
+                blend: mixer.blend.map(Into::into),
+                path: mixer.path.map(Into::into),
+                mixer_id: mixer.config.mixer_id,
+                display_name: mixer.config.display_name,
+                position: mixer.config.position,
+                enabled: mixer.config.enabled,
+            })
+            .collect()
+    });
     MixersResponse {
         builtin: BuiltinMixerResponse {
             blend: listing.builtin.into(),
@@ -237,12 +238,14 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let test_dir = tempfile::tempdir()?;
         crate::plugins::testing::init_library_test_state(test_dir.path().to_path_buf()).await?;
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::mixers::register(&mut db, "similar", Some("Similar Songs"))?;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("mixer-lister")?)?
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::mixers::register(db, "similar", Some("Similar Songs"))?;
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("mixer-lister")?)
+            })
+            .await?;
         {
             let mut registry = mix_registry().write_owned().await;
             registry.register(PluginId::new("similar".to_string())?, "similar".to_string())?;

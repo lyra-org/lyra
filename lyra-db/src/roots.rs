@@ -8,6 +8,8 @@
 //! Every read and write of these collections goes through this module, so their layout can change
 //! here alone. Each root links its members directly.
 
+use crate::DbAccessMut;
+
 use agdb::{
     CountComparison,
     DbElement,
@@ -69,7 +71,7 @@ impl Root {
 }
 
 /// Makes `id` a member of `root`.
-pub fn link(db: &mut impl DbAccess, root: Root, id: DbId) -> anyhow::Result<()> {
+pub fn link(db: &mut impl DbAccessMut, root: Root, id: DbId) -> anyhow::Result<()> {
     db.exec_mut(
         QueryBuilder::insert()
             .edges()
@@ -81,7 +83,7 @@ pub fn link(db: &mut impl DbAccess, root: Root, id: DbId) -> anyhow::Result<()> 
 }
 
 /// Makes `ids` members of `root`.
-pub fn link_all(db: &mut impl DbAccess, root: Root, ids: &[DbId]) -> anyhow::Result<()> {
+pub fn link_all(db: &mut impl DbAccessMut, root: Root, ids: &[DbId]) -> anyhow::Result<()> {
     if !ids.is_empty() {
         db.exec_mut(
             QueryBuilder::insert()
@@ -113,7 +115,7 @@ pub(crate) fn is_member(db: &impl DbAccess, root: Root, id: DbId) -> anyhow::Res
 }
 
 /// Makes each of `ids` a member of `root` unless it already is one.
-pub(crate) fn link_once(db: &mut impl DbAccess, root: Root, ids: &[DbId]) -> anyhow::Result<()> {
+pub(crate) fn link_once(db: &mut impl DbAccessMut, root: Root, ids: &[DbId]) -> anyhow::Result<()> {
     let mut seen = std::collections::HashSet::new();
     for &id in ids {
         if seen.insert(id) && !is_member(db, root, id)? {
@@ -153,7 +155,7 @@ pub(crate) fn newest_member_edges(
 }
 
 /// Ends the membership of `ids` in `root`, leaving the nodes.
-pub fn unlink(db: &mut impl DbAccess, root: Root, ids: &[DbId]) -> anyhow::Result<()> {
+pub fn unlink(db: &mut impl DbAccessMut, root: Root, ids: &[DbId]) -> anyhow::Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -240,7 +242,7 @@ mod tests {
     use super::*;
     use crate::test_db::new_test_db;
 
-    fn insert_node(db: &mut impl DbAccess) -> anyhow::Result<DbId> {
+    fn insert_node(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         Ok(db
             .exec_mut(
                 QueryBuilder::insert()

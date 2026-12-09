@@ -58,14 +58,16 @@ pub(crate) async fn init() -> anyhow::Result<()> {
 
 /// An admin, so every track is visible to it.
 pub(crate) async fn user(name: &str) -> anyhow::Result<TestUser> {
-    let db_id = {
-        let mut db = STATE.db.write().await;
-        let user = lyra_db::fixtures::test_user(&format!("{name}-{}", lyra_db::nanoid()))?;
-        let db_id = lyra_db::users::create(&mut db, &user)?;
-        lyra_db::roles::ensure_builtin_roles(&mut db)?;
-        lyra_db::roles::ensure_user_has_role(&mut db, db_id, lyra_db::roles::BUILTIN_ADMIN_ROLE)?;
-        db_id
-    };
+    let user = lyra_db::fixtures::test_user(&format!("{name}-{}", lyra_db::nanoid()))?;
+    let db_id = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let db_id = lyra_db::users::create(db, &user)?;
+            lyra_db::roles::ensure_builtin_roles(db)?;
+            lyra_db::roles::ensure_user_has_role(db, db_id, lyra_db::roles::BUILTIN_ADMIN_ROLE)?;
+            Ok(db_id)
+        })
+        .await?;
     Ok(TestUser {
         db_id,
         principal: testing::user_principal(db_id).await?,
@@ -74,11 +76,11 @@ pub(crate) async fn user(name: &str) -> anyhow::Result<TestUser> {
 
 /// A user with no libraries, so it sees no track an admin's fixture inserted.
 pub(crate) async fn listener(name: &str) -> anyhow::Result<TestUser> {
-    let db_id = {
-        let mut db = STATE.db.write().await;
-        let user = lyra_db::fixtures::test_user(&format!("{name}-{}", lyra_db::nanoid()))?;
-        lyra_db::users::create(&mut db, &user)?
-    };
+    let user = lyra_db::fixtures::test_user(&format!("{name}-{}", lyra_db::nanoid()))?;
+    let db_id = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> { lyra_db::users::create(db, &user) })
+        .await?;
     Ok(TestUser {
         db_id,
         principal: testing::user_principal(db_id).await?,
@@ -87,9 +89,13 @@ pub(crate) async fn listener(name: &str) -> anyhow::Result<TestUser> {
 
 /// A track in no library, seen only by admins, and its public id.
 pub(crate) async fn track(title: &str) -> anyhow::Result<String> {
-    let mut db = STATE.db.write().await;
-    let track_db_id = lyra_db::fixtures::insert_track(&mut db, title)?;
-    Ok(lyra_db::lookup::find_id_by_db_id(&*db, track_db_id)?.expect("track has a public id"))
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let track_db_id = lyra_db::fixtures::insert_track(db, title)?;
+            Ok(lyra_db::lookup::find_id_by_db_id(db, track_db_id)?.expect("track has a public id"))
+        })
+        .await
 }
 
 pub(crate) async fn connect(
@@ -131,28 +137,31 @@ pub(crate) async fn drive_new_playback(
     session_key: &str,
 ) -> anyhow::Result<(String, DbId)> {
     let now_ms = playback_sessions::now_ms()?;
-    let mut db = STATE.db.write().await;
-    let track_db_id = lyra_db::fixtures::insert_track(&mut db, "Track")?;
-    let track_id =
-        lyra_db::lookup::find_id_by_db_id(&*db, track_db_id)?.expect("track has a public id");
-    let update = playbacks::create_playback(
-        &mut db,
-        &user.principal,
-        playbacks::CreatePlaybackRequest {
-            id: lyra_db::nanoid(),
-            play_id: play_id(),
-            client_name: None,
-            queue: QueueSnapshot::single(track_id),
-            mutation: PlaybackMutation {
-                position_ms: Some(0),
-                duration_ms: Some(100_000),
-                state: Some(PlaybackState::Playing),
-                ..PlaybackMutation::default()
+    let mut writer = STATE.db.writer().await;
+    let report = writer.write(|db| -> anyhow::Result<_> {
+        let track_db_id = lyra_db::fixtures::insert_track(db, "Track")?;
+        let track_id =
+            lyra_db::lookup::find_id_by_db_id(db, track_db_id)?.expect("track has a public id");
+        Ok(playbacks::create_playback(
+            db,
+            &user.principal,
+            playbacks::CreatePlaybackRequest {
+                id: lyra_db::nanoid(),
+                play_id: play_id(),
+                client_name: None,
+                queue: QueueSnapshot::single(track_id),
+                mutation: PlaybackMutation {
+                    position_ms: Some(0),
+                    duration_ms: Some(100_000),
+                    state: Some(PlaybackState::Playing),
+                    ..PlaybackMutation::default()
+                },
+                now_ms,
+                reporting_connection: reporting(user, session_key),
             },
-            now_ms,
-            reporting_connection: reporting(user, session_key),
-        },
-    )?;
+        )?)
+    })?;
+    let update = report.finish(&mut writer);
     Ok((update.playback.id, update.session.playback_session_id))
 }
 
@@ -179,16 +188,15 @@ pub(crate) async fn stop(
     session_key: &str,
     playback_id: &str,
 ) -> anyhow::Result<()> {
-    let current_play_id = {
-        let db = STATE.db.read().await;
+    let current_play_id = STATE.db.read(|db| -> anyhow::Result<_> {
         let playback_db_id =
-            lyra_db::lookup::find_node_id_by_id(&*db, playback_id)?.expect("playback exists");
-        let session_id = lyra_db::playbacks::get_current_session_id(&*db, playback_db_id)?
+            lyra_db::lookup::find_node_id_by_id(db, playback_id)?.expect("playback exists");
+        let session_id = lyra_db::playbacks::get_current_session_id(db, playback_db_id)?
             .expect("playback has a current session");
-        lyra_db::playback_sessions::get_by_id(&*db, session_id)?
+        Ok(lyra_db::playback_sessions::get_by_id(db, session_id)?
             .expect("current session exists")
-            .play_id
-    };
+            .play_id)
+    })?;
     report(
         user,
         session_key,
@@ -208,32 +216,35 @@ async fn report(
     state: PlaybackState,
 ) -> anyhow::Result<DbId> {
     let now_ms = playback_sessions::now_ms()?;
-    let mut db = STATE.db.write().await;
-    let playback_db_id =
-        lyra_db::lookup::find_node_id_by_id(&*db, playback_id)?.expect("playback exists");
-    let playback = lyra_db::playbacks::get_by_id(&*db, playback_db_id)?.expect("playback exists");
-    let queue = playbacks::queue_from_playback(&playback)?;
-    let current_track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, queue.current_track_id())?
-        .expect("current track exists");
-    let update = playbacks::report_progress(
-        &mut db,
-        playbacks::ReportProgressRequest {
-            playback_db_id,
-            play_id,
-            user_db_id: user.db_id,
-            client_name: None,
-            queue_revision: playback.queue().expect("queue").revision,
-            current_track_db_id,
-            mutation: PlaybackMutation {
-                position_ms: Some(0),
-                duration_ms: Some(100_000),
-                state: Some(state),
-                ..PlaybackMutation::default()
+    let mut writer = STATE.db.writer().await;
+    let report = writer.write(|db| -> anyhow::Result<_> {
+        let playback_db_id =
+            lyra_db::lookup::find_node_id_by_id(db, playback_id)?.expect("playback exists");
+        let playback = lyra_db::playbacks::get_by_id(db, playback_db_id)?.expect("playback exists");
+        let queue = playbacks::queue_from_playback(&playback)?;
+        let current_track_db_id =
+            lyra_db::lookup::find_node_id_by_id(db, queue.current_track_id())?
+                .expect("current track exists");
+        Ok(playbacks::report_progress(
+            db,
+            playbacks::ReportProgressRequest {
+                playback_db_id,
+                play_id,
+                user_db_id: user.db_id,
+                client_name: None,
+                queue_revision: playback.queue().expect("queue").revision,
+                current_track_db_id,
+                mutation: PlaybackMutation {
+                    position_ms: Some(0),
+                    duration_ms: Some(100_000),
+                    state: Some(state),
+                    ..PlaybackMutation::default()
+                },
+                now_ms,
+                require_full_queue_access: false,
+                reporting_connection: reporting(user, session_key),
             },
-            now_ms,
-            require_full_queue_access: false,
-            reporting_connection: reporting(user, session_key),
-        },
-    )?;
-    Ok(update.session.playback_session_id)
+        )?)
+    })?;
+    Ok(report.finish(&mut writer).session.playback_session_id)
 }

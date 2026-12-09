@@ -7,8 +7,10 @@
 //!
 //! Each entity gets a dense slot per kind. A [`Snapshot`] holds what browsing reads that is the
 //! same for every viewer: names and their words, sortable fields, and the edges between kinds.
-//! A query reads one snapshot taken under its database guard, rebuilding it first when the
-//! database changed since; per-viewer data such as listens and ratings stays in the database.
+//! A query reads one snapshot taken from its database view, rebuilding it first when the
+//! catalog changed since; per-viewer data such as listens and ratings stays in the database.
+
+use lyra_db::DbAccess;
 
 pub(crate) mod bits;
 pub(crate) mod words;
@@ -23,10 +25,7 @@ use std::{
     },
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use self::{
     bits::{
@@ -801,7 +800,7 @@ impl Scopes {
 
 #[derive(Debug)]
 pub(crate) struct Snapshot {
-    stamp: Option<(u64, u64)>,
+    stamp: Option<lyra_db::CatalogStamp>,
     pub(crate) tracks: Table,
     pub(crate) releases: Table,
     pub(crate) artists: Table,
@@ -836,11 +835,14 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(crate) fn build(db: &DbAny) -> anyhow::Result<Self> {
+    pub(crate) fn build(db: &impl DbAccess) -> anyhow::Result<Self> {
         Ok(Self::from_catalog(lyra_db::catalog::read(db)?, None))
     }
 
-    fn from_catalog(catalog: lyra_db::catalog::Catalog, stamp: Option<(u64, u64)>) -> Self {
+    fn from_catalog(
+        catalog: lyra_db::catalog::Catalog,
+        stamp: Option<lyra_db::CatalogStamp>,
+    ) -> Self {
         let lyra_db::catalog::Catalog {
             tracks,
             releases,
@@ -1636,37 +1638,34 @@ pub(crate) struct IndexCache {
 /// Builds the server database's snapshot off the async workers, so the first query finds it.
 pub(crate) fn warm() {
     tokio::spawn(async {
-        let db = crate::services::STATE.db.read().await;
-        let built = tokio::task::spawn_blocking(move || snapshot(&db).map(drop)).await;
+        let db = crate::services::STATE.db.get();
+        let built = tokio::task::spawn_blocking(move || db.read(|db| snapshot(db).map(drop))).await;
         if let Ok(Err(error)) = built {
             tracing::warn!(error = %error, "building the catalog index failed");
         }
     });
 }
 
-/// The snapshot of `db`, which the caller holds a guard on. The server's database keeps its
-/// snapshot until a write changes it; any other database, such as a test's, builds one per call.
-pub(crate) fn snapshot(db: &DbAny) -> anyhow::Result<Arc<Snapshot>> {
+/// The snapshot of what `db` reads. The server database keeps the snapshot of its last catalog
+/// change until the next one; a view holding writes of its own, or of any other database, such as
+/// a test's, builds one per call.
+pub(crate) fn snapshot(db: &impl DbAccess) -> anyhow::Result<Arc<Snapshot>> {
     let Some(state) = crate::services::STATE.get() else {
         return Ok(Arc::new(Snapshot::build(db)?));
     };
-    let shared = state.db.get();
-    if !shared.holds(db) {
+    let Some(stamp) = db
+        .catalog_stamp()
+        .filter(|stamp| state.db.get().stamped(*stamp))
+    else {
         return Ok(Arc::new(Snapshot::build(db)?));
-    }
+    };
     let generation = state.generation();
     let cache = &generation.catalog_index;
-    let (serial, changes) = shared.stamp();
-    // A write guard holding mutable access is open; what it sees may change before it drops.
-    if !changes.is_multiple_of(2) {
-        return Ok(Arc::new(Snapshot::build(db)?));
-    }
-    let stamp = Some((serial, changes));
     let fresh = |cache: &IndexCache| {
         cache
             .current
             .get()
-            .filter(|snapshot| snapshot.stamp == stamp)
+            .filter(|snapshot| snapshot.stamp == Some(stamp))
     };
     if let Some(snapshot) = fresh(cache) {
         return Ok(snapshot);
@@ -1676,14 +1675,21 @@ pub(crate) fn snapshot(db: &DbAny) -> anyhow::Result<Arc<Snapshot>> {
         return Ok(snapshot);
     }
     let started = std::time::Instant::now();
-    let snapshot = Arc::new(Snapshot::from_catalog(lyra_db::catalog::read(db)?, stamp));
+    let snapshot = Arc::new(Snapshot::from_catalog(
+        lyra_db::catalog::read(db)?,
+        Some(stamp),
+    ));
     tracing::debug!(
         elapsed_ms = started.elapsed().as_millis() as u64,
         tracks = snapshot.tracks.len(),
         memory_bytes = snapshot.memory(),
         "rebuilt catalog index"
     );
-    cache.current.replace(Some(Arc::clone(&snapshot)));
+    // A reader of an older commit gets the index it built, but leaves a newer one in place.
+    let kept = cache.current.get().and_then(|current| current.stamp);
+    if kept.is_none_or(|kept| stamp.supersedes(&kept)) {
+        cache.current.replace(Some(Arc::clone(&snapshot)));
+    }
     Ok(snapshot)
 }
 
@@ -1703,6 +1709,7 @@ mod tests {
             user_principal,
         },
     };
+    use agdb::DbAny;
     use lyra_db::roots::{
         self,
         Root,
@@ -1799,7 +1806,7 @@ mod tests {
         Ok(())
     }
 
-    fn titles(db: &DbAny, viewer: &Viewer) -> Vec<String> {
+    fn titles(db: &impl DbAccess, viewer: &Viewer) -> Vec<String> {
         let query = catalog::Query::<Releases>::new(Default::default());
         catalog::page(db, viewer, &query, 0, None)
             .expect("the query runs")
@@ -1813,56 +1820,85 @@ mod tests {
     async fn the_server_database_keeps_its_snapshot_until_a_write() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
-        let release = insert_release(&mut *STATE.db.write().await, "Before")?;
+        let release = STATE.db.write(|db| insert_release(db, "Before")).await?;
 
-        let first = snapshot(&*STATE.db.read().await)?;
-        let again = snapshot(&*STATE.db.read().await)?;
+        let first = STATE.db.read(|db| snapshot(db))?;
+        let again = STATE.db.read(|db| snapshot(db))?;
         assert!(Arc::ptr_eq(&first, &again));
 
-        {
-            let mut db = STATE.db.write().await;
-            let mut stored = lyra_db::releases::get_by_id(&db, release)?.expect("release exists");
-            stored.release_title = "After".to_string();
-            lyra_db::releases::update(&mut db, &stored)?;
-        }
-        let db = STATE.db.read().await;
-        let rebuilt = snapshot(&db)?;
-        assert!(!Arc::ptr_eq(&first, &rebuilt));
-        assert_eq!(titles(&db, &Viewer::System), ["After"]);
-        Ok(())
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<()> {
+                let mut stored =
+                    lyra_db::releases::get_by_id(db, release)?.expect("release exists");
+                stored.release_title = "After".to_string();
+                lyra_db::releases::update(db, &stored)?;
+                Ok(())
+            })
+            .await?;
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            let rebuilt = snapshot(db)?;
+            assert!(!Arc::ptr_eq(&first, &rebuilt));
+            assert_eq!(titles(db, &Viewer::System), ["After"]);
+            Ok(())
+        })
     }
 
     #[tokio::test]
     async fn writes_through_a_held_mutable_reference_reach_later_queries() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
-        {
-            let mut guard = STATE.db.write().await;
-            let db: &mut DbAny = &mut guard;
-            insert_release(db, "One")?;
-            assert_eq!(titles(db, &Viewer::System), ["One"]);
-            insert_release(db, "Two")?;
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<()> {
+                insert_release(db, "One")?;
+                assert_eq!(titles(db, &Viewer::System), ["One"]);
+                insert_release(db, "Two")?;
+                assert_eq!(titles(db, &Viewer::System), ["One", "Two"]);
+                Ok(())
+            })
+            .await?;
+        STATE.db.read(|db| -> anyhow::Result<()> {
             assert_eq!(titles(db, &Viewer::System), ["One", "Two"]);
-        }
-        let db = STATE.db.read().await;
-        assert_eq!(titles(&db, &Viewer::System), ["One", "Two"]);
-        let cached = snapshot(&db)?;
-        assert!(
-            Arc::ptr_eq(&cached, &snapshot(&db)?),
-            "reads share one snapshot"
-        );
-        Ok(())
+            let cached = snapshot(db)?;
+            assert!(
+                Arc::ptr_eq(&cached, &snapshot(db)?),
+                "reads share one snapshot"
+            );
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn a_reader_of_an_older_commit_keeps_the_newer_index() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        init_default_test_state()?;
+        STATE.db.write(|db| insert_release(db, "First")).await?;
+        let newer = STATE.db.read(|old| -> anyhow::Result<_> {
+            STATE
+                .db
+                .get()
+                .try_writer()
+                .expect("no write holds the turn")
+                .write(|db| insert_release(db, "Second"))?;
+            let newer = STATE.db.read(|db| snapshot(db))?;
+            assert!(!Arc::ptr_eq(&newer, &snapshot(old)?));
+            Ok(newer)
+        })?;
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert!(Arc::ptr_eq(&newer, &snapshot(db)?));
+            Ok(())
+        })
     }
 
     #[tokio::test]
     async fn a_rolled_back_write_leaves_queries_correct() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
-        insert_release(&mut *STATE.db.write().await, "Kept")?;
-        let before = snapshot(&*STATE.db.read().await)?;
+        STATE.db.write(|db| insert_release(db, "Kept")).await?;
+        let before = STATE.db.read(|db| snapshot(db))?;
         {
-            let mut db = STATE.db.write().await;
-            let _ = db.transaction_mut(|t| -> anyhow::Result<()> {
+            let rolled_back = STATE.db.write(|t| -> anyhow::Result<()> {
                 let release = lyra_db::releases::Release {
                     db_id: None,
                     id: "rolled-back".to_string(),
@@ -1878,7 +1914,7 @@ mod tests {
                     created_at_ms: None,
                     file_created_at_ms: None,
                 };
-                let id = lyra_db::DbAccess::exec_mut(
+                let id = lyra_db::DbAccessMut::exec_mut(
                     t,
                     agdb::QueryBuilder::insert().element(&release).query(),
                 )?
@@ -1886,43 +1922,51 @@ mod tests {
                 roots::link(t, Root::Releases, id)?;
                 anyhow::bail!("rolled back")
             });
+            assert!(rolled_back.await.is_err());
         }
-        let db = STATE.db.read().await;
-        assert!(!Arc::ptr_eq(&before, &snapshot(&db)?));
-        assert_eq!(titles(&db, &Viewer::System), ["Kept"]);
-        Ok(())
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert!(
+                Arc::ptr_eq(&before, &snapshot(db)?),
+                "a rolled-back write keeps the snapshot"
+            );
+            assert_eq!(titles(db, &Viewer::System), ["Kept"]);
+            Ok(())
+        })
     }
 
     #[tokio::test]
     async fn a_revoked_grant_hides_the_library_from_the_next_request() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
-        let (user, library) = {
-            let mut db = STATE.db.write().await;
-            let user = insert_user(&mut db, "listener")?;
-            let library = insert_library(&mut db, "Shared", "/index/shared")?;
-            let release = insert_release(&mut db, "Shared Release")?;
-            connect(&mut db, library, release)?;
-            let hidden = insert_library(&mut db, "Hidden", "/index/hidden")?;
-            let release = insert_release(&mut db, "Hidden Release")?;
-            connect(&mut db, hidden, release)?;
-            lyra_db::libraries::grant_access(&mut db, user, library, AccessKind::ReadWrite)?;
-            (user, library)
-        };
+        let (user, library) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user = insert_user(db, "listener")?;
+                let library = insert_library(db, "Shared", "/index/shared")?;
+                let release = insert_release(db, "Shared Release")?;
+                connect(db, library, release)?;
+                let hidden = insert_library(db, "Hidden", "/index/hidden")?;
+                let release = insert_release(db, "Hidden Release")?;
+                connect(db, hidden, release)?;
+                lyra_db::libraries::grant_access(db, user, library, AccessKind::ReadWrite)?;
+                Ok((user, library))
+            })
+            .await?;
         let viewer = |principal| {
-            let shared = STATE.db.get();
-            let db = shared.try_read().expect("no writer");
-            Viewer::user(&*db, principal).expect("a viewer")
+            STATE
+                .db
+                .read(|db| Viewer::user(db, principal))
+                .expect("a viewer")
         };
 
         let granted = viewer(user_principal(user).await?);
-        assert_eq!(
-            titles(&*STATE.db.read().await, &granted),
-            ["Shared Release"]
-        );
-        lyra_db::libraries::revoke_access(&mut *STATE.db.write().await, user, library)?;
+        assert_eq!(STATE.db.read(|db| titles(db, &granted)), ["Shared Release"]);
+        STATE
+            .db
+            .write(|db| lyra_db::libraries::revoke_access(db, user, library))
+            .await?;
         let revoked = viewer(user_principal(user).await?);
-        assert!(titles(&*STATE.db.read().await, &revoked).is_empty());
+        assert!(STATE.db.read(|db| titles(db, &revoked)).is_empty());
         Ok(())
     }
 
@@ -2005,7 +2049,7 @@ mod tests {
         Ok((db, viewers))
     }
 
-    fn by_release_title(index: &Arc<Snapshot>, db: &DbAny, viewer: &Viewer) -> Vec<DbId> {
+    fn by_release_title(index: &Arc<Snapshot>, db: &impl DbAccess, viewer: &Viewer) -> Vec<DbId> {
         let mut query = catalog::Query::<catalog::tracks::Tracks>::new(Default::default());
         query.sort = vec![(
             catalog::tracks::TrackKey::ReleaseTitle,

@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -10,7 +12,6 @@ use std::collections::{
 
 use crate::nanoid;
 use agdb::{
-    DbAny,
     DbElement,
     DbId,
     QueryBuilder,
@@ -77,7 +78,7 @@ pub fn name_taken(db: &impl DbAccess, name: &str, genre_id: DbId) -> anyhow::Res
 }
 
 pub(crate) fn find_by_external_id(
-    db: &DbAny,
+    db: &impl DbAccess,
     provider_id: &str,
     id_type: &str,
     id_value: &str,
@@ -85,7 +86,7 @@ pub(crate) fn find_by_external_id(
     external_ids::get_owner(db, provider_id, id_type, id_value, Some("Genre"))
 }
 
-fn insert_genre(db: &mut impl DbAccess, name: &str) -> anyhow::Result<DbId> {
+fn insert_genre(db: &mut impl DbAccessMut, name: &str) -> anyhow::Result<DbId> {
     let genre = Genre {
         db_id: None,
         id: nanoid(),
@@ -104,7 +105,7 @@ fn insert_genre(db: &mut impl DbAccess, name: &str) -> anyhow::Result<DbId> {
 }
 
 fn insert_alias(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     genre_id: DbId,
     name: &str,
     locale: Option<&str>,
@@ -135,7 +136,7 @@ fn insert_alias(
 /// Gives the genre `alias`, trimmed, unless it is blank, the genre has it, or another genre goes
 /// by it: one name must lead to one genre.
 pub(crate) fn add_alias(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     genre_id: DbId,
     alias: &str,
     locale: Option<&str>,
@@ -155,7 +156,7 @@ pub(crate) fn add_alias(
 
 /// Adds `loser`'s name to `winner`'s aliases and moves `loser`'s aliases there with their
 /// locales, skipping blank names, `winner`'s own and names another genre goes by.
-pub fn absorb_aliases(db: &mut impl DbAccess, winner: DbId, loser: DbId) -> anyhow::Result<()> {
+pub fn absorb_aliases(db: &mut impl DbAccessMut, winner: DbId, loser: DbId) -> anyhow::Result<()> {
     let winner_genre = get_by_id(db, winner)?
         .ok_or_else(|| anyhow::anyhow!("merge winner {} missing", winner.0))?;
     let loser_genre =
@@ -211,7 +212,11 @@ pub fn absorb_aliases(db: &mut impl DbAccess, winner: DbId, loser: DbId) -> anyh
 
 /// Moves `loser`'s parents and children to `winner`, leaving out every link that would relate
 /// `winner` to itself or close a cycle of any length.
-pub fn absorb_relatives(db: &mut impl DbAccess, winner: DbId, loser: DbId) -> anyhow::Result<()> {
+pub fn absorb_relatives(
+    db: &mut impl DbAccessMut,
+    winner: DbId,
+    loser: DbId,
+) -> anyhow::Result<()> {
     let ids = |genres: Vec<Genre>| -> Vec<DbId> {
         genres
             .into_iter()
@@ -262,7 +267,7 @@ fn has_ancestor(db: &impl DbAccess, genre_id: DbId, ancestor: DbId) -> anyhow::R
 
 /// Moves a release's stored link from `loser` to `winner`, as a lock keeps it through an apply.
 pub fn move_release_link(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     release_id: DbId,
     winner: DbId,
     loser: DbId,
@@ -274,7 +279,7 @@ pub fn move_release_link(
 }
 
 /// Removes the genre with its external IDs, aliases and display covers.
-pub fn remove_inside_tx(db: &mut impl DbAccess, genre_id: DbId) -> anyhow::Result<()> {
+pub fn remove(db: &mut impl DbAccessMut, genre_id: DbId) -> anyhow::Result<()> {
     external_ids::remove_all_for_owner(db, genre_id)?;
     let aliases: Vec<DbId> = get_aliases(db, genre_id)?
         .into_iter()
@@ -290,7 +295,7 @@ pub fn remove_inside_tx(db: &mut impl DbAccess, genre_id: DbId) -> anyhow::Resul
 
 /// Renames the genre to `name`, trimmed. An alias holding the new name goes, and when the
 /// normalized name changes the old name becomes an alias.
-pub fn rename(db: &mut impl DbAccess, genre_id: DbId, name: &str) -> anyhow::Result<()> {
+pub fn rename(db: &mut impl DbAccessMut, genre_id: DbId, name: &str) -> anyhow::Result<()> {
     let genre =
         get_by_id(db, genre_id)?.ok_or_else(|| anyhow::anyhow!("genre {} missing", genre_id.0))?;
     let name = name.trim();
@@ -327,7 +332,7 @@ pub struct ResolveExternalId<'a> {
     pub id_value: &'a str,
 }
 
-pub fn resolve(db: &mut DbAny, request: &ResolveGenre) -> anyhow::Result<DbId> {
+pub fn resolve(db: &mut impl DbAccessMut, request: &ResolveGenre) -> anyhow::Result<DbId> {
     let mut genre_id = if let Some(ext) = &request.external_id {
         find_by_external_id(db, ext.provider_id, ext.id_type, ext.id_value)?
     } else {
@@ -362,27 +367,18 @@ pub fn resolve(db: &mut DbAny, request: &ResolveGenre) -> anyhow::Result<DbId> {
     };
 
     if let Some(ext) = &request.external_id {
-        db.transaction_mut(|t| -> anyhow::Result<()> {
-            // A name led here, so the genre's ID and this one both name it.
-            if !found_by_id {
-                external_ids::keep_replaced_inside_tx(
-                    t,
-                    genre_id,
-                    ext.provider_id,
-                    ext.id_type,
-                    ext.id_value,
-                )?;
-            }
-            external_ids::upsert_inside_tx(
-                t,
-                genre_id,
-                ext.provider_id,
-                ext.id_type,
-                ext.id_value,
-                super::IdSource::Resolved,
-            )?;
-            Ok(())
-        })?;
+        // A name led here, so the genre's ID and this one both name it.
+        if !found_by_id {
+            external_ids::keep_replaced(db, genre_id, ext.provider_id, ext.id_type, ext.id_value)?;
+        }
+        external_ids::upsert(
+            db,
+            genre_id,
+            ext.provider_id,
+            ext.id_type,
+            ext.id_value,
+            super::IdSource::Resolved,
+        )?;
     }
 
     for (alias, locale) in request.aliases {
@@ -394,7 +390,7 @@ pub fn resolve(db: &mut DbAny, request: &ResolveGenre) -> anyhow::Result<DbId> {
 
 /// Like [`resolve`] but without external ID matching, so it works with any
 /// `DbAccess` impl (including transaction contexts).
-pub fn resolve_by_name(db: &mut impl DbAccess, name: &str) -> anyhow::Result<DbId> {
+pub fn resolve_by_name(db: &mut impl DbAccessMut, name: &str) -> anyhow::Result<DbId> {
     if let Some(id) = find_by_name(db, name)? {
         return Ok(id);
     }
@@ -406,7 +402,7 @@ pub fn resolve_by_name(db: &mut impl DbAccess, name: &str) -> anyhow::Result<DbI
 
 #[cfg(any(test, feature = "testing"))]
 pub fn sync_release_genres(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     release_id: DbId,
     genre_names: &[String],
 ) -> anyhow::Result<()> {
@@ -415,7 +411,10 @@ pub fn sync_release_genres(
 }
 
 /// Finds or creates the genre each name means, in order and without repeats.
-pub(crate) fn resolve_names(db: &mut impl DbAccess, names: &[String]) -> anyhow::Result<Vec<DbId>> {
+pub(crate) fn resolve_names(
+    db: &mut impl DbAccessMut,
+    names: &[String],
+) -> anyhow::Result<Vec<DbId>> {
     let mut seen = HashSet::new();
     let mut genre_ids = Vec::with_capacity(names.len());
     for name in names {
@@ -428,7 +427,7 @@ pub(crate) fn resolve_names(db: &mut impl DbAccess, names: &[String]) -> anyhow:
 }
 
 pub fn sync_release_genre_ids(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     release_id: DbId,
     genre_ids: &[DbId],
 ) -> anyhow::Result<()> {
@@ -453,7 +452,7 @@ pub fn sync_release_genre_ids(
 }
 
 pub fn link_to_release(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     genre_id: DbId,
     release_id: DbId,
 ) -> anyhow::Result<()> {
@@ -480,7 +479,7 @@ pub fn link_to_release(
 /// child). Does not detect transitive cycles (A → B → C → A) — callers that
 /// walk ancestors must bound depth or track visited nodes.
 pub fn link_to_parent(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     child_id: DbId,
     parent_id: DbId,
 ) -> anyhow::Result<()> {
@@ -806,6 +805,7 @@ pub fn expand_related(
 mod tests {
     use super::*;
     use crate::test_db::new_test_db;
+    use agdb::DbAny;
 
     #[test]
     fn resolve_deduplicates_by_scan_name() -> anyhow::Result<()> {
@@ -965,7 +965,7 @@ mod tests {
         Ok(())
     }
 
-    fn alias_names(db: &DbAny, genre_id: DbId) -> anyhow::Result<Vec<String>> {
+    fn alias_names(db: &impl DbAccess, genre_id: DbId) -> anyhow::Result<Vec<String>> {
         let mut names: Vec<String> = get_aliases(db, genre_id)?
             .into_iter()
             .map(|alias| alias.name)
@@ -1061,7 +1061,7 @@ mod tests {
             },
         )?;
         let other = resolve_by_name(&mut db, "Other")?;
-        external_ids::absorb_inside_tx(&mut db, genre, other)?;
+        external_ids::absorb(&mut db, genre, other)?;
         let nodes = |db: &DbAny, kind: &str| -> anyhow::Result<usize> {
             Ok(db
                 .exec(
@@ -1076,7 +1076,7 @@ mod tests {
                 .len())
         };
 
-        remove_inside_tx(&mut db, genre)?;
+        remove(&mut db, genre)?;
 
         assert!(get_by_id(&db, genre)?.is_none());
         assert_eq!(nodes(&db, "GenreAlias")?, 0);
@@ -1089,7 +1089,7 @@ mod tests {
         Ok(())
     }
 
-    fn parents_of(db: &DbAny, genre: DbId) -> anyhow::Result<Vec<DbId>> {
+    fn parents_of(db: &impl DbAccess, genre: DbId) -> anyhow::Result<Vec<DbId>> {
         let mut ids: Vec<DbId> = get_parents(db, genre)?
             .into_iter()
             .filter_map(|genre| genre.db_id.map(DbId::from))
@@ -1430,7 +1430,7 @@ mod tests {
         Ok(())
     }
 
-    fn resolve_simple(db: &mut agdb::DbAny, name: &str) -> anyhow::Result<DbId> {
+    fn resolve_simple(db: &mut impl DbAccessMut, name: &str) -> anyhow::Result<DbId> {
         resolve(
             db,
             &ResolveGenre {

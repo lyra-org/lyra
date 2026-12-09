@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    ExecOutside,
+    OutsideCatalogMut,
+};
+
 use crate::nanoid;
 use agdb::{
     DbElement,
@@ -29,7 +34,7 @@ pub struct SettingEntry {
     pub value: String,
 }
 
-fn find_setting_entries_with<A: DbAccess>(
+fn find_setting_entries<A: DbAccess>(
     db: &A,
     parent_id: DbId,
     key: Option<&str>,
@@ -67,20 +72,17 @@ fn find_setting_entries_with<A: DbAccess>(
     Ok(entries)
 }
 
-pub fn get_all_settings_with<A: DbAccess>(
-    db: &A,
-    parent_id: DbId,
-) -> anyhow::Result<Vec<SettingEntry>> {
-    find_setting_entries_with(db, parent_id, None)
+pub fn get_all_settings<A: DbAccess>(db: &A, parent_id: DbId) -> anyhow::Result<Vec<SettingEntry>> {
+    find_setting_entries(db, parent_id, None)
 }
 
-pub fn upsert_setting_with<A: DbAccess>(
+pub fn upsert_setting<A: OutsideCatalogMut>(
     db: &mut A,
     parent_id: DbId,
     key: String,
     value: String,
 ) -> anyhow::Result<DbId> {
-    let existing_entries = find_setting_entries_with(db, parent_id, Some(key.as_str()))?;
+    let existing_entries = find_setting_entries(db, parent_id, Some(key.as_str()))?;
     let existing_entry = match existing_entries.as_slice() {
         [] => None,
         [existing] => Some(existing),
@@ -103,14 +105,14 @@ pub fn upsert_setting_with<A: DbAccess>(
         key,
         value,
     };
-    let result = db.exec_mut(QueryBuilder::insert().element(&entry).query())?;
+    let result = db.exec_outside(QueryBuilder::insert().element(&entry).query())?;
     let entry_db_id = existing_db_id
         .map(Into::<DbId>::into)
         .or_else(|| result.ids().first().copied())
         .ok_or_else(|| anyhow!("settings upsert returned no id"))?;
 
     if is_new_entry {
-        db.exec_mut(
+        db.exec_outside(
             QueryBuilder::insert()
                 .edges()
                 .from(parent_id)
@@ -122,12 +124,12 @@ pub fn upsert_setting_with<A: DbAccess>(
     Ok(entry_db_id)
 }
 
-pub fn remove_setting_with<A: DbAccess>(
+pub fn remove_setting<A: OutsideCatalogMut>(
     db: &mut A,
     parent_id: DbId,
     key: &str,
 ) -> anyhow::Result<()> {
-    let entries = find_setting_entries_with(db, parent_id, Some(key))?;
+    let entries = find_setting_entries(db, parent_id, Some(key))?;
     let entry_db_id = match entries.as_slice() {
         [] => None,
         [entry] => Some(entry.db_id.clone().ok_or_else(|| {
@@ -147,7 +149,7 @@ pub fn remove_setting_with<A: DbAccess>(
     };
 
     if let Some(entry_db_id) = entry_db_id {
-        db.exec_mut(QueryBuilder::remove().ids(DbId::from(entry_db_id)).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(DbId::from(entry_db_id)).query())?;
     }
 
     Ok(())
@@ -157,18 +159,29 @@ pub fn remove_setting_with<A: DbAccess>(
 mod tests {
     use super::*;
     use crate::test_db::new_test_db;
-    use agdb::DbAny;
 
-    fn get_or_create(db: &mut DbAny, plugin_id: &str) -> anyhow::Result<plugins::PluginSettings> {
-        db.transaction_mut(|t| plugins::get_or_create_with(t, plugin_id))
+    fn get_or_create(
+        db: &mut impl OutsideCatalogMut,
+        plugin_id: &str,
+    ) -> anyhow::Result<plugins::PluginSettings> {
+        plugins::get_or_create(db, plugin_id)
     }
 
-    fn upsert(db: &mut DbAny, parent_id: DbId, key: String, value: String) -> anyhow::Result<DbId> {
-        db.transaction_mut(|t| upsert_setting_with(t, parent_id, key, value))
+    fn upsert(
+        db: &mut impl OutsideCatalogMut,
+        parent_id: DbId,
+        key: String,
+        value: String,
+    ) -> anyhow::Result<DbId> {
+        upsert_setting(db, parent_id, key, value)
     }
 
-    fn get_single(db: &DbAny, parent_id: DbId, key: &str) -> anyhow::Result<Option<SettingEntry>> {
-        let mut entries = find_setting_entries_with(db, parent_id, Some(key))?;
+    fn get_single(
+        db: &impl DbAccess,
+        parent_id: DbId,
+        key: &str,
+    ) -> anyhow::Result<Option<SettingEntry>> {
+        let mut entries = find_setting_entries(db, parent_id, Some(key))?;
         match entries.len() {
             0 => Ok(None),
             1 => Ok(entries.pop()),
@@ -180,8 +193,8 @@ mod tests {
         }
     }
 
-    fn remove(db: &mut DbAny, parent_id: DbId, key: &str) -> anyhow::Result<()> {
-        db.transaction_mut(|t| remove_setting_with(t, parent_id, key))
+    fn remove(db: &mut impl OutsideCatalogMut, parent_id: DbId, key: &str) -> anyhow::Result<()> {
+        remove_setting(db, parent_id, key)
     }
 
     #[test]

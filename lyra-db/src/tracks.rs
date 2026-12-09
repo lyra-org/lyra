@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -10,8 +15,6 @@ use std::collections::{
 
 use agdb::{
     CountComparison,
-    DbAny,
-    DbAnyTransactionMut,
     DbElement,
     DbId,
     QueryBuilder,
@@ -71,7 +74,7 @@ impl Track {
     }
 }
 
-pub fn get(db: &DbAny, from: DbId) -> anyhow::Result<Vec<Track>> {
+pub fn get(db: &impl DbAccess, from: DbId) -> anyhow::Result<Vec<Track>> {
     let tracks: Vec<Track> = db
         .exec(
             QueryBuilder::select()
@@ -103,7 +106,7 @@ pub fn get_direct(db: &impl super::DbAccess, from: DbId) -> anyhow::Result<Vec<T
 }
 
 pub fn get_direct_many(
-    db: &DbAny,
+    db: &impl DbAccess,
     owner_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<Track>>> {
     let unique_owner_db_ids = super::dedup_positive_ids(owner_db_ids);
@@ -278,7 +281,7 @@ pub fn get_bounded_ids_by_artist(
     Ok(result)
 }
 
-pub fn get_by_releases(db: &DbAny, release_db_ids: &[DbId]) -> anyhow::Result<Vec<Track>> {
+pub fn get_by_releases(db: &impl DbAccess, release_db_ids: &[DbId]) -> anyhow::Result<Vec<Track>> {
     let mut unique_release_db_ids = Vec::new();
     let mut seen_release_db_ids = HashSet::new();
     for release_db_id in release_db_ids {
@@ -317,7 +320,7 @@ pub fn get_by_releases(db: &DbAny, release_db_ids: &[DbId]) -> anyhow::Result<Ve
 /// The tracks sourced from the entry. The search stops at the library, above which are only the
 /// users with access and everything they have done, and at the directories holding the entry,
 /// since no track reaches it through them.
-pub fn get_by_entry(db: &DbAny, entry_db_id: DbId) -> anyhow::Result<Vec<Track>> {
+pub fn get_by_entry(db: &impl DbAccess, entry_db_id: DbId) -> anyhow::Result<Vec<Track>> {
     let tracks: Vec<Track> = db
         .exec(
             QueryBuilder::select()
@@ -348,21 +351,13 @@ pub fn get_by_entry(db: &DbAny, entry_db_id: DbId) -> anyhow::Result<Vec<Track>>
 }
 
 /// Atomically aligns the stored row to `track`.
-#[cfg(any(test, feature = "testing"))]
-pub fn update(db: &mut DbAny, track: &Track) -> anyhow::Result<()> {
-    db.transaction_mut(|t| update_in_transaction(t, track))
-}
-
-pub fn update_in_transaction(
-    db: &mut DbAnyTransactionMut<'_>,
-    track: &Track,
-) -> anyhow::Result<()> {
+pub fn update(db: &mut impl DbAccessMut, track: &Track) -> anyhow::Result<()> {
     let track_db_id = track
         .db_id
         .clone()
         .map(DbId::from)
         .ok_or_else(|| anyhow::anyhow!("track update missing db_id"))?;
-    super::replace_element_in_transaction(
+    super::replace_element(
         db,
         track_db_id,
         [

@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 mod context;
 mod links;
 mod projection;
@@ -13,10 +15,7 @@ use std::collections::{
     HashSet,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use lyra_metadata::LookupHints;
 use serde::Serialize;
 
@@ -394,7 +393,7 @@ fn is_voice_actor_artist_credit(artist: &ResolvedCreditedArtist) -> bool {
 }
 
 fn filter_redundant_character_voice_credits(
-    db: &DbAny,
+    db: &impl DbAccess,
     artists: Vec<ResolvedCreditedArtist>,
 ) -> anyhow::Result<Vec<ResolvedCreditedArtist>> {
     if artists.len() < 2 {
@@ -453,14 +452,14 @@ fn filter_redundant_character_voice_credits(
 }
 
 fn normalize_credited_artists(
-    db: &DbAny,
+    db: &impl DbAccess,
     artists: Vec<ResolvedCreditedArtist>,
 ) -> anyhow::Result<Vec<ResolvedCreditedArtist>> {
     filter_redundant_character_voice_credits(db, dedupe_credited_artists(artists))
 }
 
 fn normalize_credited_artist_map(
-    db: &DbAny,
+    db: &impl DbAccess,
     artists_by_owner: HashMap<DbId, Vec<ResolvedCreditedArtist>>,
 ) -> anyhow::Result<HashMap<DbId, Vec<ResolvedCreditedArtist>>> {
     artists_by_owner
@@ -470,7 +469,7 @@ fn normalize_credited_artist_map(
 }
 
 pub(crate) fn resolve_release_credited_artists(
-    db: &DbAny,
+    db: &impl DbAccess,
     release_id: DbId,
 ) -> anyhow::Result<Vec<ResolvedCreditedArtist>> {
     normalize_credited_artists(
@@ -483,7 +482,7 @@ pub(crate) fn resolve_release_credited_artists(
 }
 
 pub(crate) fn resolve_release_credited_artists_map(
-    db: &DbAny,
+    db: &impl DbAccess,
     release_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<ResolvedCreditedArtist>>> {
     normalize_credited_artist_map(
@@ -495,7 +494,10 @@ pub(crate) fn resolve_release_credited_artists_map(
     )
 }
 
-pub(crate) fn resolve_track_artists(db: &DbAny, track_id: DbId) -> anyhow::Result<Vec<Artist>> {
+pub(crate) fn resolve_track_artists(
+    db: &impl DbAccess,
+    track_id: DbId,
+) -> anyhow::Result<Vec<Artist>> {
     let direct = lyra_db::artists::get(db, track_id)?;
     if !direct.is_empty() {
         return Ok(dedupe_artists(direct));
@@ -515,7 +517,7 @@ pub(crate) fn resolve_track_artists(db: &DbAny, track_id: DbId) -> anyhow::Resul
 }
 
 pub(crate) fn resolve_track_credited_artists(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_id: DbId,
 ) -> anyhow::Result<Vec<ResolvedCreditedArtist>> {
     let direct = credited_artists_with_source(
@@ -570,12 +572,12 @@ pub(crate) struct TrackCreditedArtistContext<'a> {
     /// preventing credits from other releases bleeding into the response.
     pub(crate) scope_release_id: Option<DbId>,
     /// When set and `releases_by_track` is not, tracks inherit only from the releases this
-    /// viewer sees, read from the catalog index; the caller must not hold a catalog write guard.
+    /// viewer sees, read from the catalog index; the caller must not call it from a write that already wrote.
     pub(crate) viewer: Option<&'a crate::services::catalog::Viewer>,
 }
 
 pub(crate) fn resolve_track_artists_with_context(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_ids: &[DbId],
     ctx: &TrackArtistContext<'_>,
 ) -> anyhow::Result<HashMap<DbId, Vec<Artist>>> {
@@ -696,7 +698,7 @@ pub(crate) fn resolve_track_artists_with_context(
 }
 
 pub(crate) fn resolve_track_credited_artists_with_context(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_ids: &[DbId],
     ctx: &TrackCreditedArtistContext<'_>,
 ) -> anyhow::Result<HashMap<DbId, Vec<ResolvedCreditedArtist>>> {
@@ -838,6 +840,7 @@ mod tests {
         project_entity,
     };
     use super::*;
+    use lyra_db::DbAccessMut;
 
     use crate::services::providers::IdSchemes;
     use lyra_db::fixtures::{
@@ -859,7 +862,7 @@ mod tests {
         schemes
     }
 
-    fn add_ids(db: &mut DbAny, owner_id: DbId, value: &str) -> anyhow::Result<()> {
+    fn add_ids(db: &mut impl DbAccessMut, owner_id: DbId, value: &str) -> anyhow::Result<()> {
         lyra_db::external_ids::upsert(
             db,
             owner_id,
@@ -967,7 +970,7 @@ mod tests {
     }
 
     fn set_artist_type(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         artist_id: DbId,
         artist_type: lyra_db::ArtistType,
     ) -> anyhow::Result<()> {

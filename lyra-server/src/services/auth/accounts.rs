@@ -4,13 +4,12 @@
 // www.meshiplaw.com/lyra.
 
 //! Which users read as accounts, creating users and changing their passwords. Each change is
-//! authorised and checked before its password is hashed, then checked again under the write lock,
-//! since hashing runs without it.
+//! authorised and checked before its password is hashed, then checked again in the write,
+//! since hashing runs before it.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 use lyra_db::nanoid;
 
 use super::{
@@ -57,6 +56,12 @@ impl From<Recheck> for AccountError {
             Recheck::Internal(error) => Self::Internal(error),
             other => AuthError::Forbidden(other.to_string()).into(),
         }
+    }
+}
+
+impl From<agdb::DbError> for AccountError {
+    fn from(error: agdb::DbError) -> Self {
+        Self::Internal(error.into())
     }
 }
 
@@ -118,32 +123,33 @@ pub(crate) async fn create_user(
         Err(AuthError::MissingBearerCredential) => None,
         Err(error) => return Err(error.into()),
     };
-    authorize_create(
-        &*STATE.db.read().await,
-        caller.as_ref(),
-        username,
-        &normalized_username,
-        setup_code,
-    )?;
+    STATE.db.read(|db| {
+        authorize_create(
+            db,
+            caller.as_ref(),
+            username,
+            &normalized_username,
+            setup_code,
+        )
+    })?;
 
     let password_hash = passwords::hash(password).await?;
 
-    let mut db = STATE.db.write().await;
-    let role = authorize_create(
-        &db,
-        caller.as_ref(),
-        username,
-        &normalized_username,
-        setup_code,
-    )?;
     let user = User {
         db_id: None,
         id: nanoid(),
         username: normalized_username,
         password: password_hash,
     };
-    let user_db_id = lyra_db::users::create(&mut db, &user)?;
-    lyra_db::roles::ensure_user_has_role(&mut db, user_db_id, role)?;
+    let role = STATE
+        .db
+        .write(|db| -> AccountResult<_> {
+            let role = authorize_create(db, caller.as_ref(), username, &user.username, setup_code)?;
+            let user_db_id = lyra_db::users::create(db, &user)?;
+            lyra_db::roles::ensure_user_has_role(db, user_db_id, role)?;
+            Ok(role)
+        })
+        .await?;
     if role == lyra_db::roles::BUILTIN_ADMIN_ROLE {
         setup_code::retire();
     }
@@ -163,29 +169,24 @@ pub(crate) async fn set_password(
     password: &str,
 ) -> AccountResult<()> {
     passwords::validate(password)?;
-    authorize_set_password(&*STATE.db.read().await, principal, user_public_id)?;
+    STATE
+        .db
+        .read(|db| authorize_set_password(db, principal, user_public_id))?;
 
     let password_hash = passwords::hash(password).await?;
 
-    let mut db = STATE.db.write().await;
-    let user_db_id = authorize_set_password(&db, principal, user_public_id)?;
-    let revoked_api_key_ids = db.transaction_mut(|t| -> anyhow::Result<Vec<DbId>> {
-        lyra_db::users::update_user_password(t, user_db_id, &password_hash)?;
-        lyra_db::users::revoke_all_sessions_for_user(t, user_db_id)?;
-        lyra_db::api_keys::delete_all_for_user(t, user_db_id)
-    })?;
+    let revoked_api_key_ids = STATE
+        .db
+        .write(|db| -> AccountResult<Vec<DbId>> {
+            let user_db_id = authorize_set_password(db, principal, user_public_id)?;
+            lyra_db::users::update_user_password(db, user_db_id, &password_hash)?;
+            lyra_db::users::revoke_all_sessions_for_user(db, user_db_id)?;
+            Ok(lyra_db::api_keys::delete_all_for_user(db, user_db_id)?)
+        })
+        .await?;
     password_checks::forget_logins(user_public_id);
-    drop(db);
     api_keys::forget_last_used_many(revoked_api_key_ids);
     Ok(())
-}
-
-#[derive(Debug, thiserror::Error)]
-enum PasswordRotationError {
-    #[error("incorrect current password")]
-    IncorrectCurrentPassword,
-    #[error("user not found")]
-    UserNotFound,
 }
 
 /// Changes the caller's own password, keeping only the session that changed it. The current
@@ -199,12 +200,11 @@ pub(crate) async fn change_own_password(
 ) -> AccountResult<()> {
     passwords::validate(new_password)?;
 
-    let user = {
-        let db = STATE.db.read().await;
-        let user_db_id = principal.require(&db)?;
-        lyra_db::users::get_by_id(&db, user_db_id)?
-            .ok_or_else(|| AuthError::NotFound("user not found".to_string()))?
-    };
+    let user = STATE.db.read(|db| -> AccountResult<_> {
+        let user_db_id = principal.require(db)?;
+        Ok(lyra_db::users::get_by_id(db, user_db_id)?
+            .ok_or_else(|| AuthError::NotFound("user not found".to_string()))?)
+    })?;
     let admission = password_checks::admit(&user.username, Some(&user.id), client)
         .map_err(AuthError::RateLimited)?;
     let checked_hash = user.password;
@@ -214,33 +214,22 @@ pub(crate) async fn change_own_password(
 
     let new_hash = passwords::hash(new_password).await?;
 
-    let mut db = STATE.db.write().await;
-    let user_db_id = principal.require(&db)?;
-    let revoked_api_key_ids = db
-        .transaction_mut(|t| -> anyhow::Result<Vec<DbId>> {
-            let user = lyra_db::users::get_by_id(t, user_db_id)?
-                .ok_or(PasswordRotationError::UserNotFound)?;
+    let revoked_api_key_ids = STATE
+        .db
+        .write(|db| -> AccountResult<Vec<DbId>> {
+            let user_db_id = principal.require(db)?;
+            let user = lyra_db::users::get_by_id(db, user_db_id)?
+                .ok_or_else(|| AuthError::NotFound("user not found".to_string()))?;
             if user.password != checked_hash {
-                return Err(PasswordRotationError::IncorrectCurrentPassword.into());
+                return Err(AccountError::IncorrectCurrentPassword);
             }
 
-            lyra_db::users::update_user_password(t, user_db_id, &new_hash)?;
-            lyra_db::users::revoke_sessions_for_user_except(t, user_db_id, session_public_id)?;
-            lyra_db::api_keys::delete_all_for_user(t, user_db_id)
+            lyra_db::users::update_user_password(db, user_db_id, &new_hash)?;
+            lyra_db::users::revoke_sessions_for_user_except(db, user_db_id, session_public_id)?;
+            Ok(lyra_db::api_keys::delete_all_for_user(db, user_db_id)?)
         })
-        .map_err(
-            |error| match error.downcast_ref::<PasswordRotationError>() {
-                Some(PasswordRotationError::IncorrectCurrentPassword) => {
-                    AccountError::IncorrectCurrentPassword
-                }
-                Some(PasswordRotationError::UserNotFound) => {
-                    AuthError::NotFound("user not found".to_string()).into()
-                }
-                None => error.into(),
-            },
-        )?;
+        .await?;
     password_checks::forget_logins(&user.id);
-    drop(db);
     admission.refund();
     api_keys::forget_last_used_many(revoked_api_key_ids);
     Ok(())
@@ -266,7 +255,7 @@ fn validate_username(username: &str) -> AccountResult<String> {
 /// Returns the role the new user gets. Checks the caller as the database has it now, since a
 /// caller can lose its rights while the password hashes.
 fn authorize_create(
-    db: &DbAny,
+    db: &impl DbAccess,
     caller: Option<&Principal>,
     username: &str,
     normalized_username: &str,
@@ -291,7 +280,7 @@ fn authorize_create(
 /// Checks the caller as the database has it now, like [`authorize_create`]. The caller's own
 /// password changes through [`change_own_password`], which proves the current one.
 fn authorize_set_password(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     user_public_id: &str,
 ) -> AccountResult<DbId> {
@@ -335,11 +324,16 @@ mod tests {
     };
 
     async fn insert_user(username: &str, role: &str) -> anyhow::Result<DbId> {
-        let mut db = STATE.db.write().await;
-        lyra_db::roles::ensure_builtin_roles(&mut db)?;
-        let user_db_id = lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user(username)?)?;
-        lyra_db::roles::ensure_user_has_role(&mut db, user_db_id, role)?;
-        Ok(user_db_id)
+        let user = lyra_db::fixtures::test_user(username)?;
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id = lyra_db::users::create(db, &user)?;
+                lyra_db::roles::ensure_user_has_role(db, user_db_id, role)?;
+                Ok(user_db_id)
+            })
+            .await
     }
 
     /// Fails if `work` waits for a password slot, which [`passwords::hold_all_slots`] keeps taken.
@@ -359,9 +353,8 @@ mod tests {
         let hash = passwords::hash(CURRENT_PASSWORD).await?;
         STATE
             .db
-            .write()
-            .await
-            .transaction_mut(|t| lyra_db::users::update_user_password(t, user_db_id, &hash))?;
+            .write(|db| lyra_db::users::update_user_password(db, user_db_id, &hash))
+            .await?;
         let principal = user_principal(user_db_id).await?;
         let public_id = principal.user_public_id.clone();
         Ok((principal, public_id))
@@ -484,7 +477,9 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
         let admin_db_id = insert_user("target-admin", lyra_db::roles::BUILTIN_ADMIN_ROLE).await?;
-        let admin_id = lyra_db::users::get_by_id(&*STATE.db.read().await, admin_db_id)?
+        let admin_id = STATE
+            .db
+            .read(|db| lyra_db::users::get_by_id(db, admin_db_id))?
             .ok_or_else(|| anyhow::anyhow!("admin should exist"))?
             .id;
         let caller_db_id = insert_user("plain-user", lyra_db::roles::BUILTIN_USER_ROLE).await?;
@@ -505,30 +500,40 @@ mod tests {
         permissions: Vec<Permission>,
     ) -> anyhow::Result<(DbId, String)> {
         let role_name = format!("{username}-role");
-        let mut db = STATE.db.write().await;
-        lyra_db::roles::create(
-            &mut db,
-            &lyra_db::roles::Role {
-                db_id: None,
-                id: nanoid(),
-                name: role_name.clone(),
-                permissions,
-            },
-        )?;
         let user = lyra_db::fixtures::test_user(username)?;
         let public_id = user.id.clone();
-        let user_db_id = lyra_db::users::create(&mut db, &user)?;
-        lyra_db::roles::ensure_user_has_role(&mut db, user_db_id, &role_name)?;
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::create(
+                    db,
+                    &lyra_db::roles::Role {
+                        db_id: None,
+                        id: nanoid(),
+                        name: role_name.clone(),
+                        permissions,
+                    },
+                )?;
+                let user_db_id = lyra_db::users::create(db, &user)?;
+                lyra_db::roles::ensure_user_has_role(db, user_db_id, &role_name)?;
+                Ok(user_db_id)
+            })
+            .await?;
         Ok((user_db_id, public_id))
     }
 
     async fn grant_library(user_db_id: DbId, library_db_id: DbId) -> anyhow::Result<()> {
-        lyra_db::libraries::grant_access(
-            &mut *STATE.db.write().await,
-            user_db_id,
-            library_db_id,
-            lyra_db::libraries::AccessKind::ReadWrite,
-        )
+        STATE
+            .db
+            .write(|db| {
+                lyra_db::libraries::grant_access(
+                    db,
+                    user_db_id,
+                    library_db_id,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )
+            })
+            .await
     }
 
     #[tokio::test]
@@ -563,11 +568,10 @@ mod tests {
             insert_user_with_permissions("manager", vec![Permission::ManageUsers]).await?;
         let (target_db_id, target_id) =
             insert_user_with_permissions("listener", Vec::new()).await?;
-        let library_db_id = lyra_db::test_db::insert_library(
-            &mut *STATE.db.write().await,
-            "Private",
-            "/accounts/private",
-        )?;
+        let library_db_id = STATE
+            .db
+            .write(|db| lyra_db::test_db::insert_library(db, "Private", "/accounts/private"))
+            .await?;
         grant_library(target_db_id, library_db_id).await?;
 
         let caller = user_principal(caller_db_id).await?;
@@ -605,7 +609,9 @@ mod tests {
         init_default_test_state()?;
         let caller_db_id = insert_user("demoted-admin", lyra_db::roles::BUILTIN_ADMIN_ROLE).await?;
         let target_db_id = insert_user("target-user", lyra_db::roles::BUILTIN_USER_ROLE).await?;
-        let target_id = lyra_db::users::get_by_id(&*STATE.db.read().await, target_db_id)?
+        let target_id = STATE
+            .db
+            .read(|db| lyra_db::users::get_by_id(db, target_db_id))?
             .ok_or_else(|| anyhow::anyhow!("target should exist"))?
             .id;
         let caller = user_principal(caller_db_id).await?;
@@ -615,11 +621,16 @@ mod tests {
             set_password(&caller, &target_id, "long-enough-password").await
         })
         .await?;
-        lyra_db::roles::ensure_user_has_role(
-            &mut *STATE.db.write().await,
-            caller_db_id,
-            lyra_db::roles::BUILTIN_USER_ROLE,
-        )?;
+        STATE
+            .db
+            .write(|db| {
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    caller_db_id,
+                    lyra_db::roles::BUILTIN_USER_ROLE,
+                )
+            })
+            .await?;
         drop(slots);
 
         assert!(matches!(
@@ -642,7 +653,10 @@ mod tests {
     }
 
     async fn ensure_builtin_roles() -> anyhow::Result<()> {
-        lyra_db::roles::ensure_builtin_roles(&mut *STATE.db.write().await)
+        STATE
+            .db
+            .write(|db| lyra_db::roles::ensure_builtin_roles(db))
+            .await
     }
 
     #[tokio::test]
@@ -661,9 +675,11 @@ mod tests {
             without_hashing(create_first_admin(Some(&wrong))).await,
             "incorrect setup code",
         );
-        assert!(!lyra_db::roles::has_non_default_admin(
-            &*STATE.db.read().await
-        )?);
+        assert!(
+            !STATE
+                .db
+                .read(|db| lyra_db::roles::has_non_default_admin(db))?
+        );
         Ok(())
     }
 
@@ -683,14 +699,21 @@ mod tests {
         let first = create_first_admin(Some(&typed)).await?;
         assert_eq!(first.role, lyra_db::roles::BUILTIN_ADMIN_ROLE);
 
-        let admin_db_id = lyra_db::users::get_by_public_id(&*STATE.db.read().await, &first.id)?
+        let admin_db_id = STATE
+            .db
+            .read(|db| lyra_db::users::get_by_public_id(db, &first.id))?
             .and_then(|user| user.db_id)
             .expect("the admin is stored");
-        lyra_db::roles::ensure_user_has_role(
-            &mut *STATE.db.write().await,
-            admin_db_id,
-            lyra_db::roles::BUILTIN_USER_ROLE,
-        )?;
+        STATE
+            .db
+            .write(|db| {
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    admin_db_id,
+                    lyra_db::roles::BUILTIN_USER_ROLE,
+                )
+            })
+            .await?;
         assert_refused(
             without_hashing(create_user(
                 None,
@@ -718,10 +741,10 @@ mod tests {
     async fn first_user_becomes_admin_and_closes_setup() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-        }
+        STATE
+            .db
+            .write(|db| lyra_db::roles::ensure_builtin_roles(db))
+            .await?;
 
         let first = create_user(None, "First-Admin", "long-enough-password", None).await?;
         assert_eq!(first.username, "first-admin");

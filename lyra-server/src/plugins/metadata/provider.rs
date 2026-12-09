@@ -78,8 +78,8 @@ pub(super) async fn provider_new(
     drop(registry);
 
     if let Some(db) = db {
-        let mut db_write = db.write().await;
-        lyra_db::providers::register(&mut db_write, &provider_id)?;
+        db.write(|db| lyra_db::providers::register(db, &provider_id))
+            .await?;
     }
 
     let provider = MetadataProvider {
@@ -496,16 +496,21 @@ fn ensure_artist_callback(
                 "provider:ensure_artist requires a database-backed plugin executor",
             ));
         };
-        let mut db_write = db.write().await;
-        let artist_db_id = ensure_provider_artist(&mut db_write, &provider_id, artist).map_err(
-            |error| match error {
-                EnsureArtistError::ScannedTypeConflict { .. } => {
-                    crate::plugins::runtime_error(format!("provider:ensure_artist: {error}"))
-                }
-                EnsureArtistError::Internal(error) => crate::plugins::runtime_error(error),
-            },
-        )?;
-        crate::plugins::ids::public_id(&*db_write, artist_db_id)
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let artist_db_id = ensure_provider_artist(db, &provider_id, artist).map_err(
+                    |error| match error {
+                        EnsureArtistError::ScannedTypeConflict { .. } => {
+                            crate::plugins::runtime_error(format!(
+                                "provider:ensure_artist: {error}"
+                            ))
+                        }
+                        EnsureArtistError::Internal(error) => crate::plugins::runtime_error(error),
+                    },
+                )?;
+                Ok(crate::plugins::ids::public_id(db, artist_db_id)?)
+            })
+            .await?)
     }))
 }
 
@@ -555,47 +560,50 @@ fn mark_unmatched_callback(
                 .map(|id_type| registry.id_spec_entities(&provider_id, id_type))
                 .collect::<Vec<_>>()
         };
-        let mut db_write = db.write().await;
         let not_an_entity = || {
             format!(
                 "provider:mark_unmatched: node_id {node_id} does not reference a release, artist, or track"
             )
         };
         let generation = crate::services::STATE.generation();
-        // The kind is what makes a refresh count as skipped rather than failed.
-        let target =
-            write_target(&db_write, &generation.merge_journal, &node_id)?.ok_or_else(|| {
-                crate::plugins::errors::kinded(
-                    crate::plugins::errors::ErrorKind::NotFound,
-                    not_an_entity(),
-                )
-            })?;
-        // A failed lookup of the loser says nothing about the winner.
-        if target.merged {
-            return Ok(());
-        }
-        let node_id = target.db_id;
-        let entity_type = entity_type_for_node(&db_write, node_id)?
-            .ok_or_else(|| crate::plugins::runtime_error(not_an_entity()))?;
-
-        {
-            for (id_type, entities) in normalized_id_types.iter().zip(registered_entities) {
-                if !entities.contains(&entity_type) {
-                    return Err(crate::plugins::runtime_error(format!(
-                        "provider:mark_unmatched: id_type '{id_type}' is not registered for {entity_type} on provider '{provider_id}'"
-                    )));
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                // The kind is what makes a refresh count as skipped rather than failed.
+                let target = write_target(db, &generation.merge_journal, &node_id)?.ok_or_else(
+                    || {
+                        crate::plugins::errors::kinded(
+                            crate::plugins::errors::ErrorKind::NotFound,
+                            not_an_entity(),
+                        )
+                    },
+                )?;
+                // A failed lookup of the loser says nothing about the winner.
+                if target.merged {
+                    return Ok(());
                 }
-            }
-        }
+                let node_id = target.db_id;
+                let entity_type = entity_type_for_node(db, node_id)?
+                    .ok_or_else(|| crate::plugins::runtime_error(not_an_entity()))?;
 
-        crate::services::metadata::layers::mark_unmatched(
-            &mut db_write,
-            node_id,
-            &provider_id,
-            entity_type,
-            normalized_id_types,
-        )
-        .map_err(crate::plugins::runtime_error)
+                for (id_type, entities) in normalized_id_types.iter().zip(registered_entities) {
+                    if !entities.contains(&entity_type) {
+                        return Err(crate::plugins::runtime_error(format!(
+                            "provider:mark_unmatched: id_type '{id_type}' is not registered for {entity_type} on provider '{provider_id}'"
+                        ))
+                        .into());
+                    }
+                }
+
+                Ok(crate::services::metadata::layers::mark_unmatched(
+                    db,
+                    node_id,
+                    &provider_id,
+                    entity_type,
+                    normalized_id_types,
+                )
+                .map_err(crate::plugins::runtime_error)?)
+            })
+            .await?)
     }))
 }
 
@@ -749,20 +757,22 @@ mod tests {
         crate::plugins::STATE
             .publish_runtime(&crate::services::STATE.generation(), runtime.clone());
 
-        let (library, target_gone, artist_gone) = {
-            let mut db = STATE.db.write().await;
-            let library = lyra_db::test_db::insert_library(&mut db, "Gone", "/gone-writes")?;
-            let target_gone = lyra_db::fixtures::insert_release(&mut db, "Target Gone")?;
-            let artist_gone = lyra_db::fixtures::insert_release(&mut db, "Artist Gone")?;
-            for release in [target_gone, artist_gone] {
-                lyra_db::fixtures::connect(&mut db, library, release)?;
-            }
-            (
-                lyra_db::libraries::get_by_id(&db, library)?.expect("library"),
-                target_gone,
-                artist_gone,
-            )
-        };
+        let (library, target_gone, artist_gone) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = lyra_db::test_db::insert_library(db, "Gone", "/gone-writes")?;
+                let target_gone = lyra_db::fixtures::insert_release(db, "Target Gone")?;
+                let artist_gone = lyra_db::fixtures::insert_release(db, "Artist Gone")?;
+                for release in [target_gone, artist_gone] {
+                    lyra_db::fixtures::connect(db, library, release)?;
+                }
+                Ok((
+                    lyra_db::libraries::get_by_id(db, library)?.expect("library"),
+                    target_gone,
+                    artist_gone,
+                ))
+            })
+            .await?;
         let progress = crate::services::libraries::begin_test_run(&library).await;
         let options = LibraryRefreshOptions {
             covers: CoverSyncOptions::SKIP,
@@ -787,12 +797,13 @@ mod tests {
             (1, 1, 0),
             "the gone target is skipped, the gone credited artist fails"
         );
-        let db = STATE.db.read().await;
-        for release in [target_gone, artist_gone] {
-            let saved = lyra_db::releases::get_by_id(&db, release)?.expect("release");
-            assert_eq!(saved.release_title, "Written first", "the first save stays");
-        }
-        drop(db);
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            for release in [target_gone, artist_gone] {
+                let saved = lyra_db::releases::get_by_id(db, release)?.expect("release");
+                assert_eq!(saved.release_title, "Written first", "the first save stays");
+            }
+            Ok(())
+        })?;
         crate::plugins::STATE.clear_runtime();
         Ok(())
     }

@@ -6,10 +6,9 @@
 //! Deleting playbacks: one at a time, as a client asks, and the inactive queue-backed ones a user
 //! keeps past the retention target.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 
 use super::{
     PlaybackError,
@@ -25,7 +24,7 @@ pub(crate) const RETAINED_QUEUE_PLAYBACKS_PER_USER: usize = 100;
 const RETENTION_BATCH: usize = 100;
 
 /// A deleted playback, whose pending handoffs and connection binding [`Self::finish`] settles once
-/// its transaction commits, while the caller still holds the write guard it deleted under.
+/// its transaction commits, while the caller still holds the [`lyra_db::Writer`] it deleted with.
 #[derive(Debug)]
 pub(crate) struct DeletedPlayback {
     pub(crate) playback_id: String,
@@ -43,8 +42,8 @@ impl DeletedPlayback {
 
 /// Deletes the playback, and its current session when that is a saved one, which nothing else
 /// holds. Its other sessions stay until they go stale, and listens recorded from its plays stay.
-pub(crate) fn delete_in_transaction(
-    db: &mut impl lyra_db::DbAccess,
+pub(crate) fn delete(
+    db: &mut impl lyra_db::OutsideCatalogMut,
     playback_db_id: DbId,
 ) -> Result<Option<DeletedPlayback>, PlaybackError> {
     let Some(playback) = lyra_db::playbacks::get_by_id(db, playback_db_id)? else {
@@ -61,18 +60,11 @@ pub(crate) fn delete_in_transaction(
     {
         lyra_db::playback_sessions::delete(db, *session_id)?;
     }
-    lyra_db::playbacks::delete_in_transaction(db, playback_db_id)?;
+    lyra_db::playbacks::delete(db, playback_db_id)?;
     Ok(Some(DeletedPlayback {
         playback_id: playback.id,
         current_session: current_session.map(|(session_id, session)| (session_id, session.id)),
     }))
-}
-
-pub(crate) fn delete(
-    db: &mut DbAny,
-    playback_db_id: DbId,
-) -> Result<Option<DeletedPlayback>, PlaybackError> {
-    db.transaction_mut(|t| delete_in_transaction(t, playback_db_id))
 }
 
 /// Deletes the oldest inactive queue-backed playbacks of each user beyond
@@ -80,7 +72,7 @@ pub(crate) fn delete(
 /// the target drains over several sweeps. A playback is inactive while its current session isn't
 /// live and no connection drives it.
 pub(crate) fn sweep_retained(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     now_ms: u64,
 ) -> Result<Vec<DeletedPlayback>, PlaybackError> {
     let mut doomed = Vec::new();
@@ -117,18 +109,16 @@ pub(crate) fn sweep_retained(
     if doomed.is_empty() {
         return Ok(Vec::new());
     }
-    db.transaction_mut(|t| {
-        let mut deleted = Vec::with_capacity(doomed.len());
-        for playback_db_id in doomed {
-            deleted.extend(delete_in_transaction(t, playback_db_id)?);
-        }
-        Ok(deleted)
-    })
+    let mut deleted = Vec::with_capacity(doomed.len());
+    for playback_db_id in doomed {
+        deleted.extend(delete(db, playback_db_id)?);
+    }
+    Ok(deleted)
 }
 
 /// The user's inactive queue-backed playbacks, with when each was last updated.
 fn inactive_queue_playbacks(
-    db: &DbAny,
+    db: &impl DbAccess,
     user_db_id: DbId,
     now_ms: u64,
 ) -> Result<Vec<(DbId, u64)>, PlaybackError> {
@@ -161,6 +151,7 @@ fn inactive_queue_playbacks(
 
 #[cfg(test)]
 mod tests {
+    use agdb::DbAny;
     use lyra_db::{
         PlaybackState,
         fixtures::{

@@ -52,7 +52,7 @@ impl LibraryRoot {
     }
 }
 
-/// Where a viewer may be served files from: read under the database guard, then checked against
+/// Where a viewer may be served files from: read from one snapshot, then checked against
 /// the disk once per file. A link can be retargeted after a scan, so the server checks a file each
 /// time it serves or registers it.
 pub(crate) struct MediaRoots {
@@ -308,6 +308,7 @@ pub(crate) fn is_media_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccessMut;
     use std::{
         collections::HashSet,
         fs,
@@ -336,22 +337,20 @@ mod tests {
         outside: PathBuf,
     }
 
-    fn insert_library(db: &mut DbAny, name: &str, path: &Path, follow: bool) -> String {
+    fn insert_library(db: &mut impl DbAccessMut, name: &str, path: &Path, follow: bool) -> String {
         let mut library = lyra_db::test_db::insert_test_library_node(db, name, path.to_path_buf())
             .expect("library inserted");
         library.follow_links = follow.then_some(true);
         let id = library.db_id.expect("inserted library has an id");
-        db.transaction_mut(|t| {
-            t.exec_mut(
-                agdb::QueryBuilder::insert()
-                    .edges()
-                    .from("libraries")
-                    .to(id)
-                    .query(),
-            )?;
-            lyra_db::libraries::update(t, &library).map_err(anyhow::Error::from)
-        })
+        db.exec_mut(
+            agdb::QueryBuilder::insert()
+                .edges()
+                .from("libraries")
+                .to(id)
+                .query(),
+        )
         .expect("library connected");
+        lyra_db::libraries::update(db, &library).expect("library connected");
         library.id
     }
 

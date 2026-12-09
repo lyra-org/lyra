@@ -75,7 +75,7 @@ impl DataStoreHandle {
     }
 
     #[harmony(
-        description = "Gets multiple JSON values from this store under one read lock, in key order, with `nil` for missing or expired entries.",
+        description = "Gets multiple JSON values from this store as of one moment, in key order, with `nil` for missing or expired entries.",
         args(keys: Vec<String>),
         returns(Vec<Option<JsonValue>>)
     )]
@@ -210,16 +210,13 @@ async fn get_or_create(
     plugin_id: &str,
     name: String,
 ) -> luau::runtime::Result<agdb::DbId> {
-    {
-        let db = db.read().await;
-        if let Some(existing) = lyra_db::datastore::find(&db, plugin_id, &name)? {
-            return datastore_db_id(existing);
-        }
+    if let Some(existing) = db.read(|db| lyra_db::datastore::find(db, plugin_id, &name))? {
+        return datastore_db_id(existing);
     }
 
-    // Writes the plugin's datastore and its entries only.
-    let mut db = db.write_outside_catalog().await;
-    let datastore = lyra_db::datastore::get_or_create(&mut db, plugin_id, name)?;
+    let datastore = db
+        .write_outside_catalog(|db| lyra_db::datastore::get_or_create(db, plugin_id, name))
+        .await?;
     datastore_db_id(datastore)
 }
 
@@ -237,10 +234,9 @@ async fn read_value(
     datastore_id: agdb::DbId,
     key: String,
 ) -> luau::runtime::Result<luau::Value> {
-    let stored_value = {
-        let db = db.read().await;
-        lyra_db::datastore::get_entry(&db, datastore_id, &key, now_ms())?.map(|entry| entry.value)
-    };
+    let stored_value = db
+        .read(|db| lyra_db::datastore::get_entry(db, datastore_id, &key, now_ms()))?
+        .map(|entry| entry.value);
     decode(stored_value)
 }
 
@@ -249,18 +245,17 @@ async fn read_values(
     datastore_id: agdb::DbId,
     keys: Vec<String>,
 ) -> luau::runtime::Result<luau::OwnedTable> {
-    let stored_values = {
-        let db = db.read().await;
+    let stored_values = db.read(|db| {
         let now_ms = now_ms();
         let mut out = Vec::with_capacity(keys.len());
         for key in &keys {
             out.push(
-                lyra_db::datastore::get_entry(&db, datastore_id, key, now_ms)?
+                lyra_db::datastore::get_entry(db, datastore_id, key, now_ms)?
                     .map(|entry| entry.value),
             );
         }
-        out
-    };
+        anyhow::Ok(out)
+    })?;
 
     let mut table = luau::OwnedTable::with_capacity(stored_values.len(), 0);
     for stored_value in stored_values {
@@ -279,20 +274,21 @@ async fn write_values(
         let value = serde_json::to_string(&value).map_err(crate::plugins::runtime_error)?;
         serialized.push((key, value, ttl_ms));
     }
-    // Writes the plugin's datastore and its entries only.
-    let mut db = db.write_outside_catalog().await;
-    // Expiry counts from when the write lands, not from when it began waiting.
-    let now_ms = now_ms();
-    let writes = serialized
-        .into_iter()
-        .map(|(key, value, ttl_ms)| EntryWrite {
-            key,
-            value,
-            expires_at_ms: ttl_ms.map(|ttl_ms| now_ms.saturating_add(ttl_ms)),
-        })
-        .collect();
-    lyra_db::datastore::upsert_many(&mut db, datastore_id, writes)
-        .map_err(crate::plugins::runtime_error)
+    db.write_outside_catalog(|db| {
+        // Expiry counts from when the write lands, not from when it began waiting.
+        let now_ms = now_ms();
+        let writes = serialized
+            .into_iter()
+            .map(|(key, value, ttl_ms)| EntryWrite {
+                key,
+                value,
+                expires_at_ms: ttl_ms.map(|ttl_ms| now_ms.saturating_add(ttl_ms)),
+            })
+            .collect();
+        lyra_db::datastore::upsert_many(db, datastore_id, writes)
+    })
+    .await
+    .map_err(crate::plugins::runtime_error)
 }
 
 async fn remove_value(
@@ -300,16 +296,16 @@ async fn remove_value(
     datastore_id: agdb::DbId,
     key: String,
 ) -> luau::runtime::Result<bool> {
-    // Writes the plugin's datastore and its entries only.
-    let mut db = db.write_outside_catalog().await;
-    lyra_db::datastore::remove_entry(&mut db, datastore_id, &key, now_ms())
-        .map_err(crate::plugins::runtime_error)
+    db.write_outside_catalog(|db| {
+        lyra_db::datastore::remove_entry(db, datastore_id, &key, now_ms())
+    })
+    .await
+    .map_err(crate::plugins::runtime_error)
 }
 
 async fn clear_values(db: &DbAsync, datastore_id: agdb::DbId) -> luau::runtime::Result<u64> {
-    // Writes the plugin's datastore and its entries only.
-    let mut db = db.write_outside_catalog().await;
-    lyra_db::datastore::clear_entries(&mut db, datastore_id, now_ms())
+    db.write_outside_catalog(|db| lyra_db::datastore::clear_entries(db, datastore_id, now_ms()))
+        .await
         .map(|removed| removed as u64)
         .map_err(crate::plugins::runtime_error)
 }
@@ -413,8 +409,11 @@ mod tests {
     async fn datastore_writes_keep_the_catalog_index() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
-        lyra_db::fixtures::insert_release(&mut *STATE.db.write().await, "Kept")?;
-        let before = snapshot(&*STATE.db.read().await)?;
+        STATE
+            .db
+            .write(|db| lyra_db::fixtures::insert_release(db, "Kept"))
+            .await?;
+        let before = STATE.db.read(|db| snapshot(db))?;
 
         let db = STATE.db.get();
         let store = get_or_create(&db, "demo", "plugin".to_string()).await?;
@@ -429,7 +428,7 @@ mod tests {
         .await?;
         remove_value(&db, store, "key".to_string()).await?;
         clear_values(&db, store).await?;
-        assert!(Arc::ptr_eq(&before, &snapshot(&*STATE.db.read().await)?));
+        assert!(Arc::ptr_eq(&before, &STATE.db.read(|db| snapshot(db))?));
         Ok(())
     }
 
@@ -438,7 +437,7 @@ mod tests {
         let db = DbAsync::new(lyra_db::test_db::new_test_db()?);
         let store = get_or_create(&db, "demo", "contended".to_string()).await?;
 
-        let held = db.write().await;
+        let held = db.writer().await;
         let writer = crate::services::testing::spawn_once_waiting({
             let db = db.clone();
             async move {

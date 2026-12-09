@@ -3,10 +3,7 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use std::ops::{
-    Deref,
-    DerefMut,
-};
+use lyra_db::DbAccess;
 
 #[cfg(feature = "docgen")]
 use aide::transform::TransformOperation;
@@ -128,7 +125,7 @@ fn role_to_response(role: Role) -> RoleResponse {
 }
 
 fn resolve_role_by_public_id(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     role_id: &str,
 ) -> Result<(agdb::DbId, Role), AppError> {
     let role_db_id = lyra_db::lookup::find_node_id_by_id(db, role_id)?
@@ -163,7 +160,7 @@ fn require_admin_for_admin_role(
 }
 
 fn ensure_admin_permission_removal_allowed(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     role_db_id: agdb::DbId,
     role: &Role,
@@ -207,8 +204,7 @@ fn ensure_admin_permission_removal_allowed(
 async fn list_roles(headers: HeaderMap) -> Result<Json<Vec<RoleResponse>>, AppError> {
     let _principal = require_manage_roles(bearer_credential(&headers)).await?;
 
-    let db = STATE.db.read().await;
-    let roles = lyra_db::roles::get(&db)?;
+    let roles = STATE.db.read(|db| lyra_db::roles::get(db))?;
     Ok(Json(roles.into_iter().map(role_to_response).collect()))
 }
 
@@ -221,23 +217,27 @@ async fn create_role(
     let permissions = normalize_permissions(body.permissions);
     require_held_permissions(&principal, &permissions)?;
 
-    let mut db = STATE.db.write().await;
-    if lyra_db::roles::get_by_name(&db, &name)?.is_some() {
-        return Err(AppError::bad_request(format!(
-            "role '{}' already exists",
-            name
-        )));
-    }
+    let created = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            if lyra_db::roles::get_by_name(db, &name)?.is_some() {
+                return Err(AppError::bad_request(format!(
+                    "role '{}' already exists",
+                    name
+                )));
+            }
 
-    let role = Role {
-        db_id: None,
-        id: nanoid(),
-        name,
-        permissions,
-    };
-    let role_db_id = lyra_db::roles::create(db.deref_mut(), &role)?;
-    let created = lyra_db::roles::get_by_id(db.deref(), role_db_id)?
-        .ok_or_else(|| AppError::not_found("created role not found"))?;
+            let role = Role {
+                db_id: None,
+                id: nanoid(),
+                name,
+                permissions,
+            };
+            let role_db_id = lyra_db::roles::create(db, &role)?;
+            lyra_db::roles::get_by_id(db, role_db_id)?
+                .ok_or_else(|| AppError::not_found("created role not found"))
+        })
+        .await?;
 
     Ok((StatusCode::CREATED, Json(role_to_response(created))))
 }
@@ -252,47 +252,52 @@ async fn update_role_definition(
         return Err(AppError::bad_request("no role fields provided"));
     }
 
-    let mut db = STATE.db.write().await;
-    let principal = principal.current(db.deref())?;
-    require_permission(&principal, Permission::ManageRoles)?;
-    let (role_db_id, current_role) = resolve_role_by_public_id(db.deref(), &role_id)?;
-    forbid_builtin_role_mutation(&current_role, "updated")?;
+    let updated_role = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let principal = principal.current(db)?;
+            require_permission(&principal, Permission::ManageRoles)?;
+            let (role_db_id, current_role) = resolve_role_by_public_id(db, &role_id)?;
+            forbid_builtin_role_mutation(&current_role, "updated")?;
 
-    let next_name = match body.name {
-        Some(name) => validate_role_name(&name)?,
-        None => current_role.name.clone(),
-    };
-    let next_permissions = body
-        .permissions
-        .map(normalize_permissions)
-        .unwrap_or_else(|| current_role.permissions.clone());
+            let next_name = match body.name {
+                Some(name) => validate_role_name(&name)?,
+                None => current_role.name.clone(),
+            };
+            let next_permissions = body
+                .permissions
+                .map(normalize_permissions)
+                .unwrap_or_else(|| current_role.permissions.clone());
 
-    require_held_permissions(&principal, &current_role.permissions)?;
-    require_held_permissions(&principal, &next_permissions)?;
-    ensure_admin_permission_removal_allowed(
-        db.deref(),
-        &principal,
-        role_db_id,
-        &current_role,
-        &next_permissions,
-    )?;
+            require_held_permissions(&principal, &current_role.permissions)?;
+            require_held_permissions(&principal, &next_permissions)?;
+            ensure_admin_permission_removal_allowed(
+                db,
+                &principal,
+                role_db_id,
+                &current_role,
+                &next_permissions,
+            )?;
 
-    if let Some(existing) = lyra_db::roles::get_by_name(db.deref(), &next_name)?
-        && existing.db_id != Some(role_db_id)
-    {
-        return Err(AppError::bad_request(format!(
-            "role '{}' already exists",
-            next_name
-        )));
-    }
+            if let Some(existing) = lyra_db::roles::get_by_name(db, &next_name)?
+                && existing.db_id != Some(role_db_id)
+            {
+                return Err(AppError::bad_request(format!(
+                    "role '{}' already exists",
+                    next_name
+                )));
+            }
 
-    let updated_role = Role {
-        db_id: Some(role_db_id),
-        id: current_role.id,
-        name: next_name,
-        permissions: next_permissions,
-    };
-    lyra_db::roles::update(db.deref_mut(), &updated_role)?;
+            let updated_role = Role {
+                db_id: Some(role_db_id),
+                id: current_role.id,
+                name: next_name,
+                permissions: next_permissions,
+            };
+            lyra_db::roles::update(db, &updated_role)?;
+            Ok(updated_role)
+        })
+        .await?;
 
     Ok(Json(role_to_response(updated_role)))
 }
@@ -303,20 +308,25 @@ async fn delete_role_definition(
 ) -> Result<StatusCode, AppError> {
     let principal = require_manage_roles(bearer_credential(&headers)).await?;
 
-    let mut db = STATE.db.write().await;
-    let (role_db_id, role) = resolve_role_by_public_id(db.deref(), &role_id)?;
-    forbid_builtin_role_mutation(&role, "deleted")?;
-    require_admin_for_admin_role(&principal, &role.permissions, "delete")?;
+    STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let (role_db_id, role) = resolve_role_by_public_id(db, &role_id)?;
+            forbid_builtin_role_mutation(&role, "deleted")?;
+            require_admin_for_admin_role(&principal, &role.permissions, "delete")?;
 
-    let assigned_users = lyra_db::roles::count_users_with_role(db.deref(), role_db_id)?;
-    if assigned_users > 0 {
-        return Err(AppError::conflict(format!(
-            "cannot delete role '{}' while it is assigned to users",
-            role.name
-        )));
-    }
+            let assigned_users = lyra_db::roles::count_users_with_role(db, role_db_id)?;
+            if assigned_users > 0 {
+                return Err(AppError::conflict(format!(
+                    "cannot delete role '{}' while it is assigned to users",
+                    role.name
+                )));
+            }
 
-    lyra_db::roles::delete(db.deref_mut(), role_db_id)?;
+            lyra_db::roles::delete(db, role_db_id)?;
+            Ok(())
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -418,32 +428,34 @@ mod tests {
         role_name: &str,
         role_permissions: Vec<Permission>,
     ) -> anyhow::Result<HeaderMap> {
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user = User {
-                db_id: None,
-                id: nanoid(),
-                username: username.to_string(),
-                password: "unused".to_string(),
-            };
-            let user_db_id = lyra_db::users::create(&mut db, &user)?;
-
-            let assigned_role_name = if lyra_db::roles::is_builtin_role_name(role_name) {
-                role_name.to_string()
-            } else {
-                let role = Role {
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user = User {
                     db_id: None,
                     id: nanoid(),
-                    name: role_name.to_string(),
-                    permissions: role_permissions,
+                    username: username.to_string(),
+                    password: "unused".to_string(),
                 };
-                lyra_db::roles::create(&mut db, &role)?;
-                role_name.to_string()
-            };
-            lyra_db::roles::ensure_user_has_role(&mut db, user_db_id, &assigned_role_name)?;
-            user_db_id
-        };
+                let user_db_id = lyra_db::users::create(db, &user)?;
+
+                let assigned_role_name = if lyra_db::roles::is_builtin_role_name(role_name) {
+                    role_name.to_string()
+                } else {
+                    let role = Role {
+                        db_id: None,
+                        id: nanoid(),
+                        name: role_name.to_string(),
+                        permissions: role_permissions,
+                    };
+                    lyra_db::roles::create(db, &role)?;
+                    role_name.to_string()
+                };
+                lyra_db::roles::ensure_user_has_role(db, user_db_id, &assigned_role_name)?;
+                Ok(user_db_id)
+            })
+            .await?;
 
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
@@ -497,8 +509,12 @@ mod tests {
             .await
             .expect("admin should be able to delete custom role");
 
-        let db = STATE.db.read().await;
-        assert!(lyra_db::roles::get_by_name(&db, "editor_plus")?.is_none());
+        assert!(
+            STATE
+                .db
+                .read(|db| lyra_db::roles::get_by_name(db, "editor_plus"))?
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(test_dir);
         Ok(())
@@ -595,17 +611,19 @@ mod tests {
             vec![Permission::ManageRoles],
         )
         .await?;
-        let role_id = {
-            let mut db = STATE.db.write().await;
-            let role = Role {
-                db_id: None,
-                id: nanoid(),
-                name: "plugin_admin".to_string(),
-                permissions: vec![Permission::ManagePlugins],
-            };
-            lyra_db::roles::create(&mut db, &role)?;
-            role.id
-        };
+        let role_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let role = Role {
+                    db_id: None,
+                    id: nanoid(),
+                    name: "plugin_admin".to_string(),
+                    permissions: vec![Permission::ManagePlugins],
+                };
+                lyra_db::roles::create(db, &role)?;
+                Ok(role.id)
+            })
+            .await?;
 
         let status = update_role_definition(
             headers,
@@ -621,8 +639,10 @@ mod tests {
         .status();
         assert_eq!(status, StatusCode::FORBIDDEN);
 
-        let db = STATE.db.read().await;
-        let role = lyra_db::roles::get_by_name(&db, "plugin_admin")?.expect("role exists");
+        let role = STATE
+            .db
+            .read(|db| lyra_db::roles::get_by_name(db, "plugin_admin"))?
+            .expect("role exists");
         assert_eq!(role.permissions, vec![Permission::ManagePlugins]);
 
         let _ = std::fs::remove_dir_all(test_dir);
@@ -635,12 +655,11 @@ mod tests {
         let test_dir = initialize_test_runtime().await?;
         let headers = create_headers_with_role("admin-user", "admin", vec![]).await?;
 
-        let admin_role_id = {
-            let db = STATE.db.read().await;
-            lyra_db::roles::get_by_name(&db, lyra_db::roles::BUILTIN_ADMIN_ROLE)?
-                .expect("builtin admin role")
-                .id
-        };
+        let admin_role_id = STATE
+            .db
+            .read(|db| lyra_db::roles::get_by_name(db, lyra_db::roles::BUILTIN_ADMIN_ROLE))?
+            .expect("builtin admin role")
+            .id;
 
         let update_status = update_role_definition(
             headers.clone(),

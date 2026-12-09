@@ -6,6 +6,11 @@
 //! The playback a plugin's client saves its queue to, found by an alias of the user, the plugin
 //! and the client.
 
+use crate::{
+    ExecOutside,
+    OutsideCatalogMut,
+};
+
 use agdb::{
     DbId,
     QueryBuilder,
@@ -54,7 +59,7 @@ pub fn get_saved(
 
 /// Makes `playback_db_id` the playback the user's `client` of the plugin saves to, while none is.
 pub fn claim(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     plugin_id: &str,
     client: &str,
@@ -64,7 +69,7 @@ pub fn claim(
         get_saved(db, user_db_id, plugin_id, client)?.is_none(),
         "saved playback binding already exists"
     );
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .aliases(saved_alias(user_db_id, plugin_id, client))
             .ids(playback_db_id)
@@ -75,12 +80,12 @@ pub fn claim(
 
 /// Releases the playback the user's `client` of the plugin saves to, leaving the playback.
 pub fn unclaim(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     plugin_id: &str,
     client: &str,
 ) -> anyhow::Result<()> {
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::remove()
             .aliases(saved_alias(user_db_id, plugin_id, client))
             .query(),

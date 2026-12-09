@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -120,7 +122,7 @@ pub enum CreateOutcome {
 /// Insert or reuse a tag under `owner_db_id`, then attach `target_db_id`. On reuse, the
 /// existing tag (including its color) is returned as-is; re-attach is a no-op.
 pub fn create(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
     target_db_id: DbId,
     normalized_name: &str,
@@ -197,7 +199,7 @@ pub struct RenameConflict(pub String);
 /// Update a tag's name and/or color. Rename onto an existing `(owner, name)` returns
 /// [`RenameConflict`] instead of merging.
 pub fn update(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     tag_id: DbId,
     normalized_name: Option<&str>,
     color: Option<&str>,
@@ -259,7 +261,7 @@ pub fn update(
     Ok(Ok(tag))
 }
 
-pub fn delete(db: &mut impl DbAccess, tag_id: DbId) -> anyhow::Result<()> {
+pub fn delete(db: &mut impl DbAccessMut, tag_id: DbId) -> anyhow::Result<()> {
     db.exec_mut(QueryBuilder::remove().ids(tag_id).query())?;
     Ok(())
 }
@@ -434,7 +436,7 @@ pub fn get_for_targets_many(
 
 /// Moves the tags on `from` onto `to`; a tag already on `to` stays there once.
 pub fn retarget(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     from: DbId,
     to: DbId,
     lookup: RetargetLookup,
@@ -586,7 +588,7 @@ pub fn with_targets(
 
 /// Detach a target from a named tag while preserving the tag node.
 pub fn remove_target(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
     target_db_id: DbId,
     normalized_name: &str,
@@ -641,7 +643,7 @@ pub fn list_targets(db: &impl DbAccess, tag_id: DbId) -> anyhow::Result<Vec<TagT
 }
 
 pub(crate) fn remove_outbound_for_user(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
 ) -> anyhow::Result<()> {
     let tag_ids = owner_tag_ids(db, owner_db_id)?;
@@ -681,13 +683,12 @@ mod tests {
         Root,
     };
     use crate::test_db::new_test_db;
-    use agdb::DbAny;
 
-    fn create_test_user(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn create_test_user(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         crate::test_db::insert_user(db, &nanoid())
     }
 
-    fn create_test_track(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn create_test_track(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         let track_db_id = db
             .exec_mut(
                 QueryBuilder::insert()
@@ -1015,7 +1016,7 @@ mod tests {
             revision: 1,
             created_request_id: None,
         };
-        let playlist_db_id = crate::playlists::create(&mut db, &playlist, user)?;
+        let playlist_db_id = crate::playlists::create(&mut db, &playlist, user, &[])?;
         let (tag_id, _) = create(&mut db, user, playlist_db_id, "Playlist", "blue", 1)?;
 
         crate::playlists::delete(&mut db, playlist_db_id)?;
@@ -1048,7 +1049,7 @@ mod tests {
             revision: 1,
             created_request_id: None,
         };
-        let playlist_db_id = crate::playlists::create(&mut db, &playlist, user)?;
+        let playlist_db_id = crate::playlists::create(&mut db, &playlist, user, &[])?;
         create(&mut db, user, track, "Workout", "blue", 1)?;
 
         let ids = owner_tag_ids(&db, user)?;
@@ -1175,11 +1176,11 @@ mod benches {
     use crate::test_db::new_test_db;
     use agdb::DbAny;
 
-    fn insert_user(db: &mut DbAny) -> DbId {
+    fn insert_user(db: &mut impl DbAccessMut) -> DbId {
         crate::test_db::insert_user(db, "bench").unwrap()
     }
 
-    fn insert_track(db: &mut DbAny) -> DbId {
+    fn insert_track(db: &mut impl DbAccessMut) -> DbId {
         let id = db
             .exec_mut(QueryBuilder::insert().nodes().count(1).query())
             .unwrap()

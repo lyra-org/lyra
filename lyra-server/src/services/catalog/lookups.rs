@@ -4,17 +4,16 @@
 // www.meshiplaw.com/lyra.
 
 //! Lookups by id and by relation, limited to what the viewer can see. They read the catalog index,
-//! which is rebuilt on every call under a catalog write guard, so they must not run under one.
+//! which is rebuilt on every call inside a write that already wrote, so they must not run in one.
+
+use lyra_db::DbAccess;
 
 use std::collections::{
     HashMap,
     HashSet,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use serde::Serialize;
 
 use super::{
@@ -50,7 +49,7 @@ use lyra_db::{
 
 /// The ids among `ids` that the viewer can see.
 pub(crate) fn visible<C: Catalog>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     ids: &[DbId],
 ) -> Result<HashSet<DbId>, CatalogError> {
@@ -63,7 +62,7 @@ pub(crate) fn visible<C: Catalog>(
 /// The label's releases the viewer can see, each with its catalog number. The viewer sees the
 /// label while it has any.
 pub(crate) fn visible_label_releases(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     label_db_id: DbId,
 ) -> Result<Vec<(DbId, Option<String>)>, CatalogError> {
@@ -107,7 +106,7 @@ fn releases_by_owner(
         .collect::<Vec<_>>();
     ids.sort_unstable();
     ids.dedup();
-    let hydrated = Releases::hydrate(cx.db, &ids)?
+    let hydrated = Releases::hydrate(&cx.db, &ids)?
         .into_iter()
         .filter_map(|release| Some((DbId::from(release.db_id.clone()?), release)))
         .collect::<HashMap<_, _>>();
@@ -125,7 +124,7 @@ fn releases_by_owner(
 
 /// The entities with these ids that the viewer can see, keyed by id.
 pub(crate) fn get<C: Catalog>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     ids: &[DbId],
 ) -> Result<HashMap<DbId, C::Item>, CatalogError> {
@@ -141,7 +140,7 @@ pub(crate) fn get<C: Catalog>(
 
 /// The ids in `owners` that the viewer can see, each once, in order.
 fn visible_in_order<C: Catalog>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     owners: &[DbId],
 ) -> Result<Vec<DbId>, CatalogError> {
@@ -166,7 +165,7 @@ fn visible_in_order_in<C: Catalog>(
 
 /// The tracks on each visible release.
 pub(crate) fn tracks_by_release(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     releases: &[DbId],
 ) -> Result<HashMap<DbId, Vec<Listed<Track>>>, CatalogError> {
@@ -180,7 +179,7 @@ pub(crate) fn tracks_by_release(
 
 /// The tracks whose audio each visible entry holds.
 pub(crate) fn tracks_by_entry(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     entries: &[DbId],
 ) -> Result<HashMap<DbId, Vec<Listed<Track>>>, CatalogError> {
@@ -199,7 +198,7 @@ pub(crate) fn tracks_by_entry(
 /// The sources of each visible track whose files the viewer sees, in the order playback tries
 /// them. A source is seen through the library or directory holding its file, as its entry is.
 pub(crate) fn sources_by_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     tracks: &[DbId],
 ) -> Result<HashMap<DbId, Vec<ListedSource>>, CatalogError> {
@@ -240,7 +239,7 @@ pub(crate) struct TrackChain {
 
 /// The chains on each visible release, ordered by where their first track sits.
 pub(crate) fn chains_by_release(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     releases: &[DbId],
 ) -> Result<HashMap<DbId, Vec<lyra_db::chains::ReleaseChain>>, CatalogError> {
@@ -253,7 +252,7 @@ pub(crate) fn chains_by_release(
 
 /// The chain place of each visible track that is in a chain.
 pub(crate) fn chain_places(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     tracks: &[DbId],
 ) -> Result<HashMap<DbId, TrackChain>, CatalogError> {
@@ -280,7 +279,7 @@ pub(crate) fn chain_places(
 
 /// The visible releases holding each visible track.
 pub(crate) fn releases_by_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     tracks: &[DbId],
 ) -> Result<HashMap<DbId, Vec<Listed<Release>>>, CatalogError> {
@@ -307,7 +306,7 @@ pub(crate) fn releases_by_track(
 
 /// The visible releases in each visible genre.
 pub(crate) fn releases_by_genre(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     genres: &[DbId],
 ) -> Result<HashMap<DbId, Vec<Listed<Release>>>, CatalogError> {
@@ -334,7 +333,7 @@ pub(crate) fn releases_by_genre(
 
 /// The artists credited on each visible owner, in credit order. `C` is the owners' catalog.
 pub(crate) fn artists_by_owner<C: Catalog>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     owners: &[DbId],
 ) -> Result<HashMap<DbId, Vec<Listed<Artist>>>, CatalogError> {
@@ -349,7 +348,7 @@ pub(crate) fn artists_by_owner<C: Catalog>(
 
 /// The genres of each visible release.
 pub(crate) fn genres_by_release(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     releases: &[DbId],
 ) -> Result<HashMap<DbId, Vec<Listed<Genre>>>, CatalogError> {
@@ -364,7 +363,7 @@ pub(crate) fn genres_by_release(
 
 /// The relations of each visible artist to other visible artists.
 pub(crate) fn artist_relations(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     artists: &[DbId],
 ) -> Result<HashMap<DbId, Vec<ResolvedRelation>>, CatalogError> {

@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::{
     cmp::Ordering,
     collections::{
@@ -12,7 +17,6 @@ use std::{
 };
 
 use agdb::{
-    DbAny,
     DbId,
     QueryBuilder,
     QueryId,
@@ -121,6 +125,12 @@ pub(crate) enum PlaylistError {
     Internal(#[from] anyhow::Error),
 }
 
+impl From<agdb::DbError> for PlaylistError {
+    fn from(err: agdb::DbError) -> Self {
+        Self::Internal(err.into())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PlaylistTrackLink {
     pub(crate) entry_db_id: DbId,
@@ -151,7 +161,7 @@ pub(crate) struct UpdatePlaylistRequest {
     pub(crate) updated_at_ms: Option<u64>,
 }
 
-fn resolve_optional_id(db: &DbAny, query_id: QueryId) -> anyhow::Result<Option<DbId>> {
+fn resolve_optional_id(db: &impl DbAccess, query_id: QueryId) -> anyhow::Result<Option<DbId>> {
     match query_id {
         QueryId::Id(db_id) => Ok(Some(db_id)),
         QueryId::Alias(alias) => {
@@ -172,7 +182,7 @@ fn resolve_optional_id(db: &DbAny, query_id: QueryId) -> anyhow::Result<Option<D
     }
 }
 
-pub(crate) fn resolve_id(db: &DbAny, query_id: QueryId) -> anyhow::Result<DbId> {
+pub(crate) fn resolve_id(db: &impl DbAccess, query_id: QueryId) -> anyhow::Result<DbId> {
     let alias = match &query_id {
         QueryId::Alias(alias) => Some(alias.clone()),
         QueryId::Id(_) => None,
@@ -191,23 +201,23 @@ fn validate_name(raw_name: &str) -> Result<String, InvalidPlaylistRequest> {
     Ok(trimmed)
 }
 
-pub(crate) fn list(db: &DbAny) -> anyhow::Result<Vec<Playlist>> {
+pub(crate) fn list(db: &impl DbAccess) -> anyhow::Result<Vec<Playlist>> {
     lyra_db::playlists::get(db)
 }
 
 #[cfg(test)]
-pub(crate) fn get(db: &DbAny, query_id: QueryId) -> anyhow::Result<Option<Playlist>> {
+pub(crate) fn get(db: &impl DbAccess, query_id: QueryId) -> anyhow::Result<Option<Playlist>> {
     let Some(playlist_db_id) = resolve_optional_id(db, query_id)? else {
         return Ok(None);
     };
     lyra_db::playlists::get_by_id(db, playlist_db_id)
 }
 
-pub(crate) fn get_by_user(db: &DbAny, user_db_id: DbId) -> anyhow::Result<Vec<Playlist>> {
+pub(crate) fn get_by_user(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Vec<Playlist>> {
     lyra_db::playlists::get_by_user(db, user_db_id)
 }
 
-pub(crate) fn get_owner(db: &DbAny, playlist_id: QueryId) -> anyhow::Result<Option<DbId>> {
+pub(crate) fn get_owner(db: &impl DbAccess, playlist_id: QueryId) -> anyhow::Result<Option<DbId>> {
     let Some(playlist_db_id) = resolve_optional_id(db, playlist_id)? else {
         return Ok(None);
     };
@@ -217,7 +227,7 @@ pub(crate) fn get_owner(db: &DbAny, playlist_id: QueryId) -> anyhow::Result<Opti
 /// The public ids of the owners of these playlists, keyed by playlist. Playlists without an
 /// owner are absent.
 pub(crate) fn owner_ids(
-    db: &DbAny,
+    db: &impl DbAccess,
     playlist_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, String>> {
     let mut owners = HashMap::with_capacity(playlist_db_ids.len());
@@ -242,7 +252,7 @@ pub(crate) fn owner_ids(
 }
 
 pub(crate) fn get_tracks(
-    db: &DbAny,
+    db: &impl DbAccess,
     playlist_id: QueryId,
 ) -> anyhow::Result<Vec<PlaylistTrackLink>> {
     let playlist_db_id = resolve_id(db, playlist_id)?;
@@ -251,7 +261,7 @@ pub(crate) fn get_tracks(
 
 /// The entries with the tracks they reach.
 fn links(
-    db: &DbAny,
+    db: &impl DbAccess,
     entries: Vec<lyra_db::playlists::PlaylistTrack>,
 ) -> anyhow::Result<Vec<PlaylistTrackLink>> {
     let edge_ids: Vec<DbId> = entries.iter().map(|entry| entry.edge_id).collect();
@@ -269,7 +279,7 @@ fn links(
 }
 
 pub(crate) fn get_tracks_many(
-    db: &DbAny,
+    db: &impl DbAccess,
     playlist_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<PlaylistTrackLink>>> {
     lyra_db::playlists::get_tracks_many(db, playlist_db_ids)?
@@ -281,7 +291,7 @@ pub(crate) fn get_tracks_many(
 /// The public ids of the principal's own playlists holding each track, sorted, by track. Tracks
 /// the principal can't see, and ids naming no track, are absent, as are tracks none holds.
 pub(crate) fn holding_playlists(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     track_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<String>>> {
@@ -341,7 +351,7 @@ pub(crate) struct PlaylistSummary {
 /// summed only over accessible tracks, because `TrackResponse::unavailable`
 /// deliberately withholds `duration_ms` — an unfiltered total would disclose it.
 pub(crate) fn summaries(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     playlist_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, PlaylistSummary>> {
@@ -490,7 +500,7 @@ fn compare_entries(a: &ListEntry, b: &ListEntry, sort: &[(SortKey, Direction)]) 
 /// `sort` (by relevance when searching and by name otherwise when empty), with any summaries
 /// the sort computed so callers need not repeat them.
 pub(crate) fn list_visible(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     filter: PlaylistFilter,
     sort: &[(SortKey, Direction)],
@@ -595,7 +605,7 @@ pub(crate) fn list_visible(
 /// create with the same `request_id` made gets [`PlaylistError::AlreadyCreated`], before the
 /// tracks are checked.
 pub(crate) fn create(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     request: &CreatePlaylistRequest,
 ) -> Result<(DbId, Playlist), PlaylistError> {
     check_id_count("track ids", request.track_db_ids.len())?;
@@ -629,23 +639,16 @@ pub(crate) fn create(
     }
     require_tracks(db, &request.track_db_ids)?;
 
-    let playlist_db_id = db.transaction_mut(|t| -> anyhow::Result<DbId> {
-        let playlist_db_id = lyra_db::playlists::create_in_transaction(
-            t,
-            &playlist,
-            request.user_db_id,
-            &request.track_db_ids,
-        )?;
-        if !request.track_db_ids.is_empty() {
-            lyra_db::covers::display::sync_playlist_cover(t, playlist_db_id)?;
-        }
-        Ok(playlist_db_id)
-    })?;
+    let playlist_db_id =
+        lyra_db::playlists::create(db, &playlist, request.user_db_id, &request.track_db_ids)?;
+    if !request.track_db_ids.is_empty() {
+        lyra_db::covers::display::sync_playlist_cover(db, playlist_db_id)?;
+    }
     playlist.db_id = Some(playlist_db_id.into());
     Ok((playlist_db_id, playlist))
 }
 
-fn require_tracks(db: &DbAny, track_db_ids: &[DbId]) -> Result<(), PlaylistError> {
+fn require_tracks(db: &impl DbAccess, track_db_ids: &[DbId]) -> Result<(), PlaylistError> {
     for &track_db_id in track_db_ids {
         if !lyra_db::graph::is_kind(db, track_db_id, "Track")? {
             return Err(PlaylistError::TrackNotFound(track_db_id.0.to_string()));
@@ -656,7 +659,7 @@ fn require_tracks(db: &DbAny, track_db_ids: &[DbId]) -> Result<(), PlaylistError
 
 /// Deletes the playlist, if it is at `expected_revision` when one is given, and returns it.
 pub(crate) fn delete(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     playlist_id: QueryId,
     expected_revision: Option<u64>,
 ) -> Result<Option<Playlist>, PlaylistError> {
@@ -681,7 +684,7 @@ pub(crate) fn delete(
 }
 
 pub(crate) fn update(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     request: &UpdatePlaylistRequest,
 ) -> anyhow::Result<Option<Playlist>> {
     let Some(playlist_db_id) = resolve_optional_id(db, request.playlist_id.clone())? else {
@@ -715,7 +718,7 @@ fn apply_update(playlist: &mut Playlist, request: &UpdatePlaylistRequest) -> any
 /// Applies `request` and makes `track_db_ids` the playlist's entries, in order and with
 /// repeats, as one transaction and one revision.
 pub(crate) fn replace(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     request: &UpdatePlaylistRequest,
     track_db_ids: &[DbId],
 ) -> anyhow::Result<Option<Playlist>> {
@@ -729,33 +732,28 @@ pub(crate) fn replace(
     apply_update(&mut playlist, request)?;
     require_tracks(db, track_db_ids)?;
 
-    playlist.revision = db.transaction_mut(|t| -> anyhow::Result<u64> {
-        let revision = lyra_db::playlists::replace_in_transaction(t, &playlist, track_db_ids)?;
-        lyra_db::covers::display::sync_playlist_cover(t, playlist_db_id)?;
-        Ok(revision)
-    })?;
+    playlist.revision = lyra_db::playlists::replace(db, &playlist, track_db_ids)?;
+    lyra_db::covers::display::sync_playlist_cover(db, playlist_db_id)?;
     Ok(Some(playlist))
 }
 
 #[cfg(test)]
 pub(crate) fn add_track(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     playlist_id: QueryId,
     track_db_id: QueryId,
 ) -> anyhow::Result<lyra_db::playlists::PlaylistTrack> {
     let playlist_db_id = resolve_id(db, playlist_id)?;
     let track_db_id = resolve_id(db, track_db_id)?;
-    db.transaction_mut(|t| {
-        let added = lyra_db::playlists::add_track(t, playlist_db_id, track_db_id)?;
-        lyra_db::covers::display::offer_track_to_playlist_cover(t, playlist_db_id, track_db_id)?;
-        Ok(added)
-    })
+    let added = lyra_db::playlists::add_track(db, playlist_db_id, track_db_id)?;
+    lyra_db::covers::display::offer_track_to_playlist_cover(db, playlist_db_id, track_db_id)?;
+    Ok(added)
 }
 
 /// Adds `track_ids` in order: at the 0-based `position` when given, clamped to the playlist's
 /// length, and at the end otherwise.
 pub(crate) fn add_tracks(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     playlist_id: QueryId,
     track_ids: &[QueryId],
     position: Option<u64>,
@@ -779,7 +777,7 @@ pub(crate) fn add_tracks(
 /// tracks are looked up. A track missing or hidden from the principal fails with
 /// [`PlaylistError::TrackNotFound`].
 pub(crate) fn add_tracks_for_principal(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     principal: &Principal,
     playlist_db_id: DbId,
     track_ids: &[String],
@@ -818,26 +816,23 @@ pub(crate) fn add_tracks_for_principal(
 }
 
 fn insert_tracks(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     playlist_db_id: DbId,
     track_db_ids: &[DbId],
     position: Option<u64>,
     request_id: Option<&str>,
 ) -> Result<Vec<PlaylistTrackLink>, PlaylistError> {
-    let added = db.transaction_mut(|t| -> anyhow::Result<_> {
-        let added = match position {
-            Some(position) => lyra_db::playlists::insert_tracks(
-                t,
-                playlist_db_id,
-                track_db_ids,
-                position,
-                request_id,
-            )?,
-            None => lyra_db::playlists::add_tracks(t, playlist_db_id, track_db_ids, request_id)?,
-        };
-        lyra_db::covers::display::sync_playlist_cover(t, playlist_db_id)?;
-        Ok(added)
-    })?;
+    let added = match position {
+        Some(position) => lyra_db::playlists::insert_tracks(
+            db,
+            playlist_db_id,
+            track_db_ids,
+            position,
+            request_id,
+        )?,
+        None => lyra_db::playlists::add_tracks(db, playlist_db_id, track_db_ids, request_id)?,
+    };
+    lyra_db::covers::display::sync_playlist_cover(db, playlist_db_id)?;
     Ok(added
         .into_iter()
         .zip(track_db_ids)
@@ -850,9 +845,9 @@ fn insert_tracks(
         .collect())
 }
 
-/// The playlist's entry with public id `entry_id`, looked up under the caller's guard.
+/// The playlist's entry with public id `entry_id`, looked up in the caller's read or write.
 pub(crate) fn find_entry(
-    db: &DbAny,
+    db: &impl DbAccess,
     playlist_db_id: DbId,
     entry_id: &str,
 ) -> anyhow::Result<Option<PlaylistTrackLink>> {
@@ -862,7 +857,7 @@ pub(crate) fn find_entry(
 }
 
 fn require_entry(
-    db: &DbAny,
+    db: &impl DbAccess,
     playlist_db_id: DbId,
     entry_id: &str,
 ) -> anyhow::Result<PlaylistTrackLink> {
@@ -873,7 +868,7 @@ fn require_entry(
 /// Removes the playlist's entries named by public id, failing before any removal when one is
 /// not in the playlist or is named twice.
 pub(crate) fn remove_tracks(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     playlist_db_id: DbId,
     entry_ids: &[String],
 ) -> anyhow::Result<Vec<PlaylistTrackLink>> {
@@ -898,33 +893,30 @@ pub(crate) fn remove_tracks(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        let edge_ids = removed
-            .iter()
-            .map(|track| track.entry_db_id)
-            .collect::<Vec<_>>();
-        lyra_db::playlists::remove_tracks(t, playlist_db_id, &edge_ids)?;
-        lyra_db::covers::display::sync_playlist_cover(t, playlist_db_id)
-    })?;
+    let edge_ids = removed
+        .iter()
+        .map(|track| track.entry_db_id)
+        .collect::<Vec<_>>();
+    lyra_db::playlists::remove_tracks(db, playlist_db_id, &edge_ids)?;
+    lyra_db::covers::display::sync_playlist_cover(db, playlist_db_id)?;
 
     Ok(removed)
 }
 
 pub(crate) fn move_track(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     playlist_db_id: DbId,
     entry_id: &str,
     new_position: u64,
 ) -> anyhow::Result<()> {
     let entry_db_id = require_entry(db, playlist_db_id, entry_id)?.entry_db_id;
-    db.transaction_mut(|t| {
-        lyra_db::playlists::move_track(t, playlist_db_id, entry_db_id, new_position)
-    })
+    lyra_db::playlists::move_track(db, playlist_db_id, entry_db_id, new_position)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agdb::DbAny;
     use lyra_db::fixtures::{
         insert_track,
         test_user,
@@ -932,7 +924,7 @@ mod tests {
     use lyra_db::test_db::new_test_db;
 
     fn insert_track_with_duration(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         title: &str,
         duration_ms: u64,
     ) -> anyhow::Result<DbId> {
@@ -955,7 +947,11 @@ mod tests {
         )
     }
 
-    fn create_playlist(db: &mut DbAny, user_db_id: DbId, name: &str) -> anyhow::Result<DbId> {
+    fn create_playlist(
+        db: &mut impl DbAccessMut,
+        user_db_id: DbId,
+        name: &str,
+    ) -> anyhow::Result<DbId> {
         create(
             db,
             &CreatePlaylistRequest {
@@ -973,7 +969,7 @@ mod tests {
         .map_err(anyhow::Error::from)
     }
 
-    fn owner(db: &mut DbAny) -> anyhow::Result<(DbId, Principal)> {
+    fn owner(db: &mut impl DbAccessMut) -> anyhow::Result<(DbId, Principal)> {
         let user_db_id = lyra_db::test_db::insert_user(db, "playlist-owner")?;
         let principal = Principal::for_user(
             db,
@@ -1338,7 +1334,7 @@ mod tests {
         }
     }
 
-    fn entry_tracks(db: &DbAny, playlist_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
+    fn entry_tracks(db: &impl DbAccess, playlist_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
         Ok(get_tracks(db, QueryId::Id(playlist_db_id))?
             .into_iter()
             .map(|link| link.track_db_id)
@@ -1500,91 +1496,130 @@ mod tests {
             kind: lyra_db::bootstrap::DbKind::Mmap,
             path: dir.path().join("timing.agdb"),
         })?;
-        let mut db = futures::executor::block_on(created.db.write());
-        let db = &mut *db;
-        let user_db_id = lyra_db::users::create(db, &test_user("timing")?)?;
-        let tracks = (0..MAX_PLAYLIST_TRACK_IDS)
-            .map(|index| insert_track(db, &format!("Track {index}")))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let db = &created.db;
+        let write = |f: &mut dyn FnMut(&mut lyra_db::DbWrite<'_, '_>) -> anyhow::Result<()>| {
+            futures::executor::block_on(db.write(|db| f(db)))
+        };
+        let user_db_id = futures::executor::block_on(
+            db.write(|db| lyra_db::users::create(db, &test_user("timing")?)),
+        )?;
+        let tracks = futures::executor::block_on(db.write(|db| {
+            (0..MAX_PLAYLIST_TRACK_IDS)
+                .map(|index| insert_track(db, &format!("Track {index}")))
+                .collect::<anyhow::Result<Vec<_>>>()
+        }))?;
         let track_ids = tracks.iter().copied().map(QueryId::Id).collect::<Vec<_>>();
         let time = |label: &str, started: std::time::Instant| {
             println!("{label}: {:?}", started.elapsed());
         };
 
-        let public = tracks
-            .iter()
-            .map(|&id| lyra_db::lookup::find_id_by_db_id(db, id).map(Option::unwrap))
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let public = db.read(|db| {
+            tracks
+                .iter()
+                .map(|&id| lyra_db::lookup::find_id_by_db_id(db, id).map(Option::unwrap))
+                .collect::<anyhow::Result<Vec<_>>>()
+        })?;
         let viewer = principal(user_db_id, Vec::new());
         let started = std::time::Instant::now();
-        let resolved = public
-            .iter()
-            .map(|id| lyra_db::lookup::find_node_id_by_id(db, id).map(Option::unwrap))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        access::accessible_entities(db, &viewer, &resolved)?;
-        for &id in &resolved {
-            lyra_db::tracks::get_by_id(db, id)?;
-        }
+        db.read(|db| -> anyhow::Result<()> {
+            let resolved = public
+                .iter()
+                .map(|id| lyra_db::lookup::find_node_id_by_id(db, id).map(Option::unwrap))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            access::accessible_entities(db, &viewer, &resolved)?;
+            for &id in &resolved {
+                lyra_db::tracks::get_by_id(db, id)?;
+            }
+            Ok(())
+        })?;
         time(
             "resolve and check the cap's track ids, as the bindings do",
             started,
         );
         let started = std::time::Instant::now();
-        let (full, _) = create(
-            db,
-            &CreatePlaylistRequest {
-                user_db_id,
-                name: "Full".to_string(),
-                description: None,
-                is_public: None,
-                created_at_ms: None,
-                updated_at_ms: None,
-                track_db_ids: tracks.clone(),
-                request_id: None,
-            },
-        )?;
+        let (full, _) = futures::executor::block_on(db.write(|db| {
+            create(
+                db,
+                &CreatePlaylistRequest {
+                    user_db_id,
+                    name: "Full".to_string(),
+                    description: None,
+                    is_public: None,
+                    created_at_ms: None,
+                    updated_at_ms: None,
+                    track_db_ids: tracks.clone(),
+                    request_id: None,
+                },
+            )
+        }))?;
         time("create with the cap", started);
 
         let started = std::time::Instant::now();
-        replace(db, &replacement(full, None), &tracks)?;
+        write(&mut |db| {
+            replace(db, &replacement(full, None), &tracks)?;
+            Ok(())
+        })?;
         time("replace a full playlist with the cap", started);
 
-        let empty = create_playlist(db, user_db_id, "Empty")?;
+        let empty =
+            futures::executor::block_on(db.write(|db| create_playlist(db, user_db_id, "Empty")))?;
         let started = std::time::Instant::now();
-        add_tracks(db, QueryId::Id(empty), &track_ids, None)?;
+        write(&mut |db| {
+            add_tracks(db, QueryId::Id(empty), &track_ids, None)?;
+            Ok(())
+        })?;
         time("add the cap to an empty playlist", started);
 
-        let existing = create_playlist(db, user_db_id, "Existing")?;
-        add_tracks(db, QueryId::Id(existing), &track_ids[..100], None)?;
+        let existing = futures::executor::block_on(db.write(|db| -> anyhow::Result<_> {
+            let existing = create_playlist(db, user_db_id, "Existing")?;
+            add_tracks(db, QueryId::Id(existing), &track_ids[..100], None)?;
+            Ok(existing)
+        }))?;
         let started = std::time::Instant::now();
-        add_tracks(db, QueryId::Id(existing), &track_ids, Some(50))?;
+        write(&mut |db| {
+            add_tracks(db, QueryId::Id(existing), &track_ids, Some(50))?;
+            Ok(())
+        })?;
         time("insert the cap into a 100-entry playlist", started);
 
         let started = std::time::Instant::now();
-        add_tracks(db, QueryId::Id(full), &track_ids[..1], Some(0))?;
+        write(&mut |db| {
+            add_tracks(db, QueryId::Id(full), &track_ids[..1], Some(0))?;
+            Ok(())
+        })?;
         time("insert one at the start of a full playlist", started);
-        let last = get_tracks(db, QueryId::Id(full))?
+        let last = db
+            .read(|db| get_tracks(db, QueryId::Id(full)))?
             .pop()
             .ok_or_else(|| anyhow::anyhow!("a full playlist"))?;
         let started = std::time::Instant::now();
-        move_track(db, full, &last.entry_id, 0)?;
+        write(&mut |db| move_track(db, full, &last.entry_id, 0))?;
         time(
             "move the last entry of a full playlist to the start",
             started,
         );
 
-        let first = get_tracks(db, QueryId::Id(full))?[0].entry_id.clone();
+        let first = db.read(|db| get_tracks(db, QueryId::Id(full)))?[0]
+            .entry_id
+            .clone();
         let started = std::time::Instant::now();
-        remove_tracks(db, full, &[first])?;
+        write(&mut |db| {
+            remove_tracks(db, full, std::slice::from_ref(&first))?;
+            Ok(())
+        })?;
         time("remove the first entry of a full playlist", started);
 
-        let entry_ids = get_tracks(db, QueryId::Id(full))?
+        let entry_ids = db
+            .read(|db| get_tracks(db, QueryId::Id(full)))?
             .into_iter()
             .map(|link| link.entry_id)
             .take(MAX_PLAYLIST_TRACK_IDS)
             .collect::<Vec<_>>();
         let started = std::time::Instant::now();
-        remove_tracks(db, full, &entry_ids)?;
+        write(&mut |db| {
+            remove_tracks(db, full, &entry_ids)?;
+            Ok(())
+        })?;
         time("remove the cap's entries", started);
         Ok(())
     }

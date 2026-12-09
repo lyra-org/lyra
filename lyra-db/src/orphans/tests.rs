@@ -3,12 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::BTreeMap;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use super::{
     testing::{
@@ -73,7 +72,7 @@ fn source(key: &str) -> TrackSourceUpsert {
 /// A track of `release` playing a file of its own in `library`. Returns the track and its
 /// entry.
 fn playable_track(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     library: DbId,
     release: DbId,
     name: &str,
@@ -81,14 +80,14 @@ fn playable_track(
     let entry = insert_file_entry(db, library, name)?;
     let track = insert_track(db, name)?;
     link_track(db, release, track)?;
-    db.transaction_mut(|t| track_sources::upsert(t, track, entry, source(name), None))?;
+    track_sources::upsert(db, track, entry, source(name), None)?;
     Ok((track, entry))
 }
 
 /// A cue sheet in `library` whose segments of one audio file are the tracks of `release`.
 /// Returns the tracks, the sheet and the cue tracks.
 fn cue_tracks(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     library: DbId,
     release: DbId,
     count: u32,
@@ -101,26 +100,23 @@ fn cue_tracks(
     for track_no in 1..=count {
         let track = insert_track(db, &format!("Segment {track_no}"))?;
         link_track(db, release, track)?;
-        db.transaction_mut(|t| -> anyhow::Result<()> {
-            sheet = crate::cue::sheets::upsert(t, cue, "hash")?;
-            let cue_track =
-                crate::cue::tracks::upsert(t, sheet, cue, track_no, audio, None, track_no * 100)?;
-            track_sources::upsert(
-                t,
-                track,
-                audio,
-                source(&format!("cue:{track_no}")),
-                Some(cue_track),
-            )?;
-            cue_tracks.push(cue_track);
-            Ok(())
-        })?;
+        sheet = crate::cue::sheets::upsert(db, cue, "hash")?;
+        let cue_track =
+            crate::cue::tracks::upsert(db, sheet, cue, track_no, audio, None, track_no * 100)?;
+        track_sources::upsert(
+            db,
+            track,
+            audio,
+            source(&format!("cue:{track_no}")),
+            Some(cue_track),
+        )?;
+        cue_tracks.push(cue_track);
         tracks.push(track);
     }
     Ok((tracks, sheet, cue_tracks))
 }
 
-fn exists(db: &DbAny, id: DbId, kind: &str) -> anyhow::Result<bool> {
+fn exists(db: &impl DbAccess, id: DbId, kind: &str) -> anyhow::Result<bool> {
     graph::is_kind(db, id, kind)
 }
 
@@ -145,7 +141,7 @@ fn crediting(artist_id: DbId) -> BTreeMap<CreditType, Vec<LayerCreditInput>> {
 }
 
 /// A band whose layer names `member` as one, which makes the member's relation to it.
-fn band_of(db: &mut DbAny, member: DbId) -> anyhow::Result<DbId> {
+fn band_of(db: &mut impl DbAccessMut, member: DbId) -> anyhow::Result<DbId> {
     let band = artists::create(db, "Band", None)?;
     layers::upsert(
         db,
@@ -417,7 +413,7 @@ fn a_layer_that_stops_naming_an_artist_makes_it_a_candidate() -> anyhow::Result<
     assert_artists_tracked(&db)?;
 
     layers::upsert(&mut db, track, &layer(crediting(named)))?;
-    db.transaction_mut(|t| layers::remove_inside_tx(t, track, "provider"))?;
+    db.transaction_mut(|t| layers::remove(t, track, "provider"))?;
     assert!(is_artist_candidate(&db, named)?);
     assert_artists_tracked(&db)?;
 

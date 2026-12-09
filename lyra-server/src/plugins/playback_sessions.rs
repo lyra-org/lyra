@@ -326,40 +326,47 @@ impl PlaybackSessionsModule {
             counts_as_listen: request.counts_as_listen,
         };
 
-        let mut db = db.write_outside_catalog().await;
-        let user_db_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let track_db_id =
-            crate::plugins::ids::visible_to(&db, &principal, &request.track_id, "Track")?
-                .ok_or_else(|| {
-                    crate::plugins::runtime_error(format!("track not found: {}", request.track_id))
-                })?;
+        let mut writer = db.writer().await;
+        let outcome = writer.write_outside_catalog(|db| -> anyhow::Result<_> {
+            let user_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+            let track_db_id =
+                crate::plugins::ids::visible_to(db, &principal, &request.track_id, "Track")?
+                    .ok_or_else(|| {
+                        crate::plugins::runtime_error(format!(
+                            "track not found: {}",
+                            request.track_id
+                        ))
+                    })?;
 
-        let outcome = match crate::services::playbacks::report_reported_playback(
-            &mut db,
-            crate::services::playbacks::ReportedPlaybackRequest {
-                plugin_id: &plugin_id,
-                user_db_id,
-                session_key: &session_key,
-                track_db_id,
-                play_id: request.play_id.as_deref(),
-                client_name,
-                mutation,
-                now_ms: current_ms,
-                active_event,
-            },
-        ) {
-            Ok(outcome) => outcome,
-            Err(crate::services::playbacks::PlaybackError::Session(
+            Ok(crate::services::playbacks::report_reported_playback(
+                db,
+                crate::services::playbacks::ReportedPlaybackRequest {
+                    plugin_id: &plugin_id,
+                    user_db_id,
+                    session_key: &session_key,
+                    track_db_id,
+                    play_id: request.play_id.as_deref(),
+                    client_name,
+                    mutation,
+                    now_ms: current_ms,
+                    active_event,
+                },
+            )?)
+        });
+        let outcome = match outcome.map_err(anyhow::Error::downcast) {
+            Ok(report) => report.finish(&mut writer),
+            Err(Ok(crate::services::playbacks::PlaybackError::Session(
                 playbacks::PlaybackServiceError::BadRequest(message),
-            )) => {
+            ))) => {
                 return Ok((None, Some(message)));
             }
-            Err(crate::services::playbacks::PlaybackError::Session(
+            Err(Ok(crate::services::playbacks::PlaybackError::Session(
                 error @ playbacks::PlaybackServiceError::CountsAsListenConflict { .. },
-            )) => return Err(kinded(ErrorKind::Conflict, error)),
-            Err(error) => return Err(crate::plugins::runtime_error(error)),
+            ))) => return Err(kinded(ErrorKind::Conflict, error)),
+            Err(Ok(error)) => return Err(crate::plugins::runtime_error(error)),
+            Err(Err(error)) => return Err(error.into()),
         };
-        drop(db);
+        drop(writer);
         let dispatch_caller = format!("plugin:{plugin_id}");
         let update = match outcome {
             crate::services::playbacks::ReportOutcome::Applied(update) => *update,
@@ -418,50 +425,51 @@ impl PlaybackSessionsModule {
         let owners = query.owners("list_connections")?;
         let snapshots = registry::list_connections().await;
         let now_ms = playbacks::now_ms().map_err(crate::plugins::runtime_error)?;
-        let db = db.read().await;
-        let (viewer_db_id, users) = crate::plugins::auth::owned_users(&db, &principal, owners)?;
-        let usernames = users
-            .iter()
-            .map(|user| (user.id.as_str(), user.username.as_str()))
-            .collect::<HashMap<_, _>>();
-        let connections =
-            connections::join_owned(&db, viewer_db_id, &owner_ids(&users), snapshots, now_ms)
-                .map_err(crate::plugins::runtime_error)?;
-        let mut result = Vec::with_capacity(connections.len());
-        for connection in connections {
-            let playback = connection
-                .current_session(&db)
-                .map_err(crate::plugins::runtime_error)?
-                .map(|current| PlaybackInfo {
-                    track_id: current.track_public_id,
-                    position_ms: current.playback.position_ms,
-                    effective_position_ms: playbacks::current_position_ms(
-                        &current.playback,
-                        now_ms,
-                    ),
-                    duration_ms: current.playback.duration_ms,
-                    state: current.playback.state,
-                    rate: playbacks::rate_multiple(current.playback.rate_permille),
-                    counts_as_listen: current.playback.counts_as_listen,
+        let result = db.read(|db| {
+            let (viewer_db_id, users) = crate::plugins::auth::owned_users(db, &principal, owners)?;
+            let usernames = users
+                .iter()
+                .map(|user| (user.id.as_str(), user.username.as_str()))
+                .collect::<HashMap<_, _>>();
+            let connections =
+                connections::join_owned(db, viewer_db_id, &owner_ids(&users), snapshots, now_ms)
+                    .map_err(crate::plugins::runtime_error)?;
+            let mut result = Vec::with_capacity(connections.len());
+            for connection in connections {
+                let playback = connection
+                    .current_session(db)
+                    .map_err(crate::plugins::runtime_error)?
+                    .map(|current| PlaybackInfo {
+                        track_id: current.track_public_id,
+                        position_ms: current.playback.position_ms,
+                        effective_position_ms: playbacks::current_position_ms(
+                            &current.playback,
+                            now_ms,
+                        ),
+                        duration_ms: current.playback.duration_ms,
+                        state: current.playback.state,
+                        rate: playbacks::rate_multiple(current.playback.rate_permille),
+                        counts_as_listen: current.playback.counts_as_listen,
+                    });
+                result.push(ConnectionInfo {
+                    playback_id: connection.playback_id().map(str::to_string),
+                    playback,
+                    id: connection.id,
+                    username: usernames
+                        .get(connection.user_id.as_str())
+                        .copied()
+                        .unwrap_or_default()
+                        .to_string(),
+                    user_id: connection.user_id,
+                    session_key: connection.session_key,
+                    client_name: connection.client_name,
+                    supported_commands: connection.supported_commands,
+                    remote_control_degraded: connection.remote_control_degraded,
+                    connected_at_ms: connection.connected_at_ms,
                 });
-            result.push(ConnectionInfo {
-                playback_id: connection.playback_id().map(str::to_string),
-                playback,
-                id: connection.id,
-                username: usernames
-                    .get(connection.user_id.as_str())
-                    .copied()
-                    .unwrap_or_default()
-                    .to_string(),
-                user_id: connection.user_id,
-                session_key: connection.session_key,
-                client_name: connection.client_name,
-                supported_commands: connection.supported_commands,
-                remote_control_degraded: connection.remote_control_degraded,
-                connected_at_ms: connection.connected_at_ms,
-            });
-        }
-        drop(db);
+            }
+            Ok::<_, luau::Error>(result)
+        })?;
         harmony_luau::serializable_to_luau_owned(&result)
     }
 
@@ -515,26 +523,28 @@ impl PlaybackSessionsModule {
             )));
         }
         let now_ms = playbacks::now_ms().map_err(crate::plugins::runtime_error)?;
-        let mut db = db.write_outside_catalog().await;
-        let user_db_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let saved = crate::services::playbacks::save_queue(
-            &mut db,
-            crate::services::playbacks::SaveQueueRequest {
-                principal: &principal,
-                user_db_id,
-                plugin_id: plugin_id.as_str(),
-                client_name: crate::services::auth::sessions::tidy_client_name(Some(
-                    request.client_name,
-                )),
-                track_ids: request.track_ids,
-                current_index: request.current_index,
-                position_ms: request.position_ms.unwrap_or(0),
-                now_ms,
-            },
-        )
-        .map_err(crate::plugins::runtime_error)?;
-        // Still under the write guard, so no later queue change can start a handoff this one
-        // would fail.
+        let mut writer = db.writer().await;
+        let saved = writer.write_outside_catalog(|db| -> anyhow::Result<_> {
+            let user_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+            Ok(crate::services::playbacks::save_queue(
+                db,
+                crate::services::playbacks::SaveQueueRequest {
+                    principal: &principal,
+                    user_db_id,
+                    plugin_id: plugin_id.as_str(),
+                    client_name: crate::services::auth::sessions::tidy_client_name(Some(
+                        request.client_name,
+                    )),
+                    track_ids: request.track_ids,
+                    current_index: request.current_index,
+                    position_ms: request.position_ms.unwrap_or(0),
+                    now_ms,
+                },
+            )
+            .map_err(crate::plugins::runtime_error)?)
+        })?;
+        // Still holding the turn, so no later queue change can start a handoff this one would
+        // fail.
         if let Some(revision) = saved.changed_revision {
             crate::services::remote::handoffs::fail_for_playback_revision(
                 &saved.playback_id,
@@ -542,7 +552,6 @@ impl PlaybackSessionsModule {
             )
             .await;
         }
-        drop(db);
         Ok(saved.playback_id)
     }
 
@@ -560,20 +569,21 @@ impl PlaybackSessionsModule {
         let plugin_id =
             crate::plugins::current_plugin(&vm, &context, "playback_sessions.remove_queue")?;
         let client_name = crate::services::auth::sessions::tidy_client_name(Some(client_name));
-        let mut db = db.write_outside_catalog().await;
-        let user_db_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let deleted = crate::services::playbacks::remove_saved_queue(
-            &mut db,
-            user_db_id,
-            plugin_id.as_str(),
-            client_name.as_deref(),
-        )
-        .map_err(crate::plugins::runtime_error)?;
+        let mut writer = db.writer().await;
+        let deleted = writer.write_outside_catalog(|db| -> anyhow::Result<_> {
+            let user_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+            Ok(crate::services::playbacks::remove_saved_queue(
+                db,
+                user_db_id,
+                plugin_id.as_str(),
+                client_name.as_deref(),
+            )
+            .map_err(crate::plugins::runtime_error)?)
+        })?;
         let Some(deleted) = deleted else {
             return Ok(false);
         };
         deleted.finish().await;
-        drop(db);
         Ok(true)
     }
 
@@ -586,11 +596,11 @@ impl PlaybackSessionsModule {
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::Value> {
         let now_ms = playbacks::now_ms().map_err(crate::plugins::runtime_error)?;
-        let db = db.read().await;
-        let user_db_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let latest = crate::services::playbacks::latest_playable(&db, user_db_id, now_ms)
-            .map_err(crate::plugins::runtime_error)?;
-        drop(db);
+        let latest = db.read(|db| {
+            let user_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+            crate::services::playbacks::latest_playable(db, user_db_id, now_ms)
+                .map_err(crate::plugins::runtime_error)
+        })?;
         let Some(latest) = latest else {
             return Ok(luau::Value::Nil);
         };
@@ -624,7 +634,7 @@ impl PlaybackSessionsModule {
                 "connection_id must be a non-empty string",
             ));
         }
-        crate::plugins::auth::require_user_db_id(&principal, &*db.read().await)?;
+        db.read(|db| crate::plugins::auth::require_user_db_id(&principal, db))?;
         control::send(
             Controller::User(&principal.user_public_id),
             connection_id,
@@ -660,16 +670,17 @@ async fn list_active_playbacks(
 ) -> luau::runtime::Result<luau::Value> {
     let snapshots = registry::list_connections().await;
     let now_ms = playbacks::now_ms().map_err(crate::plugins::runtime_error)?;
-    let db = db.read().await;
     let all_users = matches!(owners, owners::Owners::All);
-    let (viewer_db_id, users) = crate::plugins::auth::owned_users(&db, &principal, owners)?;
-    let connections =
-        connections::join_owned(&db, viewer_db_id, &owner_ids(&users), snapshots, now_ms)
-            .map_err(crate::plugins::runtime_error)?;
-    let active =
-        crate::services::playbacks::list_active(&db, &principal, &users, all_users, now_ms)
-            .map_err(crate::plugins::runtime_error)?;
-    drop(db);
+    let (connections, active) = db.read(|db| {
+        let (viewer_db_id, users) = crate::plugins::auth::owned_users(db, &principal, owners)?;
+        let connections =
+            connections::join_owned(db, viewer_db_id, &owner_ids(&users), snapshots, now_ms)
+                .map_err(crate::plugins::runtime_error)?;
+        let active =
+            crate::services::playbacks::list_active(db, &principal, &users, all_users, now_ms)
+                .map_err(crate::plugins::runtime_error)?;
+        Ok::<_, luau::Error>((connections, active))
+    })?;
     let result = active
         .into_iter()
         .map(|active| {

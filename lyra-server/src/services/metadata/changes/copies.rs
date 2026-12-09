@@ -6,10 +6,9 @@
 //! Curating a track's copies and the merges suggested between releases: choosing a track's
 //! primary source, splitting a copy off, and dismissing a suggestion.
 
-use agdb::{
-    DbAnyTransactionMut,
-    DbId,
-};
+use lyra_db::DbAccessMut;
+
+use agdb::DbId;
 use lyra_db::DbAccess;
 
 use super::{
@@ -100,7 +99,7 @@ pub(super) fn preview_set_primary(
 }
 
 pub(super) fn apply_set_primary(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     context: &ChangeContext,
     track_id: &str,
     source_id: Option<&str>,
@@ -124,7 +123,7 @@ pub(super) fn preview_split(
 }
 
 pub(super) fn apply_split(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     context: &ChangeContext,
     track_id: &str,
     source_id: &str,
@@ -166,7 +165,7 @@ pub(super) fn preview_dismiss(
 }
 
 pub(super) fn apply_dismiss(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     context: &ChangeContext,
     release_ids: &[String],
 ) -> Result<(), ChangeError> {
@@ -185,7 +184,7 @@ pub(super) fn preview_restore(
 }
 
 pub(super) fn apply_restore(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     context: &ChangeContext,
     release_ids: &[String],
 ) -> Result<bool, ChangeError> {

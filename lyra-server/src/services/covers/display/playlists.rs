@@ -3,10 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 
 use super::{
     CoverFilter,
@@ -21,7 +20,7 @@ use lyra_db::covers::display::{
 
 /// A playlist's cover: the one its owner uploaded, else its generated display cover.
 pub(crate) fn cover_for_playlist(
-    db: &DbAny,
+    db: &impl DbAccess,
     filter: &CoverFilter<'_>,
     playlist: &lyra_db::Playlist,
 ) -> anyhow::Result<Option<ResolvedCover>> {
@@ -39,7 +38,7 @@ pub(crate) fn cover_for_playlist(
 /// winner — a playlist's identity is its curation, not aggregate listening.
 /// When the filter rejects the stored winner, the next source it lets through stands in.
 pub(crate) fn generated_cover_for_playlist(
-    db: &DbAny,
+    db: &impl DbAccess,
     filter: &CoverFilter<'_>,
     playlist: &lyra_db::Playlist,
 ) -> anyhow::Result<Option<ResolvedCover>> {
@@ -76,6 +75,7 @@ pub(crate) fn generated_cover_for_playlist(
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccessMut;
     use std::collections::HashSet;
 
     use super::*;
@@ -94,31 +94,33 @@ mod tests {
         new_test_db,
     };
 
-    fn covered_track(db: &mut DbAny, title: &str) -> anyhow::Result<(DbId, DbId)> {
+    fn covered_track(db: &mut impl DbAccessMut, title: &str) -> anyhow::Result<(DbId, DbId)> {
         let release = insert_release(db, title)?;
         let track = insert_track(db, title)?;
         lyra_db::fixtures::link_track(db, release, track)?;
-        db.transaction_mut(|t| {
-            lyra_db::covers::upsert(
-                t,
-                release,
-                lyra_db::covers::CoverSource::Local,
-                lyra_db::Cover {
-                    db_id: None,
-                    id: title.to_string(),
-                    path: crate::services::testing::existing_cover_path(),
-                    mime_type: "image/jpeg".to_string(),
-                    hash: "a".repeat(64),
-                    blurhash: None,
-                    provider_id: None,
-                },
-            )
-        })?;
+        lyra_db::covers::upsert(
+            db,
+            release,
+            lyra_db::covers::CoverSource::Local,
+            lyra_db::Cover {
+                db_id: None,
+                id: title.to_string(),
+                path: crate::services::testing::existing_cover_path(),
+                mime_type: "image/jpeg".to_string(),
+                hash: "a".repeat(64),
+                blurhash: None,
+                provider_id: None,
+            },
+        )?;
         Ok((release, track))
     }
 
     /// A private playlist of `owner` holding `tracks`, with its display cover synced.
-    fn playlist(db: &mut DbAny, owner: DbId, tracks: &[DbId]) -> anyhow::Result<lyra_db::Playlist> {
+    fn playlist(
+        db: &mut impl DbAccessMut,
+        owner: DbId,
+        tracks: &[DbId],
+    ) -> anyhow::Result<lyra_db::Playlist> {
         let playlist_db_id = lyra_db::playlists::create(
             db,
             &lyra_db::Playlist {
@@ -133,9 +135,10 @@ mod tests {
                 created_request_id: None,
             },
             owner,
+            &[],
         )?;
         for track in tracks {
-            db.transaction_mut(|t| lyra_db::playlists::add_track(t, playlist_db_id, *track))?;
+            lyra_db::playlists::add_track(db, playlist_db_id, *track)?;
         }
         db_display::sync_playlist_cover(db, playlist_db_id)?;
         Ok(lyra_db::playlists::get_by_id(db, playlist_db_id)?.expect("playlist exists"))

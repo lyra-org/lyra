@@ -567,17 +567,17 @@ pub(crate) async fn set_http_hosts(manifest: &harmony_core::plugin::PluginManife
         .iter()
         .any(|entry| matches!(entry, HostEntry::Named(_)))
     {
-        let db = crate::services::STATE.db.read().await;
-        crate::services::settings::plugins::load_stored_values(&db, &manifest.id).unwrap_or_else(
-            |error| {
+        crate::services::STATE
+            .db
+            .read(|db| crate::services::settings::plugins::load_stored_values(db, &manifest.id))
+            .unwrap_or_else(|error| {
                 tracing::warn!(
                     plugin_id = %manifest.id,
                     error = %format!("{error:#}"),
                     "could not read the settings naming the plugin's HTTP hosts"
                 );
                 Default::default()
-            },
-        )
+            })
     } else {
         Default::default()
     };

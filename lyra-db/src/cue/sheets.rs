@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use agdb::{
     CountComparison,
     DbElement,
@@ -39,7 +41,7 @@ fn find_sheet_id_by_identity(db: &impl DbAccess, identity: &str) -> anyhow::Resu
 }
 
 pub fn upsert(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     cue_entry_id: DbId,
     source_hash: &str,
 ) -> anyhow::Result<DbId> {

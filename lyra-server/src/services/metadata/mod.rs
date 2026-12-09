@@ -472,14 +472,10 @@ pub(crate) fn skip_reason_summary(reason: &SkipReason) -> String {
 pub(crate) async fn load_mapping_config(
     db: &lyra_db::DbAsync,
 ) -> anyhow::Result<MetadataMappingConfig> {
-    {
-        let db_read = db.read().await;
-        if let Some(cfg) = lyra_db::metadata::mapping_config::get(&db_read)? {
-            return Ok(cfg);
-        }
+    if let Some(cfg) = db.read(|db| lyra_db::metadata::mapping_config::get(db))? {
+        return Ok(cfg);
     }
-    let mut db_write = db.write().await;
-    mapping::ensure_config(&mut db_write)
+    db.write(|db| mapping::ensure_config(db)).await
 }
 
 /// The audio entry each stored cue track plays, by cue entry and track number, as

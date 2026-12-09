@@ -3,15 +3,14 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::{
     BTreeMap,
     HashMap,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 #[cfg(feature = "docgen")]
 use aide::transform::TransformOperation;
 use axum::{
@@ -1347,12 +1346,10 @@ async fn load_settings_response(
     plugin_id: String,
     schema: Schema,
 ) -> Result<Json<PluginSettingsResponse>, AppError> {
-    let stored = settings_service::load_validated_stored_values(
-        &*STATE.db.read().await,
-        &plugin_id,
-        &schema,
-    )
-    .map_err(map_settings_state_error)?;
+    let stored = STATE
+        .db
+        .read(|db| settings_service::load_validated_stored_values(db, &plugin_id, &schema))
+        .map_err(map_settings_state_error)?;
     let groups = schema
         .groups
         .iter()
@@ -1380,7 +1377,7 @@ impl SettingsTarget {
 
 fn build_status(
     registry: &Registry,
-    db: &DbAny,
+    db: &impl DbAccess,
     plugin_id: &str,
     target: SettingsTarget,
 ) -> PluginSettingsStatus {
@@ -1445,14 +1442,14 @@ async fn list_plugins(headers: HeaderMap) -> Result<Json<Vec<PluginResponse>>, A
     ))
 }
 
-/// Whose settings a listing reports, resolved under the guard that reads them.
+/// Whose settings a listing reports, resolved in the read that reads them.
 enum SettingsOwner<'a> {
     Server,
     User(&'a Principal),
 }
 
 impl SettingsOwner<'_> {
-    fn resolve(&self, db: &DbAny) -> Result<SettingsTarget, AppError> {
+    fn resolve(&self, db: &impl DbAccess) -> Result<SettingsTarget, AppError> {
         match self {
             Self::Server => Ok(SettingsTarget::Server),
             Self::User(principal) => Ok(SettingsTarget::User(principal.require(db)?)),
@@ -1467,22 +1464,24 @@ async fn collect_settings_entries(
     let registry = plugin_settings_registry::settings_registry()
         .read_owned()
         .await;
-    let db = STATE.db.read().await;
-    let target = owner.resolve(&db)?;
-
-    Ok(manifests
-        .as_ref()
-        .iter()
-        .filter_map(|manifest| {
-            let status = build_status(&registry, &db, &manifest.id, target);
-            (!matches!(status, PluginSettingsStatus::NotDeclared)).then(|| PluginSettingsEntry {
-                plugin_id: manifest.id.clone(),
-                name: manifest.name.clone(),
-                version: manifest.version.to_string(),
-                status,
+    STATE.db.read(|db| {
+        let target = owner.resolve(db)?;
+        Ok(manifests
+            .as_ref()
+            .iter()
+            .filter_map(|manifest| {
+                let status = build_status(&registry, db, &manifest.id, target);
+                (!matches!(status, PluginSettingsStatus::NotDeclared)).then(|| {
+                    PluginSettingsEntry {
+                        plugin_id: manifest.id.clone(),
+                        name: manifest.name.clone(),
+                        version: manifest.version.to_string(),
+                        status,
+                    }
+                })
             })
-        })
-        .collect())
+            .collect())
+    })
 }
 
 async fn list_all_settings(headers: HeaderMap) -> Result<Json<Vec<PluginSettingsEntry>>, AppError> {
@@ -1788,7 +1787,12 @@ async fn update_settings(
     let schema = load_registered_schema(&plugin_id, SettingsScope::Global).await?;
     let changes = settings_service::validate_updates(&schema, &request.values)
         .map_err(|error| AppError::bad_request(error.to_string()))?;
-    settings_service::apply_updates(&mut *STATE.db.write().await, &plugin_id, &schema, &changes)
+    STATE
+        .db
+        .write_outside_catalog(|db| {
+            settings_service::apply_updates(db, &plugin_id, &schema, &changes)
+        })
+        .await
         .map_err(map_settings_state_error)?;
 
     load_settings_response(plugin_id, schema).await
@@ -1799,7 +1803,10 @@ async fn delete_settings(
     Path(plugin_id): Path<String>,
 ) -> Result<(), AppError> {
     let _principal = require_manage_plugins(bearer_credential(&headers)).await?;
-    settings_service::clear_stored_values(&mut *STATE.db.write().await, &plugin_id)?;
+    STATE
+        .db
+        .write_outside_catalog(|db| settings_service::clear_stored_values(db, &plugin_id))
+        .await?;
     Ok(())
 }
 
@@ -1808,15 +1815,15 @@ async fn load_user_settings_response(
     principal: &Principal,
     schema: Schema,
 ) -> Result<Json<PluginSettingsResponse>, AppError> {
-    let db = STATE.db.read().await;
-    let stored = settings_service::load_validated_user_stored_values(
-        &db,
-        principal.require(&db)?,
-        &plugin_id,
-        &schema,
-    )
-    .map_err(map_settings_state_error)?;
-    drop(db);
+    let stored = STATE.db.read(|db| {
+        settings_service::load_validated_user_stored_values(
+            db,
+            principal.require(db)?,
+            &plugin_id,
+            &schema,
+        )
+        .map_err(map_settings_state_error)
+    })?;
     let groups = schema
         .groups
         .iter()
@@ -1844,12 +1851,14 @@ async fn update_user_settings(
     let schema = load_registered_schema(&plugin_id, SettingsScope::User).await?;
     let changes = settings_service::validate_updates(&schema, &request.values)
         .map_err(|error| AppError::bad_request(error.to_string()))?;
-    {
-        let mut db = STATE.db.write().await;
-        let user_db_id = principal.require(&db)?;
-        settings_service::apply_user_updates(&mut db, user_db_id, &plugin_id, &schema, &changes)
-            .map_err(map_settings_state_error)?;
-    }
+    STATE
+        .db
+        .write_outside_catalog(|db| -> Result<_, AppError> {
+            let user_db_id = principal.require(db)?;
+            settings_service::apply_user_updates(db, user_db_id, &plugin_id, &schema, &changes)
+                .map_err(map_settings_state_error)
+        })
+        .await?;
 
     load_user_settings_response(plugin_id, &principal, schema).await
 }
@@ -1859,10 +1868,14 @@ async fn delete_user_settings(
     Path(plugin_id): Path<String>,
 ) -> Result<(), AppError> {
     let principal = require_authenticated(bearer_credential(&headers)).await?;
-    let mut db = STATE.db.write().await;
-    let user_db_id = principal.require(&db)?;
-    settings_service::clear_user_stored_values(&mut db, user_db_id, &plugin_id)?;
-    Ok(())
+    STATE
+        .db
+        .write_outside_catalog(|db| -> Result<_, AppError> {
+            let user_db_id = principal.require(db)?;
+            settings_service::clear_user_stored_values(db, user_db_id, &plugin_id)?;
+            Ok(())
+        })
+        .await
 }
 
 #[cfg(feature = "docgen")]
@@ -2952,27 +2965,31 @@ mod tests {
     }
 
     async fn user_with(permissions: Vec<Permission>) -> anyhow::Result<agdb::DbId> {
-        let mut db = STATE.db.write().await;
-        lyra_db::roles::ensure_builtin_roles(&mut db)?;
-        let user = User {
-            db_id: None,
-            id: nanoid(),
-            username: format!("plugin-route-test-{}", nanoid()),
-            password: "unused".to_string(),
-        };
-        let user_db_id = lyra_db::users::create(&mut db, &user)?;
-        let role_name = format!("plugin-route-test-{}", nanoid());
-        lyra_db::roles::create(
-            &mut db,
-            &Role {
-                db_id: None,
-                id: nanoid(),
-                name: role_name.clone(),
-                permissions,
-            },
-        )?;
-        lyra_db::roles::ensure_user_has_role(&mut db, user_db_id, &role_name)?;
-        Ok(user_db_id)
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user = User {
+                    db_id: None,
+                    id: nanoid(),
+                    username: format!("plugin-route-test-{}", nanoid()),
+                    password: "unused".to_string(),
+                };
+                let user_db_id = lyra_db::users::create(db, &user)?;
+                let role_name = format!("plugin-route-test-{}", nanoid());
+                lyra_db::roles::create(
+                    db,
+                    &Role {
+                        db_id: None,
+                        id: nanoid(),
+                        name: role_name.clone(),
+                        permissions,
+                    },
+                )?;
+                lyra_db::roles::ensure_user_has_role(db, user_db_id, &role_name)?;
+                Ok(user_db_id)
+            })
+            .await
     }
 
     fn bearer_headers(token: &str) -> HeaderMap {
@@ -3044,41 +3061,48 @@ mod tests {
         let _runtime_guard = runtime_test_lock().await;
         let _test_dir = initialize_auth_test_runtime().await?;
         let headers = manage_plugins_headers().await?;
-        lyra_db::plugin_repositories::create(
-            &mut *STATE.db.write().await,
-            &lyra_db::plugin_repositories::PluginRepository {
-                db_id: None,
-                id: "catalog".into(),
-                origin: "https://github.com/o/r".into(),
-                name: "Catalog".into(),
-                description: String::new(),
-                git_ref: None,
-                resolved_ref: Some("main".into()),
-                commit: Some("a".repeat(40)),
-                refreshed_at_ms: Some(1_000),
-            },
-            &[lyra_db::plugin_repositories::PluginRepositoryEntry {
-                db_id: None,
-                plugin_id: "foo".into(),
-                subpath: Some("plugins/foo".into()),
-                source_origin: None,
-                version: Some("1.0.0".into()),
-                name: Some("Foo".into()),
-                description: Some("Does foo".into()),
-                commit: Some("b".repeat(40)),
-                manifest_digest: Some("d".repeat(64)),
-                scopes: Some(vec!["lyra.metadata".into()]),
-                scope_reasons: Some(vec![lyra_db::plugin_repositories::PluginScopeReason {
-                    scope: "lyra.metadata".into(),
-                    reason: "Adds details.".into(),
-                }]),
-                scope_grants: None,
-                dependencies: None,
-                position: None,
-                requires: None,
-                error: None,
-            }],
-        )?;
+        STATE
+            .db
+            .write(|db| {
+                lyra_db::plugin_repositories::create(
+                    db,
+                    &lyra_db::plugin_repositories::PluginRepository {
+                        db_id: None,
+                        id: "catalog".into(),
+                        origin: "https://github.com/o/r".into(),
+                        name: "Catalog".into(),
+                        description: String::new(),
+                        git_ref: None,
+                        resolved_ref: Some("main".into()),
+                        commit: Some("a".repeat(40)),
+                        refreshed_at_ms: Some(1_000),
+                    },
+                    &[lyra_db::plugin_repositories::PluginRepositoryEntry {
+                        db_id: None,
+                        plugin_id: "foo".into(),
+                        subpath: Some("plugins/foo".into()),
+                        source_origin: None,
+                        version: Some("1.0.0".into()),
+                        name: Some("Foo".into()),
+                        description: Some("Does foo".into()),
+                        commit: Some("b".repeat(40)),
+                        manifest_digest: Some("d".repeat(64)),
+                        scopes: Some(vec!["lyra.metadata".into()]),
+                        scope_reasons: Some(vec![
+                            lyra_db::plugin_repositories::PluginScopeReason {
+                                scope: "lyra.metadata".into(),
+                                reason: "Adds details.".into(),
+                            },
+                        ]),
+                        scope_grants: None,
+                        dependencies: None,
+                        position: None,
+                        requires: None,
+                        error: None,
+                    }],
+                )
+            })
+            .await?;
         let inc = |values: &[&str]| {
             Query(PluginRepositoryQuery {
                 inc: Some(values.iter().map(ToString::to_string).collect()),

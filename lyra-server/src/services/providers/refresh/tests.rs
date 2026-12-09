@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::sync::Arc;
 
 use lyra_db::{
@@ -68,7 +73,10 @@ async fn register_release_refresher(
     provider_id: &str,
     handler: crate::services::plugin_dispatch::PluginCallbackHandle,
 ) -> anyhow::Result<()> {
-    lyra_db::providers::register(&mut *STATE.db.write().await, provider_id)?;
+    STATE
+        .db
+        .write(|db| lyra_db::providers::register(db, provider_id))
+        .await?;
     let registry = provider_registry();
     let mut registry = registry.write().await;
     registry.register(
@@ -96,24 +104,26 @@ async fn a_release_context_that_cant_be_built_settles_its_units_and_persists_the
     let dispatch = FakePluginDispatch::install();
     let handler = dispatch.add(FakeResponse::Value(serde_json::Value::Null));
     register_release_refresher("unbuildable", handler).await?;
-    let (library, release) = {
-        let mut db = STATE.db.write().await;
-        let library = insert_library(&mut db, "Unbuildable", "/unbuildable")?;
-        let release = insert_release(&mut db, "Unbuildable")?;
-        connect(&mut db, library, release)?;
-        let track = lyra_db::fixtures::insert_track(&mut db, "Malformed")?;
-        lyra_db::fixtures::link_track(&mut db, release, track)?;
-        db.exec_mut(
-            agdb::QueryBuilder::remove()
-                .values("track_title")
-                .ids(track)
-                .query(),
-        )?;
-        (
-            lyra_db::libraries::get_by_id(&db, library)?.expect("library"),
-            release,
-        )
-    };
+    let (library, release) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Unbuildable", "/unbuildable")?;
+            let release = insert_release(db, "Unbuildable")?;
+            connect(db, library, release)?;
+            let track = lyra_db::fixtures::insert_track(db, "Malformed")?;
+            lyra_db::fixtures::link_track(db, release, track)?;
+            db.exec_mut(
+                agdb::QueryBuilder::remove()
+                    .values("track_title")
+                    .ids(track)
+                    .query(),
+            )?;
+            Ok((
+                lyra_db::libraries::get_by_id(db, library)?.expect("library"),
+                release,
+            ))
+        })
+        .await?;
     let progress = crate::services::libraries::begin_test_run(&library).await;
     progress
         .add_stage_total(SyncStageKey::ProviderRefresh, 1, SyncTotalState::Final)
@@ -132,7 +142,7 @@ async fn a_release_context_that_cant_be_built_settles_its_units_and_persists_the
         ),
     )
     .await
-    .expect("settling must not wait on the read guard of the failed build");
+    .expect("settling must not wait on the failed build");
 
     assert!(result.is_err());
     assert!(dispatch.calls(handler).is_empty());
@@ -160,17 +170,19 @@ async fn a_release_gone_between_providers_settles_the_scans_remaining_units() ->
     register_release_refresher("first", first).await?;
     register_release_refresher("second", second).await?;
     register_release_refresher("third", third).await?;
-    let (library, release, public_id) = {
-        let mut db = STATE.db.write().await;
-        let library = insert_library(&mut db, "Vanishing", "/vanishing")?;
-        let release = insert_release(&mut db, "Vanishing")?;
-        connect(&mut db, library, release)?;
-        (
-            lyra_db::libraries::get_by_id(&db, library)?.expect("library"),
-            release,
-            lyra_db::lookup::find_id_by_db_id(&*db, release)?,
-        )
-    };
+    let (library, release, public_id) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Vanishing", "/vanishing")?;
+            let release = insert_release(db, "Vanishing")?;
+            connect(db, library, release)?;
+            Ok((
+                lyra_db::libraries::get_by_id(db, library)?.expect("library"),
+                release,
+                lyra_db::lookup::find_id_by_db_id(db, release)?,
+            ))
+        })
+        .await?;
     let progress = crate::services::libraries::begin_test_run(&library).await;
     progress
         .add_stage_total(SyncStageKey::ProviderRefresh, 3, SyncTotalState::Final)
@@ -190,9 +202,8 @@ async fn a_release_gone_between_providers_settles_the_scans_remaining_units() ->
     dispatch.wait_for_calls(first, 1).await;
     STATE
         .db
-        .write()
-        .await
-        .exec_mut(agdb::QueryBuilder::remove().ids(release).query())?;
+        .write(|db| db.exec_mut(agdb::QueryBuilder::remove().ids(release).query()))
+        .await?;
     gate.add_permits(1);
 
     scan.await?.map_err(|err| err.into_anyhow())?;
@@ -227,15 +238,17 @@ async fn a_release_merged_away_between_providers_is_passed_over() -> anyhow::Res
     let second = dispatch.add(FakeResponse::Value(serde_json::Value::Null));
     register_release_refresher("first", first).await?;
     register_release_refresher("second", second).await?;
-    let library = {
-        let mut db = STATE.db.write().await;
-        let library = insert_library(&mut db, "Library", "/library")?;
-        for title in ["One", "Two"] {
-            let release = insert_release(&mut db, title)?;
-            connect(&mut db, library, release)?;
-        }
-        library
-    };
+    let library = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Library", "/library")?;
+            for title in ["One", "Two"] {
+                let release = insert_release(db, title)?;
+                connect(db, library, release)?;
+            }
+            Ok(library)
+        })
+        .await?;
 
     let refresh = tokio::spawn(async move {
         let options = LibraryRefreshOptions {
@@ -256,12 +269,15 @@ async fn a_release_merged_away_between_providers_is_passed_over() -> anyhow::Res
     gate.add_permits(1);
     dispatch.wait_for_calls(first, 2).await;
     let first_calls = called_ids(&dispatch, first);
-    {
-        let mut db = STATE.db.write().await;
-        let gone =
-            lyra_db::lookup::find_node_id_by_id(&*db, &first_calls[0])?.expect("release exists");
-        db.exec_mut(agdb::QueryBuilder::remove().ids(gone).query())?;
-    }
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let gone =
+                lyra_db::lookup::find_node_id_by_id(db, &first_calls[0])?.expect("release exists");
+            db.exec_mut(agdb::QueryBuilder::remove().ids(gone).query())?;
+            Ok(())
+        })
+        .await?;
     gate.add_permits(1);
 
     let refreshed = refresh.await?.map_err(|err| err.into_anyhow())?;
@@ -282,13 +298,15 @@ async fn a_scan_refresh_of_a_release_whose_id_went_to_another_node_calls_no_prov
     let dispatch = FakePluginDispatch::install();
     let handler = dispatch.add(FakeResponse::Value(serde_json::Value::Null));
     register_release_refresher("reused-id", handler).await?;
-    let (library, release) = {
-        let mut db = STATE.db.write().await;
-        let library = insert_library(&mut db, "Reused", "/reused-id")?;
-        let release = insert_release(&mut db, "Newcomer")?;
-        connect(&mut db, library, release)?;
-        (library, release)
-    };
+    let (library, release) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Reused", "/reused-id")?;
+            let release = insert_release(db, "Newcomer")?;
+            connect(db, library, release)?;
+            Ok((library, release))
+        })
+        .await?;
 
     let refreshed = super::library::refresh_release_metadata_for_scan(
         library,
@@ -313,13 +331,15 @@ async fn a_scan_refresh_of_a_release_whose_id_went_to_another_node_calls_no_prov
 async fn a_refresh_syncs_covers_even_when_no_provider_refreshed_a_release() -> anyhow::Result<()> {
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
-    let library = {
-        let mut db = STATE.db.write().await;
-        let library_id = insert_library(&mut db, "Covers", "/covers-library")?;
-        let release = insert_release(&mut db, "Release")?;
-        connect(&mut db, library_id, release)?;
-        lyra_db::libraries::get_by_id(&db, library_id)?.expect("library")
-    };
+    let library = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library_id = insert_library(db, "Covers", "/covers-library")?;
+            let release = insert_release(db, "Release")?;
+            connect(db, library_id, release)?;
+            Ok(lyra_db::libraries::get_by_id(db, library_id)?.expect("library"))
+        })
+        .await?;
     let progress = crate::services::libraries::begin_test_run(&library).await;
     let options = LibraryRefreshOptions {
         covers: CoverSyncOptions::default(),
@@ -348,7 +368,7 @@ async fn a_refresh_syncs_covers_even_when_no_provider_refreshed_a_release() -> a
 }
 
 fn listed(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     artist_id: agdb::DbId,
 ) -> anyhow::Result<super::artist_covers::ListedArtist> {
     let artist = lyra_db::artists::get_by_id(db, artist_id)?.expect("artist");
@@ -358,9 +378,13 @@ fn listed(
 }
 
 async fn empty_test_library(name: &str) -> anyhow::Result<lyra_db::Library> {
-    let mut db = STATE.db.write().await;
-    let library_id = insert_library(&mut db, name, &format!("/{name}"))?;
-    Ok(lyra_db::libraries::get_by_id(&db, library_id)?.expect("library"))
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library_id = insert_library(db, name, &format!("/{name}"))?;
+            Ok(lyra_db::libraries::get_by_id(db, library_id)?.expect("library"))
+        })
+        .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -375,39 +399,41 @@ async fn the_artist_pass_skips_gone_or_replaced_artists_and_runs_on_past_a_failu
             FakeResponse::Value(serde_json::Value::Null),
         )
         .await?;
-    let artists = {
-        let mut db = STATE.db.write().await;
-        let first = insert_artist(&mut db, "First")?;
-        let unreadable = db
-            .exec_mut(
-                agdb::QueryBuilder::insert()
-                    .nodes()
-                    .values([[("db_element_id", "Artist").into()]])
-                    .query(),
-            )?
-            .ids()[0];
-        let merged = insert_artist(&mut db, "Merged")?;
-        let merged = listed(&db, merged)?;
-        db.exec_mut(agdb::QueryBuilder::remove().ids(merged.db_id).query())?;
-        let newcomer = insert_artist(&mut db, "Newcomer")?;
-        assert_eq!(newcomer, merged.db_id, "agdb reuses the merged artist's id");
-        let gone = insert_artist(&mut db, "Gone")?;
-        let gone = listed(&db, gone)?;
-        let last = insert_artist(&mut db, "Last")?;
-        // Removed last, so no insert reuses its id.
-        db.exec_mut(agdb::QueryBuilder::remove().ids(gone.db_id).query())?;
-        vec![
-            listed(&db, first)?,
-            super::artist_covers::ListedArtist {
-                db_id: unreadable,
-                id: "unreadable".to_string(),
-                artist_name: "Unreadable".to_string(),
-            },
-            merged,
-            gone,
-            listed(&db, last)?,
-        ]
-    };
+    let artists = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let first = insert_artist(db, "First")?;
+            let unreadable = db
+                .exec_mut(
+                    agdb::QueryBuilder::insert()
+                        .nodes()
+                        .values([[("db_element_id", "Artist").into()]])
+                        .query(),
+                )?
+                .ids()[0];
+            let merged = insert_artist(db, "Merged")?;
+            let merged = listed(db, merged)?;
+            db.exec_mut(agdb::QueryBuilder::remove().ids(merged.db_id).query())?;
+            let newcomer = insert_artist(db, "Newcomer")?;
+            assert_eq!(newcomer, merged.db_id, "agdb reuses the merged artist's id");
+            let gone = insert_artist(db, "Gone")?;
+            let gone = listed(db, gone)?;
+            let last = insert_artist(db, "Last")?;
+            // Removed last, so no insert reuses its id.
+            db.exec_mut(agdb::QueryBuilder::remove().ids(gone.db_id).query())?;
+            Ok(vec![
+                listed(db, first)?,
+                super::artist_covers::ListedArtist {
+                    db_id: unreadable,
+                    id: "unreadable".to_string(),
+                    artist_name: "Unreadable".to_string(),
+                },
+                merged,
+                gone,
+                listed(db, last)?,
+            ])
+        })
+        .await?;
     let library = empty_test_library("artist-pass").await?;
     let progress = crate::services::libraries::begin_test_run(&library).await;
     let covers_root = tempfile::tempdir()?;
@@ -455,7 +481,10 @@ async fn the_pass_refreshes_the_artists_it_fetches_a_cover_for_with_their_cover_
         .await?;
     let refresher = dispatch.add(FakeResponse::Value(serde_json::Value::Null));
     let coverless = dispatch.add(FakeResponse::Value(serde_json::Value::Null));
-    lyra_db::providers::register(&mut *STATE.db.write().await, "coverless")?;
+    STATE
+        .db
+        .write(|db| lyra_db::providers::register(db, "coverless"))
+        .await?;
     {
         let registry = provider_registry();
         let mut registry = registry.write().await;
@@ -473,12 +502,12 @@ async fn the_pass_refreshes_the_artists_it_fetches_a_cover_for_with_their_cover_
     std::fs::create_dir_all(&uploads)?;
     let upload = uploads.join("covered.jpg");
     std::fs::write(&upload, b"cover")?;
-    let artists = {
-        let mut db = STATE.db.write().await;
-        let covered = insert_artist(&mut db, "Covered")?;
-        db.transaction_mut(|t| {
+    let artists = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let covered = insert_artist(db, "Covered")?;
             lyra_db::covers::upsert(
-                t,
+                db,
                 covered,
                 lyra_db::covers::CoverSource::Manual,
                 lyra_db::Cover {
@@ -490,11 +519,11 @@ async fn the_pass_refreshes_the_artists_it_fetches_a_cover_for_with_their_cover_
                     blurhash: None,
                     provider_id: None,
                 },
-            )
-        })?;
-        let bare = insert_artist(&mut db, "Bare")?;
-        vec![listed(&db, covered)?, listed(&db, bare)?]
-    };
+            )?;
+            let bare = insert_artist(db, "Bare")?;
+            Ok(vec![listed(db, covered)?, listed(db, bare)?])
+        })
+        .await?;
     let covers_root = tempfile::tempdir()?;
 
     super::artist_covers::sync_artist_covers(
@@ -539,11 +568,13 @@ async fn a_run_cancelled_during_an_artists_refresh_fetches_no_cover() -> anyhow:
         EntityType::Artist,
         refresher,
     );
-    let artist = {
-        let mut db = STATE.db.write().await;
-        let artist = insert_artist(&mut db, "Artist")?;
-        listed(&db, artist)?
-    };
+    let artist = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let artist = insert_artist(db, "Artist")?;
+            listed(db, artist)
+        })
+        .await?;
     let library = empty_test_library("cancelled-refresh-pass").await?;
     let progress = crate::services::libraries::begin_test_run(&library).await;
     let covers_root = tempfile::tempdir()?;
@@ -590,11 +621,13 @@ async fn the_artist_pass_stops_when_the_run_is_cancelled() -> anyhow::Result<()>
             FakeResponse::Value(serde_json::Value::Null),
         )
         .await?;
-    let artist = {
-        let mut db = STATE.db.write().await;
-        let artist = insert_artist(&mut db, "Artist")?;
-        listed(&db, artist)?
-    };
+    let artist = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let artist = insert_artist(db, "Artist")?;
+            listed(db, artist)
+        })
+        .await?;
     let library = empty_test_library("cancelled-artist-pass").await?;
     let progress = crate::services::libraries::begin_test_run(&library).await;
     crate::services::libraries::cancel_sync_run(progress.run_id()).await?;
@@ -636,11 +669,13 @@ async fn a_run_cancelled_during_the_last_artist_ends_cancelled() -> anyhow::Resu
             ),
         )
         .await?;
-    let artist = {
-        let mut db = STATE.db.write().await;
-        let artist = insert_artist(&mut db, "Artist")?;
-        listed(&db, artist)?
-    };
+    let artist = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let artist = insert_artist(db, "Artist")?;
+            listed(db, artist)
+        })
+        .await?;
     let library = empty_test_library("held-artist-pass").await?;
     let progress = crate::services::libraries::begin_test_run(&library).await;
     let covers_root = tempfile::tempdir()?;
@@ -686,19 +721,21 @@ async fn a_library_refresh_passes_its_track_only_artists() -> anyhow::Result<()>
             FakeResponse::Value(serde_json::Value::Null),
         )
         .await?;
-    let library = {
-        let mut db = STATE.db.write().await;
-        let library_id = insert_library(&mut db, "Artists", "/artists-library")?;
-        let release = insert_release(&mut db, "Release")?;
-        connect(&mut db, library_id, release)?;
-        let track = lyra_db::fixtures::insert_track(&mut db, "Track")?;
-        lyra_db::fixtures::link_track(&mut db, release, track)?;
-        let main = insert_artist(&mut db, "Main")?;
-        let featured = insert_artist(&mut db, "Featured")?;
-        lyra_db::test_db::connect_artist(&mut db, release, main)?;
-        lyra_db::test_db::connect_artist(&mut db, track, featured)?;
-        lyra_db::libraries::get_by_id(&db, library_id)?.expect("library")
-    };
+    let library = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library_id = insert_library(db, "Artists", "/artists-library")?;
+            let release = insert_release(db, "Release")?;
+            connect(db, library_id, release)?;
+            let track = lyra_db::fixtures::insert_track(db, "Track")?;
+            lyra_db::fixtures::link_track(db, release, track)?;
+            let main = insert_artist(db, "Main")?;
+            let featured = insert_artist(db, "Featured")?;
+            lyra_db::test_db::connect_artist(db, release, main)?;
+            lyra_db::test_db::connect_artist(db, track, featured)?;
+            Ok(lyra_db::libraries::get_by_id(db, library_id)?.expect("library"))
+        })
+        .await?;
     let progress = crate::services::libraries::begin_test_run(&library).await;
     let options = LibraryRefreshOptions {
         covers: CoverSyncOptions::default(),
@@ -744,13 +781,15 @@ async fn a_cancelled_cover_pass_asks_no_provider_for_release_covers() -> anyhow:
             handler,
         },
     );
-    let library = {
-        let mut db = STATE.db.write().await;
-        let library = insert_library(&mut db, "Covers", "/cancelled-covers")?;
-        let release = insert_release(&mut db, "Release")?;
-        connect(&mut db, library, release)?;
-        library
-    };
+    let library = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Covers", "/cancelled-covers")?;
+            let release = insert_release(db, "Release")?;
+            connect(db, library, release)?;
+            Ok(library)
+        })
+        .await?;
     let covers_root = tempfile::tempdir()?;
     let sync_covers = async |cancel: &tokio_util::sync::CancellationToken| {
         crate::services::covers::sync_and_persist_release_covers_for_library(
@@ -799,13 +838,15 @@ async fn a_run_cancelled_during_its_release_covers_leaves_the_cover_unit_unsettl
             handler,
         },
     );
-    let library = {
-        let mut db = STATE.db.write().await;
-        let library_id = insert_library(&mut db, "Covers", "/interrupted-covers")?;
-        let release = insert_release(&mut db, "Release")?;
-        connect(&mut db, library_id, release)?;
-        lyra_db::libraries::get_by_id(&db, library_id)?.expect("library")
-    };
+    let library = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library_id = insert_library(db, "Covers", "/interrupted-covers")?;
+            let release = insert_release(db, "Release")?;
+            connect(db, library_id, release)?;
+            Ok(lyra_db::libraries::get_by_id(db, library_id)?.expect("library"))
+        })
+        .await?;
     let progress = crate::services::libraries::begin_test_run(&library).await;
     let refresh = tokio::spawn({
         let progress = progress.clone();
@@ -850,13 +891,15 @@ async fn a_sync_filter_stopped_by_a_gone_target_is_skipped_and_counts_as_touched
         EntityType::Release,
         filter,
     );
-    let library = {
-        let mut db = STATE.db.write().await;
-        let library = insert_library(&mut db, "Filtered", "/filtered-gone")?;
-        let release = insert_release(&mut db, "Release")?;
-        connect(&mut db, library, release)?;
-        lyra_db::libraries::get_by_id(&db, library)?.expect("library")
-    };
+    let library = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Filtered", "/filtered-gone")?;
+            let release = insert_release(db, "Release")?;
+            connect(db, library, release)?;
+            Ok(lyra_db::libraries::get_by_id(db, library)?.expect("library"))
+        })
+        .await?;
     let progress = crate::services::libraries::begin_test_run(&library).await;
     let options = LibraryRefreshOptions {
         covers: CoverSyncOptions::SKIP,
@@ -898,22 +941,20 @@ async fn an_entity_refresh_passes_over_a_provider_stopped_by_a_gone_target() -> 
     let second = dispatch.add(FakeResponse::Value(serde_json::Value::Null));
     register_release_refresher("first", first).await?;
     register_release_refresher("second", second).await?;
-    let (admin, release, release_id) = {
-        let mut db = STATE.db.write().await;
-        lyra_db::roles::ensure_builtin_roles(&mut db)?;
-        let user = lyra_db::test_db::insert_user(&mut db, "entity-refresh-admin")?;
-        lyra_db::roles::ensure_user_has_role(&mut db, user, lyra_db::roles::BUILTIN_ADMIN_ROLE)?;
-        let library = insert_library(&mut db, "Entity", "/entity-gone")?;
-        let release = insert_release(&mut db, "Release")?;
-        connect(&mut db, library, release)?;
-        let id = lyra_db::lookup::find_id_by_db_id(&*db, release)?.expect("public id");
-        drop(db);
-        (
-            crate::services::testing::user_principal(user).await?,
-            release,
-            id,
-        )
-    };
+    let (admin, release, release_id) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            lyra_db::roles::ensure_builtin_roles(db)?;
+            let user = lyra_db::test_db::insert_user(db, "entity-refresh-admin")?;
+            lyra_db::roles::ensure_user_has_role(db, user, lyra_db::roles::BUILTIN_ADMIN_ROLE)?;
+            let library = insert_library(db, "Entity", "/entity-gone")?;
+            let release = insert_release(db, "Release")?;
+            connect(db, library, release)?;
+            let id = lyra_db::lookup::find_id_by_db_id(db, release)?.expect("public id");
+            Ok((user, release, id))
+        })
+        .await?;
+    let admin = crate::services::testing::user_principal(admin).await?;
 
     let refresh = tokio::spawn(async move {
         crate::services::providers::refresh_entity(
@@ -929,9 +970,8 @@ async fn an_entity_refresh_passes_over_a_provider_stopped_by_a_gone_target() -> 
     dispatch.wait_for_calls(first, 1).await;
     STATE
         .db
-        .write()
-        .await
-        .exec_mut(agdb::QueryBuilder::remove().ids(release).query())?;
+        .write(|db| db.exec_mut(agdb::QueryBuilder::remove().ids(release).query()))
+        .await?;
     gate.add_permits(1);
 
     let result = refresh.await?.expect("the refresh ends without an error");
@@ -980,23 +1020,31 @@ async fn register_artist_provider(
 }
 
 async fn listed_artists(names: &[&str]) -> anyhow::Result<Vec<super::artist_covers::ListedArtist>> {
-    let mut db = STATE.db.write().await;
-    let mut artists = Vec::new();
-    for name in names {
-        let artist = insert_artist(&mut db, name)?;
-        artists.push(listed(&db, artist)?);
-    }
-    Ok(artists)
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let mut artists = Vec::new();
+            for name in names {
+                let artist = insert_artist(db, name)?;
+                artists.push(listed(db, artist)?);
+            }
+            Ok(artists)
+        })
+        .await
 }
 
 async fn library_with_releases(name: &str, titles: &[&str]) -> anyhow::Result<lyra_db::Library> {
-    let mut db = STATE.db.write().await;
-    let library_id = insert_library(&mut db, name, &format!("/{name}"))?;
-    for title in titles {
-        let release = insert_release(&mut db, title)?;
-        connect(&mut db, library_id, release)?;
-    }
-    Ok(lyra_db::libraries::get_by_id(&db, library_id)?.expect("library"))
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library_id = insert_library(db, name, &format!("/{name}"))?;
+            for title in titles {
+                let release = insert_release(db, title)?;
+                connect(db, library_id, release)?;
+            }
+            Ok(lyra_db::libraries::get_by_id(db, library_id)?.expect("library"))
+        })
+        .await
 }
 
 fn spawn_artist_pass(
@@ -1239,8 +1287,9 @@ async fn a_refresh_without_sync_filters_runs_no_filter() -> anyhow::Result<()> {
 }
 
 async fn release_ids(library: &lyra_db::Library) -> anyhow::Result<Vec<agdb::DbId>> {
-    let db = STATE.db.read().await;
-    Ok(lyra_db::releases::get(&db, library.db_id.expect("db id"))?
+    Ok(STATE
+        .db
+        .read(|db| lyra_db::releases::get(db, library.db_id.expect("db id")))?
         .into_iter()
         .filter_map(|release| release.db_id.map(agdb::DbId::from))
         .collect())
@@ -1319,9 +1368,8 @@ async fn a_scan_of_a_release_gone_settles_every_planned_unit() -> anyhow::Result
     let release = release_ids(&library).await?[0];
     STATE
         .db
-        .write()
-        .await
-        .exec_mut(agdb::QueryBuilder::remove().ids(release).query())?;
+        .write(|db| db.exec_mut(agdb::QueryBuilder::remove().ids(release).query()))
+        .await?;
 
     let result = super::refresh_release_metadata_for_scan(
         library.db_id.expect("db id"),

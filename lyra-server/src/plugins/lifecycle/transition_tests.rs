@@ -278,11 +278,13 @@ async fn an_entrypoint_that_calls_a_mixer_completes_at_startup_and_in_a_reload()
     init_default_test_state()?;
     start_runtime().await?;
     use_plugins_dir(plugins_dir.path());
-    let track = {
-        let mut db = STATE.db.write().await;
-        let track = lyra_db::fixtures::insert_track(&mut db, "Track")?;
-        lyra_db::tracks::get_by_id(&db, track)?.context("track")?.id
-    };
+    let track = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let track = lyra_db::fixtures::insert_track(db, "Track")?;
+            Ok(lyra_db::tracks::get_by_id(db, track)?.context("track")?.id)
+        })
+        .await?;
     write_plugin(
         &plugins_dir.path().join("nested"),
         "nested",
@@ -479,10 +481,10 @@ async fn a_lyrics_handler_registered_during_a_reload_gets_its_rescan() -> anyhow
         &entrypoint(""),
     )
     .await?;
-    {
-        let mut db = STATE.db.write().await;
-        lyra_db::fixtures::insert_track(&mut db, "Track")?;
-    }
+    STATE
+        .db
+        .write(|db| lyra_db::fixtures::insert_track(db, "Track"))
+        .await?;
     std::fs::write(
         plugins_dir.path().join("lyrics-reload/init.luau"),
         entrypoint("crypt.tick()"),
@@ -502,22 +504,24 @@ async fn id_links_projected_during_entrypoints_use_the_new_vms_generators() -> a
     init_default_test_state()?;
     start_runtime().await?;
     use_plugins_dir(plugins_dir.path());
-    let release = {
-        let mut db = STATE.db.write().await;
-        let release = lyra_db::fixtures::insert_release(&mut db, "Release")?;
-        lyra_db::providers::register(&mut db, "linker")?;
-        lyra_db::external_ids::upsert(
-            &mut db,
-            release,
-            "linker",
-            "thing_id",
-            "x",
-            lyra_db::IdSource::Resolved,
-        )?;
-        lyra_db::releases::get_by_id(&db, release)?
-            .context("release")?
-            .id
-    };
+    let release = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let release = lyra_db::fixtures::insert_release(db, "Release")?;
+            lyra_db::providers::register(db, "linker")?;
+            lyra_db::external_ids::upsert(
+                db,
+                release,
+                "linker",
+                "thing_id",
+                "x",
+                lyra_db::IdSource::Resolved,
+            )?;
+            Ok(lyra_db::releases::get_by_id(db, release)?
+                .context("release")?
+                .id)
+        })
+        .await?;
     let entrypoint = |host: &str| {
         format!(
             r#"
@@ -1065,9 +1069,13 @@ async fn a_running_handlers_nested_call_to_its_own_mixer_finishes_during_a_drain
         init_default_test_state()?;
         start_runtime().await?;
         use_plugins_dir(plugins_dir.path());
-        let mut db = STATE.db.write().await;
-        let track = lyra_db::fixtures::insert_track(&mut db, "Track")?;
-        lyra_db::tracks::get_by_id(&db, track)?.context("track")?.id
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let track = lyra_db::fixtures::insert_track(db, "Track")?;
+                Ok(lyra_db::tracks::get_by_id(db, track)?.context("track")?.id)
+            })
+            .await?
     };
     write_plugin(
         &plugins_dir.path().join("draining"),
@@ -1114,11 +1122,13 @@ async fn a_nested_call_to_a_restarting_plugin_waits_for_its_new_run() -> anyhow:
     init_default_test_state()?;
     start_runtime().await?;
     use_plugins_dir(plugins_dir.path());
-    let track = {
-        let mut db = STATE.db.write().await;
-        let track = lyra_db::fixtures::insert_track(&mut db, "Track")?;
-        lyra_db::tracks::get_by_id(&db, track)?.context("track")?.id
-    };
+    let track = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let track = lyra_db::fixtures::insert_track(db, "Track")?;
+            Ok(lyra_db::tracks::get_by_id(db, track)?.context("track")?.id)
+        })
+        .await?;
     write_plugin(
         &plugins_dir.path().join("target"),
         "target",
@@ -1248,11 +1258,13 @@ async fn an_entrypoint_calls_the_mixer_it_registers_during_a_restart() -> anyhow
     init_default_test_state()?;
     start_runtime().await?;
     use_plugins_dir(plugins_dir.path());
-    let track = {
-        let mut db = STATE.db.write().await;
-        let track = lyra_db::fixtures::insert_track(&mut db, "Track")?;
-        lyra_db::tracks::get_by_id(&db, track)?.context("track")?.id
-    };
+    let track = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let track = lyra_db::fixtures::insert_track(db, "Track")?;
+            Ok(lyra_db::tracks::get_by_id(db, track)?.context("track")?.id)
+        })
+        .await?;
     write_plugin(
         &plugins_dir.path().join("nested"),
         "nested",
@@ -1293,22 +1305,24 @@ async fn id_links_projected_during_a_restart_use_its_new_generators() -> anyhow:
     init_default_test_state()?;
     start_runtime().await?;
     use_plugins_dir(plugins_dir.path());
-    let release = {
-        let mut db = STATE.db.write().await;
-        let release = lyra_db::fixtures::insert_release(&mut db, "Release")?;
-        lyra_db::providers::register(&mut db, "linker")?;
-        lyra_db::external_ids::upsert(
-            &mut db,
-            release,
-            "linker",
-            "thing_id",
-            "x",
-            lyra_db::IdSource::Resolved,
-        )?;
-        lyra_db::releases::get_by_id(&db, release)?
-            .context("release")?
-            .id
-    };
+    let release = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let release = lyra_db::fixtures::insert_release(db, "Release")?;
+            lyra_db::providers::register(db, "linker")?;
+            lyra_db::external_ids::upsert(
+                db,
+                release,
+                "linker",
+                "thing_id",
+                "x",
+                lyra_db::IdSource::Resolved,
+            )?;
+            Ok(lyra_db::releases::get_by_id(db, release)?
+                .context("release")?
+                .id)
+        })
+        .await?;
     let entrypoint = |host: &str| {
         format!(
             r#"
@@ -1440,22 +1454,24 @@ async fn external_ids_are_projected_from_the_calling_vms_scope() -> anyhow::Resu
     init_default_test_state()?;
     start_runtime().await?;
     use_plugins_dir(plugins_dir.path());
-    let release = {
-        let mut db = STATE.db.write().await;
-        let release = lyra_db::fixtures::insert_release(&mut db, "Release")?;
-        lyra_db::providers::register(&mut db, "ids")?;
-        lyra_db::external_ids::upsert(
-            &mut db,
-            release,
-            "ids",
-            "thing_id",
-            "x",
-            lyra_db::IdSource::Resolved,
-        )?;
-        lyra_db::releases::get_by_id(&db, release)?
-            .context("release")?
-            .id
-    };
+    let release = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let release = lyra_db::fixtures::insert_release(db, "Release")?;
+            lyra_db::providers::register(db, "ids")?;
+            lyra_db::external_ids::upsert(
+                db,
+                release,
+                "ids",
+                "thing_id",
+                "x",
+                lyra_db::IdSource::Resolved,
+            )?;
+            Ok(lyra_db::releases::get_by_id(db, release)?
+                .context("release")?
+                .id)
+        })
+        .await?;
     // The scheme exists only in this runtime's scope while the entrypoint runs: nothing has
     // published it, and the projection asks for external ids without any links.
     write_plugin(
@@ -1489,9 +1505,13 @@ async fn seeded_track(plugins_dir: &tempfile::TempDir) -> anyhow::Result<String>
     init_default_test_state()?;
     start_runtime().await?;
     use_plugins_dir(plugins_dir.path());
-    let mut db = STATE.db.write().await;
-    let track = lyra_db::fixtures::insert_track(&mut db, "Track")?;
-    Ok(lyra_db::tracks::get_by_id(&db, track)?.context("track")?.id)
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let track = lyra_db::fixtures::insert_track(db, "Track")?;
+            Ok(lyra_db::tracks::get_by_id(db, track)?.context("track")?.id)
+        })
+        .await
 }
 
 async fn start_written_plugins() -> anyhow::Result<crate::plugins::bootstrap::PluginRuntime> {
@@ -1710,22 +1730,24 @@ async fn a_listing_omits_a_restarting_plugins_links_and_does_not_remember_that()
     init_default_test_state()?;
     start_runtime().await?;
     use_plugins_dir(plugins_dir.path());
-    let release = {
-        let mut db = STATE.db.write().await;
-        let release = lyra_db::fixtures::insert_release(&mut db, "Release")?;
-        lyra_db::providers::register(&mut db, "linker")?;
-        lyra_db::external_ids::upsert(
-            &mut db,
-            release,
-            "linker",
-            "thing_id",
-            "x",
-            lyra_db::IdSource::Resolved,
-        )?;
-        lyra_db::releases::get_by_id(&db, release)?
-            .context("release")?
-            .id
-    };
+    let release = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let release = lyra_db::fixtures::insert_release(db, "Release")?;
+            lyra_db::providers::register(db, "linker")?;
+            lyra_db::external_ids::upsert(
+                db,
+                release,
+                "linker",
+                "thing_id",
+                "x",
+                lyra_db::IdSource::Resolved,
+            )?;
+            Ok(lyra_db::releases::get_by_id(db, release)?
+                .context("release")?
+                .id)
+        })
+        .await?;
     write_plugin(
         &plugins_dir.path().join("linker-plugin"),
         "linker-plugin",

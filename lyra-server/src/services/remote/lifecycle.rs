@@ -29,10 +29,7 @@ pub(crate) enum AuthStatus {
 }
 
 pub(crate) async fn check_auth(holder: &auth::CredentialHolder) -> AuthStatus {
-    let principal = {
-        let db = STATE.db.read().await;
-        holder.principal(&*db)
-    };
+    let principal = STATE.db.read(|db| holder.principal(db));
     match principal {
         Ok(Some(principal)) => {
             if let auth::AuthCredential::Session { public_id } = holder.credential() {
@@ -102,17 +99,14 @@ async fn pause_playback_of_disconnected_connection(closed: &ClosedConnection) {
         .into_iter()
         .map(|connection| connection.session_key)
         .collect::<HashSet<_>>();
-    let update = {
-        let mut db = STATE.db.write().await;
-        crate::services::playbacks::pause_disconnected_connection(
-            &mut db,
-            &handle.user_public_id,
-            &handle.session_key,
-            closed.binding_epoch,
-            &open_session_keys,
-            now_ms,
-        )
-    };
+    let update = crate::services::playbacks::pause_disconnected_connection(
+        &mut STATE.db.writer().await,
+        &handle.user_public_id,
+        &handle.session_key,
+        closed.binding_epoch,
+        &open_session_keys,
+        now_ms,
+    );
 
     match update {
         Ok((paused_playbacks, evicted_playbacks)) => {
@@ -140,7 +134,9 @@ pub(crate) async fn confirm_registration(
     connection_id: ConnectionId,
     user_public_id: &str,
 ) -> anyhow::Result<bool> {
-    let user = lyra_db::users::get_by_public_id(&*STATE.db.read().await, user_public_id);
+    let user = STATE
+        .db
+        .read(|db| lyra_db::users::get_by_public_id(db, user_public_id));
     if !matches!(user, Ok(Some(_))) {
         registry::unregister(connection_id).await;
     }
@@ -173,10 +169,12 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_library_test_state(std::path::PathBuf::from(".")).await?;
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("ws-access")?)?
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("ws-access")?)
+            })
+            .await?;
         let token = crate::services::testing::create_session(user_db_id, Default::default())
             .await?
             .token;
@@ -187,23 +185,22 @@ mod tests {
             AuthStatus::Valid(ref ids) if ids.is_empty()
         ));
 
-        let library_id = {
-            let mut db = STATE.db.write().await;
-            let path =
-                std::path::PathBuf::from(format!("/tmp/lyra-ws-access-{}", lyra_db::nanoid()));
-            let insert = lyra_db::libraries::LibraryInsert {
-                id: lyra_db::nanoid(),
-                name: "WS Access".to_string(),
-                path_key: lyra_db::libraries::path_key_for(&path),
-                path,
-                language: None,
-                country: None,
-                follow_links: false,
-            };
-            db.transaction_mut(|t| -> anyhow::Result<String> {
-                Ok(lyra_db::libraries::create_with_creator(t, insert, user_db_id)?.id)
-            })?
+        let path = std::path::PathBuf::from(format!("/tmp/lyra-ws-access-{}", lyra_db::nanoid()));
+        let insert = lyra_db::libraries::LibraryInsert {
+            id: lyra_db::nanoid(),
+            name: "WS Access".to_string(),
+            path_key: lyra_db::libraries::path_key_for(&path),
+            path,
+            language: None,
+            country: None,
+            follow_links: false,
         };
+        let library_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<String> {
+                Ok(lyra_db::libraries::create_with_creator(db, insert, user_db_id)?.id)
+            })
+            .await?;
 
         let AuthStatus::Valid(refreshed) = check_auth(&holder).await else {
             anyhow::bail!("session should still be valid");
@@ -222,10 +219,10 @@ mod tests {
 
         let alice = lyra_db::fixtures::test_user("alice")?;
         let alice_public_id = alice.id.clone();
-        let alice_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &alice)?
-        };
+        let alice_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> { lyra_db::users::create(db, &alice) })
+            .await?;
         let alice_connection = registry::register(
             alice_public_id,
             None,
@@ -235,16 +232,16 @@ mod tests {
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
-        let bob_playback = {
-            let mut db = STATE.db.write().await;
-            let bob_db_id = lyra_db::test_db::recycle_user(&mut db, alice_db_id, "bob")?;
-            let track_db_id = lyra_db::fixtures::insert_track(&mut db, "Bob's Track")?;
-            let track_id = lyra_db::lookup::find_id_by_db_id(&*db, track_db_id)?.expect("track id");
+        let mut writer = STATE.db.writer().await;
+        let report = writer.write(|db| -> anyhow::Result<_> {
+            let bob_db_id = lyra_db::test_db::recycle_user(db, alice_db_id, "bob")?;
+            let track_db_id = lyra_db::fixtures::insert_track(db, "Bob's Track")?;
+            let track_id = lyra_db::lookup::find_id_by_db_id(db, track_db_id)?.expect("track id");
             let bob_public_id =
-                lyra_db::lookup::find_id_by_db_id(&*db, bob_db_id)?.expect("bob's id");
-            let principal = crate::services::testing::admin_principal(&*db, bob_db_id);
-            crate::services::playbacks::create_playback(
-                &mut db,
+                lyra_db::lookup::find_id_by_db_id(db, bob_db_id)?.expect("bob's id");
+            let principal = crate::services::testing::admin_principal(db, bob_db_id);
+            Ok(crate::services::playbacks::create_playback(
+                db,
                 &principal,
                 crate::services::playbacks::CreatePlaybackRequest {
                     id: lyra_db::nanoid(),
@@ -263,19 +260,20 @@ mod tests {
                         session_key: "device".to_string(),
                     }),
                 },
-            )?
-            .session
-        };
+            )?)
+        })?;
+        let bob_playback = report.finish(&mut writer).session;
+        drop(writer);
 
         let closed = close(alice_connection.connection_id)
             .await
             .expect("alice's connection is registered");
         pause_playback_of_disconnected_connection(&closed).await;
 
-        let db = STATE.db.read().await;
-        let persisted =
-            lyra_db::playback_sessions::get_by_id(&*db, bob_playback.playback_session_id)?
-                .expect("bob's playback persists");
+        let persisted = STATE
+            .db
+            .read(|db| lyra_db::playback_sessions::get_by_id(db, bob_playback.playback_session_id))?
+            .expect("bob's playback persists");
         assert_eq!(
             persisted.state,
             PlaybackState::Playing,
@@ -294,10 +292,10 @@ mod tests {
 
         let alice = lyra_db::fixtures::test_user("alice")?;
         let alice_public_id = alice.id.clone();
-        let alice_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &alice)?
-        };
+        let alice_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> { lyra_db::users::create(db, &alice) })
+            .await?;
         let connection = registry::register(
             alice_public_id.clone(),
             None,
@@ -306,52 +304,61 @@ mod tests {
         )
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        let play = |db: &mut agdb::DbAny, now_ms: u64| -> anyhow::Result<_> {
-            let track_db_id = lyra_db::fixtures::insert_track(db, "Track")?;
-            let track_id = lyra_db::lookup::find_id_by_db_id(&*db, track_db_id)?.expect("track id");
-            let principal = crate::services::testing::admin_principal(&*db, alice_db_id);
-            Ok(crate::services::playbacks::create_playback(
-                db,
-                &principal,
-                crate::services::playbacks::CreatePlaybackRequest {
-                    id: lyra_db::nanoid(),
-                    play_id: lyra_db::nanoid(),
-                    client_name: None,
-                    queue: crate::services::playbacks::QueueSnapshot::single(track_id),
-                    mutation: playbacks::PlaybackMutation {
-                        position_ms: Some(0),
-                        duration_ms: Some(200_000),
-                        state: Some(PlaybackState::Playing),
-                        ..playbacks::PlaybackMutation::default()
+        async fn play(
+            alice_db_id: agdb::DbId,
+            alice_public_id: &str,
+            now_ms: u64,
+        ) -> anyhow::Result<playbacks::PlaybackRecord> {
+            let mut writer = STATE.db.writer().await;
+            let report = writer.write(|db| -> anyhow::Result<_> {
+                let track_db_id = lyra_db::fixtures::insert_track(db, "Track")?;
+                let track_id =
+                    lyra_db::lookup::find_id_by_db_id(db, track_db_id)?.expect("track id");
+                let principal = crate::services::testing::admin_principal(db, alice_db_id);
+                Ok(crate::services::playbacks::create_playback(
+                    db,
+                    &principal,
+                    crate::services::playbacks::CreatePlaybackRequest {
+                        id: lyra_db::nanoid(),
+                        play_id: lyra_db::nanoid(),
+                        client_name: None,
+                        queue: crate::services::playbacks::QueueSnapshot::single(track_id),
+                        mutation: playbacks::PlaybackMutation {
+                            position_ms: Some(0),
+                            duration_ms: Some(200_000),
+                            state: Some(PlaybackState::Playing),
+                            ..playbacks::PlaybackMutation::default()
+                        },
+                        now_ms,
+                        reporting_connection: Some(
+                            crate::services::playbacks::ReportingConnection {
+                                user_public_id: alice_public_id.to_string(),
+                                session_key: "device".to_string(),
+                            },
+                        ),
                     },
-                    now_ms,
-                    reporting_connection: Some(crate::services::playbacks::ReportingConnection {
-                        user_public_id: alice_public_id.clone(),
-                        session_key: "device".to_string(),
-                    }),
-                },
-            )?
-            .session)
-        };
+                )?)
+            })?;
+            Ok(report.finish(&mut writer).session)
+        }
         let now_ms = playbacks::now_ms()?;
-        play(&mut *STATE.db.write().await, now_ms)?;
+        play(alice_db_id, &alice_public_id, now_ms).await?;
 
         let mut after_close = None;
         let closed = close_then(connection.connection_id, async {
-            after_close = Some(play(&mut *STATE.db.write().await, now_ms + 1));
+            after_close = Some(play(alice_db_id, &alice_public_id, now_ms + 1).await);
         })
         .await
         .expect("the connection is registered");
         let after_close = after_close.expect("the report ran")?;
         pause_playback_of_disconnected_connection(&closed).await;
 
-        let db = STATE.db.read().await;
         let state = |session: &playbacks::PlaybackRecord| -> anyhow::Result<_> {
-            Ok(
-                lyra_db::playback_sessions::get_by_id(&*db, session.playback_session_id)?
-                    .expect("the session persists")
-                    .state,
-            )
+            Ok(STATE
+                .db
+                .read(|db| lyra_db::playback_sessions::get_by_id(db, session.playback_session_id))?
+                .expect("the session persists")
+                .state)
         };
         assert_eq!(
             state(&after_close)?,
@@ -368,15 +375,17 @@ mod tests {
         for connection in registry::list_connections().await {
             registry::unregister(connection.connection_id).await;
         }
-        let (kept_public_id, deleted_public_id) = {
-            let mut db = STATE.db.write().await;
-            let kept = lyra_db::fixtures::test_user("still-here")?;
-            let deleted = lyra_db::fixtures::test_user("deleted-mid-upgrade")?;
-            lyra_db::users::create(&mut db, &kept)?;
-            let deleted_db_id = lyra_db::users::create(&mut db, &deleted)?;
-            lyra_db::users::delete_user(&mut db, deleted_db_id)?;
-            (kept.id, deleted.id)
-        };
+        let (kept_public_id, deleted_public_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let kept = lyra_db::fixtures::test_user("still-here")?;
+                let deleted = lyra_db::fixtures::test_user("deleted-mid-upgrade")?;
+                lyra_db::users::create(db, &kept)?;
+                let deleted_db_id = lyra_db::users::create(db, &deleted)?;
+                lyra_db::users::delete_user(db, deleted_db_id)?;
+                Ok((kept.id, deleted.id))
+            })
+            .await?;
         let kept = registry::register(
             kept_public_id.clone(),
             None,

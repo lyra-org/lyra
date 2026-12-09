@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 #[cfg(feature = "docgen")]
 use aide::transform::TransformOperation;
 use axum::{
@@ -33,10 +35,7 @@ use std::{
     path::PathBuf,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use crate::{
     routes::{
@@ -167,7 +166,7 @@ pub(crate) fn cover_to_response(cover: lyra_db::Cover) -> CoverResponse {
 
 /// The covers `targets` show through `filter`, keyed by target id.
 pub(crate) fn resolve_covers(
-    db: &DbAny,
+    db: &impl DbAccess,
     filter: &CoverFilter<'_>,
     targets: &[CoverTarget<'_>],
 ) -> Result<HashMap<DbId, ResolvedCover>, AppError> {
@@ -177,7 +176,7 @@ pub(crate) fn resolve_covers(
 /// The covers `targets` show to `principal`, keyed by target id. The principal's viewer is looked
 /// up only when a target's cover may come from releases.
 pub(crate) fn resolve_principal_covers(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     targets: &[CoverTarget<'_>],
 ) -> Result<HashMap<DbId, ResolvedCover>, AppError> {
@@ -230,15 +229,17 @@ pub(crate) async fn serve_cover(
     request_headers: &HeaderMap,
 ) -> Result<Response<Body>, AppError> {
     let not_found = || AppError::not_found(format!("Cover not found: {id}"));
-    let (cover, roots) = {
-        let db = STATE.db.read().await;
-        let cover = lyra_db::covers::get_by_public_id(&*db, id)?.ok_or_else(not_found)?;
-        (cover, MediaRoots::for_principal(&*db, None)?)
-    };
+    let (cover, roots) = STATE.db.read(|db| -> Result<_, AppError> {
+        let cover = lyra_db::covers::get_by_public_id(db, id)?.ok_or_else(not_found)?;
+        Ok((cover, MediaRoots::for_principal(db, None)?))
+    })?;
     let path = PathBuf::from(&cover.path);
     if !path.is_file() {
         if stale::confirmed_gone(&path) {
-            stale::remove_stale_cover(&mut *STATE.db.write().await, &cover.id)?;
+            STATE
+                .db
+                .write(|db| stale::remove_stale_cover(db, &cover.id))
+                .await?;
         }
         return Err(not_found());
     }
@@ -736,17 +737,17 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
         let dir = tempfile::tempdir()?;
-        let (gone, unmounted) = {
-            let mut db = STATE.db.write().await;
-            let mut stored = Vec::new();
-            for (title, path) in [
-                ("Gone", dir.path().join("gone.png")),
-                ("Unmounted", dir.path().join("unmounted/cover.png")),
-            ] {
-                let release = lyra_db::fixtures::insert_release(&mut db, title)?;
-                let cover = db.transaction_mut(|t| {
-                    lyra_db::covers::upsert(
-                        t,
+        let (gone, unmounted) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let mut stored = Vec::new();
+                for (title, path) in [
+                    ("Gone", dir.path().join("gone.png")),
+                    ("Unmounted", dir.path().join("unmounted/cover.png")),
+                ] {
+                    let release = lyra_db::fixtures::insert_release(db, title)?;
+                    let cover = lyra_db::covers::upsert(
+                        db,
                         release,
                         CoverSource::Local,
                         lyra_db::Cover {
@@ -758,12 +759,12 @@ mod tests {
                             blurhash: None,
                             provider_id: None,
                         },
-                    )
-                })?;
-                stored.push((release, cover.cover.id));
-            }
-            (stored[0].clone(), stored[1].clone())
-        };
+                    )?;
+                    stored.push((release, cover.cover.id));
+                }
+                Ok((stored[0].clone(), stored[1].clone()))
+            })
+            .await?;
 
         for (_, cover_id) in [&gone, &unmounted] {
             let served = get_public_cover(
@@ -774,28 +775,35 @@ mod tests {
             .await;
             assert!(served.is_err(), "nothing is served without its file");
         }
-        let db = STATE.db.read().await;
-        assert!(lyra_db::covers::get(&*db, gone.0)?.is_none());
+        let (gone_cover, unmounted_cover) = STATE.db.read(|db| -> anyhow::Result<_> {
+            Ok((
+                lyra_db::covers::get(db, gone.0)?,
+                lyra_db::covers::get(db, unmounted.0)?,
+            ))
+        })?;
+        assert!(gone_cover.is_none());
         assert!(
-            lyra_db::covers::get(&*db, unmounted.0)?.is_some(),
+            unmounted_cover.is_some(),
             "an unmounted directory is no evidence"
         );
         Ok(())
     }
 
     async fn admin_headers() -> anyhow::Result<HeaderMap> {
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("admin")?)?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            user_db_id
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("admin")?)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                Ok(user_db_id)
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         let mut headers = HeaderMap::new();
@@ -807,13 +815,15 @@ mod tests {
     }
 
     async fn release_id() -> anyhow::Result<String> {
-        let release_db_id =
-            lyra_db::fixtures::insert_release(&mut *STATE.db.write().await, "Release")?;
-        Ok(
-            lyra_db::releases::get_by_id(&*STATE.db.read().await, release_db_id)?
-                .expect("release exists")
-                .id,
-        )
+        let release_db_id = STATE
+            .db
+            .write(|db| lyra_db::fixtures::insert_release(db, "Release"))
+            .await?;
+        Ok(STATE
+            .db
+            .read(|db| lyra_db::releases::get_by_id(db, release_db_id))?
+            .expect("release exists")
+            .id)
     }
 
     fn upload(
@@ -909,17 +919,17 @@ mod tests {
         let path = dir.path().join("cover.png");
         image::DynamicImage::new_rgb8(200, 200).save(&path)?;
         let hash = "0123456789abcdef0123456789abcdef";
-        let cover_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::test_db::insert_library(
-                &mut db,
-                "Covers",
-                dir.path().to_str().expect("UTF-8 temp path"),
-            )?;
-            let release = lyra_db::fixtures::insert_release(&mut db, "Release")?;
-            db.transaction_mut(|t| {
-                lyra_db::covers::upsert(
-                    t,
+        let cover_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::test_db::insert_library(
+                    db,
+                    "Covers",
+                    dir.path().to_str().expect("UTF-8 temp path"),
+                )?;
+                let release = lyra_db::fixtures::insert_release(db, "Release")?;
+                Ok(lyra_db::covers::upsert(
+                    db,
                     release,
                     CoverSource::Local,
                     lyra_db::Cover {
@@ -931,11 +941,11 @@ mod tests {
                         blurhash: None,
                         provider_id: None,
                     },
-                )
-            })?
-            .cover
-            .id
-        };
+                )?
+                .cover
+                .id)
+            })
+            .await?;
         let query = || CoverQuery {
             max_width: Some(100),
             ..CoverQuery::default()
@@ -1006,39 +1016,41 @@ mod tests {
         path: &FsPath,
         follow_links: bool,
     ) -> anyhow::Result<String> {
-        let mut db = STATE.db.write().await;
-        let library = lyra_db::test_db::insert_library(
-            &mut db,
-            "Covers",
-            root.to_str().expect("UTF-8 temp path"),
-        )?;
-        let release = lyra_db::fixtures::insert_release(&mut db, "Release")?;
-        db.transaction_mut(|t| {
-            let library =
-                lyra_db::libraries::get_by_id(t, library)?.expect("library was just created");
-            lyra_db::libraries::update(
-                t,
-                &lyra_db::Library {
-                    follow_links: Some(follow_links),
-                    ..library
-                },
-            )?;
-            let upserted = lyra_db::covers::upsert(
-                t,
-                release,
-                CoverSource::Local,
-                lyra_db::Cover {
-                    db_id: None,
-                    id: lyra_db::nanoid(),
-                    path: path.to_string_lossy().into_owned(),
-                    mime_type: "image/png".to_string(),
-                    hash: "0123456789abcdef0123456789abcdef".to_string(),
-                    blurhash: None,
-                    provider_id: None,
-                },
-            )?;
-            Ok(upserted.cover.id)
-        })
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = lyra_db::test_db::insert_library(
+                    db,
+                    "Covers",
+                    root.to_str().expect("UTF-8 temp path"),
+                )?;
+                let release = lyra_db::fixtures::insert_release(db, "Release")?;
+                let library =
+                    lyra_db::libraries::get_by_id(db, library)?.expect("library was just created");
+                lyra_db::libraries::update(
+                    db,
+                    &lyra_db::Library {
+                        follow_links: Some(follow_links),
+                        ..library
+                    },
+                )?;
+                let upserted = lyra_db::covers::upsert(
+                    db,
+                    release,
+                    CoverSource::Local,
+                    lyra_db::Cover {
+                        db_id: None,
+                        id: lyra_db::nanoid(),
+                        path: path.to_string_lossy().into_owned(),
+                        mime_type: "image/png".to_string(),
+                        hash: "0123456789abcdef0123456789abcdef".to_string(),
+                        blurhash: None,
+                        provider_id: None,
+                    },
+                )?;
+                Ok(upserted.cover.id)
+            })
+            .await
     }
 
     #[tokio::test]

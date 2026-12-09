@@ -2,10 +2,9 @@
 // v1.0. If a copy of the Lyra Public License was not distributed with this file,
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
-use agdb::{
-    DbAny,
-    DbId,
-};
+
+use agdb::DbId;
+use lyra_db::DbAccess;
 
 use crate::services::{
     EntityType,
@@ -46,7 +45,7 @@ use super::{
 };
 
 pub(in crate::services::providers) fn resolve_library_id_for_entity(
-    db: &DbAny,
+    db: &impl DbAccess,
     node_id: DbId,
 ) -> anyhow::Result<Option<DbId>> {
     Ok(lyra_db::libraries::get_for_entity(db, node_id)?
@@ -62,23 +61,23 @@ pub(crate) async fn refresh_entity_metadata<S: CallSource>(
     let node_id = target.db_id;
 
     let schemes = registry_for(source).await.read().await.id_schemes();
-    let (entity_type, context, library_db_id) = {
-        let db = STATE.db.read().await;
-        if !target.holds(&db)? {
-            return Err(ProviderServiceError::EntityNotFound(node_id.0));
-        }
-        let library_db_id = resolve_library_id_for_entity(&db, node_id)?;
-        let (entity_type, context) =
-            build_entity_provider_context(&db, node_id, library_db_id, &schemes).map_err(
-                |err| match err {
-                    EntityContextError::EntityNotFound(id) => {
-                        ProviderServiceError::EntityNotFound(id)
-                    }
-                    EntityContextError::Internal(err) => ProviderServiceError::Internal(err),
-                },
-            )?;
-        (entity_type, context, library_db_id)
-    };
+    let (entity_type, context, library_db_id) =
+        STATE.db.read(|db| -> Result<_, ProviderServiceError> {
+            if !target.holds(db)? {
+                return Err(ProviderServiceError::EntityNotFound(node_id.0));
+            }
+            let library_db_id = resolve_library_id_for_entity(db, node_id)?;
+            let (entity_type, context) =
+                build_entity_provider_context(db, node_id, library_db_id, &schemes).map_err(
+                    |err| match err {
+                        EntityContextError::EntityNotFound(id) => {
+                            ProviderServiceError::EntityNotFound(id)
+                        }
+                        EntityContextError::Internal(err) => ProviderServiceError::Internal(err),
+                    },
+                )?;
+            Ok((entity_type, context, library_db_id))
+        })?;
 
     let providers = read_active_providers().await?;
     let (refreshers, provider_options) = {
@@ -144,7 +143,7 @@ pub(crate) async fn refresh_entity_metadata<S: CallSource>(
 }
 
 /// Fetches the covers of a refreshed entity, unless its target no longer holds, which the read
-/// here checks under the guard it reads with.
+/// here checks in the read it reads the entity with.
 async fn sync_cover_for_refreshed_entity<S: CallSource>(
     source: &S,
     target: &RefreshTarget,
@@ -153,7 +152,7 @@ async fn sync_cover_for_refreshed_entity<S: CallSource>(
     options: CoverSyncOptions,
 ) -> Result<(), ProviderServiceError> {
     let node_id = target.db_id;
-    let holds = |db: &DbAny| -> anyhow::Result<bool> {
+    let holds = |db: &lyra_db::DbRead<'_, '_>| -> anyhow::Result<bool> {
         let holds = target.holds(db)?;
         if !holds {
             tracing::debug!(
@@ -168,24 +167,25 @@ async fn sync_cover_for_refreshed_entity<S: CallSource>(
 
     match entity_type {
         EntityType::Release => {
-            let Some((release, tracks, artists, folders)) = ({
-                let db = STATE.db.read().await;
-                let release = if holds(&db)? {
-                    lyra_db::releases::get_by_id(&db, node_id)?
-                } else {
-                    None
-                };
-                let folders = release
-                    .as_ref()
-                    .map(|_| AudioFolders::of_release(&*db, node_id))
-                    .transpose()
-                    .map_err(ProviderServiceError::Internal)?;
-                release.zip(folders).map(|(release, folders)| {
-                    let tracks = lyra_db::tracks::get_direct(&db, node_id).unwrap_or_default();
-                    let artists = lyra_db::artists::get(&db, node_id).unwrap_or_default();
-                    (release, tracks, artists, std::sync::Arc::new(folders))
-                })
-            }) else {
+            let Some((release, tracks, artists, folders)) =
+                STATE.db.read(|db| -> Result<_, ProviderServiceError> {
+                    let release = if holds(db)? {
+                        lyra_db::releases::get_by_id(db, node_id)?
+                    } else {
+                        None
+                    };
+                    let folders = release
+                        .as_ref()
+                        .map(|_| AudioFolders::of_release(db, node_id))
+                        .transpose()
+                        .map_err(ProviderServiceError::Internal)?;
+                    Ok(release.zip(folders).map(|(release, folders)| {
+                        let tracks = lyra_db::tracks::get_direct(db, node_id).unwrap_or_default();
+                        let artists = lyra_db::artists::get(db, node_id).unwrap_or_default();
+                        (release, tracks, artists, std::sync::Arc::new(folders))
+                    }))
+                })?
+            else {
                 return Ok(());
             };
 
@@ -213,14 +213,14 @@ async fn sync_cover_for_refreshed_entity<S: CallSource>(
             );
         }
         EntityType::Artist => {
-            let Some(artist) = ({
-                let db = STATE.db.read().await;
-                if holds(&db)? {
-                    lyra_db::artists::get_by_id(&db, node_id)?
+            let Some(artist) = STATE.db.read(|db| -> anyhow::Result<_> {
+                if holds(db)? {
+                    lyra_db::artists::get_by_id(db, node_id)
                 } else {
-                    None
+                    Ok(None)
                 }
-            }) else {
+            })?
+            else {
                 return Ok(());
             };
 

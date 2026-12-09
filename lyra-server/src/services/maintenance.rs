@@ -28,7 +28,7 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// Reads already hide expired datastore entries, so their removal only
 /// reclaims space.
 const DATASTORE_SWEEP_EVERY: u32 = 5;
-/// Expired entries removed per write lock, keeping each hold short.
+/// Expired entries removed per write, keeping each one short.
 const DATASTORE_SWEEP_CHUNK: u64 = 256;
 /// Expired entries removed per run; the rest wait for the next one.
 const DATASTORE_SWEEP_MAX_PER_RUN: usize = 4096;
@@ -98,7 +98,7 @@ struct DatastoreSweep {
 impl DatastoreSweep {
     /// Returns the number of entries removed.
     async fn run(&mut self, db: &DbAsync, now_ms: u64, chunk: u64, max_per_run: usize) -> usize {
-        let datastore_ids = match lyra_db::datastore::list_ids(&*db.read().await) {
+        let datastore_ids = match db.read(|db| lyra_db::datastore::list_ids(db)) {
             Ok(ids) => ids,
             Err(err) => {
                 tracing::warn!(error = %err, "plugin datastore sweep failed");
@@ -121,15 +121,12 @@ impl DatastoreSweep {
             let mut index = 0;
             while index < pending.len() && removed < max_per_run {
                 let limit = chunk.min((max_per_run - removed) as u64);
-                // Removes plugin datastore entries only.
-                let mut db_write = db.write_outside_catalog().await;
-                let result = lyra_db::datastore::remove_expired_entries(
-                    &mut db_write,
-                    pending[index],
-                    now_ms,
-                    limit,
-                );
-                drop(db_write);
+                let store = pending[index];
+                let result = db
+                    .write_outside_catalog(|db| {
+                        lyra_db::datastore::remove_expired_entries(db, store, now_ms, limit)
+                    })
+                    .await;
                 match result {
                     Ok(count) if count as u64 == limit => {
                         removed += count;
@@ -155,9 +152,10 @@ impl DatastoreSweep {
 }
 
 async fn sweep_retained_playbacks(db: &DbAsync, now_ms: u64) {
-    // Removes playbacks and playback sessions only.
-    let mut db_write = db.write_outside_catalog().await;
-    let deleted = match crate::services::playbacks::sweep_retained(&mut db_write, now_ms) {
+    let mut writer = db.writer().await;
+    let deleted = match writer
+        .write_outside_catalog(|db| crate::services::playbacks::sweep_retained(db, now_ms))
+    {
         Ok(deleted) => deleted,
         Err(err) => {
             tracing::warn!(error = %err, "playback retention sweep failed");
@@ -171,28 +169,23 @@ async fn sweep_retained_playbacks(db: &DbAsync, now_ms: u64) {
         deleted = deleted.len(),
         "deleted playbacks past the retention target"
     );
-    // Under the write guard, as every playback deletion settles its handoffs.
+    // Holding the turn, as every playback deletion settles its handoffs.
     for playback in deleted {
         playback.finish().await;
     }
-    drop(db_write);
+    drop(writer);
 }
 
 async fn sweep_stale_playback_sessions(db: &DbAsync, now_ms: u64) {
-    // Drop the write guard before dispatch to cut contention; the sends
-    // themselves are non-blocking.
-    let evicted = {
-        // Removes playbacks and playback sessions only.
-        let mut db_write = db.write_outside_catalog().await;
-        if let Err(err) = crate::services::playbacks::expire_all_lapsed(&mut db_write, now_ms) {
-            tracing::warn!(error = %err, "reported playback sweep failed");
-        }
-        match crate::services::playbacks::cleanup_evicted_playbacks(&mut db_write, now_ms) {
-            Ok(evicted) => evicted,
-            Err(err) => {
-                tracing::warn!(error = %err, "playback session sweep failed");
-                return;
-            }
+    let mut writer = db.writer().await;
+    if let Err(err) = crate::services::playbacks::expire_all_lapsed(&mut writer, now_ms) {
+        tracing::warn!(error = %err, "reported playback sweep failed");
+    }
+    let evicted = match crate::services::playbacks::cleanup_evicted_playbacks(&mut writer, now_ms) {
+        Ok(evicted) => evicted,
+        Err(err) => {
+            tracing::warn!(error = %err, "playback session sweep failed");
+            return;
         }
     };
 
@@ -228,8 +221,11 @@ mod tests {
     async fn an_idle_sweep_keeps_the_catalog_index() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_default_test_state()?;
-        lyra_db::fixtures::insert_release(&mut *STATE.db.write().await, "Kept")?;
-        let before = snapshot(&*STATE.db.read().await)?;
+        STATE
+            .db
+            .write(|db| lyra_db::fixtures::insert_release(db, "Kept"))
+            .await?;
+        let before = STATE.db.read(|db| snapshot(db))?;
 
         let db = STATE.db.get();
         let now = now_ms().expect("a clock");
@@ -238,10 +234,13 @@ mod tests {
             .await;
         sweep_retained_playbacks(&db, now).await;
         sweep_stale_playback_sessions(&db, now).await;
-        assert!(Arc::ptr_eq(&before, &snapshot(&*STATE.db.read().await)?));
+        assert!(Arc::ptr_eq(&before, &STATE.db.read(|db| snapshot(db))?));
 
-        lyra_db::fixtures::insert_release(&mut *STATE.db.write().await, "Added")?;
-        assert!(!Arc::ptr_eq(&before, &snapshot(&*STATE.db.read().await)?));
+        STATE
+            .db
+            .write(|db| lyra_db::fixtures::insert_release(db, "Added"))
+            .await?;
+        assert!(!Arc::ptr_eq(&before, &STATE.db.read(|db| snapshot(db))?));
         Ok(())
     }
 
@@ -262,33 +261,32 @@ mod tests {
             value: "1".to_string(),
             expires_at_ms,
         };
-        let store_ids = {
-            let mut db = STATE.db.write().await;
-            let mut ids = Vec::new();
-            for plugin_id in ["first", "second"] {
-                let store = get_or_create(&mut db, plugin_id, "cache".to_string())?;
-                let id = store.db_id.map(agdb::DbId::from).expect("persisted");
-                upsert_many(
-                    &mut db,
-                    id,
-                    vec![write("expired", Some(1)), write("kept", None)],
-                )?;
-                ids.push(id);
-            }
-            ids
-        };
+        let store_ids = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let mut ids = Vec::new();
+                for plugin_id in ["first", "second"] {
+                    let store = get_or_create(db, plugin_id, "cache".to_string())?;
+                    let id = store.db_id.map(agdb::DbId::from).expect("persisted");
+                    upsert_many(db, id, vec![write("expired", Some(1)), write("kept", None)])?;
+                    ids.push(id);
+                }
+                Ok(ids)
+            })
+            .await?;
 
         DatastoreSweep::default()
             .run(&STATE.db.get(), 1000, 256, 4096)
             .await;
 
-        let db = STATE.db.read().await;
-        for id in store_ids {
-            assert!(get_entry(&*db, id, "expired", 0)?.is_none());
-            assert!(get_entry(&*db, id, "kept", 0)?.is_some());
-        }
-        assert!(find(&db, "first", "cache")?.is_some());
-        Ok(())
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            for id in store_ids {
+                assert!(get_entry(db, id, "expired", 0)?.is_none());
+                assert!(get_entry(db, id, "kept", 0)?.is_some());
+            }
+            assert!(find(db, "first", "cache")?.is_some());
+            Ok(())
+        })
     }
 
     /// A standalone database holding stores with `expired[i]` expired entries
@@ -320,14 +318,15 @@ mod tests {
     }
 
     async fn remaining(db: &DbAsync, id: agdb::DbId, keys: usize) -> anyhow::Result<usize> {
-        let db = db.read().await;
-        let mut count = 0;
-        for key in 0..keys {
-            if lyra_db::datastore::get_entry(&db, id, &format!("e{key}"), 0)?.is_some() {
-                count += 1;
+        db.read(|db| {
+            let mut count = 0;
+            for key in 0..keys {
+                if lyra_db::datastore::get_entry(db, id, &format!("e{key}"), 0)?.is_some() {
+                    count += 1;
+                }
             }
-        }
-        Ok(count)
+            Ok(count)
+        })
     }
 
     #[tokio::test]

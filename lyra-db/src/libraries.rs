@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::{
     collections::HashSet,
     path::{
@@ -14,7 +16,6 @@ use std::{
 
 use agdb::{
     CountComparison,
-    DbAnyTransactionMut,
     DbElement,
     DbId,
     DbValue,
@@ -28,7 +29,7 @@ use unicode_properties::{
 };
 
 /// `path` is raw user input; `path_key` and `name_key` are canonical forms
-/// stored to keep Unicode/canonicalize work off the write lock.
+/// stored to keep Unicode/canonicalize work out of the write.
 ///
 /// Library deletion must be transactional and cascade access edges, owned
 /// child entities, scoped HLS jobs, and any audit event.
@@ -321,7 +322,7 @@ pub struct LibraryInsert {
 /// Auto-grants the creator atomically with the node insert. No syscalls inside;
 /// `request.path_key` must already be canonical.
 pub fn create_with_creator(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     request: LibraryInsert,
     creator_user_db_id: DbId,
 ) -> Result<Library, LibraryCreateError> {
@@ -333,7 +334,7 @@ pub fn create_with_creator(
 /// No creator edge — admin-bypass-only until granted. Request handlers
 /// must use [`create_with_creator`].
 pub fn create_system(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     request: LibraryInsert,
 ) -> Result<Library, LibraryCreateError> {
     let (created, _library_db_id) = create_inner(db, request)?;
@@ -355,7 +356,7 @@ fn overlapping_library(
 /// Uniqueness, no overlap with another library, node insert + `from("libraries")` edge. Access
 /// edge is the caller's job.
 fn create_inner(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     request: LibraryInsert,
 ) -> Result<(Library, DbId), LibraryCreateError> {
     let (name, name_key) = normalize_library_name(&request.name)?;
@@ -418,10 +419,7 @@ impl From<agdb::DbError> for LibraryUpdateError {
 
 /// Re-derives `name_key`; excludes self from the uniqueness check. No
 /// directory edits.
-pub fn update(
-    db: &mut DbAnyTransactionMut<'_>,
-    library: &Library,
-) -> Result<Library, LibraryUpdateError> {
+pub fn update(db: &mut impl DbAccessMut, library: &Library) -> Result<Library, LibraryUpdateError> {
     let library_db_id = library
         .db_id
         .ok_or_else(|| anyhow!("library update missing db_id"))?;
@@ -439,7 +437,7 @@ pub fn update(
         ..library.clone()
     };
 
-    super::replace_element_in_transaction(
+    super::replace_element(
         db,
         library_db_id,
         [
@@ -467,7 +465,7 @@ fn library_entry_ids(db: &impl super::DbAccess, library_id: DbId) -> anyhow::Res
 /// Remove the library's exclusive media graph in the caller's transaction.
 /// Media reachable from another library remains available there, and the artists only this
 /// library's media referenced become candidates for collection.
-pub fn delete(db: &mut DbAnyTransactionMut<'_>, library: &Library) -> anyhow::Result<()> {
+pub fn delete(db: &mut impl DbAccessMut, library: &Library) -> anyhow::Result<()> {
     let library_id = library
         .db_id
         .ok_or_else(|| anyhow!("library missing db_id"))?;
@@ -593,7 +591,7 @@ pub fn delete(db: &mut DbAnyTransactionMut<'_>, library: &Library) -> anyhow::Re
     }
     // Before anything is collected, so no id here names an element reissued since it was read.
     super::lyrics::remove_with_local_rows(db, &children)?;
-    super::metadata::cascade_remove_entities_in_txn(db, &entities)?;
+    super::metadata::cascade_remove_entities(db, &entities)?;
     // A track another library reaches may have played this library's files alone.
     super::orphans::collect(db, left)
 }
@@ -615,7 +613,7 @@ impl AccessKind {
 
 /// Idempotent — existing edge has its `access_kind` overwritten.
 pub fn grant_access(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     user_db_id: DbId,
     library_db_id: DbId,
     kind: AccessKind,
@@ -653,7 +651,7 @@ pub fn grant_access(
 
 /// Idempotent — `true` iff an edge was removed.
 pub fn revoke_access(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     user_db_id: DbId,
     library_db_id: DbId,
 ) -> anyhow::Result<bool> {
@@ -665,8 +663,8 @@ pub fn revoke_access(
 }
 
 /// `&mut` receiver enforces transactional context — read snapshots can't call.
-pub fn user_has_access_in_txn(
-    txn: &mut DbAnyTransactionMut<'_>,
+pub fn user_has_access(
+    txn: &mut impl DbAccessMut,
     user_db_id: DbId,
     library_db_id: DbId,
 ) -> anyhow::Result<bool> {
@@ -782,7 +780,7 @@ pub fn accessible_track_ids_for_library_db_ids(
 
 /// Cascade hook for `db::users::delete_user`.
 pub(crate) fn remove_access_edges_for_user(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     user_db_id: DbId,
 ) -> anyhow::Result<()> {
     let edge_ids: Vec<DbId> = read_outbound_access_edges(db, user_db_id)?
@@ -1367,13 +1365,13 @@ mod tests {
         );
     }
 
-    fn create_test_user(db: &mut DbAny, username: &str) -> anyhow::Result<DbId> {
+    fn create_test_user(db: &mut impl DbAccessMut, username: &str) -> anyhow::Result<DbId> {
         super::super::users::create(db, &super::super::fixtures::test_user(username)?)
     }
 
     #[test]
     fn create_rejects_duplicate_name_case_insensitive() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
+        let db = new_test_db()?;
         db.transaction_mut(|t| -> anyhow::Result<()> {
             create_system(t, insert_request("Music", "a"))?;
             Ok(())
@@ -1388,7 +1386,7 @@ mod tests {
 
     #[test]
     fn create_rejects_duplicate_directory_lexically_equivalent() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
+        let db = new_test_db()?;
         // Randomized base so canonicalize doesn't resolve a stray pre-existing dir.
         let base = format!("/tmp/lyra-test-dup-{}/library", nanoid());
         db.transaction_mut(|t| -> anyhow::Result<()> {
@@ -1408,13 +1406,11 @@ mod tests {
     }
 
     fn create_at(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         name: &str,
         dir: &str,
     ) -> anyhow::Result<Result<Library, LibraryCreateError>> {
-        db.transaction_mut(|t| -> anyhow::Result<_> {
-            Ok(create_system(t, insert_request_at(name, dir)))
-        })
+        Ok(create_system(db, insert_request_at(name, dir)))
     }
 
     #[test]
@@ -1454,7 +1450,7 @@ mod tests {
 
     #[test]
     fn update_clears_absent_optional_fields() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
+        let db = new_test_db()?;
         let seeded = db.transaction_mut(|t| -> anyhow::Result<Library> {
             let mut request = insert_request("Music", "clear-optionals");
             request.language = Some("en".to_string());
@@ -1501,7 +1497,7 @@ mod tests {
 
     #[test]
     fn update_rejects_rename_to_existing_library() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
+        let db = new_test_db()?;
         db.transaction_mut(|t| -> anyhow::Result<()> {
             create_system(t, insert_request("Music", "rename-a"))?;
             Ok(())
@@ -1521,7 +1517,7 @@ mod tests {
 
     #[test]
     fn update_allows_self_rename_noop() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
+        let db = new_test_db()?;
         let lib = db.transaction_mut(|t| -> anyhow::Result<Library> {
             Ok(create_system(t, insert_request("Music", "self"))?)
         })?;
@@ -1597,7 +1593,7 @@ mod tests {
 
     #[test]
     fn create_system_inserts_no_access_edge() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
+        let db = new_test_db()?;
         let lib = db.transaction_mut(|t| -> anyhow::Result<Library> {
             Ok(create_system(t, insert_request("Music", "system"))?)
         })?;

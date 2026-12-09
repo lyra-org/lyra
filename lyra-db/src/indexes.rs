@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::HashSet;
 
 use agdb::{
@@ -36,7 +38,7 @@ pub(crate) fn node_ids(db: &impl DbAccess, key: &str, value: &str) -> anyhow::Re
         .ids())
 }
 
-pub(crate) fn ensure_indexes(db: &mut impl DbAccess, names: &[&str]) -> anyhow::Result<()> {
+pub(crate) fn ensure_indexes(db: &mut impl DbAccessMut, names: &[&str]) -> anyhow::Result<()> {
     if names.is_empty() {
         return Ok(());
     }

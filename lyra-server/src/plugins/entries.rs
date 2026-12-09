@@ -3,9 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-#[cfg(feature = "docgen")]
 use std::collections::HashMap;
 
+use agdb::DbId;
 use harmony_luau as luau;
 #[cfg(feature = "docgen")]
 use harmony_luau::DescribeInterface;
@@ -13,17 +13,20 @@ use harmony_luau::DescribeInterface;
 use crate::{
     plugins::{
         args::UniqueIds,
-        catalog::{
-            self,
-            KeyedLookup,
-        },
+        catalog,
         db::ViewerDb,
         ids::Resolved,
         types::EntryInfo,
     },
-    services::entries::{
-        self,
-        PlacedEntry,
+    services::{
+        catalog::{
+            CatalogError,
+            Viewer,
+        },
+        entries::{
+            self,
+            PlacedEntry,
+        },
     },
 };
 
@@ -42,7 +45,7 @@ impl EntriesModule {
         keyed(
             &db,
             ids.0,
-            entries::get,
+            |db, viewer, ids| entries::get(db, viewer, ids),
             |entry| vec![entry],
             |mut infos| harmony_luau::serializable_to_luau_owned(infos.pop()),
         )
@@ -60,7 +63,7 @@ impl EntriesModule {
         keyed(
             &db,
             parent_ids.0,
-            entries::by_parent,
+            |db, viewer, ids| entries::by_parent(db, viewer, ids),
             |entries| entries,
             harmony_luau::serializable_to_luau_owned,
         )
@@ -78,7 +81,7 @@ impl EntriesModule {
         keyed(
             &db,
             track_ids.0,
-            entries::by_track,
+            |db, viewer, ids| entries::by_track(db, viewer, ids),
             |entries| entries,
             harmony_luau::serializable_to_luau_owned,
         )
@@ -90,19 +93,24 @@ impl EntriesModule {
 async fn keyed<T>(
     db: &ViewerDb,
     ids: Vec<String>,
-    lookup: KeyedLookup<T>,
+    lookup: impl FnOnce(
+        &lyra_db::DbRead<'_, '_>,
+        &Viewer,
+        &[DbId],
+    ) -> Result<HashMap<DbId, T>, CatalogError>,
     entries_of: fn(T) -> Vec<PlacedEntry>,
     value_of: fn(Vec<EntryInfo>) -> luau::runtime::Result<luau::Value>,
 ) -> luau::runtime::Result<luau::OwnedTable> {
-    let (db, viewer) = db.read().await?;
-    let ids = Resolved::of(&*db, ids)?;
-    let found = lookup(&db, &viewer, ids.db_ids())
-        .map_err(catalog::error)?
-        .into_iter()
-        .map(|(id, value)| (id, entries_of(value)))
-        .collect::<Vec<_>>();
-    let parents = EntryInfo::parents(&*db, found.iter().flat_map(|(_, entries)| entries))?;
-    let full_path = viewer.sees_entry_paths();
+    let (ids, found, parents, full_path) = db.read(|db, viewer| {
+        let ids = Resolved::of(db, ids)?;
+        let found = lookup(db, &viewer, ids.db_ids())
+            .map_err(catalog::error)?
+            .into_iter()
+            .map(|(id, value)| (id, entries_of(value)))
+            .collect::<Vec<_>>();
+        let parents = EntryInfo::parents(db, found.iter().flat_map(|(_, entries)| entries))?;
+        Ok((ids, found, parents, viewer.sees_entry_paths()))
+    })?;
     let mut values = Vec::with_capacity(found.len());
     for (id, entries) in found {
         let infos = entries

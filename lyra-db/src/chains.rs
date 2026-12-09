@@ -8,6 +8,8 @@
 //! A `Chain` node hangs off its release by an owned edge and reaches each
 //! member track by an edge holding the member's 0-based [`POSITION_KEY`].
 
+use crate::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -16,7 +18,6 @@ use std::collections::{
 use crate::nanoid;
 use agdb::{
     CountComparison,
-    DbAny,
     DbElement,
     DbId,
     DbValue,
@@ -184,15 +185,7 @@ pub fn links_for_tracks(
 /// Replace every chain on the release with `chains`, each a list of its
 /// member tracks in order. An empty list clears the release's chains.
 pub fn replace_for_release(
-    db: &mut DbAny,
-    release_db_id: DbId,
-    chains: &[Vec<DbId>],
-) -> anyhow::Result<Result<Vec<ReleaseChain>, ChainError>> {
-    db.transaction_mut(|t| replace_for_release_inside_tx(t, release_db_id, chains))
-}
-
-fn replace_for_release_inside_tx(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     release_db_id: DbId,
     chains: &[Vec<DbId>],
 ) -> anyhow::Result<Result<Vec<ReleaseChain>, ChainError>> {
@@ -276,7 +269,7 @@ fn validate(
 /// Hand every chain the `from` release owns to the `to` release, members and places unchanged,
 /// for a merge that moves all of `from`'s tracks to `to`.
 pub fn move_release_chains(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     from_release_db_id: DbId,
     to_release_db_id: DbId,
 ) -> anyhow::Result<()> {
@@ -289,7 +282,7 @@ pub fn move_release_chains(
 
 /// Remove the chains the track belongs to on the release it is leaving.
 pub(crate) fn remove_for_departing_track(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     release_db_id: DbId,
     track_db_id: DbId,
 ) -> anyhow::Result<()> {
@@ -305,7 +298,7 @@ pub(crate) fn remove_for_departing_track(
 
 /// Hands `from`'s place in its chains to `to`, and drops `to`'s own places, renumbering what
 /// remains; a chain left with fewer than two tracks goes.
-pub fn hand_over(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<()> {
+pub fn hand_over(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow::Result<()> {
     let mut chain_db_ids = super::graph::inbound_neighbor_ids(db, to, "Chain")?;
     chain_db_ids.extend(super::graph::inbound_neighbor_ids(db, from, "Chain")?);
     chain_db_ids.sort_unstable();
@@ -342,7 +335,7 @@ pub fn hand_over(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result
 
 /// Takes `track` out of its chains, renumbering what remains; a chain left with fewer than two
 /// tracks goes.
-pub fn leave(db: &mut impl DbAccess, track: DbId) -> anyhow::Result<()> {
+pub fn leave(db: &mut impl DbAccessMut, track: DbId) -> anyhow::Result<()> {
     for chain_db_id in super::graph::inbound_neighbor_ids(db, track, "Chain")? {
         let mut members = member_edges(db, chain_db_id)?;
         members.sort_by_key(|(_, position)| *position);
@@ -362,7 +355,7 @@ pub fn leave(db: &mut impl DbAccess, track: DbId) -> anyhow::Result<()> {
 }
 
 /// Numbers the chain's member edges in the order of `tracks`.
-fn renumber(db: &mut impl DbAccess, chain_db_id: DbId, tracks: &[DbId]) -> anyhow::Result<()> {
+fn renumber(db: &mut impl DbAccessMut, chain_db_id: DbId, tracks: &[DbId]) -> anyhow::Result<()> {
     for (position, &track) in (0_u64..).zip(tracks) {
         for edge in super::graph::direct_edge_ids(db, chain_db_id, track)? {
             db.exec_mut(
@@ -377,13 +370,13 @@ fn renumber(db: &mut impl DbAccess, chain_db_id: DbId, tracks: &[DbId]) -> anyho
 }
 
 /// Remove the chains owned by, or holding, a node that is about to be deleted.
-pub(crate) fn remove_for_entity(db: &mut impl DbAccess, node_db_id: DbId) -> anyhow::Result<()> {
+pub(crate) fn remove_for_entity(db: &mut impl DbAccessMut, node_db_id: DbId) -> anyhow::Result<()> {
     let mut chain_db_ids = super::graph::neighbor_ids(db, node_db_id, "Chain")?;
     chain_db_ids.extend(super::graph::inbound_neighbor_ids(db, node_db_id, "Chain")?);
     remove_ids(db, &chain_db_ids)
 }
 
-fn remove_ids(db: &mut impl DbAccess, chain_db_ids: &[DbId]) -> anyhow::Result<()> {
+fn remove_ids(db: &mut impl DbAccessMut, chain_db_ids: &[DbId]) -> anyhow::Result<()> {
     if !chain_db_ids.is_empty() {
         db.exec_mut(QueryBuilder::remove().ids(chain_db_ids).query())?;
     }
@@ -431,7 +424,11 @@ mod tests {
         tracks: Vec<DbId>,
     }
 
-    fn release_with_tracks(db: &mut DbAny, title: &str, count: u32) -> anyhow::Result<Urn> {
+    fn release_with_tracks(
+        db: &mut impl DbAccessMut,
+        title: &str,
+        count: u32,
+    ) -> anyhow::Result<Urn> {
         let release = insert_release(db, title)?;
         let mut tracks = Vec::new();
         for number in 1..=count {
@@ -453,7 +450,7 @@ mod tests {
             .collect()
     }
 
-    fn chain_count(db: &DbAny) -> anyhow::Result<usize> {
+    fn chain_count(db: &impl DbAccess) -> anyhow::Result<usize> {
         Ok(crate::graph::neighbor_ids(db, "chains", "Chain")?.len())
     }
 

@@ -23,13 +23,12 @@ pub(crate) struct Status {
 }
 
 pub(crate) async fn status() -> anyhow::Result<Status> {
-    let (account_required, skipped) = {
-        let db = STATE.db.read().await;
-        (
-            !lyra_db::roles::has_non_default_admin(&db)?,
-            lyra_db::server::plugin_selection_skipped(&*db)?,
-        )
-    };
+    let (account_required, skipped) = STATE.db.read(|db| -> anyhow::Result<_> {
+        Ok((
+            !lyra_db::roles::has_non_default_admin(db)?,
+            lyra_db::server::plugin_selection_skipped(db)?,
+        ))
+    })?;
     Ok(Status {
         account_required,
         setup_code_required: account_required && crate::services::auth::setup_code::required(),

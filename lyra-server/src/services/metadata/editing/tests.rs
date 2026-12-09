@@ -37,7 +37,10 @@ use lyra_db::{
     test_db::new_test_db,
 };
 
-fn manual_layer(db: &DbAny, entity_id: DbId) -> anyhow::Result<Option<lyra_db::MetadataLayer>> {
+fn manual_layer(
+    db: &impl DbAccess,
+    entity_id: DbId,
+) -> anyhow::Result<Option<lyra_db::MetadataLayer>> {
     lyra_db::metadata::layers::find(db, entity_id, MANUAL_SOURCE_ID)
 }
 
@@ -62,7 +65,7 @@ struct MetadataApplyRequest {
 }
 
 fn preview_edit(
-    db: &DbAny,
+    db: &impl DbAccess,
     entity_id: DbId,
     changes: Vec<MetadataChangeRequest>,
 ) -> Result<MetadataApplyRequest, MetadataEditingError> {
@@ -638,7 +641,7 @@ fn label_edits_use_stable_label_identity() -> anyhow::Result<()> {
     )?;
     assert_ne!(first_label_id, second_label_id);
     db.transaction_mut(|transaction| {
-        lyra_db::labels::sync_release_label_links_inside_tx(
+        lyra_db::labels::sync_release_label_links(
             transaction,
             release_id,
             &[lyra_db::labels::LabelLinkInput {
@@ -648,7 +651,7 @@ fn label_edits_use_stable_label_identity() -> anyhow::Result<()> {
         )
     })?;
     db.transaction_mut(|transaction| {
-        lyra_db::labels::sync_release_label_links_inside_tx(
+        lyra_db::labels::sync_release_label_links(
             transaction,
             keeper_id,
             &[lyra_db::labels::LabelLinkInput {
@@ -712,7 +715,7 @@ fn inherit_labels_restores_resolvable_provider_labels() -> anyhow::Result<()> {
         lyra_db::labels::get_by_id(&db, manual_label_id)?.expect("manual label exists");
     for owner in [release_id, keeper_id] {
         db.transaction_mut(|transaction| {
-            lyra_db::labels::sync_release_label_links_inside_tx(
+            lyra_db::labels::sync_release_label_links(
                 transaction,
                 owner,
                 &[lyra_db::labels::LabelLinkInput {
@@ -723,7 +726,7 @@ fn inherit_labels_restores_resolvable_provider_labels() -> anyhow::Result<()> {
         })?;
     }
     db.transaction_mut(|transaction| {
-        lyra_db::labels::sync_release_label_links_inside_tx(
+        lyra_db::labels::sync_release_label_links(
             transaction,
             keeper_id,
             &[
@@ -815,7 +818,7 @@ fn inherit_labels_takes_the_layers_own_label_not_one_with_the_same_name() -> any
     )?;
     let local_label = lyra_db::labels::get_by_id(&db, local_label_id)?.expect("label exists");
     db.transaction_mut(|transaction| {
-        lyra_db::labels::sync_release_label_links_inside_tx(
+        lyra_db::labels::sync_release_label_links(
             transaction,
             release_id,
             &[lyra_db::labels::LabelLinkInput {
@@ -925,7 +928,7 @@ fn a_manually_masked_provider_label_survives_while_its_layer_names_it() -> anyho
         },
     )?;
     db.transaction_mut(|transaction| {
-        lyra_db::labels::sync_release_label_links_inside_tx(
+        lyra_db::labels::sync_release_label_links(
             transaction,
             keeper_id,
             &[lyra_db::labels::LabelLinkInput {
@@ -995,7 +998,7 @@ fn label_disappearance_after_preview_is_rejected() -> anyhow::Result<()> {
     )?;
     let label = lyra_db::labels::get_by_id(&db, label_id)?.expect("label exists");
     db.transaction_mut(|transaction| {
-        lyra_db::labels::sync_release_label_links_inside_tx(
+        lyra_db::labels::sync_release_label_links(
             transaction,
             keeper_id,
             &[lyra_db::labels::LabelLinkInput {
@@ -1046,7 +1049,7 @@ fn inherited_label_disappearance_after_preview_is_rejected() -> anyhow::Result<(
     )?;
     for owner in [release_id, keeper_id] {
         db.transaction_mut(|transaction| {
-            lyra_db::labels::sync_release_label_links_inside_tx(
+            lyra_db::labels::sync_release_label_links(
                 transaction,
                 owner,
                 &[lyra_db::labels::LabelLinkInput {
@@ -1057,7 +1060,7 @@ fn inherited_label_disappearance_after_preview_is_rejected() -> anyhow::Result<(
         })?;
     }
     db.transaction_mut(|transaction| {
-        lyra_db::labels::sync_release_label_links_inside_tx(
+        lyra_db::labels::sync_release_label_links(
             transaction,
             keeper_id,
             &[

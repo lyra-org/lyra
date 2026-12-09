@@ -3,7 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::DbAny;
+use lyra_db::DbAccessMut;
+
 use lyra_db::nanoid;
 use lyra_db::{
     IdSource,
@@ -46,6 +47,7 @@ use crate::services::{
     plugin_scope::PluginId,
     providers::ProviderIdSpec,
     testing::{
+        for_each_db_gap,
         init_default_test_state,
         run_with_recycle_at,
         runtime_test_lock,
@@ -54,17 +56,19 @@ use crate::services::{
 };
 
 async fn admin() -> anyhow::Result<Principal> {
-    let user = {
-        let mut db = STATE.db.write().await;
-        lyra_db::roles::ensure_builtin_roles(&mut db)?;
-        let user = insert_user(&mut db, &format!("changes-admin-{}", nanoid()))?;
-        lyra_db::roles::ensure_user_has_role(&mut db, user, lyra_db::roles::BUILTIN_ADMIN_ROLE)?;
-        user
-    };
+    let user = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            lyra_db::roles::ensure_builtin_roles(db)?;
+            let user = insert_user(db, &format!("changes-admin-{}", nanoid()))?;
+            lyra_db::roles::ensure_user_has_role(db, user, lyra_db::roles::BUILTIN_ADMIN_ROLE)?;
+            Ok(user)
+        })
+        .await?;
     user_principal(user).await
 }
 
-fn public_id(db: &DbAny, id: DbId) -> String {
+fn public_id(db: &impl DbAccess, id: DbId) -> String {
     lyra_db::lookup::find_id_by_db_id(db, id)
         .expect("lookup")
         .expect("public id")
@@ -154,13 +158,14 @@ fn assert_stale(result: Result<Vec<ChangeResult>, ChangeSetError>, current: Valu
 }
 
 async fn release_title(release: DbId) -> anyhow::Result<String> {
-    let db = STATE.db.read().await;
-    Ok(lyra_db::releases::get_by_id(&*db, release)?
-        .ok_or_else(|| anyhow::anyhow!("release missing"))?
-        .release_title)
+    STATE.db.read(|db| -> anyhow::Result<_> {
+        Ok(lyra_db::releases::get_by_id(db, release)?
+            .ok_or_else(|| anyhow::anyhow!("release missing"))?
+            .release_title)
+    })
 }
 
-fn save_manual(db: &mut DbAny, entity: DbId, fields: Value) -> anyhow::Result<()> {
+fn save_manual(db: &mut impl DbAccessMut, entity: DbId, fields: Value) -> anyhow::Result<()> {
     let fields = resolved_fields_from_json(db, fields);
     lyra_db::metadata::layers::upsert(
         db,
@@ -172,17 +177,21 @@ fn save_manual(db: &mut DbAny, entity: DbId, fields: Value) -> anyhow::Result<()
 
 /// Two genres on a release each, of one library, with public IDs.
 async fn genres(names: [&str; 2]) -> anyhow::Result<[String; 2]> {
-    let mut db = STATE.db.write().await;
-    let library = insert_library(&mut db, "Music", "/changes-genres")?;
-    let mut ids = Vec::new();
-    for name in names {
-        let genre = lyra_db::genres::resolve_by_name(&mut *db, name)?;
-        let release = insert_release(&mut db, "Release")?;
-        lyra_db::graph::ensure_owned_edge(&mut *db, library, release)?;
-        lyra_db::genres::link_to_release(&mut *db, genre, release)?;
-        ids.push(public_id(&db, genre));
-    }
-    Ok([ids[0].clone(), ids[1].clone()])
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Music", "/changes-genres")?;
+            let mut ids = Vec::new();
+            for name in names {
+                let genre = lyra_db::genres::resolve_by_name(db, name)?;
+                let release = insert_release(db, "Release")?;
+                lyra_db::graph::ensure_owned_edge(db, library, release)?;
+                lyra_db::genres::link_to_release(db, genre, release)?;
+                ids.push(public_id(db, genre));
+            }
+            Ok([ids[0].clone(), ids[1].clone()])
+        })
+        .await
 }
 
 #[tokio::test]
@@ -190,17 +199,14 @@ async fn a_later_failure_rolls_back_the_whole_set() -> anyhow::Result<()> {
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let admin = admin().await?;
-    let (release, track, id, track_id) = {
-        let mut db = STATE.db.write().await;
-        let release = insert_release(&mut db, "Before")?;
-        let track = insert_track(&mut db, "Track")?;
-        (
-            release,
-            track,
-            public_id(&db, release),
-            public_id(&db, track),
-        )
-    };
+    let (release, track, id, track_id) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let release = insert_release(db, "Before")?;
+            let track = insert_track(db, "Track")?;
+            Ok((release, track, public_id(db, release), public_id(db, track)))
+        })
+        .await?;
     let [first, second] = genres(["First", "Second"]).await?;
 
     let (index, error) = failure(
@@ -223,11 +229,12 @@ async fn a_later_failure_rolls_back_the_whole_set() -> anyhow::Result<()> {
     assert_eq!(index, 3);
     assert!(matches!(error, ChangeError::NotFound(_)), "{error:?}");
     assert_eq!(release_title(release).await?, "Before");
-    let db = STATE.db.read().await;
-    assert!(lyra_db::external_ids::get(&db, track, "provider", "recording_id")?.is_none());
-    assert!(lyra_db::lookup::find_node_id_by_id(&*db, &second)?.is_some());
-    assert!(lyra_db::genres::find_by_name(&*db, "Second")?.is_some());
-    Ok(())
+    STATE.db.read(|db| -> anyhow::Result<_> {
+        assert!(lyra_db::external_ids::get(db, track, "provider", "recording_id")?.is_none());
+        assert!(lyra_db::lookup::find_node_id_by_id(db, &second)?.is_some());
+        assert!(lyra_db::genres::find_by_name(db, "Second")?.is_some());
+        Ok(())
+    })
 }
 
 #[tokio::test]
@@ -235,11 +242,13 @@ async fn a_set_applies_in_order_and_later_operations_see_earlier_ones() -> anyho
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let admin = admin().await?;
-    let (release, id) = {
-        let mut db = STATE.db.write().await;
-        let release = insert_release(&mut db, "Before")?;
-        (release, public_id(&db, release))
-    };
+    let (release, id) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let release = insert_release(db, "Before")?;
+            Ok((release, public_id(db, release)))
+        })
+        .await?;
 
     let results = apply(
         &admin,
@@ -275,10 +284,11 @@ async fn two_renames_to_one_unused_name_are_rejected() -> anyhow::Result<()> {
 
     assert_eq!(index, 1);
     assert!(matches!(error, ChangeError::Conflict(_)), "{error:?}");
-    let db = STATE.db.read().await;
-    assert!(lyra_db::genres::find_by_name(&*db, "First")?.is_some());
-    assert!(lyra_db::genres::find_by_name(&*db, "Same")?.is_none());
-    Ok(())
+    STATE.db.read(|db| -> anyhow::Result<_> {
+        assert!(lyra_db::genres::find_by_name(db, "First")?.is_some());
+        assert!(lyra_db::genres::find_by_name(db, "Same")?.is_none());
+        Ok(())
+    })
 }
 
 #[tokio::test]
@@ -287,25 +297,27 @@ async fn tracks_given_one_unique_id_in_the_set_fold_as_their_releases_merge() ->
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let admin = admin().await?;
-    let (first_release, second_release, first_track, second_track) = {
-        let mut db = STATE.db.write().await;
-        let library = insert_library(&mut db, "Music", "/changes-unique")?;
-        let mut ids = Vec::new();
-        for _ in 0..2 {
-            let release = insert_release(&mut db, "Release")?;
-            lyra_db::graph::ensure_owned_edge(&mut *db, library, release)?;
-            let track = insert_track(&mut db, "Track")?;
-            lyra_db::releases::link_track(&mut *db, release, track)?;
-            ids.push(public_id(&db, release));
-            ids.push(public_id(&db, track));
-        }
-        (
-            ids[0].clone(),
-            ids[2].clone(),
-            ids[1].clone(),
-            ids[3].clone(),
-        )
-    };
+    let (first_release, second_release, first_track, second_track) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Music", "/changes-unique")?;
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let release = insert_release(db, "Release")?;
+                lyra_db::graph::ensure_owned_edge(db, library, release)?;
+                let track = insert_track(db, "Track")?;
+                lyra_db::releases::link_track(db, release, track)?;
+                ids.push(public_id(db, release));
+                ids.push(public_id(db, track));
+            }
+            Ok((
+                ids[0].clone(),
+                ids[2].clone(),
+                ids[1].clone(),
+                ids[3].clone(),
+            ))
+        })
+        .await?;
     {
         let mut registry = provider_registry().write_owned().await;
         registry.register(
@@ -335,14 +347,15 @@ async fn tracks_given_one_unique_id_in_the_set_fold_as_their_releases_merge() ->
 
     apply(&admin, &set).await?;
 
-    let db = STATE.db.read().await;
-    let release = lyra_db::lookup::find_node_id_by_id(&*db, &first_release)?
-        .expect("the first release stays");
-    let tracks = lyra_db::tracks::get_direct(&*db, release)?;
-    assert_eq!(tracks.len(), 1);
-    assert!(lyra_db::lookup::find_node_id_by_id(&*db, &second_track)?.is_none());
-    let _ = first_track;
-    Ok(())
+    STATE.db.read(|db| -> anyhow::Result<_> {
+        let release = lyra_db::lookup::find_node_id_by_id(db, &first_release)?
+            .expect("the first release stays");
+        let tracks = lyra_db::tracks::get_direct(db, release)?;
+        assert_eq!(tracks.len(), 1);
+        assert!(lyra_db::lookup::find_node_id_by_id(db, &second_track)?.is_none());
+        let _ = first_track;
+        Ok(())
+    })
 }
 
 #[tokio::test]
@@ -351,11 +364,13 @@ async fn an_entity_merged_away_earlier_in_the_set_reads_as_missing() -> anyhow::
     init_default_test_state()?;
     let admin = admin().await?;
     let [winner, loser] = genres(["Winner", "Loser"]).await?;
-    let third = {
-        let mut db = STATE.db.write().await;
-        let third = lyra_db::genres::resolve_by_name(&mut *db, "Third")?;
-        public_id(&db, third)
-    };
+    let third = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let third = lyra_db::genres::resolve_by_name(db, "Third")?;
+            Ok(public_id(db, third))
+        })
+        .await?;
     let merged = merge(&winner, &[&loser], Vec::new());
 
     for naming_it in [
@@ -380,12 +395,13 @@ async fn an_entity_merged_away_earlier_in_the_set_reads_as_missing() -> anyhow::
         assert!(matches!(error, ChangeError::NotFound(_)), "{error:?}");
     }
 
-    let db = STATE.db.read().await;
-    assert!(
-        lyra_db::lookup::find_node_id_by_id(&*db, &loser)?.is_some(),
-        "every failed set rolled the merge back"
-    );
-    Ok(())
+    STATE.db.read(|db| -> anyhow::Result<_> {
+        assert!(
+            lyra_db::lookup::find_node_id_by_id(db, &loser)?.is_some(),
+            "every failed set rolled the merge back"
+        );
+        Ok(())
+    })
 }
 
 #[tokio::test]
@@ -393,11 +409,13 @@ async fn a_changed_field_stops_an_edit() -> anyhow::Result<()> {
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let admin = admin().await?;
-    let (release, id) = {
-        let mut db = STATE.db.write().await;
-        let release = insert_release(&mut db, "Moved")?;
-        (release, public_id(&db, release))
-    };
+    let (release, id) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let release = insert_release(db, "Moved")?;
+            Ok((release, public_id(db, release)))
+        })
+        .await?;
 
     assert_stale(
         apply(
@@ -420,19 +438,21 @@ async fn a_changed_record_stops_an_external_id_edit() -> anyhow::Result<()> {
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let admin = admin().await?;
-    let (track, id) = {
-        let mut db = STATE.db.write().await;
-        let track = insert_track(&mut db, "Track")?;
-        lyra_db::external_ids::upsert(
-            &mut db,
-            track,
-            "provider",
-            "recording_id",
-            "found",
-            IdSource::Resolved,
-        )?;
-        (track, public_id(&db, track))
-    };
+    let (track, id) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let track = insert_track(db, "Track")?;
+            lyra_db::external_ids::upsert(
+                db,
+                track,
+                "provider",
+                "recording_id",
+                "found",
+                IdSource::Resolved,
+            )?;
+            Ok((track, public_id(db, track)))
+        })
+        .await?;
 
     let found = json!({"id_value": "found", "source": "resolved"});
     assert_stale(
@@ -476,14 +496,15 @@ async fn a_changed_record_stops_an_external_id_edit() -> anyhow::Result<()> {
     assert!(matches!(error, ChangeError::Invalid(_)), "no effect fails");
 
     apply(&admin, &[inherit_id(&id, typed)]).await?;
-    let db = STATE.db.read().await;
-    assert_eq!(
-        lyra_db::external_ids::get(&db, track, "provider", "recording_id")?
-            .ok_or_else(|| anyhow::anyhow!("id missing"))?
-            .id_value,
-        "found"
-    );
-    Ok(())
+    STATE.db.read(|db| -> anyhow::Result<_> {
+        assert_eq!(
+            lyra_db::external_ids::get(db, track, "provider", "recording_id")?
+                .ok_or_else(|| anyhow::anyhow!("id missing"))?
+                .id_value,
+            "found"
+        );
+        Ok(())
+    })
 }
 
 #[tokio::test]
@@ -491,17 +512,19 @@ async fn a_changed_loser_value_stops_a_merge() -> anyhow::Result<()> {
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let admin = admin().await?;
-    let (winner, loser, loser_db_id) = {
-        let mut db = STATE.db.write().await;
-        let library = insert_library(&mut db, "Music", "/changes-fills")?;
-        let winner = insert_release(&mut db, "Winner")?;
-        let loser = insert_release(&mut db, "Loser")?;
-        for release in [winner, loser] {
-            lyra_db::graph::ensure_owned_edge(&mut *db, library, release)?;
-        }
-        save_manual(&mut db, loser, json!({"description": "Reviewed"}))?;
-        (public_id(&db, winner), public_id(&db, loser), loser)
-    };
+    let (winner, loser, loser_db_id) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Music", "/changes-fills")?;
+            let winner = insert_release(db, "Winner")?;
+            let loser = insert_release(db, "Loser")?;
+            for release in [winner, loser] {
+                lyra_db::graph::ensure_owned_edge(db, library, release)?;
+            }
+            save_manual(db, loser, json!({"description": "Reviewed"}))?;
+            Ok((public_id(db, winner), public_id(db, loser), loser))
+        })
+        .await?;
     let previewed = preview(
         &admin,
         &[MetadataChange::Merge {
@@ -523,18 +546,20 @@ async fn a_changed_loser_value_stops_a_merge() -> anyhow::Result<()> {
         }]
     );
 
-    save_manual(
-        &mut *STATE.db.write().await,
-        loser_db_id,
-        json!({"description": "Changed"}),
-    )?;
+    STATE
+        .db
+        .write(|db| save_manual(db, loser_db_id, json!({"description": "Changed"})))
+        .await?;
 
     assert_stale(
         apply(&admin, &[merge(&winner, &[&loser], reviewed)]).await,
         json!([{"key": "description", "value": "Changed"}]),
     );
     assert!(
-        lyra_db::lookup::find_node_id_by_id(&*STATE.db.read().await, &loser)?.is_some(),
+        STATE
+            .db
+            .read(|db| lyra_db::lookup::find_node_id_by_id(db, &loser))?
+            .is_some(),
         "the loser survived"
     );
     Ok(())
@@ -560,12 +585,14 @@ async fn an_operation_without_effect_or_expected_is_invalid() -> anyhow::Result<
     init_default_test_state()?;
     let admin = admin().await?;
     let [genre, loser] = genres(["Same", "Loser"]).await?;
-    let id = {
-        let mut db = STATE.db.write().await;
-        let release = insert_release(&mut db, "Before")?;
-        save_manual(&mut db, release, json!({"release_title": "Same"}))?;
-        public_id(&db, release)
-    };
+    let id = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let release = insert_release(db, "Before")?;
+            save_manual(db, release, json!({"release_title": "Same"}))?;
+            Ok(public_id(db, release))
+        })
+        .await?;
 
     let no_effect = [rename(&genre, " Same ", "Same"), title(&id, "Same", None)];
     for change in no_effect {
@@ -641,29 +668,35 @@ async fn a_preview_writes_nothing_and_leaves_the_change_count() -> anyhow::Resul
     init_default_test_state()?;
     let admin = admin().await?;
     let [winner, loser] = genres(["Winner", "Loser"]).await?;
-    let (id, track_id) = {
-        let mut db = STATE.db.write().await;
-        let release = insert_release(&mut db, "Before")?;
-        let track = insert_track(&mut db, "Track")?;
-        (public_id(&db, release), public_id(&db, track))
-    };
+    let (id, track_id) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let release = insert_release(db, "Before")?;
+            let track = insert_track(db, "Track")?;
+            Ok((public_id(db, release), public_id(db, track)))
+        })
+        .await?;
     let set = [
         title(&id, "After", None),
         set_id(&track_id, "value", None),
         rename(&winner, "New", "Winner"),
         merge(&winner, &[&loser], Vec::new()),
     ];
-    let shared = STATE.db.get();
-    let stamp = shared.stamp();
+    let stamp = STATE.db.read(|db| db.catalog_stamp());
 
     let results = preview(&admin, &set).await?;
 
     assert_eq!(results.len(), 4);
-    assert_eq!(shared.stamp(), stamp, "a preview is no write");
-    let db = STATE.db.read().await;
-    assert!(lyra_db::lookup::find_node_id_by_id(&*db, &loser)?.is_some());
-    assert!(lyra_db::genres::find_by_name(&*db, "Winner")?.is_some());
-    Ok(())
+    assert_eq!(
+        STATE.db.read(|db| db.catalog_stamp()),
+        stamp,
+        "a preview is no write"
+    );
+    STATE.db.read(|db| -> anyhow::Result<_> {
+        assert!(lyra_db::lookup::find_node_id_by_id(db, &loser)?.is_some());
+        assert!(lyra_db::genres::find_by_name(db, "Winner")?.is_some());
+        Ok(())
+    })
 }
 
 #[tokio::test]
@@ -688,40 +721,57 @@ async fn a_preview_does_not_model_earlier_operations() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_library_reached_after_the_run_check_stops_the_operation_there() -> anyhow::Result<()> {
     let _guard = runtime_test_lock().await;
-    init_default_test_state()?;
-    let admin = admin().await?;
-    let [first, second] = genres(["First", "Second"]).await?;
-    let (genre, other_release) = {
-        let mut db = STATE.db.write().await;
-        let other = insert_library(&mut db, "Other", "/changes-other")?;
-        let release = insert_release(&mut db, "Other")?;
-        lyra_db::graph::ensure_owned_edge(&mut *db, other, release)?;
-        let genre = lyra_db::lookup::find_node_id_by_id(&*db, &second)?
-            .ok_or_else(|| anyhow::anyhow!("genre missing"))?;
-        (genre, release)
-    };
-    let set = [
-        rename(&first, "Renamed", "First"),
-        rename(&second, "Moved", "Second"),
-    ];
-
-    let (reached, result) = run_with_recycle_at(Some(0), apply(&admin, &set), |db| {
-        lyra_db::genres::link_to_release(db, genre, other_release).expect("link");
-    })
-    .await;
-
-    assert!(reached);
-    let (index, error) = failure(result);
-    assert_eq!(index, 1);
-    assert!(matches!(error, ChangeError::Conflict(_)), "{error:?}");
-    assert!(
-        lyra_db::genres::find_by_name(&*STATE.db.read().await, "First")?.is_some(),
-        "the first rename rolled back"
-    );
-    Ok(())
+    for_each_db_gap(
+        async |gap| {
+            init_default_test_state()?;
+            let admin = admin().await?;
+            let [first, second] = genres(["First", "Second"]).await?;
+            let (genre, other_release) = STATE
+                .db
+                .write(|db| -> anyhow::Result<_> {
+                    let other = insert_library(db, "Other", "/changes-other")?;
+                    let release = insert_release(db, "Other")?;
+                    lyra_db::graph::ensure_owned_edge(db, other, release)?;
+                    let genre = lyra_db::lookup::find_node_id_by_id(db, &second)?
+                        .ok_or_else(|| anyhow::anyhow!("genre missing"))?;
+                    Ok((genre, release))
+                })
+                .await?;
+            let set = [
+                rename(&first, "Renamed", "First"),
+                rename(&second, "Moved", "Second"),
+            ];
+            Ok(run_with_recycle_at(gap, apply(&admin, &set), move |db| {
+                lyra_db::genres::link_to_release(db, genre, other_release).expect("link");
+            })
+            .await)
+        },
+        async |gap, result| {
+            // Gap 0 comes before the run check, which then covers the library.
+            if gap == 0 {
+                assert!(result.is_ok(), "{result:?}");
+                return Ok(());
+            }
+            let (index, error) = failure(result);
+            assert_eq!(index, 1, "gap {gap}");
+            assert!(
+                matches!(error, ChangeError::Conflict(_)),
+                "gap {gap}: {error:?}"
+            );
+            assert!(
+                STATE
+                    .db
+                    .read(|db| lyra_db::genres::find_by_name(db, "First"))?
+                    .is_some(),
+                "gap {gap}: the first rename rolled back"
+            );
+            Ok(())
+        },
+    )
+    .await
 }
 
-fn insert_running_run(db: &mut DbAny, library_id: &str) -> anyhow::Result<()> {
+fn insert_running_run(db: &mut impl DbAccessMut, library_id: &str) -> anyhow::Result<()> {
     lyra_db::sync_runs::create(
         db,
         &lyra_db::sync_runs::SyncRunRecord {
@@ -755,13 +805,17 @@ fn insert_running_run(db: &mut DbAny, library_id: &str) -> anyhow::Result<()> {
 /// A release of a library with a run on it, and a genre of another library with none.
 async fn running_scene() -> anyhow::Result<(String, String)> {
     let [genre, _] = genres(["Idle", "Other"]).await?;
-    let mut db = STATE.db.write().await;
-    let library = insert_library(&mut db, "Busy", "/changes-busy")?;
-    let library_id = public_id(&db, library);
-    let release = insert_release(&mut db, "Before")?;
-    lyra_db::graph::ensure_owned_edge(&mut *db, library, release)?;
-    insert_running_run(&mut db, &library_id)?;
-    Ok((public_id(&db, release), genre))
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Busy", "/changes-busy")?;
+            let library_id = public_id(db, library);
+            let release = insert_release(db, "Before")?;
+            lyra_db::graph::ensure_owned_edge(db, library, release)?;
+            insert_running_run(db, &library_id)?;
+            Ok((public_id(db, release), genre))
+        })
+        .await
 }
 
 #[tokio::test]
@@ -781,7 +835,10 @@ async fn edits_alone_apply_during_a_run_and_a_set_with_a_rename_does_not() -> an
     assert_eq!(index, 1);
     assert!(matches!(error, ChangeError::Conflict(_)), "{error:?}");
     assert!(
-        lyra_db::genres::find_by_name(&*STATE.db.read().await, "Idle")?.is_some(),
+        STATE
+            .db
+            .read(|db| lyra_db::genres::find_by_name(db, "Idle"))?
+            .is_some(),
         "the rename rolled back"
     );
 
@@ -837,52 +894,61 @@ async fn a_set_is_refused_whole_past_its_cap() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn access_lost_after_the_run_check_is_read_under_the_write_guard() -> anyhow::Result<()> {
+async fn access_lost_mid_apply_is_read_in_its_write() -> anyhow::Result<()> {
     let _guard = runtime_test_lock().await;
-    init_default_test_state()?;
-    let [genre, _] = genres(["Current", "Other"]).await?;
-    let (user, library) = {
-        let mut db = STATE.db.write().await;
-        lyra_db::roles::ensure_builtin_roles(&mut db)?;
-        let user = insert_user(&mut db, &format!("changes-manager-{}", nanoid()))?;
-        let role = format!("changes-role-{}", nanoid());
-        lyra_db::roles::create(
-            &mut db,
-            &lyra_db::roles::Role {
-                db_id: None,
-                id: nanoid(),
-                name: role.clone(),
-                permissions: vec![Permission::ManageMetadata],
-            },
-        )?;
-        lyra_db::roles::ensure_user_has_role(&mut db, user, &role)?;
-        let genre_id = lyra_db::lookup::find_node_id_by_id(&*db, &genre)?
-            .ok_or_else(|| anyhow::anyhow!("genre missing"))?;
-        let library = access::affected_libraries(&*db, genre_id)?
-            .remove(0)
-            .db_id
-            .ok_or_else(|| anyhow::anyhow!("library missing"))?;
-        lyra_db::libraries::grant_access(
-            &mut db,
-            user,
-            library,
-            lyra_db::libraries::AccessKind::ReadWrite,
-        )?;
-        (user, library)
-    };
-    let manager = user_principal(user).await?;
-    let set = [rename(&genre, "New", "Current")];
-
-    let (reached, result) = run_with_recycle_at(Some(0), apply(&manager, &set), |db| {
-        lyra_db::libraries::revoke_access(db, user, library).expect("revoke");
-    })
-    .await;
-
-    assert!(reached);
-    let (index, error) = failure(result);
-    assert_eq!(index, 0);
-    assert!(matches!(error, ChangeError::NotFound(_)), "{error:?}");
-    Ok(())
+    for_each_db_gap(
+        async |gap| {
+            init_default_test_state()?;
+            let [genre, _] = genres(["Current", "Other"]).await?;
+            let (user, library) = STATE
+                .db
+                .write(|db| -> anyhow::Result<_> {
+                    lyra_db::roles::ensure_builtin_roles(db)?;
+                    let user = insert_user(db, &format!("changes-manager-{}", nanoid()))?;
+                    let role = format!("changes-role-{}", nanoid());
+                    lyra_db::roles::create(
+                        db,
+                        &lyra_db::roles::Role {
+                            db_id: None,
+                            id: nanoid(),
+                            name: role.clone(),
+                            permissions: vec![Permission::ManageMetadata],
+                        },
+                    )?;
+                    lyra_db::roles::ensure_user_has_role(db, user, &role)?;
+                    let genre_id = lyra_db::lookup::find_node_id_by_id(db, &genre)?
+                        .ok_or_else(|| anyhow::anyhow!("genre missing"))?;
+                    let library = access::affected_libraries(db, genre_id)?
+                        .remove(0)
+                        .db_id
+                        .ok_or_else(|| anyhow::anyhow!("library missing"))?;
+                    lyra_db::libraries::grant_access(
+                        db,
+                        user,
+                        library,
+                        lyra_db::libraries::AccessKind::ReadWrite,
+                    )?;
+                    Ok((user, library))
+                })
+                .await?;
+            let manager = user_principal(user).await?;
+            let set = [rename(&genre, "New", "Current")];
+            Ok(run_with_recycle_at(gap, apply(&manager, &set), move |db| {
+                lyra_db::libraries::revoke_access(db, user, library).expect("revoke");
+            })
+            .await)
+        },
+        async |gap, result| {
+            let (index, error) = failure(result);
+            assert_eq!(index, 0, "gap {gap}");
+            assert!(
+                matches!(error, ChangeError::NotFound(_)),
+                "gap {gap}: {error:?}"
+            );
+            Ok(())
+        },
+    )
+    .await
 }
 
 #[tokio::test]
@@ -891,19 +957,21 @@ async fn someone_elses_finished_change_reads_as_stale() -> anyhow::Result<()> {
     init_default_test_state()?;
     let admin = admin().await?;
     let [genre, _] = genres(["Done", "Other"]).await?;
-    let (track, id) = {
-        let mut db = STATE.db.write().await;
-        let track = insert_track(&mut db, "Track")?;
-        lyra_db::external_ids::upsert(
-            &mut db,
-            track,
-            "provider",
-            "recording_id",
-            "b",
-            IdSource::Manual,
-        )?;
-        (track, public_id(&db, track))
-    };
+    let (track, id) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let track = insert_track(db, "Track")?;
+            lyra_db::external_ids::upsert(
+                db,
+                track,
+                "provider",
+                "recording_id",
+                "b",
+                IdSource::Manual,
+            )?;
+            Ok((track, public_id(db, track)))
+        })
+        .await?;
     let manual_b = json!({"id_value": "b", "source": "manual"});
 
     // Previewed a set from `a` to `b`, which someone else then set.
@@ -923,12 +991,10 @@ async fn someone_elses_finished_change_reads_as_stale() -> anyhow::Result<()> {
     );
 
     // Previewed an inherit of the manual value, which someone else then inherited.
-    let stored = {
-        let mut db = STATE.db.write().await;
-        db.transaction_mut(|t| {
-            lyra_db::external_ids::remove_manual_inside_tx(t, track, "provider", "recording_id")
-        })?
-    };
+    let stored = STATE
+        .db
+        .write(|db| lyra_db::external_ids::remove_manual(db, track, "provider", "recording_id"))
+        .await?;
     assert!(stored);
     assert_stale(
         apply(&admin, &[inherit_id(&id, state("b", IdSource::Manual))]).await,
@@ -943,19 +1009,21 @@ async fn an_expected_that_still_holds_leaves_the_operations_own_checks() -> anyh
     init_default_test_state()?;
     let admin = admin().await?;
     let [genre, other] = genres(["Mine", "Taken"]).await?;
-    let id = {
-        let mut db = STATE.db.write().await;
-        let track = insert_track(&mut db, "Track")?;
-        lyra_db::external_ids::upsert(
-            &mut db,
-            track,
-            "provider",
-            "recording_id",
-            "found",
-            IdSource::Resolved,
-        )?;
-        public_id(&db, track)
-    };
+    let id = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let track = insert_track(db, "Track")?;
+            lyra_db::external_ids::upsert(
+                db,
+                track,
+                "provider",
+                "recording_id",
+                "found",
+                IdSource::Resolved,
+            )?;
+            Ok(public_id(db, track))
+        })
+        .await?;
 
     let (_, error) = failure(
         apply(
@@ -980,17 +1048,19 @@ async fn a_changed_fill_reads_as_stale_ahead_of_what_the_merge_would_refuse() ->
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let admin = admin().await?;
-    let (winner, loser) = {
-        let mut db = STATE.db.write().await;
-        let library = insert_library(&mut db, "One", "/changes-stale-one")?;
-        let other = insert_library(&mut db, "Two", "/changes-stale-two")?;
-        let winner = insert_release(&mut db, "Winner")?;
-        let loser = insert_release(&mut db, "Loser")?;
-        lyra_db::graph::ensure_owned_edge(&mut *db, library, winner)?;
-        lyra_db::graph::ensure_owned_edge(&mut *db, other, loser)?;
-        save_manual(&mut db, loser, json!({"description": "Now"}))?;
-        (public_id(&db, winner), public_id(&db, loser))
-    };
+    let (winner, loser) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "One", "/changes-stale-one")?;
+            let other = insert_library(db, "Two", "/changes-stale-two")?;
+            let winner = insert_release(db, "Winner")?;
+            let loser = insert_release(db, "Loser")?;
+            lyra_db::graph::ensure_owned_edge(db, library, winner)?;
+            lyra_db::graph::ensure_owned_edge(db, other, loser)?;
+            save_manual(db, loser, json!({"description": "Now"}))?;
+            Ok((public_id(db, winner), public_id(db, loser)))
+        })
+        .await?;
 
     assert_stale(
         apply(&admin, &[merge(&winner, &[&loser], Vec::new())]).await,
@@ -1033,12 +1103,14 @@ async fn only_a_set_checking_runs_waits_for_the_library_mutation_guard() -> anyh
     init_default_test_state()?;
     let admin = admin().await?;
     let [genre, _] = genres(["Genre", "Other"]).await?;
-    let (edited, identified) = {
-        let mut db = STATE.db.write().await;
-        let release = insert_release(&mut db, "Before")?;
-        let track = insert_track(&mut db, "Track")?;
-        (public_id(&db, release), public_id(&db, track))
-    };
+    let (edited, identified) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let release = insert_release(db, "Before")?;
+            let track = insert_track(db, "Track")?;
+            Ok((public_id(db, release), public_id(db, track)))
+        })
+        .await?;
     let wait = std::time::Duration::from_millis(200);
     let held = library_mutation_guard().await;
 
@@ -1069,11 +1141,13 @@ async fn a_set_without_a_merge_leaves_the_provider_registry_alone() -> anyhow::R
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let admin = admin().await?;
-    let id = {
-        let mut db = STATE.db.write().await;
-        let release = insert_release(&mut db, "Before")?;
-        public_id(&db, release)
-    };
+    let id = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let release = insert_release(db, "Before")?;
+            Ok(public_id(db, release))
+        })
+        .await?;
     let held = provider_registry().write_owned().await;
 
     let edit = [title(
@@ -1090,11 +1164,15 @@ async fn a_set_without_a_merge_leaves_the_provider_registry_alone() -> anyhow::R
 }
 
 async fn insert_artists(names: [&str; 2]) -> anyhow::Result<[String; 2]> {
-    let mut db = STATE.db.write().await;
-    let [first, second] = names;
-    let first = lyra_db::fixtures::insert_artist(&mut db, first)?;
-    let second = lyra_db::fixtures::insert_artist(&mut db, second)?;
-    Ok([public_id(&db, first), public_id(&db, second)])
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let [first, second] = names;
+            let first = lyra_db::fixtures::insert_artist(db, first)?;
+            let second = lyra_db::fixtures::insert_artist(db, second)?;
+            Ok([public_id(db, first), public_id(db, second)])
+        })
+        .await
 }
 
 #[tokio::test]
@@ -1112,13 +1190,14 @@ async fn a_committed_merge_records_the_loser_for_late_writes() -> anyhow::Result
         STATE.generation().merge_journal.resolve(&loser).as_deref(),
         Some(winner.as_str())
     );
-    let db = STATE.db.read().await;
-    assert_eq!(
-        lyra_db::lookup::find_node_id_by_id(&*db, &loser)?,
-        None,
-        "lookups stay exact"
-    );
-    Ok(())
+    STATE.db.read(|db| -> anyhow::Result<_> {
+        assert_eq!(
+            lyra_db::lookup::find_node_id_by_id(db, &loser)?,
+            None,
+            "lookups stay exact"
+        );
+        Ok(())
+    })
 }
 
 #[tokio::test]
@@ -1139,52 +1218,55 @@ async fn a_rolled_back_merge_records_nothing() -> anyhow::Result<()> {
 
     assert!(failed.is_err(), "the set fails on its second change");
     assert_eq!(STATE.generation().merge_journal.resolve(&loser), None);
-    let db = STATE.db.read().await;
-    assert!(
-        lyra_db::lookup::find_node_id_by_id(&*db, &loser)?.is_some(),
-        "the merge rolled back"
-    );
-    Ok(())
+    STATE.db.read(|db| -> anyhow::Result<_> {
+        assert!(
+            lyra_db::lookup::find_node_id_by_id(db, &loser)?.is_some(),
+            "the merge rolled back"
+        );
+        Ok(())
+    })
 }
 
 /// A release in a library of its own holding a track per codec, each with a file source.
 async fn copies_scene(
     codecs: &[lyra_db::track_sources::SourceCodec],
 ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
-    let mut db = STATE.db.write().await;
-    let library = insert_library(&mut db, "Music", &format!("/changes-copies-{}", nanoid()))?;
-    let release = insert_release(&mut db, "Release")?;
-    lyra_db::graph::ensure_owned_edge(&mut *db, library, release)?;
-    let (mut tracks, mut sources) = (Vec::new(), Vec::new());
-    for &codec in codecs {
-        let track = insert_track(&mut db, "Track")?;
-        lyra_db::releases::link_track(&mut *db, release, track)?;
-        let name = format!("{}.{codec:?}", nanoid());
-        let entry = lyra_db::fixtures::insert_file_entry(&mut db, library, &name)?;
-        let source = db.transaction_mut(|t| {
-            lyra_db::track_sources::upsert(
-                t,
-                track,
-                entry,
-                lyra_db::track_sources::TrackSourceUpsert {
-                    source_kind: "embedded_tags".to_string(),
-                    source_key: name.clone(),
-                    is_primary: true,
-                    start_ms: None,
-                    end_ms: None,
-                    format: lyra_db::track_sources::SourceFormat {
-                        codec: Some(codec),
-                        ..Default::default()
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Music", &format!("/changes-copies-{}", nanoid()))?;
+            let release = insert_release(db, "Release")?;
+            lyra_db::graph::ensure_owned_edge(db, library, release)?;
+            let (mut tracks, mut sources) = (Vec::new(), Vec::new());
+            for &codec in codecs {
+                let track = insert_track(db, "Track")?;
+                lyra_db::releases::link_track(db, release, track)?;
+                let name = format!("{}.{codec:?}", nanoid());
+                let entry = lyra_db::fixtures::insert_file_entry(db, library, &name)?;
+                let source = lyra_db::track_sources::upsert(
+                    db,
+                    track,
+                    entry,
+                    lyra_db::track_sources::TrackSourceUpsert {
+                        source_kind: "embedded_tags".to_string(),
+                        source_key: name.clone(),
+                        is_primary: true,
+                        start_ms: None,
+                        end_ms: None,
+                        format: lyra_db::track_sources::SourceFormat {
+                            codec: Some(codec),
+                            ..Default::default()
+                        },
+                        gain: Default::default(),
                     },
-                    gain: Default::default(),
-                },
-                None,
-            )
-        })?;
-        tracks.push(public_id(&db, track));
-        sources.push(public_id(&db, source));
-    }
-    Ok((tracks, sources))
+                    None,
+                )?;
+                tracks.push(public_id(db, track));
+                sources.push(public_id(db, source));
+            }
+            Ok((tracks, sources))
+        })
+        .await
 }
 
 #[tokio::test]
@@ -1248,12 +1330,12 @@ async fn copies_of_a_track_merge_change_primary_and_split_through_a_set() -> any
     let ChangeResult::SplitSource { new_track_id, .. } = &split[0] else {
         panic!("{split:?}");
     };
-    {
-        let db = STATE.db.read().await;
-        let new_track = lyra_db::lookup::find_node_id_by_id(&*db, new_track_id)?.expect("split");
-        let primary = lyra_db::track_sources::primary::get(&*db, new_track)?.expect("primary");
+    STATE.db.read(|db| -> anyhow::Result<()> {
+        let new_track = lyra_db::lookup::find_node_id_by_id(db, new_track_id)?.expect("split");
+        let primary = lyra_db::track_sources::primary::get(db, new_track)?.expect("primary");
         assert_eq!(primary.id, sources[1]);
-    }
+        Ok(())
+    })?;
 
     let (index, error) = failure(
         apply(
@@ -1275,31 +1357,38 @@ async fn a_track_merge_reports_the_release_its_loser_leaves_empty() -> anyhow::R
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let admin = admin().await?;
-    let (tracks, emptied) = {
-        let mut db = STATE.db.write().await;
-        let library = insert_library(&mut db, "Music", &format!("/changes-emptied-{}", nanoid()))?;
-        let (mut tracks, mut releases) = (Vec::new(), Vec::new());
-        for title in ["Album", "Single"] {
-            let release = insert_release(&mut db, title)?;
-            lyra_db::graph::ensure_owned_edge(&mut *db, library, release)?;
-            let track = insert_track(&mut db, "Song")?;
-            lyra_db::releases::link_track(&mut *db, release, track)?;
-            tracks.push(public_id(&db, track));
-            releases.push(release);
-        }
-        (tracks, releases[1])
-    };
+    let (tracks, emptied) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Music", &format!("/changes-emptied-{}", nanoid()))?;
+            let (mut tracks, mut releases) = (Vec::new(), Vec::new());
+            for title in ["Album", "Single"] {
+                let release = insert_release(db, title)?;
+                lyra_db::graph::ensure_owned_edge(db, library, release)?;
+                let track = insert_track(db, "Song")?;
+                lyra_db::releases::link_track(db, release, track)?;
+                tracks.push(public_id(db, track));
+                releases.push(release);
+            }
+            Ok((tracks, releases[1]))
+        })
+        .await?;
     let change = merge(&tracks[0], &[&tracks[1]], Vec::new());
 
     let previewed = preview(&admin, std::slice::from_ref(&change)).await?;
     let [ChangePreview::Merge(report)] = previewed.as_slice() else {
         panic!("not a merge's preview: {previewed:?}");
     };
-    let emptied_id = public_id(&*STATE.db.read().await, emptied);
+    let emptied_id = STATE.db.read(|db| public_id(db, emptied));
     assert_eq!(report.removed_release_ids, [emptied_id]);
 
     apply(&admin, &[change]).await?;
-    assert!(lyra_db::releases::get_by_id(&*STATE.db.read().await, emptied)?.is_none());
+    assert!(
+        STATE
+            .db
+            .read(|db| lyra_db::releases::get_by_id(db, emptied))?
+            .is_none()
+    );
     Ok(())
 }
 
@@ -1308,19 +1397,21 @@ async fn a_dismissed_suggestion_holds_until_restored() -> anyhow::Result<()> {
     let _guard = runtime_test_lock().await;
     init_default_test_state()?;
     let admin = admin().await?;
-    let (releases, db_ids) = {
-        let mut db = STATE.db.write().await;
-        let library = insert_library(&mut db, "Music", &format!("/changes-dismiss-{}", nanoid()))?;
-        let mut releases = Vec::new();
-        let mut db_ids = Vec::new();
-        for _ in 0..2 {
-            let release = insert_release(&mut db, "Release")?;
-            lyra_db::graph::ensure_owned_edge(&mut *db, library, release)?;
-            releases.push(public_id(&db, release));
-            db_ids.push(release);
-        }
-        (releases, db_ids)
-    };
+    let (releases, db_ids) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Music", &format!("/changes-dismiss-{}", nanoid()))?;
+            let mut releases = Vec::new();
+            let mut db_ids = Vec::new();
+            for _ in 0..2 {
+                let release = insert_release(db, "Release")?;
+                lyra_db::graph::ensure_owned_edge(db, library, release)?;
+                releases.push(public_id(db, release));
+                db_ids.push(release);
+            }
+            Ok((releases, db_ids))
+        })
+        .await?;
     let dismiss = MetadataChange::DismissMergeSuggestion {
         release_ids: releases.clone(),
     };
@@ -1329,10 +1420,11 @@ async fn a_dismissed_suggestion_holds_until_restored() -> anyhow::Result<()> {
     };
 
     apply(&admin, std::slice::from_ref(&dismiss)).await?;
-    assert!(lyra_db::dismissals::dismissed(
-        &*STATE.db.read().await,
-        &db_ids
-    )?);
+    assert!(
+        STATE
+            .db
+            .read(|db| lyra_db::dismissals::dismissed(db, &db_ids))?
+    );
     let previewed = preview(&admin, std::slice::from_ref(&restore)).await?;
     assert!(
         matches!(
@@ -1353,10 +1445,11 @@ async fn a_dismissed_suggestion_holds_until_restored() -> anyhow::Result<()> {
         ),
         "{restored:?}"
     );
-    assert!(!lyra_db::dismissals::dismissed(
-        &*STATE.db.read().await,
-        &db_ids
-    )?);
+    assert!(
+        !STATE
+            .db
+            .read(|db| lyra_db::dismissals::dismissed(db, &db_ids))?
+    );
 
     let (index, error) = failure(
         apply(

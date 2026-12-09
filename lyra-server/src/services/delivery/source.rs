@@ -107,42 +107,44 @@ struct SourceLookup {
     roots: MediaRoots,
 }
 
-/// Reads the track's sources, checking `access` under the same guard. The caller and their purpose
+/// Reads the track's sources, checking `access` in the same read. The caller and their purpose
 /// are checked before the track is looked up, so a refusal says nothing about whether it exists.
 async fn read_source_lookup(
     track_id: &str,
     access: &TrackAccess,
 ) -> Result<SourceLookup, DeliveryError> {
-    let db = &*STATE.db.read().await;
-    let principal = match access.held() {
-        Some((holder, purpose)) => {
-            let principal = require_live_principal(db, holder)?;
-            authorize_track_purpose(&principal, purpose)?;
-            Some(principal)
+    STATE.db.read(|db| {
+        let principal = match access.held() {
+            Some((holder, purpose)) => {
+                let principal = require_live_principal(db, holder)?;
+                authorize_track_purpose(&principal, purpose)?;
+                Some(principal)
+            }
+            None => None,
+        };
+        let not_found = || DeliveryError::not_found(format!("Track not found: {track_id}"));
+        let track_db_id =
+            lyra_db::lookup::find_node_id_by_id(db, track_id)?.ok_or_else(not_found)?;
+        if let Some(principal) = &principal {
+            crate::services::auth::access::require_entity_accessible(
+                db,
+                principal,
+                track_db_id,
+                not_found,
+            )?;
         }
-        None => None,
-    };
-    let not_found = || DeliveryError::not_found(format!("Track not found: {track_id}"));
-    let track_db_id = lyra_db::lookup::find_node_id_by_id(db, track_id)?.ok_or_else(not_found)?;
-    if let Some(principal) = &principal {
-        crate::services::auth::access::require_entity_accessible(
-            db,
-            principal,
-            track_db_id,
-            not_found,
-        )?;
-    }
-    let track = lyra_db::tracks::get_by_id(db, track_db_id)?.ok_or_else(not_found)?;
+        let track = lyra_db::tracks::get_by_id(db, track_db_id)?.ok_or_else(not_found)?;
 
-    Ok(SourceLookup {
-        has_sources: !lyra_db::track_sources::get_by_track(db, track_db_id)?.is_empty(),
-        candidates: playback_source_service::candidates(db, &track, false)?,
-        roots: MediaRoots::for_principal(db, principal.as_ref())?,
-        track,
+        Ok(SourceLookup {
+            has_sources: !lyra_db::track_sources::get_by_track(db, track_db_id)?.is_empty(),
+            candidates: playback_source_service::candidates(db, &track, false)?,
+            roots: MediaRoots::for_principal(db, principal.as_ref())?,
+            track,
+        })
     })
 }
 
-/// The first source `roots` allow and its version; off the async threads and the database guard,
+/// The first source `roots` allow and its version; off the async threads and outside any database read,
 /// since either can wait on a slow disk. A primary file nothing else stood in for is resolved
 /// again to log its refusal.
 async fn pick_source(

@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use super::*;
 use crate::routes::request::bearer_credential;
 
@@ -51,7 +53,7 @@ impl From<playbacks::PlayableQueue> for QueueResponse {
 }
 
 fn playable_queue(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     user_db_id: agdb::DbId,
     playback: &lyra_db::playbacks::Playback,
     id: &str,
@@ -76,19 +78,15 @@ pub(super) async fn get_queue(
 ) -> Result<Json<QueueResponse>, AppError> {
     let principal = require_principal(bearer_credential(&headers)).await?;
     let current_ms = now_ms()?;
-    let db = STATE.db.read().await;
-    let user_db_id = principal.require(&db)?;
-    let record = resolve_visible_playback(&db, &principal, &id, current_ms)?;
-    if let Some(revision) = query.revision {
-        require_revision(revision, require_queue_revision(&record.playback)?)?;
-    }
-    Ok(Json(playable_queue(
-        &db,
-        user_db_id,
-        &record.playback,
-        &id,
-        current_ms,
-    )?))
+    let queue = STATE.db.read(|db| -> Result<_, AppError> {
+        let user_db_id = principal.require(db)?;
+        let record = resolve_visible_playback(db, &principal, &id, current_ms)?;
+        if let Some(revision) = query.revision {
+            require_revision(revision, require_queue_revision(&record.playback)?)?;
+        }
+        playable_queue(db, user_db_id, &record.playback, &id, current_ms)
+    })?;
+    Ok(Json(queue))
 }
 
 pub(super) async fn replace_queue(
@@ -98,26 +96,31 @@ pub(super) async fn replace_queue(
 ) -> Result<Json<QueueResponse>, AppError> {
     let principal = require_principal(bearer_credential(&headers)).await?;
     let current_ms = now_ms()?;
-    let mut db = STATE.db.write().await;
-    let user_db_id = principal.require(&db)?;
-    let record = resolve_owned_playback_projection(&db, &principal, &id, current_ms)?;
-    require_revision(
-        request.expected_revision,
-        record
-            .queue_revision
-            .ok_or_else(|| map_playback_error(PlaybackError::QueueUnavailable))?,
-    )?;
-    let queue = playbacks::validate_queue(&*db, &principal, request.snapshot)
+    let mut writer = STATE.db.writer().await;
+    let (updated, response) = writer.write_outside_catalog(|db| -> Result<_, AppError> {
+        let user_db_id = principal.require(db)?;
+        let record = resolve_owned_playback_projection(db, &principal, &id, current_ms)?;
+        require_revision(
+            request.expected_revision,
+            record
+                .queue_revision
+                .ok_or_else(|| map_playback_error(PlaybackError::QueueUnavailable))?,
+        )?;
+        let queue = playbacks::validate_queue(db, &principal, request.snapshot)
+            .map_err(map_playback_error)?;
+        let updated = playbacks::replace_queue(
+            db,
+            record.db_id,
+            user_db_id,
+            request.expected_revision,
+            queue,
+            current_ms,
+        )
         .map_err(map_playback_error)?;
-    let updated = playbacks::replace_queue(
-        &mut db,
-        record.db_id,
-        user_db_id,
-        request.expected_revision,
-        queue,
-        current_ms,
-    )
-    .map_err(map_playback_error)?;
+        let response = playable_queue(db, user_db_id, &updated.playback, &id, current_ms)?;
+        Ok((updated, response))
+    })?;
+    updated.announce_recorded_listen();
     remote_handoffs::fail_for_playback_revision(&id, require_queue_revision(&updated.playback)?)
         .await;
     if let Some(detached) = updated.detached_session.as_ref() {
@@ -130,8 +133,7 @@ pub(super) async fn replace_queue(
         .detached_session
         .as_ref()
         .and_then(|detached| detached.update.clone());
-    let response = playable_queue(&db, user_db_id, &updated.playback, &id, current_ms)?;
-    drop(db);
+    drop(writer);
     if let Some(detached_update) = detached_update {
         dispatch_playback_update(&detached_update.playback, detached_update.event);
     }

@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::{
     collections::HashSet,
     fmt::Write,
@@ -72,6 +74,12 @@ pub(crate) enum AuthError {
     Internal(#[from] anyhow::Error),
 }
 
+impl From<agdb::DbError> for AuthError {
+    fn from(error: agdb::DbError) -> Self {
+        Self::Internal(error.into())
+    }
+}
+
 impl From<sessions::SessionServiceError> for AuthError {
     fn from(error: sessions::SessionServiceError) -> Self {
         match error {
@@ -87,7 +95,7 @@ type AuthResult<T> = std::result::Result<T, AuthError>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Principal {
-    /// Only [`Principal::require`] hands this out, verified under the caller's guard.
+    /// Only [`Principal::require`] hands this out, verified in the caller's read or write.
     user_db_id: DbId,
     pub(crate) user_public_id: String,
     pub(crate) username: String,
@@ -116,7 +124,7 @@ impl Principal {
         }
     }
 
-    /// The principal of `user_db_id`, read under the caller's guard, or `None` when the user is
+    /// The principal of `user_db_id`, read in the caller's read or write, or `None` when the user is
     /// gone.
     pub(crate) fn load(
         db: &impl lyra_db::DbAccess,
@@ -168,9 +176,9 @@ impl Principal {
         }
     }
 
-    /// The user's `DbId`, verified under the caller's guard. `DbId`s are recycled, so the stored
+    /// The user's `DbId`, verified in the caller's read or write. `DbId`s are recycled, so the stored
     /// id only counts while it still points at a User with this principal's public id. Call it
-    /// under the same guard or transaction as the operation it authorizes.
+    /// in the same read or write as the operation it authorizes.
     pub(crate) fn require(&self, db: &impl lyra_db::DbAccess) -> AuthResult<DbId> {
         match lyra_db::users::get_by_id(db, self.user_db_id)? {
             Some(user) if user.id == self.user_public_id => Ok(self.user_db_id),
@@ -178,11 +186,11 @@ impl Principal {
         }
     }
 
-    /// The principal as the database has it now, under the caller's guard: the user must still
+    /// The principal as the database has it now, in the caller's read or write: the user must still
     /// exist, and keeps only the permissions it both had and still has. Its libraries are the
     /// ones it can see now, so a library created or granted since counts and a revoked one does
     /// not.
-    pub(crate) fn current(&self, db: &agdb::DbAny) -> AuthResult<Principal> {
+    pub(crate) fn current(&self, db: &impl DbAccess) -> AuthResult<Principal> {
         let user_db_id = self.require(db)?;
         let user =
             lyra_db::users::get_by_id(db, user_db_id)?.ok_or(AuthError::InvalidBearerCredential)?;
@@ -195,7 +203,7 @@ impl Principal {
 
     /// [`Principal::current`] for a write that checks the caller as the database has it when the
     /// write runs.
-    pub(crate) fn recheck(&self, db: &agdb::DbAny) -> Result<Principal, Recheck> {
+    pub(crate) fn recheck(&self, db: &impl DbAccess) -> Result<Principal, Recheck> {
         self.current(db).map_err(|error| match error {
             AuthError::Internal(error) => Recheck::Internal(error),
             _ => Recheck::Revoked,
@@ -205,7 +213,7 @@ impl Principal {
     /// [`Principal::recheck`], holding `permission`.
     pub(crate) fn current_with(
         &self,
-        db: &agdb::DbAny,
+        db: &impl DbAccess,
         permission: Permission,
     ) -> Result<Principal, Recheck> {
         let current = self.recheck(db)?;
@@ -244,7 +252,7 @@ pub(crate) enum AuthCredential {
 }
 
 impl AuthCredential {
-    /// Whether this credential still authenticates `user_db_id`, read under the caller's guard:
+    /// Whether this credential still authenticates `user_db_id`, read in the caller's read or write:
     /// the session is unexpired and unrevoked, the API key unrevoked, or authentication still
     /// disabled for the default credential.
     pub(crate) fn is_live(
@@ -306,7 +314,7 @@ impl CredentialHolder {
         caller::Caller::User(self.user_public_id.clone())
     }
 
-    /// The holder's principal as it stands now, read under the caller's guard, or `None` when
+    /// The holder's principal as it stands now, read in the caller's read or write, or `None` when
     /// the user is gone or the credential no longer authenticates them. No credential
     /// authenticates the default user while authentication is enabled.
     pub(crate) fn principal(
@@ -416,7 +424,7 @@ pub(crate) struct LoginResult {
     pub(crate) token: String,
 }
 
-fn resolve_role_info(db: &agdb::DbAny, user_db_id: DbId) -> (Vec<Permission>, Option<String>) {
+fn resolve_role_info(db: &impl DbAccess, user_db_id: DbId) -> (Vec<Permission>, Option<String>) {
     match lyra_db::roles::get_role_for_user(db, user_db_id) {
         Ok(Some(role)) => (role.permissions, Some(role.name)),
         Ok(None) => (vec![], None),
@@ -432,7 +440,7 @@ fn resolve_role_info(db: &agdb::DbAny, user_db_id: DbId) -> (Vec<Permission>, Op
 }
 
 fn resolve_accessible_library_ids(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     user_db_id: DbId,
     permissions: &[Permission],
 ) -> HashSet<String> {
@@ -457,7 +465,7 @@ fn resolve_accessible_library_ids(
 }
 
 pub(crate) fn resolve_principal(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     user_db_id: DbId,
     user: lyra_db::User,
 ) -> Principal {
@@ -495,29 +503,31 @@ async fn resolve_auth_from_session_token(token: &str) -> AuthResult<Option<Resol
         return Ok(None);
     }
 
-    let db = STATE.db.read().await;
     let token_hash = hash_secret(token);
-    let Some((user, session, _)) =
-        lyra_db::users::find_by_session_token_hash(&db, &token_hash).map_err(AuthError::from)?
-    else {
+    let found = STATE.db.read(|db| -> AuthResult<_> {
+        let Some((user, session, _)) =
+            lyra_db::users::find_by_session_token_hash(db, &token_hash).map_err(AuthError::from)?
+        else {
+            return Ok(None);
+        };
+        let Some(user_db_id) = user.db_id else {
+            return Ok(None);
+        };
+        if sessions::is_expired(&session) {
+            return Ok(Some(None));
+        }
+        let principal = resolve_principal(db, user_db_id, user);
+        Ok(Some(Some((session.client_name, session.id, principal))))
+    })?;
+    let Some(found) = found else {
         return Ok(None);
     };
-    let Some(user_db_id) = user.db_id else {
-        return Ok(None);
-    };
-
-    if sessions::is_expired(&session) {
-        drop(db);
+    let Some((client_name, session_public_id, principal)) = found else {
         if let Err(e) = sessions::revoke_expired_session(&token_hash).await {
             tracing::warn!(error = %e, "failed to revoke expired session");
         }
         return Err(AuthError::SessionExpired);
-    }
-
-    let client_name = session.client_name;
-    let session_public_id = session.id;
-    let principal = resolve_principal(&db, user_db_id, user);
-    drop(db);
+    };
 
     sessions::touch_last_seen(&session_public_id).await;
 
@@ -610,14 +620,15 @@ pub(crate) async fn resolve_auth_from_bearer(
 async fn resolve_default_principal() -> AuthResult<Principal> {
     let username = DEFAULT_USERNAME;
 
-    let db = STATE.db.read().await;
-    let user = lyra_db::users::get_by_username(&db, username)?
-        .ok_or_else(|| anyhow::anyhow!("default user '{}' does not exist", DEFAULT_USERNAME))?;
-    let user_db_id = user
-        .db_id
-        .ok_or_else(|| anyhow::anyhow!("default user '{}' has no db_id", DEFAULT_USERNAME))?;
+    STATE.db.read(|db| -> AuthResult<_> {
+        let user = lyra_db::users::get_by_username(db, username)?
+            .ok_or_else(|| anyhow::anyhow!("default user '{}' does not exist", DEFAULT_USERNAME))?;
+        let user_db_id = user
+            .db_id
+            .ok_or_else(|| anyhow::anyhow!("default user '{}' has no db_id", DEFAULT_USERNAME))?;
 
-    Ok(resolve_principal(&db, user_db_id, user))
+        Ok(resolve_principal(db, user_db_id, user))
+    })
 }
 
 pub(crate) async fn logout_with_token(token: Option<&str>) -> AuthResult<bool> {
@@ -667,17 +678,19 @@ pub(crate) async fn login_with_password(
             return Ok(None);
         }
 
-        let db = STATE.db.read().await;
-        let user = lyra_db::users::get_by_username(&db, default_username)
-            .map_err(AuthError::from)?
-            .ok_or_else(|| anyhow::anyhow!("default user '{}' does not exist", DEFAULT_USERNAME))
-            .map_err(AuthError::from)?;
+        let principal = STATE.db.read(|db| -> AuthResult<_> {
+            let user = lyra_db::users::get_by_username(db, default_username)
+                .map_err(AuthError::from)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("default user '{}' does not exist", DEFAULT_USERNAME)
+                })
+                .map_err(AuthError::from)?;
 
-        let user_db_id = user
-            .db_id
-            .ok_or_else(|| anyhow::anyhow!("default user has no db_id"))?;
-        let principal = resolve_principal(&db, user_db_id, user);
-        drop(db);
+            let user_db_id = user
+                .db_id
+                .ok_or_else(|| anyhow::anyhow!("default user has no db_id"))?;
+            Ok(resolve_principal(db, user_db_id, user))
+        })?;
 
         return create_login_result(principal, metadata).await.map(Some);
     }
@@ -685,8 +698,10 @@ pub(crate) async fn login_with_password(
     let maybe_user = if username.eq_ignore_ascii_case(DEFAULT_USERNAME) {
         None
     } else {
-        let db = STATE.db.read().await;
-        lyra_db::users::get_by_username(&db, username).map_err(AuthError::from)?
+        STATE
+            .db
+            .read(|db| lyra_db::users::get_by_username(db, username))
+            .map_err(AuthError::from)?
     };
     // Reserved before any hashing and kept unless the login completes, whether the name is
     // unknown or the password wrong.
@@ -707,18 +722,23 @@ pub(crate) async fn login_with_password(
     let user_db_id = user
         .db_id
         .ok_or_else(|| anyhow::anyhow!("user has no db_id"))?;
-    let db = STATE.db.read().await;
+    // Remembered before the read that shows the password current: a change that read misses
+    // commits after it and forgets this login once committed.
+    crate::services::rate_limit::password_checks::remember_login(&user.id, client);
     // The check ran without the lock, so the user must still exist with the password it checked.
-    let Some(user) = lyra_db::users::get_by_id(&*db, user_db_id)
-        .map_err(AuthError::from)?
-        .filter(|current| current.password == user.password)
-    else {
+    let principal = STATE.db.read(|db| -> AuthResult<_> {
+        let Some(current) = lyra_db::users::get_by_id(db, user_db_id)
+            .map_err(AuthError::from)?
+            .filter(|current| current.password == user.password)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(resolve_principal(db, user_db_id, current)))
+    })?;
+    let Some(principal) = principal else {
+        crate::services::rate_limit::password_checks::forget_logins(&user.id);
         return Ok(None);
     };
-    // Recorded under the lock that showed the password current, so a change cannot slip between.
-    crate::services::rate_limit::password_checks::remember_login(&user.id, client);
-    let principal = resolve_principal(&db, user_db_id, user);
-    drop(db);
 
     let login = create_login_result(principal, metadata).await?;
     admission.refund();
@@ -738,7 +758,7 @@ pub(crate) async fn require_auth(bearer: Option<&str>) -> Result<ResolvedAuth, A
         return Err(AuthError::InvalidBearerCredential);
     };
 
-    auth.principal.require(&*STATE.db.read().await)?;
+    STATE.db.read(|db| auth.principal.require(db))?;
 
     Ok(auth)
 }
@@ -752,7 +772,7 @@ pub(crate) async fn resolve_optional_auth(
         Err(err) => return Err(err),
     };
 
-    match auth.principal.require(&*STATE.db.read().await) {
+    match STATE.db.read(|db| auth.principal.require(db)) {
         Ok(_) => Ok(Some(auth)),
         Err(AuthError::InvalidBearerCredential) => Ok(None),
         Err(err) => Err(err),
@@ -764,16 +784,19 @@ pub(crate) async fn resolve_optional_auth(
 pub(crate) async fn ensure_default_user(config: &Config) -> anyhow::Result<()> {
     let unusable_password = passwords::unusable().await?;
     passwords::prepare().await?;
-    {
-        let mut db_write = STATE.db.write().await;
-        let user_db_id = lyra_db::users::ensure_default_user(&mut db_write, &unusable_password)?;
-        lyra_db::roles::ensure_builtin_roles(&mut db_write)?;
-        lyra_db::roles::ensure_user_has_role(
-            &mut db_write,
-            user_db_id,
-            lyra_db::roles::BUILTIN_ADMIN_ROLE,
-        )?;
-    }
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<()> {
+            let user_db_id = lyra_db::users::ensure_default_user(db, &unusable_password)?;
+            lyra_db::roles::ensure_builtin_roles(db)?;
+            lyra_db::roles::ensure_user_has_role(
+                db,
+                user_db_id,
+                lyra_db::roles::BUILTIN_ADMIN_ROLE,
+            )?;
+            Ok(())
+        })
+        .await?;
     if !config.auth.enabled {
         tracing::warn!(
             default_user = DEFAULT_USERNAME,
@@ -785,6 +808,8 @@ pub(crate) async fn ensure_default_user(config: &Config) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccessMut;
+
     use super::*;
     use crate::services::rate_limit::password_checks;
 
@@ -798,14 +823,19 @@ mod tests {
     async fn insert_login_user(username: &str) -> anyhow::Result<String> {
         let mut user = lyra_db::fixtures::test_user(username)?;
         user.password = passwords::hash(LOGIN_PASSWORD).await?;
-        let mut db = STATE.db.write().await;
-        lyra_db::roles::ensure_builtin_roles(&mut db)?;
-        let user_db_id = lyra_db::users::create(&mut db, &user)?;
-        lyra_db::roles::ensure_user_has_role(
-            &mut db,
-            user_db_id,
-            lyra_db::roles::BUILTIN_USER_ROLE,
-        )?;
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<()> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id = lyra_db::users::create(db, &user)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_USER_ROLE,
+                )?;
+                Ok(())
+            })
+            .await?;
         Ok(user.id)
     }
 
@@ -953,10 +983,12 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         initialize_auth_test_runtime().await?;
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("alice")?)?
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("alice")?)
+            })
+            .await?;
         let principal = crate::services::testing::user_principal(user_db_id).await?;
         let api_key = api_keys::create_api_key(&principal, "laptop").await?;
         let auth = resolve_auth_from_bearer(Some(&api_key.key))
@@ -987,41 +1019,45 @@ mod tests {
         config.auth.session_ttl_seconds = 60;
         crate::services::testing::publish_config(config);
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("expiring")?)?
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("expiring")?)
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
-        let session_db_id = {
-            let db = STATE.db.read().await;
-            lyra_db::users::find_by_session_token_hash(&db, &hash_secret(&session.token))?
+        let session_db_id = STATE.db.read(|db| -> anyhow::Result<_> {
+            lyra_db::users::find_by_session_token_hash(db, &hash_secret(&session.token))?
                 .map(|(_, _, session_id)| session_id)
-                .ok_or_else(|| anyhow::anyhow!("session should have a db id"))?
-        };
-        {
-            let mut db = STATE.db.write().await;
-            db.exec_mut(
-                agdb::QueryBuilder::insert()
-                    .values_uniform([("expires_at_ms", lyra_db::users::now_ms() - 1).into()])
-                    .ids(session_db_id)
-                    .query(),
-            )?;
-        }
+                .ok_or_else(|| anyhow::anyhow!("session should have a db id"))
+        })?;
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                db.exec_mut(
+                    agdb::QueryBuilder::insert()
+                        .values_uniform([("expires_at_ms", lyra_db::users::now_ms() - 1).into()])
+                        .ids(session_db_id)
+                        .query(),
+                )?;
+                Ok(())
+            })
+            .await?;
 
         let err = resolve_auth_from_bearer(Some(&session.token))
             .await
             .expect_err("expired session must not resolve");
         assert!(matches!(err, AuthError::SessionExpired), "got {err:?}");
 
-        {
-            let db = STATE.db.read().await;
+        STATE.db.read(|db| -> anyhow::Result<_> {
             assert!(
-                lyra_db::users::find_by_session_token_hash(&db, &hash_secret(&session.token))?
+                lyra_db::users::find_by_session_token_hash(db, &hash_secret(&session.token))?
                     .is_none(),
                 "expired session should be revoked"
             );
-        }
+            Ok(())
+        })?;
 
         Ok(())
     }
@@ -1037,19 +1073,21 @@ mod tests {
         config.auth.session_ttl_seconds = 60;
         crate::services::testing::publish_config(config);
 
-        let (alice_session_id, bob) = {
-            let mut db = STATE.db.write().await;
-            let alice = lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("alice")?)?;
-            let bob = lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("bob")?)?;
-            let mut expired = lyra_db::test_db::test_session(&hash_secret("alice-token"));
-            expired.expires_at_ms = lyra_db::users::now_ms() - 1;
-            (lyra_db::users::login(&mut db, alice, &expired)?, bob)
-        };
+        let (alice_session_id, bob) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let alice = lyra_db::users::create(db, &lyra_db::fixtures::test_user("alice")?)?;
+                let bob = lyra_db::users::create(db, &lyra_db::fixtures::test_user("bob")?)?;
+                let mut expired = lyra_db::test_db::test_session(&hash_secret("alice-token"));
+                expired.expires_at_ms = lyra_db::users::now_ms() - 1;
+                Ok((lyra_db::users::login(db, alice, &expired)?, bob))
+            })
+            .await?;
 
         Ok(crate::services::testing::run_with_recycle_at(
             gap,
             resolve_auth_from_bearer(Some("alice-token")),
-            |db| {
+            move |db| {
                 db.exec_mut(agdb::QueryBuilder::remove().ids(alice_session_id).query())
                     .expect("remove alice session");
                 let recycled =
@@ -1073,22 +1111,26 @@ mod tests {
             "got {control:?}"
         );
         assert!(
-            lyra_db::users::find_by_session_token_hash(
-                &STATE.db.read().await,
-                &hash_secret("alice-token")
-            )?
-            .is_none(),
+            STATE
+                .db
+                .read(|db| lyra_db::users::find_by_session_token_hash(
+                    db,
+                    &hash_secret("alice-token")
+                ))?
+                .is_none(),
             "the control run must revoke the expired session"
         );
 
         crate::services::testing::for_each_db_gap(
             resolve_expired_session_with_recycle,
             async |gap, _| {
-                let db = STATE.db.read().await;
-                assert!(
-                    lyra_db::users::find_by_session_token_hash(&db, "bob-hash")?.is_some(),
-                    "bob's session revoked at gap {gap}"
-                );
+                STATE.db.read(|db| -> anyhow::Result<()> {
+                    assert!(
+                        lyra_db::users::find_by_session_token_hash(db, "bob-hash")?.is_some(),
+                        "bob's session revoked at gap {gap}"
+                    );
+                    Ok(())
+                })?;
                 Ok(())
             },
         )
@@ -1105,39 +1147,43 @@ mod tests {
         config.auth.session_ttl_seconds = 60;
         crate::services::testing::publish_config(config);
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("optional-expiring")?)?
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("optional-expiring")?)
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
-        let session_db_id = {
-            let db = STATE.db.read().await;
-            lyra_db::users::find_by_session_token_hash(&db, &hash_secret(&session.token))?
+        let session_db_id = STATE.db.read(|db| -> anyhow::Result<_> {
+            lyra_db::users::find_by_session_token_hash(db, &hash_secret(&session.token))?
                 .map(|(_, _, session_id)| session_id)
-                .ok_or_else(|| anyhow::anyhow!("session should have a db id"))?
-        };
-        {
-            let mut db = STATE.db.write().await;
-            db.exec_mut(
-                agdb::QueryBuilder::insert()
-                    .values_uniform([("expires_at_ms", lyra_db::users::now_ms() - 1).into()])
-                    .ids(session_db_id)
-                    .query(),
-            )?;
-        }
+                .ok_or_else(|| anyhow::anyhow!("session should have a db id"))
+        })?;
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                db.exec_mut(
+                    agdb::QueryBuilder::insert()
+                        .values_uniform([("expires_at_ms", lyra_db::users::now_ms() - 1).into()])
+                        .ids(session_db_id)
+                        .query(),
+                )?;
+                Ok(())
+            })
+            .await?;
 
         let auth = resolve_optional_auth(Some(&session.token)).await?;
         assert!(auth.is_none(), "expired optional session should be absent");
 
-        {
-            let db = STATE.db.read().await;
+        STATE.db.read(|db| -> anyhow::Result<_> {
             assert!(
-                lyra_db::users::find_by_session_token_hash(&db, &hash_secret(&session.token))?
+                lyra_db::users::find_by_session_token_hash(db, &hash_secret(&session.token))?
                     .is_none(),
                 "expired session should be revoked"
             );
-        }
+            Ok(())
+        })?;
 
         Ok(())
     }
@@ -1153,10 +1199,12 @@ mod tests {
         config.auth.session_ttl_seconds = 0;
         crate::services::testing::publish_config(config);
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("no-ttl")?)?
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("no-ttl")?)
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
 
@@ -1177,14 +1225,16 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         initialize_auth_test_runtime().await?;
 
-        let (session_user_db_id, api_key_user_db_id) = {
-            let mut db = STATE.db.write().await;
-            let session_user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("session-user")?)?;
-            let api_key_user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("api-key-user")?)?;
-            (session_user_db_id, api_key_user_db_id)
-        };
+        let (session_user_db_id, api_key_user_db_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let session_user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("session-user")?)?;
+                let api_key_user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("api-key-user")?)?;
+                Ok((session_user_db_id, api_key_user_db_id))
+            })
+            .await?;
 
         let session = crate::services::testing::create_session(
             session_user_db_id,
@@ -1194,23 +1244,25 @@ mod tests {
             },
         )
         .await?;
-        let session_public_id = {
-            let db = STATE.db.read().await;
-            lyra_db::users::find_by_session_token_hash(&db, &hash_secret(&session.token))?
+        let session_public_id = STATE.db.read(|db| -> anyhow::Result<_> {
+            lyra_db::users::find_by_session_token_hash(db, &hash_secret(&session.token))?
                 .map(|(_, stored, _)| stored.id)
-                .ok_or_else(|| anyhow::anyhow!("session should have a db id"))?
-        };
+                .ok_or_else(|| anyhow::anyhow!("session should have a db id"))
+        })?;
         let key_hash = blake3::hash(session.token.as_bytes()).to_hex().to_string();
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::api_keys::create(
-                &mut db,
-                api_key_user_db_id,
-                "colliding key",
-                &key_hash,
-                lyra_db::users::now_ms(),
-            )?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::api_keys::create(
+                    db,
+                    api_key_user_db_id,
+                    "colliding key",
+                    &key_hash,
+                    lyra_db::users::now_ms(),
+                )?;
+                Ok(())
+            })
+            .await?;
 
         let auth = resolve_auth_from_bearer(Some(&session.token))
             .await?
@@ -1244,11 +1296,11 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("default auth should resolve"))?;
         assert_eq!(auth.credential, AuthCredential::Default);
 
-        {
-            let db = STATE.db.read().await;
+        STATE.db.read(|db| -> anyhow::Result<_> {
             let token_hash = hash_secret(bearer);
-            assert!(lyra_db::users::find_by_session_token_hash(&db, &token_hash)?.is_none());
-        }
+            assert!(lyra_db::users::find_by_session_token_hash(db, &token_hash)?.is_none());
+            Ok(())
+        })?;
 
         let mut config = STATE.config().as_ref().clone();
         config.auth.enabled = true;
@@ -1270,7 +1322,7 @@ mod tests {
         ensure_default_user(&STATE.config()).await?;
 
         let default_principal = resolve_default_principal().await?;
-        let default_db_id = default_principal.require(&*STATE.db.read().await)?;
+        let default_db_id = STATE.db.read(|db| default_principal.require(db))?;
         let session =
             crate::services::testing::create_session(default_db_id, Default::default()).await?;
         let api_key = api_keys::create_api_key(&default_principal, "left behind").await?;
@@ -1281,16 +1333,16 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("default credential should resolve"))?;
             assert_ne!(auth.credential, AuthCredential::Default);
             let holder = auth.holder();
-            assert!(holder.principal(&*STATE.db.read().await)?.is_some());
+            assert!(STATE.db.read(|db| holder.principal(db))?.is_some());
             holders.push(holder);
         }
 
         let password = "known-default-password";
-        {
-            let hash = passwords::hash(password).await?;
-            let mut db = STATE.db.write().await;
-            db.transaction_mut(|t| lyra_db::users::update_user_password(t, default_db_id, &hash))?;
-        }
+        let hash = passwords::hash(password).await?;
+        STATE
+            .db
+            .write(|db| lyra_db::users::update_user_password(db, default_db_id, &hash))
+            .await?;
 
         let mut config = STATE.config().as_ref().clone();
         config.auth.enabled = true;
@@ -1304,7 +1356,7 @@ mod tests {
             ));
         }
         for holder in &holders {
-            assert!(holder.principal(&*STATE.db.read().await)?.is_none());
+            assert!(STATE.db.read(|db| holder.principal(db))?.is_none());
         }
         let login = login_with_password(
             DEFAULT_USERNAME,
@@ -1328,10 +1380,12 @@ mod tests {
         crate::services::testing::publish_config(config);
         ensure_default_user(&STATE.config()).await?;
 
-        let other_user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("other-user")?)?
-        };
+        let other_user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("other-user")?)
+            })
+            .await?;
         let other_session =
             crate::services::testing::create_session(other_user_db_id, Default::default()).await?;
 
@@ -1350,20 +1404,22 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         initialize_auth_test_runtime().await?;
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("listener")?)?
-        };
-        let library = {
-            let mut db = STATE.db.write().await;
-            db.transaction_mut(|t| -> anyhow::Result<lyra_db::Library> {
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("listener")?)
+            })
+            .await?;
+        let library = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
                 Ok(lyra_db::libraries::create_with_creator(
-                    t,
+                    db,
                     library_insert("Music", "explicit"),
                     user_db_id,
                 )?)
-            })?
-        };
+            })
+            .await?;
 
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
@@ -1380,24 +1436,22 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         initialize_auth_test_runtime().await?;
 
-        let (user_db_id, library_id) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("admin-user")?)?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            let library = db.transaction_mut(|t| -> anyhow::Result<lyra_db::Library> {
-                Ok(lyra_db::libraries::create_system(
-                    t,
-                    library_insert("System Music", "admin"),
-                )?)
-            })?;
-            (user_db_id, library.id)
-        };
+        let (user_db_id, library_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("admin-user")?)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                let library =
+                    lyra_db::libraries::create_system(db, library_insert("System Music", "admin"))?;
+                Ok((user_db_id, library.id))
+            })
+            .await?;
 
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
@@ -1415,27 +1469,25 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         initialize_auth_test_runtime().await?;
 
-        let (user_db_id, library_db_id, library_id) = {
-            let mut db = STATE.db.write().await;
-            let user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("library-manager")?)?;
-            let role = lyra_db::roles::Role {
-                db_id: None,
-                id: lyra_db::nanoid(),
-                name: "library-manager".to_string(),
-                permissions: vec![Permission::ManageLibraries],
-            };
-            let role_db_id = lyra_db::roles::create(&mut db, &role)?;
-            lyra_db::roles::assign_role_to_user(&mut db, user_db_id, role_db_id)?;
-            let library = db.transaction_mut(|t| -> anyhow::Result<lyra_db::Library> {
-                Ok(lyra_db::libraries::create_system(
-                    t,
-                    library_insert("Hidden Music", "guard"),
-                )?)
-            })?;
-            let library_db_id = library.db_id.expect("library db_id after insert");
-            (user_db_id, library_db_id, library.id)
-        };
+        let (user_db_id, library_db_id, library_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("library-manager")?)?;
+                let role = lyra_db::roles::Role {
+                    db_id: None,
+                    id: lyra_db::nanoid(),
+                    name: "library-manager".to_string(),
+                    permissions: vec![Permission::ManageLibraries],
+                };
+                let role_db_id = lyra_db::roles::create(db, &role)?;
+                lyra_db::roles::assign_role_to_user(db, user_db_id, role_db_id)?;
+                let library =
+                    lyra_db::libraries::create_system(db, library_insert("Hidden Music", "guard"))?;
+                let library_db_id = library.db_id.expect("library db_id after insert");
+                Ok((user_db_id, library_db_id, library.id))
+            })
+            .await?;
 
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
@@ -1447,18 +1499,17 @@ mod tests {
         .expect_err("manager without library access must not pass scoped guard");
         assert!(matches!(err, AuthError::NotFound(_)), "got {err:?}");
 
-        {
-            let mut db = STATE.db.write().await;
-            db.transaction_mut(|t| -> anyhow::Result<()> {
+        STATE
+            .db
+            .write(|db| {
                 lyra_db::libraries::grant_access(
-                    t,
+                    db,
                     user_db_id,
                     library_db_id,
                     lyra_db::libraries::AccessKind::ReadWrite,
-                )?;
-                Ok(())
-            })?;
-        }
+                )
+            })
+            .await?;
 
         let principal = crate::services::libraries::control::require_manage_libraries_on(
             Some(&session.token),
@@ -1479,16 +1530,18 @@ mod tests {
         config.auth.enabled = true;
         crate::services::testing::publish_config(config);
 
-        let alice_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("alice")?)?
-        };
+        let alice_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("alice")?)
+            })
+            .await?;
         let alice = crate::services::testing::user_principal(alice_db_id).await?;
         let api_key = api_keys::create_api_key(&alice, "laptop").await?;
         Ok(crate::services::testing::run_with_recycle_at(
             gap,
             require_auth(Some(&api_key.key)),
-            |db| {
+            move |db| {
                 lyra_db::test_db::recycle_user(db, alice_db_id, "bob").expect("recycle alice");
             },
         )
@@ -1520,24 +1573,31 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         initialize_auth_test_runtime().await?;
 
-        let alice_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("alice")?)?
-        };
+        let alice_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("alice")?)
+            })
+            .await?;
         let stale_alice = crate::services::testing::user_principal(alice_db_id).await?;
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::test_db::recycle_user(&mut db, alice_db_id, "bob")?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::test_db::recycle_user(db, alice_db_id, "bob")?;
+                Ok(())
+            })
+            .await?;
 
         let result = create_login_result(stale_alice, Default::default()).await;
         assert!(
             result.is_err(),
             "login verified for a deleted user must not create a session"
         );
-        let db = STATE.db.read().await;
-        assert!(lyra_db::users::find_sessions_for_user(&db, alice_db_id)?.is_empty());
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert!(lyra_db::users::find_sessions_for_user(db, alice_db_id)?.is_empty());
 
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -1546,16 +1606,17 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         initialize_auth_test_runtime().await?;
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("recycled")?)?
-        };
-        let user_public_id = {
-            let db = STATE.db.read().await;
-            lyra_db::users::get_by_id(&db, user_db_id)?
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("recycled")?)
+            })
+            .await?;
+        let user_public_id = STATE.db.read(|db| -> anyhow::Result<_> {
+            Ok(lyra_db::users::get_by_id(db, user_db_id)?
                 .ok_or_else(|| anyhow::anyhow!("user must exist"))?
-                .id
-        };
+                .id)
+        })?;
 
         let stale_principal = Principal {
             user_db_id,
@@ -1566,40 +1627,41 @@ mod tests {
             accessible_library_ids: HashSet::new(),
         };
 
-        {
-            let db = STATE.db.read().await;
-            assert_eq!(stale_principal.require(&db)?, user_db_id);
-        }
+        STATE.db.read(|db| -> anyhow::Result<_> {
+            assert_eq!(stale_principal.require(db)?, user_db_id);
+            Ok(())
+        })?;
 
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::delete_user(&mut db, user_db_id)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::delete_user(db, user_db_id)?;
+                Ok(())
+            })
+            .await?;
 
-        {
-            let db = STATE.db.read().await;
+        STATE.db.read(|db| -> anyhow::Result<_> {
             assert!(
-                stale_principal.require(&db).is_err(),
+                stale_principal.require(db).is_err(),
                 "deleted-user public id must fail revalidation"
             );
-        }
+            Ok(())
+        })?;
 
-        let new_user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("recycled-replacement")?,
-            )?
-        };
+        let new_user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("recycled-replacement")?)
+            })
+            .await?;
 
         assert_eq!(new_user_db_id, user_db_id, "agdb reuses the freed DbId");
-        {
-            let db = STATE.db.read().await;
+        STATE.db.read(|db| -> anyhow::Result<_> {
             assert!(
-                stale_principal.require(&db).is_err(),
+                stale_principal.require(db).is_err(),
                 "stale principal must not bind to a freshly-inserted user even if agdb reused the slot"
             );
-            let new_user = lyra_db::users::get_by_id(&db, new_user_db_id)?
+            let new_user = lyra_db::users::get_by_id(db, new_user_db_id)?
                 .ok_or_else(|| anyhow::anyhow!("new user must exist"))?;
             let fresh_principal = Principal {
                 user_db_id: new_user_db_id,
@@ -1609,8 +1671,9 @@ mod tests {
                 role_name: None,
                 accessible_library_ids: HashSet::new(),
             };
-            assert_eq!(fresh_principal.require(&db)?, new_user_db_id);
-        }
+            assert_eq!(fresh_principal.require(db)?, new_user_db_id);
+            Ok(())
+        })?;
 
         Ok(())
     }

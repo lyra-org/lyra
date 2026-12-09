@@ -112,14 +112,16 @@ mod tests {
     async fn lists_the_callers_idle_connections() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
-        let (user_db_id, user_public_id, other_public_id) = {
-            let mut db = STATE.db.write().await;
-            let user = lyra_db::fixtures::test_user("connections-owner")?;
-            let other = lyra_db::fixtures::test_user("connections-other")?;
-            let user_db_id = lyra_db::users::create(&mut db, &user)?;
-            lyra_db::users::create(&mut db, &other)?;
-            (user_db_id, user.id, other.id)
-        };
+        let (user_db_id, user_public_id, other_public_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user = lyra_db::fixtures::test_user("connections-owner")?;
+                let other = lyra_db::fixtures::test_user("connections-other")?;
+                let user_db_id = lyra_db::users::create(db, &user)?;
+                lyra_db::users::create(db, &other)?;
+                Ok((user_db_id, user.id, other.id))
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         let mut headers = HeaderMap::new();

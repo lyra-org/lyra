@@ -3,10 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 #[cfg(feature = "docgen")]
 use aide::transform::TransformOperation;
 use axum::{
@@ -209,7 +208,7 @@ fn parse_inc(inc: Option<Vec<String>>) -> Result<ArtistRouteIncludes, AppError> 
 /// The responses of `details`, with the covers included resolved together and each artist's
 /// totals under `filter`.
 fn artist_responses(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     viewer: &catalog::Viewer,
     filter: &ArtistFilter,
@@ -307,7 +306,11 @@ fn artist_to_response(
 }
 
 /// The artist `id` names when the viewer sees it; any other id is not found.
-fn visible_artist(db: &DbAny, viewer: &catalog::Viewer, id: &str) -> Result<DbId, AppError> {
+fn visible_artist(
+    db: &impl DbAccess,
+    viewer: &catalog::Viewer,
+    id: &str,
+) -> Result<DbId, AppError> {
     let not_found = || AppError::not_found(format!("Artist not found: {id}"));
     let artist_db_id = lyra_db::lookup::find_node_id_by_id(db, id)?.ok_or_else(not_found)?;
     if catalog::lookups::visible::<Artists>(db, viewer, &[artist_db_id])?.contains(&artist_db_id) {
@@ -321,11 +324,11 @@ pub(crate) async fn list_artist_responses(
     principal: &Principal,
     options: ArtistListOptions,
 ) -> Result<PageResponse<ArtistResponse>, AppError> {
-    artist_page(&*STATE.db.read().await, principal, options)
+    STATE.db.read(|db| artist_page(db, principal, options))
 }
 
 pub(crate) fn artist_page(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     options: ArtistListOptions,
 ) -> Result<PageResponse<ArtistResponse>, AppError> {
@@ -375,22 +378,23 @@ pub(crate) async fn get_artist_response(
     id: String,
     inc: Option<Vec<String>>,
 ) -> Result<ArtistResponse, AppError> {
-    let db = &*STATE.db.read().await;
     let includes = parse_inc(inc)?;
-    let viewer = catalog::Viewer::user(db, principal.clone())?;
-    let artist_db_id = visible_artist(db, &viewer, &id)?;
-    let detail = artist_service::get_details(db, &viewer, artist_db_id, includes.service)?
-        .ok_or_else(|| AppError::not_found(format!("Artist not found: {id}")))?;
+    STATE.db.read(|db| -> Result<_, AppError> {
+        let viewer = catalog::Viewer::user(db, principal.clone())?;
+        let artist_db_id = visible_artist(db, &viewer, &id)?;
+        let detail = artist_service::get_details(db, &viewer, artist_db_id, includes.service)?
+            .ok_or_else(|| AppError::not_found(format!("Artist not found: {id}")))?;
 
-    let mut responses = artist_responses(
-        db,
-        principal,
-        &viewer,
-        &ArtistFilter::default(),
-        vec![detail],
-        includes,
-    )?;
-    Ok(responses.remove(0))
+        let mut responses = artist_responses(
+            db,
+            principal,
+            &viewer,
+            &ArtistFilter::default(),
+            vec![detail],
+            includes,
+        )?;
+        Ok(responses.remove(0))
+    })
 }
 
 async fn get_artists(
@@ -448,11 +452,11 @@ async fn search_artist_covers(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     let provider_filter = query.provider_filter()?;
 
-    {
-        let db = STATE.db.read().await;
-        let viewer = catalog::Viewer::user(&*db, principal.clone())?;
-        visible_artist(&db, &viewer, &id)?;
-    }
+    STATE.db.read(|db| -> Result<_, AppError> {
+        let viewer = catalog::Viewer::user(db, principal.clone())?;
+        visible_artist(db, &viewer, &id)?;
+        Ok(())
+    })?;
 
     let found = covers::search_artist_cover_candidates(
         &STATE.db.get(),
@@ -522,6 +526,7 @@ pub(crate) fn artist_openapi_routes() -> aide::axum::ApiRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lyra_db::DbAccessMut;
 
     use crate::{
         plugins::testing::init_library_test_state,
@@ -539,10 +544,7 @@ mod tests {
         insert_library,
     };
 
-    use agdb::{
-        DbAny,
-        DbId,
-    };
+    use agdb::DbId;
 
     use lyra_db::nanoid;
     use std::{
@@ -577,9 +579,19 @@ mod tests {
         permissions: Vec<lyra_db::Permission>,
         accessible_library_ids: HashSet<String>,
     ) -> Principal {
-        let mut db = STATE.db.write().await;
-        let user_db_id = lyra_db::test_db::insert_user(&mut db, &nanoid()).expect("insert user");
-        Principal::for_user(&*db, user_db_id, permissions, accessible_library_ids)
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = lyra_db::test_db::insert_user(db, &nanoid())?;
+                Ok(Principal::for_user(
+                    db,
+                    user_db_id,
+                    permissions,
+                    accessible_library_ids,
+                ))
+            })
+            .await
+            .expect("insert user")
     }
 
     async fn admin_principal(accessible_library_ids: HashSet<String>) -> Principal {
@@ -590,23 +602,24 @@ mod tests {
         principal(Vec::new(), accessible_library_ids).await
     }
 
-    fn insert_cover_for(db: &mut DbAny, owner_db_id: DbId) -> anyhow::Result<lyra_db::Cover> {
-        db.transaction_mut(|t| {
-            lyra_db::covers::upsert(
-                t,
-                owner_db_id,
-                lyra_db::covers::CoverSource::Local,
-                lyra_db::Cover {
-                    db_id: None,
-                    id: nanoid(),
-                    path: crate::services::testing::existing_cover_path(),
-                    mime_type: "image/jpeg".to_string(),
-                    hash: "a".repeat(64),
-                    blurhash: Some("LKO2?U%2Tw=w]~RBVZRi};RPxuwH".to_string()),
-                    provider_id: None,
-                },
-            )
-        })
+    fn insert_cover_for(
+        db: &mut impl DbAccessMut,
+        owner_db_id: DbId,
+    ) -> anyhow::Result<lyra_db::Cover> {
+        lyra_db::covers::upsert(
+            db,
+            owner_db_id,
+            lyra_db::covers::CoverSource::Local,
+            lyra_db::Cover {
+                db_id: None,
+                id: nanoid(),
+                path: crate::services::testing::existing_cover_path(),
+                mime_type: "image/jpeg".to_string(),
+                hash: "a".repeat(64),
+                blurhash: Some("LKO2?U%2Tw=w]~RBVZRi};RPxuwH".to_string()),
+                provider_id: None,
+            },
+        )
         .map(|upserted| upserted.cover)
     }
 
@@ -615,32 +628,34 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
-        let visible_library_id = {
-            let mut db = STATE.db.write().await;
-            let visible_library =
-                insert_library(&mut db, "Visible Artist Counts", "/tmp/lyra-visible-counts")?;
-            let hidden_library =
-                insert_library(&mut db, "Hidden Artist Counts", "/tmp/lyra-hidden-counts")?;
-            let mostly_hidden = insert_artist(&mut db, "Mostly Hidden Artist")?;
-            let visible_heavy = insert_artist(&mut db, "Visible Heavy Artist")?;
+        let visible_library_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let visible_library =
+                    insert_library(db, "Visible Artist Counts", "/tmp/lyra-visible-counts")?;
+                let hidden_library =
+                    insert_library(db, "Hidden Artist Counts", "/tmp/lyra-hidden-counts")?;
+                let mostly_hidden = insert_artist(db, "Mostly Hidden Artist")?;
+                let visible_heavy = insert_artist(db, "Visible Heavy Artist")?;
 
-            let visible_release = insert_release(&mut db, "Only Visible Release")?;
-            connect(&mut db, visible_library, visible_release)?;
-            connect_artist(&mut db, visible_release, mostly_hidden)?;
-            for title in ["Hidden One", "Hidden Two", "Hidden Three"] {
-                let release = insert_release(&mut db, title)?;
-                connect(&mut db, hidden_library, release)?;
-                connect_artist(&mut db, release, mostly_hidden)?;
-            }
-            for title in ["Visible One", "Visible Two"] {
-                let release = insert_release(&mut db, title)?;
-                connect(&mut db, visible_library, release)?;
-                connect_artist(&mut db, release, visible_heavy)?;
-            }
-            lyra_db::libraries::get_by_id(&db, visible_library)?
-                .ok_or_else(|| anyhow::anyhow!("visible library missing"))?
-                .id
-        };
+                let visible_release = insert_release(db, "Only Visible Release")?;
+                connect(db, visible_library, visible_release)?;
+                connect_artist(db, visible_release, mostly_hidden)?;
+                for title in ["Hidden One", "Hidden Two", "Hidden Three"] {
+                    let release = insert_release(db, title)?;
+                    connect(db, hidden_library, release)?;
+                    connect_artist(db, release, mostly_hidden)?;
+                }
+                for title in ["Visible One", "Visible Two"] {
+                    let release = insert_release(db, title)?;
+                    connect(db, visible_library, release)?;
+                    connect_artist(db, release, visible_heavy)?;
+                }
+                Ok(lyra_db::libraries::get_by_id(db, visible_library)?
+                    .ok_or_else(|| anyhow::anyhow!("visible library missing"))?
+                    .id)
+            })
+            .await?;
         let principal = user_principal(HashSet::from([visible_library_id])).await;
 
         assert_eq!(
@@ -654,7 +669,11 @@ mod tests {
         Ok(())
     }
 
-    fn set_duration(db: &mut DbAny, track: DbId, duration_ms: u64) -> anyhow::Result<()> {
+    fn set_duration(
+        db: &mut impl DbAccessMut,
+        track: DbId,
+        duration_ms: u64,
+    ) -> anyhow::Result<()> {
         let mut stored = lyra_db::tracks::get_by_id(db, track)?
             .ok_or_else(|| anyhow::anyhow!("track missing"))?;
         stored.duration_ms = Some(duration_ms);
@@ -667,43 +686,45 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
-        let (artist_id, first_library_id, second_library_id) = {
-            let mut db = STATE.db.write().await;
-            let first = insert_library(&mut db, "Totals First", "/tmp/lyra-totals-first")?;
-            let second = insert_library(&mut db, "Totals Second", "/tmp/lyra-totals-second")?;
-            let hidden = insert_library(&mut db, "Totals Hidden", "/tmp/lyra-totals-hidden")?;
-            let artist = insert_artist(&mut db, "Totalled Artist")?;
-            let mut release_with = |library, title: &str, credited, durations: &[u64]| {
-                let release = insert_release(&mut db, title)?;
-                connect(&mut db, library, release)?;
-                if credited {
-                    connect_artist(&mut db, release, artist)?;
-                }
-                let mut tracks = Vec::new();
-                for (index, duration) in durations.iter().enumerate() {
-                    let track = insert_track(&mut db, &format!("{title} {index}"))?;
-                    lyra_db::fixtures::link_track(&mut db, release, track)?;
-                    set_duration(&mut db, track, *duration)?;
-                    tracks.push(track);
-                }
-                anyhow::Ok(tracks)
-            };
-            release_with(first, "First Own", true, &[1_000, 2_000])?;
-            let featured = release_with(first, "First Featured", false, &[500, 700])?;
-            release_with(second, "Second Own", true, &[3_000])?;
-            release_with(hidden, "Hidden Own", true, &[9_000])?;
-            connect_artist(&mut db, featured[0], artist)?;
+        let (artist_id, first_library_id, second_library_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let first = insert_library(db, "Totals First", "/tmp/lyra-totals-first")?;
+                let second = insert_library(db, "Totals Second", "/tmp/lyra-totals-second")?;
+                let hidden = insert_library(db, "Totals Hidden", "/tmp/lyra-totals-hidden")?;
+                let artist = insert_artist(db, "Totalled Artist")?;
+                let mut release_with = |library, title: &str, credited, durations: &[u64]| {
+                    let release = insert_release(db, title)?;
+                    connect(db, library, release)?;
+                    if credited {
+                        connect_artist(db, release, artist)?;
+                    }
+                    let mut tracks = Vec::new();
+                    for (index, duration) in durations.iter().enumerate() {
+                        let track = insert_track(db, &format!("{title} {index}"))?;
+                        lyra_db::fixtures::link_track(db, release, track)?;
+                        set_duration(db, track, *duration)?;
+                        tracks.push(track);
+                    }
+                    anyhow::Ok(tracks)
+                };
+                release_with(first, "First Own", true, &[1_000, 2_000])?;
+                let featured = release_with(first, "First Featured", false, &[500, 700])?;
+                release_with(second, "Second Own", true, &[3_000])?;
+                release_with(hidden, "Hidden Own", true, &[9_000])?;
+                connect_artist(db, featured[0], artist)?;
 
-            let public_id = |library| -> anyhow::Result<String> {
-                Ok(lyra_db::libraries::get_by_id(&db, library)?
-                    .ok_or_else(|| anyhow::anyhow!("library missing"))?
-                    .id)
-            };
-            let artist_id = lyra_db::artists::get_by_id(&db, artist)?
-                .ok_or_else(|| anyhow::anyhow!("artist missing"))?
-                .id;
-            (artist_id, public_id(first)?, public_id(second)?)
-        };
+                let public_id = |library| -> anyhow::Result<String> {
+                    Ok(lyra_db::libraries::get_by_id(db, library)?
+                        .ok_or_else(|| anyhow::anyhow!("library missing"))?
+                        .id)
+                };
+                let artist_id = lyra_db::artists::get_by_id(db, artist)?
+                    .ok_or_else(|| anyhow::anyhow!("artist missing"))?
+                    .id;
+                Ok((artist_id, public_id(first)?, public_id(second)?))
+            })
+            .await?;
         let principal =
             user_principal(HashSet::from([first_library_id.clone(), second_library_id])).await;
         let totals = |artist: &ArtistResponse| {
@@ -760,18 +781,20 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
-        let (artist_public_id, cover_id) = {
-            let mut db = STATE.db.write().await;
-            let release_id = insert_release(&mut db, "Covered Release")?;
-            let artist_id = insert_artist(&mut db, "Release Artist")?;
-            connect_artist(&mut db, release_id, artist_id)?;
-            insert_cover_for(&mut db, release_id)?;
-            let cover_id = insert_cover_for(&mut db, artist_id)?.id;
-            let artist_public_id = lyra_db::artists::get_by_id(&db, artist_id)?
-                .ok_or_else(|| anyhow::anyhow!("artist should exist"))?
-                .id;
-            (artist_public_id, cover_id)
-        };
+        let (artist_public_id, cover_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let release_id = insert_release(db, "Covered Release")?;
+                let artist_id = insert_artist(db, "Release Artist")?;
+                connect_artist(db, release_id, artist_id)?;
+                insert_cover_for(db, release_id)?;
+                let cover_id = insert_cover_for(db, artist_id)?.id;
+                let artist_public_id = lyra_db::artists::get_by_id(db, artist_id)?
+                    .ok_or_else(|| anyhow::anyhow!("artist should exist"))?
+                    .id;
+                Ok((artist_public_id, cover_id))
+            })
+            .await?;
         let principal = admin_principal(HashSet::new()).await;
 
         let shallow = get_artist_response(&principal, artist_public_id.clone(), None)
@@ -801,23 +824,25 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
-        let (artist_public_id, cover_id) = {
-            let mut db = STATE.db.write().await;
-            let character = insert_artist(&mut db, "Character Artist")?;
-            let voice_actor = insert_artist(&mut db, "Voice Actor")?;
-            lyra_db::artists::relations::link(
-                &mut db,
-                voice_actor,
-                character,
-                lyra_db::ArtistRelationType::VoiceActor,
-                Some("main".to_string()),
-            )?;
-            let cover_id = insert_cover_for(&mut db, voice_actor)?.id;
-            let artist_public_id = lyra_db::artists::get_by_id(&db, character)?
-                .ok_or_else(|| anyhow::anyhow!("artist should exist"))?
-                .id;
-            (artist_public_id, cover_id)
-        };
+        let (artist_public_id, cover_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let character = insert_artist(db, "Character Artist")?;
+                let voice_actor = insert_artist(db, "Voice Actor")?;
+                lyra_db::artists::relations::link(
+                    db,
+                    voice_actor,
+                    character,
+                    lyra_db::ArtistRelationType::VoiceActor,
+                    Some("main".to_string()),
+                )?;
+                let cover_id = insert_cover_for(db, voice_actor)?.id;
+                let artist_public_id = lyra_db::artists::get_by_id(db, character)?
+                    .ok_or_else(|| anyhow::anyhow!("artist should exist"))?
+                    .id;
+                Ok((artist_public_id, cover_id))
+            })
+            .await?;
         let principal = admin_principal(HashSet::new()).await;
 
         let artist = get_artist_response(
@@ -849,48 +874,44 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
-        let (artist_public_id, visible_library_id) = {
-            let mut db = STATE.db.write().await;
-            let visible_library = insert_library(
-                &mut db,
-                "Visible Artist Include",
-                "/tmp/lyra-visible-artist-inc",
-            )?;
-            let hidden_library = insert_library(
-                &mut db,
-                "Hidden Artist Include",
-                "/tmp/lyra-hidden-artist-inc",
-            )?;
-            let artist = insert_artist(&mut db, "Shared Artist")?;
-            let visible_relation = insert_artist(&mut db, "Visible Relation")?;
-            let hidden_relation = insert_artist(&mut db, "Hidden Relation")?;
+        let (artist_public_id, visible_library_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let visible_library =
+                    insert_library(db, "Visible Artist Include", "/tmp/lyra-visible-artist-inc")?;
+                let hidden_library =
+                    insert_library(db, "Hidden Artist Include", "/tmp/lyra-hidden-artist-inc")?;
+                let artist = insert_artist(db, "Shared Artist")?;
+                let visible_relation = insert_artist(db, "Visible Relation")?;
+                let hidden_relation = insert_artist(db, "Hidden Relation")?;
 
-            let visible_release = insert_release(&mut db, "Visible Release")?;
-            let hidden_release = insert_release(&mut db, "Hidden Release")?;
-            connect(&mut db, visible_library, visible_release)?;
-            connect_artist(&mut db, visible_release, artist)?;
-            connect_artist(&mut db, visible_release, visible_relation)?;
-            connect(&mut db, hidden_library, hidden_release)?;
-            connect_artist(&mut db, hidden_release, artist)?;
-            connect_artist(&mut db, hidden_release, hidden_relation)?;
-            for related in [visible_relation, hidden_relation] {
-                lyra_db::artists::relations::link(
-                    &mut db,
-                    artist,
-                    related,
-                    lyra_db::ArtistRelationType::MemberOf,
-                    None,
-                )?;
-            }
+                let visible_release = insert_release(db, "Visible Release")?;
+                let hidden_release = insert_release(db, "Hidden Release")?;
+                connect(db, visible_library, visible_release)?;
+                connect_artist(db, visible_release, artist)?;
+                connect_artist(db, visible_release, visible_relation)?;
+                connect(db, hidden_library, hidden_release)?;
+                connect_artist(db, hidden_release, artist)?;
+                connect_artist(db, hidden_release, hidden_relation)?;
+                for related in [visible_relation, hidden_relation] {
+                    lyra_db::artists::relations::link(
+                        db,
+                        artist,
+                        related,
+                        lyra_db::ArtistRelationType::MemberOf,
+                        None,
+                    )?;
+                }
 
-            let artist_public_id = lyra_db::artists::get_by_id(&db, artist)?
-                .ok_or_else(|| anyhow::anyhow!("artist missing"))?
-                .id;
-            let visible_library_id = lyra_db::libraries::get_by_id(&db, visible_library)?
-                .ok_or_else(|| anyhow::anyhow!("visible library missing"))?
-                .id;
-            (artist_public_id, visible_library_id)
-        };
+                let artist_public_id = lyra_db::artists::get_by_id(db, artist)?
+                    .ok_or_else(|| anyhow::anyhow!("artist missing"))?
+                    .id;
+                let visible_library_id = lyra_db::libraries::get_by_id(db, visible_library)?
+                    .ok_or_else(|| anyhow::anyhow!("visible library missing"))?
+                    .id;
+                Ok((artist_public_id, visible_library_id))
+            })
+            .await?;
         let principal = user_principal(HashSet::from([visible_library_id])).await;
 
         let artist = get_artist_response(
@@ -916,12 +937,15 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            for name in ["A Blue", "Blue"] {
-                insert_credited_artist(&mut db, name)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                for name in ["A Blue", "Blue"] {
+                    insert_credited_artist(db, name)?;
+                }
+                Ok(())
+            })
+            .await?;
         let principal = admin_principal(HashSet::new()).await;
 
         let page = list_artist_responses(
@@ -951,36 +975,38 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
-        let (visible_library_id, hidden_library_id) = {
-            let mut db = STATE.db.write().await;
-            let visible_library =
-                insert_library(&mut db, "Visible Artists", "/tmp/lyra-visible-artists")?;
-            let hidden_library =
-                insert_library(&mut db, "Hidden Artists", "/tmp/lyra-hidden-artists")?;
-            let visible_release = insert_release(&mut db, "Visible Artist Release")?;
-            let hidden_release = insert_release(&mut db, "Hidden Artist Release")?;
-            let visible_track = insert_track(&mut db, "Visible Artist Track")?;
-            let hidden_track = insert_track(&mut db, "Hidden Artist Track")?;
-            let visible_release_artist = insert_artist(&mut db, "Visible Release Artist")?;
-            let visible_track_artist = insert_artist(&mut db, "Visible Track Artist")?;
-            let hidden_artist = insert_artist(&mut db, "Hidden Artist")?;
+        let (visible_library_id, hidden_library_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let visible_library =
+                    insert_library(db, "Visible Artists", "/tmp/lyra-visible-artists")?;
+                let hidden_library =
+                    insert_library(db, "Hidden Artists", "/tmp/lyra-hidden-artists")?;
+                let visible_release = insert_release(db, "Visible Artist Release")?;
+                let hidden_release = insert_release(db, "Hidden Artist Release")?;
+                let visible_track = insert_track(db, "Visible Artist Track")?;
+                let hidden_track = insert_track(db, "Hidden Artist Track")?;
+                let visible_release_artist = insert_artist(db, "Visible Release Artist")?;
+                let visible_track_artist = insert_artist(db, "Visible Track Artist")?;
+                let hidden_artist = insert_artist(db, "Hidden Artist")?;
 
-            connect(&mut db, visible_library, visible_release)?;
-            lyra_db::fixtures::link_track(&mut db, visible_release, visible_track)?;
-            connect_artist(&mut db, visible_release, visible_release_artist)?;
-            connect_artist(&mut db, visible_track, visible_track_artist)?;
-            connect(&mut db, hidden_library, hidden_release)?;
-            lyra_db::fixtures::link_track(&mut db, hidden_release, hidden_track)?;
-            connect_artist(&mut db, hidden_release, hidden_artist)?;
+                connect(db, visible_library, visible_release)?;
+                lyra_db::fixtures::link_track(db, visible_release, visible_track)?;
+                connect_artist(db, visible_release, visible_release_artist)?;
+                connect_artist(db, visible_track, visible_track_artist)?;
+                connect(db, hidden_library, hidden_release)?;
+                lyra_db::fixtures::link_track(db, hidden_release, hidden_track)?;
+                connect_artist(db, hidden_release, hidden_artist)?;
 
-            let visible_library_id = lyra_db::libraries::get_by_id(&db, visible_library)?
-                .ok_or_else(|| anyhow::anyhow!("visible library missing"))?
-                .id;
-            let hidden_library_id = lyra_db::libraries::get_by_id(&db, hidden_library)?
-                .ok_or_else(|| anyhow::anyhow!("hidden library missing"))?
-                .id;
-            (visible_library_id, hidden_library_id)
-        };
+                let visible_library_id = lyra_db::libraries::get_by_id(db, visible_library)?
+                    .ok_or_else(|| anyhow::anyhow!("visible library missing"))?
+                    .id;
+                let hidden_library_id = lyra_db::libraries::get_by_id(db, hidden_library)?
+                    .ok_or_else(|| anyhow::anyhow!("hidden library missing"))?
+                    .id;
+                Ok((visible_library_id, hidden_library_id))
+            })
+            .await?;
         let principal = admin_principal(HashSet::from([
             visible_library_id.clone(),
             hidden_library_id,
@@ -1022,31 +1048,33 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
-        let principal = {
-            let mut db = STATE.db.write().await;
-            let user_db_id = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("artist-rating-user")?,
-            )?;
-            let four_star = insert_artist(&mut db, "Four Star Artist")?;
-            let five_star = insert_artist(&mut db, "Five Star Artist")?;
-            insert_artist(&mut db, "Unrated Artist")?;
-            for (target, value) in [(four_star, 4), (five_star, 5)] {
-                lyra_db::ratings::upsert(
-                    &mut *db,
-                    user_db_id,
-                    target,
-                    lyra_db::ratings::RatingValue::new(value).unwrap(),
-                    1,
+        let principal = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("artist-rating-user")?,
                 )?;
-            }
-            Principal::for_user(
-                &*db,
-                user_db_id,
-                vec![lyra_db::Permission::Admin],
-                HashSet::new(),
-            )
-        };
+                let four_star = insert_artist(db, "Four Star Artist")?;
+                let five_star = insert_artist(db, "Five Star Artist")?;
+                insert_artist(db, "Unrated Artist")?;
+                for (target, value) in [(four_star, 4), (five_star, 5)] {
+                    lyra_db::ratings::upsert(
+                        db,
+                        user_db_id,
+                        target,
+                        lyra_db::ratings::RatingValue::new(value).unwrap(),
+                        1,
+                    )?;
+                }
+                Ok(Principal::for_user(
+                    db,
+                    user_db_id,
+                    vec![lyra_db::Permission::Admin],
+                    HashSet::new(),
+                ))
+            })
+            .await?;
         let exact_four = lyra_db::ratings::RatingFilter::new(
             None,
             lyra_db::ratings::RatingValue::new(4),
@@ -1109,24 +1137,27 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            insert_credited_artist(&mut db, "Charlie")?;
-            let zulu = insert_credited_artist(&mut db, "Zulu")?;
-            let mut artist = lyra_db::artists::get_by_id(&db, zulu)?
-                .ok_or_else(|| anyhow::anyhow!("artist missing"))?;
-            artist.sort_name = Some("Alpha".to_string());
-            lyra_db::artists::update(&mut db, &artist)?;
-            insert_credited_artist(&mut db, "Beta")?;
-            insert_credited_artist(&mut db, "beta")?;
-            for name in ["Mike", "Lima"] {
-                let artist_db_id = insert_credited_artist(&mut db, name)?;
-                let mut artist = lyra_db::artists::get_by_id(&db, artist_db_id)?
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                insert_credited_artist(db, "Charlie")?;
+                let zulu = insert_credited_artist(db, "Zulu")?;
+                let mut artist = lyra_db::artists::get_by_id(db, zulu)?
                     .ok_or_else(|| anyhow::anyhow!("artist missing"))?;
-                artist.sort_name = Some("Delta".to_string());
-                lyra_db::artists::update(&mut db, &artist)?;
-            }
-        }
+                artist.sort_name = Some("Alpha".to_string());
+                lyra_db::artists::update(db, &artist)?;
+                insert_credited_artist(db, "Beta")?;
+                insert_credited_artist(db, "beta")?;
+                for name in ["Mike", "Lima"] {
+                    let artist_db_id = insert_credited_artist(db, name)?;
+                    let mut artist = lyra_db::artists::get_by_id(db, artist_db_id)?
+                        .ok_or_else(|| anyhow::anyhow!("artist missing"))?;
+                    artist.sort_name = Some("Delta".to_string());
+                    lyra_db::artists::update(db, &artist)?;
+                }
+                Ok(())
+            })
+            .await?;
         let principal = admin_principal(HashSet::new()).await;
 
         assert_eq!(
@@ -1150,24 +1181,26 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
-        let ids = {
-            let mut db = STATE.db.write().await;
-            let public_id = |db: &DbAny, db_id| -> anyhow::Result<String> {
-                lyra_db::lookup::find_id_by_db_id(db, db_id)?
-                    .ok_or_else(|| anyhow::anyhow!("public id missing"))
-            };
-            let charlie = insert_credited_artist(&mut db, "Charlie")?;
-            let alpha = insert_credited_artist(&mut db, "Alpha")?;
-            insert_credited_artist(&mut db, "Bravo")?;
-            let track = insert_track(&mut db, "Alpha Track")?;
-            [
-                public_id(&db, charlie)?,
-                public_id(&db, alpha)?,
-                public_id(&db, charlie)?,
-                public_id(&db, track)?,
-            ]
-            .join(",")
-        };
+        let ids = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let public_id = |db: &lyra_db::DbWrite<'_, '_>, db_id| -> anyhow::Result<String> {
+                    lyra_db::lookup::find_id_by_db_id(db, db_id)?
+                        .ok_or_else(|| anyhow::anyhow!("public id missing"))
+                };
+                let charlie = insert_credited_artist(db, "Charlie")?;
+                let alpha = insert_credited_artist(db, "Alpha")?;
+                insert_credited_artist(db, "Bravo")?;
+                let track = insert_track(db, "Alpha Track")?;
+                Ok([
+                    public_id(db, charlie)?,
+                    public_id(db, alpha)?,
+                    public_id(db, charlie)?,
+                    public_id(db, track)?,
+                ]
+                .join(","))
+            })
+            .await?;
         let principal = admin_principal(HashSet::new()).await;
 
         let page = list_artist_responses(
@@ -1191,20 +1224,22 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
-        let (library_id, library, release) = {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Artist Resume", "/tmp/lyra-artist-resume")?;
-            let release = insert_release(&mut db, "Resume Release")?;
-            connect(&mut db, library, release)?;
-            for name in ["First", "Second"] {
-                let artist = insert_artist(&mut db, name)?;
-                connect_artist(&mut db, release, artist)?;
-            }
-            let library_id = lyra_db::libraries::get_by_id(&db, library)?
-                .ok_or_else(|| anyhow::anyhow!("library missing"))?
-                .id;
-            (library_id, library, release)
-        };
+        let (library_id, library, release) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = insert_library(db, "Artist Resume", "/tmp/lyra-artist-resume")?;
+                let release = insert_release(db, "Resume Release")?;
+                connect(db, library, release)?;
+                for name in ["First", "Second"] {
+                    let artist = insert_artist(db, name)?;
+                    connect_artist(db, release, artist)?;
+                }
+                let library_id = lyra_db::libraries::get_by_id(db, library)?
+                    .ok_or_else(|| anyhow::anyhow!("library missing"))?
+                    .id;
+                Ok((library_id, library, release))
+            })
+            .await?;
         let principal = user_principal(HashSet::from([library_id])).await;
         let page = |offset: u64| ArtistListOptions {
             page_request: super::super::PageQuery {
@@ -1221,10 +1256,13 @@ mod tests {
         assert_eq!(first.items.len(), 1);
         assert_eq!(first.total, 2);
 
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::graph::remove_edges_between(&mut *db, library, release)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::graph::remove_edges_between(db, library, release)?;
+                Ok(())
+            })
+            .await?;
 
         let second = list_artist_responses(&principal, page(1))
             .await
@@ -1239,42 +1277,41 @@ mod tests {
         let _guard = runtime_test_lock().await;
         let _test_dir = initialize_test_runtime().await?;
 
-        let (visible_library_id, visible_artist_id, hidden_artist_id) = {
-            let mut db = STATE.db.write().await;
-            let visible_library = insert_library(
-                &mut db,
-                "Track Credit Visible",
-                "/tmp/lyra-track-credit-vis",
-            )?;
-            let hidden_library =
-                insert_library(&mut db, "Track Credit Hidden", "/tmp/lyra-track-credit-hid")?;
-            let visible_release = insert_release(&mut db, "Visible Compilation")?;
-            let hidden_release = insert_release(&mut db, "Hidden Compilation")?;
-            let visible_track = insert_track(&mut db, "Visible Feature")?;
-            let hidden_track = insert_track(&mut db, "Hidden Feature")?;
-            let visible_artist = insert_artist(&mut db, "Featured Visible")?;
-            let hidden_artist = insert_artist(&mut db, "Featured Hidden")?;
-            connect(&mut db, visible_library, visible_release)?;
-            lyra_db::fixtures::link_track(&mut db, visible_release, visible_track)?;
-            connect_artist(&mut db, visible_track, visible_artist)?;
-            connect(&mut db, hidden_library, hidden_release)?;
-            lyra_db::fixtures::link_track(&mut db, hidden_release, hidden_track)?;
-            connect_artist(&mut db, hidden_track, hidden_artist)?;
+        let (visible_library_id, visible_artist_id, hidden_artist_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let visible_library =
+                    insert_library(db, "Track Credit Visible", "/tmp/lyra-track-credit-vis")?;
+                let hidden_library =
+                    insert_library(db, "Track Credit Hidden", "/tmp/lyra-track-credit-hid")?;
+                let visible_release = insert_release(db, "Visible Compilation")?;
+                let hidden_release = insert_release(db, "Hidden Compilation")?;
+                let visible_track = insert_track(db, "Visible Feature")?;
+                let hidden_track = insert_track(db, "Hidden Feature")?;
+                let visible_artist = insert_artist(db, "Featured Visible")?;
+                let hidden_artist = insert_artist(db, "Featured Hidden")?;
+                connect(db, visible_library, visible_release)?;
+                lyra_db::fixtures::link_track(db, visible_release, visible_track)?;
+                connect_artist(db, visible_track, visible_artist)?;
+                connect(db, hidden_library, hidden_release)?;
+                lyra_db::fixtures::link_track(db, hidden_release, hidden_track)?;
+                connect_artist(db, hidden_track, hidden_artist)?;
 
-            let visible_library_id = lyra_db::libraries::get_by_id(&db, visible_library)?
-                .ok_or_else(|| anyhow::anyhow!("visible library missing"))?
-                .id;
-            let public_id = |artist| -> anyhow::Result<String> {
-                Ok(lyra_db::artists::get_by_id(&db, artist)?
-                    .ok_or_else(|| anyhow::anyhow!("artist missing"))?
-                    .id)
-            };
-            (
-                visible_library_id,
-                public_id(visible_artist)?,
-                public_id(hidden_artist)?,
-            )
-        };
+                let visible_library_id = lyra_db::libraries::get_by_id(db, visible_library)?
+                    .ok_or_else(|| anyhow::anyhow!("visible library missing"))?
+                    .id;
+                let public_id = |artist| -> anyhow::Result<String> {
+                    Ok(lyra_db::artists::get_by_id(db, artist)?
+                        .ok_or_else(|| anyhow::anyhow!("artist missing"))?
+                        .id)
+                };
+                Ok((
+                    visible_library_id,
+                    public_id(visible_artist)?,
+                    public_id(hidden_artist)?,
+                ))
+            })
+            .await?;
         let principal = user_principal(HashSet::from([visible_library_id])).await;
 
         assert_eq!(
@@ -1326,7 +1363,11 @@ mod benches {
         viewer: catalog::Viewer,
     }
 
-    fn update_track_duration(db: &mut DbAny, track_db_id: DbId, duration_ms: u64) {
+    fn update_track_duration(
+        db: &mut impl lyra_db::DbAccessMut,
+        track_db_id: DbId,
+        duration_ms: u64,
+    ) {
         let mut track = lyra_db::tracks::get_by_id(db, track_db_id)
             .unwrap()
             .expect("track exists");

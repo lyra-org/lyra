@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -11,8 +13,6 @@ use std::collections::{
 use crate::nanoid;
 use agdb::{
     CountComparison,
-    DbAny,
-    DbAnyTransactionMut,
     DbElement,
     DbId,
     DbType,
@@ -179,7 +179,7 @@ fn get_aliases(db: &impl DbAccess, label_id: DbId) -> anyhow::Result<Vec<LabelAl
         .try_into()?)
 }
 
-fn remove_aliases(db: &mut impl DbAccess, label_id: DbId) -> anyhow::Result<()> {
+fn remove_aliases(db: &mut impl DbAccessMut, label_id: DbId) -> anyhow::Result<()> {
     let aliases: Vec<DbId> = get_aliases(db, label_id)?
         .into_iter()
         .filter_map(|alias| alias.db_id.map(DbId::from))
@@ -192,7 +192,7 @@ fn remove_aliases(db: &mut impl DbAccess, label_id: DbId) -> anyhow::Result<()> 
 
 /// Adds `loser`'s name and aliases to `winner`'s aliases, skipping blank names, `winner`'s own
 /// and names another label goes by.
-pub fn absorb_aliases(db: &mut impl DbAccess, winner: DbId, loser: DbId) -> anyhow::Result<()> {
+pub fn absorb_aliases(db: &mut impl DbAccessMut, winner: DbId, loser: DbId) -> anyhow::Result<()> {
     let winner_label = get_by_id(db, winner)?
         .ok_or_else(|| anyhow::anyhow!("merge winner {} missing", winner.0))?;
     let loser_label =
@@ -237,7 +237,7 @@ pub fn absorb_aliases(db: &mut impl DbAccess, winner: DbId, loser: DbId) -> anyh
     Ok(())
 }
 
-fn insert_label(db: &mut impl DbAccess, name: &str) -> anyhow::Result<DbId> {
+fn insert_label(db: &mut impl DbAccessMut, name: &str) -> anyhow::Result<DbId> {
     let label = Label {
         db_id: None,
         id: nanoid(),
@@ -260,17 +260,7 @@ fn insert_label(db: &mut impl DbAccess, name: &str) -> anyhow::Result<DbId> {
 /// On external_id miss we insert-new instead of matching by name. "Universal",
 /// "Columbia" and friends share surface strings across distinct corporate
 /// entities; a cross-match would corrupt hundreds of releases in one rescan.
-///
-/// Use [`resolve_inside_tx`] when already inside a transaction.
-pub fn resolve(db: &mut DbAny, request: &ResolveLabel) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| resolve_inside_tx(t, request))
-}
-
-/// Transaction-capable variant of [`resolve`].
-pub(crate) fn resolve_inside_tx(
-    db: &mut impl DbAccess,
-    request: &ResolveLabel,
-) -> anyhow::Result<DbId> {
+pub fn resolve(db: &mut impl DbAccessMut, request: &ResolveLabel) -> anyhow::Result<DbId> {
     let label_id = if let Some(ext) = &request.external_id {
         let existing = find_by_external_id(db, ext.provider_id, ext.id_type, ext.id_value)?;
         match existing {
@@ -290,7 +280,7 @@ pub(crate) fn resolve_inside_tx(
                 .into_iter()
                 .flatten()
                 {
-                    if external_ids::get_for_entity_inside_tx(db, candidate)?.is_empty() {
+                    if external_ids::get_for_entity(db, candidate)?.is_empty() {
                         unclaimed = Some(candidate);
                         break;
                     }
@@ -310,7 +300,7 @@ pub(crate) fn resolve_inside_tx(
     };
 
     if let Some(ext) = &request.external_id {
-        external_ids::upsert_inside_tx(
+        external_ids::upsert(
             db,
             label_id,
             ext.provider_id,
@@ -326,7 +316,7 @@ pub(crate) fn resolve_inside_tx(
 fn links_from(result: agdb::QueryResult) -> anyhow::Result<Vec<ReleaseLabelLink>> {
     result
         .elements
-        .iter()
+        .into_iter()
         .filter(|element| element.id.0 < 0)
         .map(|element| {
             Ok(ReleaseLabelLink {
@@ -373,7 +363,7 @@ fn links_to_label(db: &impl DbAccess, label_id: DbId) -> anyhow::Result<Vec<Rele
 }
 
 fn insert_release_label(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     release_id: DbId,
     label_id: DbId,
     catalog_number: Option<&str>,
@@ -390,7 +380,7 @@ fn insert_release_label(
 }
 
 fn update_release_label(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     edge_id: DbId,
     catalog_number: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -440,13 +430,13 @@ fn release_ids_for_label(
 }
 
 /// Remove a release's label link and GC the `Label` once nothing references it.
-fn remove_release_label(db: &mut impl DbAccess, link: &ReleaseLabelLink) -> anyhow::Result<()> {
+fn remove_release_label(db: &mut impl DbAccessMut, link: &ReleaseLabelLink) -> anyhow::Result<()> {
     db.exec_mut(QueryBuilder::remove().ids(link.edge_id).query())?;
     collect_unreferenced(db, &[link.label_id])
 }
 
 /// Removes each of `label_ids` that no release and no metadata layer references.
-pub fn collect_unreferenced(db: &mut impl DbAccess, label_ids: &[DbId]) -> anyhow::Result<()> {
+pub fn collect_unreferenced(db: &mut impl DbAccessMut, label_ids: &[DbId]) -> anyhow::Result<()> {
     for &label_id in label_ids {
         if get_by_id(db, label_id)?.is_none()
             || label_has_releases(db, label_id)?
@@ -464,7 +454,7 @@ pub fn collect_unreferenced(db: &mut impl DbAccess, label_ids: &[DbId]) -> anyho
 /// Moves a release's stored link from `loser` to `winner`, as a lock keeps it through an apply.
 /// A link to `winner` keeps its catalog number and takes `loser`'s only when it has none.
 pub fn move_release_link(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     release_id: DbId,
     winner: DbId,
     loser: DbId,
@@ -488,17 +478,8 @@ pub fn move_release_link(
 ///
 /// Call BEFORE the loser's cascade deletion so the shared Label isn't GC'd
 /// while we still need it.
-#[cfg(test)]
-pub(crate) fn migrate_release_labels(
-    db: &mut DbAny,
-    winner: DbId,
-    loser: DbId,
-) -> anyhow::Result<()> {
-    db.transaction_mut(|transaction| migrate_release_labels_inside_tx(transaction, winner, loser))
-}
-
-pub fn migrate_release_labels_inside_tx(
-    db: &mut DbAnyTransactionMut<'_>,
+pub fn migrate_release_labels(
+    db: &mut impl DbAccessMut,
     winner: DbId,
     loser: DbId,
 ) -> anyhow::Result<()> {
@@ -527,7 +508,7 @@ pub fn migrate_release_labels_inside_tx(
 
 /// Unlink every label from a release that is about to be deleted, collecting
 /// Labels left without releases.
-pub(crate) fn unlink_release(db: &mut impl DbAccess, release_id: DbId) -> anyhow::Result<()> {
+pub(crate) fn unlink_release(db: &mut impl DbAccessMut, release_id: DbId) -> anyhow::Result<()> {
     for link in links_for_release(db, release_id)? {
         remove_release_label(db, &link)?;
     }
@@ -545,19 +526,17 @@ fn desired_diff_key(label_id: DbId, catalog_number: Option<&str>) -> (DbId, Opti
 /// per `(release_id, label_id)` pair.
 #[cfg(any(test, feature = "testing"))]
 pub fn sync_release_labels(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     release_id: DbId,
     inputs: &[LabelInput],
 ) -> anyhow::Result<()> {
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        let resolved = resolve_label_inputs(t, inputs)?;
-        sync_release_label_links_inside_tx(t, release_id, &resolved)
-    })
+    let resolved = resolve_label_inputs(db, inputs)?;
+    sync_release_label_links(db, release_id, &resolved)
 }
 
 /// Finds or creates the label each input means, keeping its catalog number.
 pub(crate) fn resolve_label_inputs(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     inputs: &[LabelInput],
 ) -> anyhow::Result<Vec<LabelLinkInput>> {
     let mut resolved = Vec::with_capacity(inputs.len());
@@ -571,7 +550,7 @@ pub(crate) fn resolve_label_inputs(
                 id_value: &external_id.id_value,
             });
         resolved.push(LabelLinkInput {
-            label_id: resolve_inside_tx(
+            label_id: resolve(
                 db,
                 &ResolveLabel {
                     name: &input.name,
@@ -584,8 +563,8 @@ pub(crate) fn resolve_label_inputs(
     Ok(resolved)
 }
 
-pub fn sync_release_label_links_inside_tx(
-    db: &mut DbAnyTransactionMut<'_>,
+pub fn sync_release_label_links(
+    db: &mut impl DbAccessMut,
     release_id: DbId,
     inputs: &[LabelLinkInput],
 ) -> anyhow::Result<()> {
@@ -755,8 +734,9 @@ mod tests {
     use super::*;
     use crate::fixtures::insert_release;
     use crate::test_db::new_test_db;
+    use agdb::DbAny;
 
-    fn resolve_simple(db: &mut DbAny, name: &str) -> anyhow::Result<DbId> {
+    fn resolve_simple(db: &mut impl DbAccessMut, name: &str) -> anyhow::Result<DbId> {
         resolve(
             db,
             &ResolveLabel {
@@ -967,8 +947,8 @@ mod tests {
         let release_id = insert_release(&mut db, "Blue Train")?;
 
         db.transaction_mut(|t| -> anyhow::Result<()> {
-            sync_release_label_links_inside_tx(t, release_id, &[link(label_id, "123")])?;
-            sync_release_label_links_inside_tx(t, release_id, &[link(label_id, "BN-1577")])
+            sync_release_label_links(t, release_id, &[link(label_id, "123")])?;
+            sync_release_label_links(t, release_id, &[link(label_id, "BN-1577")])
         })?;
 
         let labels = get_for_release(&db, release_id)?;
@@ -1180,7 +1160,7 @@ mod tests {
         assert_eq!(winner_labels[1].catalog_number.as_deref(), Some("A-77"));
 
         // Deleting the loser leaves the Labels the winner now links.
-        db.transaction_mut(|t| crate::metadata::cascade_remove_entities_in_txn(t, &[loser]))?;
+        db.transaction_mut(|t| crate::metadata::cascade_remove_entities(t, &[loser]))?;
         assert!(find_by_name(&db, "Blue Note")?.is_some());
         assert!(find_by_name(&db, "Impulse!")?.is_some());
         let label_id = find_by_name(&db, "Impulse!")?.expect("Impulse! exists");
@@ -1222,7 +1202,7 @@ mod tests {
             }],
         )?;
 
-        db.transaction_mut(|t| crate::metadata::cascade_remove_entities_in_txn(t, &[release_id]))?;
+        db.transaction_mut(|t| crate::metadata::cascade_remove_entities(t, &[release_id]))?;
 
         // The deleted release was the Label's only link — must be GC'd.
         assert!(find_by_name(&db, "Blue Note")?.is_none());
@@ -1252,7 +1232,11 @@ mod tests {
         Ok(())
     }
 
-    fn resolve_with_id(db: &mut DbAny, name: &str, id_value: &str) -> anyhow::Result<DbId> {
+    fn resolve_with_id(
+        db: &mut impl DbAccessMut,
+        name: &str,
+        id_value: &str,
+    ) -> anyhow::Result<DbId> {
         resolve(
             db,
             &ResolveLabel {
@@ -1266,7 +1250,7 @@ mod tests {
         )
     }
 
-    fn alias_names(db: &DbAny, label_id: DbId) -> anyhow::Result<Vec<String>> {
+    fn alias_names(db: &impl DbAccess, label_id: DbId) -> anyhow::Result<Vec<String>> {
         let mut names: Vec<String> = get_aliases(db, label_id)?
             .into_iter()
             .map(|alias| alias.name)
@@ -1276,7 +1260,11 @@ mod tests {
     }
 
     /// Merges the loser's names into `winner` and drops the loser, as a merge's end does.
-    fn absorb_and_remove(db: &mut DbAny, winner: DbId, loser: DbId) -> anyhow::Result<()> {
+    fn absorb_and_remove(
+        db: &mut impl DbAccessMut,
+        winner: DbId,
+        loser: DbId,
+    ) -> anyhow::Result<()> {
         absorb_aliases(db, winner, loser)?;
         collect_unreferenced(db, &[loser])
     }
@@ -1378,8 +1366,8 @@ mod tests {
                 .collect())
         };
         db.transaction_mut(|t| {
-            sync_release_label_links_inside_tx(t, other, &[link(winner, "KEEP")])?;
-            sync_release_label_links_inside_tx(t, release, &[link(loser, "L-1")])
+            sync_release_label_links(t, other, &[link(winner, "KEEP")])?;
+            sync_release_label_links(t, release, &[link(loser, "L-1")])
         })?;
 
         move_release_link(&mut db, release, winner, loser)?;
@@ -1390,11 +1378,7 @@ mod tests {
 
         let loser = resolve_simple(&mut db, "Loser")?;
         db.transaction_mut(|t| {
-            sync_release_label_links_inside_tx(
-                t,
-                release,
-                &[link(winner, "KEEP"), link(loser, "L-2")],
-            )
+            sync_release_label_links(t, release, &[link(winner, "KEEP"), link(loser, "L-2")])
         })?;
         move_release_link(&mut db, release, winner, loser)?;
         assert_eq!(

@@ -3,6 +3,12 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    DbAccess,
+    ExecOutside,
+    OutsideCatalogMut,
+};
+
 use std::{
     collections::{
         HashMap,
@@ -13,7 +19,6 @@ use std::{
 
 use agdb::{
     CountComparison,
-    DbAny,
     DbElement,
     DbError,
     DbId,
@@ -201,39 +206,39 @@ pub fn get_user_id(
 
 #[cfg(any(test, feature = "testing"))]
 pub fn create(
-    db: &mut DbAny,
+    db: &mut impl OutsideCatalogMut,
     playback_session: &PlaybackSession,
     track_db_id: DbId,
     user_db_id: DbId,
 ) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| insert(t, playback_session, track_db_id, user_db_id))
+    insert(db, playback_session, track_db_id, user_db_id)
 }
 
 pub fn insert(
-    db: &mut impl super::DbAccess,
+    db: &mut impl OutsideCatalogMut,
     playback_session: &PlaybackSession,
     track_db_id: DbId,
     user_db_id: DbId,
 ) -> anyhow::Result<DbId> {
     let playback_session_id = db
-        .exec_mut(QueryBuilder::insert().element(playback_session).query())?
+        .exec_outside(QueryBuilder::insert().element(playback_session).query())?
         .ids()[0];
 
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from("playback_sessions")
             .to(playback_session_id)
             .query(),
     )?;
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from(playback_session_id)
             .to(track_db_id)
             .query(),
     )?;
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from(playback_session_id)
@@ -406,7 +411,7 @@ pub fn track_ids_for_sessions(
         .collect())
 }
 
-pub fn get(db: &DbAny) -> anyhow::Result<Vec<PlaybackSession>> {
+pub fn get(db: &impl DbAccess) -> anyhow::Result<Vec<PlaybackSession>> {
     let playback_sessions: Vec<PlaybackSession> = db
         .exec(
             QueryBuilder::select()
@@ -425,7 +430,7 @@ pub fn get(db: &DbAny) -> anyhow::Result<Vec<PlaybackSession>> {
 /// Removes sessions untouched for longer than the stale TTL, except live ones, those a playback
 /// holds and those `is_active` holds for.
 pub fn evict_stale(
-    db: &mut DbAny,
+    db: &mut impl OutsideCatalogMut,
     now_ms: u64,
     is_active: impl Fn(DbId) -> bool,
 ) -> anyhow::Result<Vec<EvictedPlayback>> {
@@ -462,21 +467,21 @@ pub fn evict_stale(
         return Ok(evicted);
     }
 
-    db.exec_mut(QueryBuilder::remove().ids(&to_remove).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(&to_remove).query())?;
     Ok(evicted)
 }
 
 /// Removes the session, and with it every edge it has, such as a playback's link to it.
-pub fn delete(db: &mut impl super::DbAccess, playback_session_id: DbId) -> anyhow::Result<()> {
-    db.exec_mut(QueryBuilder::remove().ids(playback_session_id).query())?;
+pub fn delete(db: &mut impl OutsideCatalogMut, playback_session_id: DbId) -> anyhow::Result<()> {
+    db.exec_outside(QueryBuilder::remove().ids(playback_session_id).query())?;
     Ok(())
 }
 
 pub fn update(
-    db: &mut impl super::DbAccess,
+    db: &mut impl OutsideCatalogMut,
     playback_session: &PlaybackSession,
 ) -> anyhow::Result<()> {
-    db.exec_mut(QueryBuilder::insert().element(playback_session).query())?;
+    db.exec_outside(QueryBuilder::insert().element(playback_session).query())?;
     Ok(())
 }
 
@@ -489,16 +494,16 @@ mod tests {
     };
 
     use super::*;
+    use crate::DbAccessMut;
     use crate::test_db::new_test_db;
     use crate::tracks::Track;
     use crate::users::User;
     use agdb::{
-        DbAny,
         DbValue,
         QueryBuilder,
     };
 
-    fn create_test_user(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn create_test_user(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         let user = User {
             db_id: None,
             id: nanoid(),
@@ -518,7 +523,7 @@ mod tests {
         Ok(user_id)
     }
 
-    fn create_test_track(db: &mut DbAny, title: &str) -> anyhow::Result<DbId> {
+    fn create_test_track(db: &mut impl DbAccessMut, title: &str) -> anyhow::Result<DbId> {
         let track = Track {
             db_id: None,
             id: nanoid(),

@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 mod progress;
 mod queue;
 #[cfg(test)]
@@ -413,7 +415,7 @@ fn require_revision(expected_revision: u64, current_revision: u64) -> Result<(),
 }
 
 fn resolve_visible_playback(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     id: &str,
     current_ms: u64,
@@ -426,7 +428,7 @@ fn resolve_visible_playback(
 }
 
 fn resolve_owned_playback_projection(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     id: &str,
     current_ms: u64,
@@ -452,35 +454,37 @@ async fn list_playbacks(
     } else {
         None
     };
-    let db = STATE.db.read().await;
-    let connections = snapshots
-        .map(|snapshots| remote_connections::join(&db, &principal, snapshots, current_ms))
-        .transpose()
-        .map_err(map_playback_error)?
-        .unwrap_or_default();
-    let mut projections =
-        playbacks::list_visible_projections(&db, &principal, active_only, current_ms)
-            .map_err(map_playback_error)?;
-    projections.sort_by(|left, right| {
-        right
-            .updated_at_ms
-            .cmp(&left.updated_at_ms)
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    let page = page_request
-        .slice(projections)
-        .try_map_items(|projections| {
-            let mut records = Vec::with_capacity(projections.len());
-            for projection in projections {
-                if let Some(record) =
-                    playbacks::get_visible_detail(&db, projection.db_id, &principal, current_ms)?
-                {
-                    records.push(record);
+    let (connections, page) = STATE.db.read(|db| -> Result<_, AppError> {
+        let connections = snapshots
+            .map(|snapshots| remote_connections::join(db, &principal, snapshots, current_ms))
+            .transpose()
+            .map_err(map_playback_error)?
+            .unwrap_or_default();
+        let mut projections =
+            playbacks::list_visible_projections(db, &principal, active_only, current_ms)
+                .map_err(map_playback_error)?;
+        projections.sort_by(|left, right| {
+            right
+                .updated_at_ms
+                .cmp(&left.updated_at_ms)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let page = page_request
+            .slice(projections)
+            .try_map_items(|projections| {
+                let mut records = Vec::with_capacity(projections.len());
+                for projection in projections {
+                    if let Some(record) =
+                        playbacks::get_visible_detail(db, projection.db_id, &principal, current_ms)?
+                    {
+                        records.push(record);
+                    }
                 }
-            }
-            Ok::<_, playbacks::PlaybackError>(records)
-        })
-        .map_err(map_playback_error)?;
+                Ok::<_, playbacks::PlaybackError>(records)
+            })
+            .map_err(map_playback_error)?;
+        Ok((connections, page))
+    })?;
     Ok(Json(page.map(|record| {
         playback_to_response(
             &record.playback,
@@ -502,31 +506,35 @@ async fn create_playback(
     require_play_id(&request.play_id)?;
     let rate_permille = request.rate.map(sessions::rate_permille).transpose()?;
     let current_ms = now_ms()?;
-    let mut db = STATE.db.write().await;
-    auth.principal.require(&db)?;
-    let update = playbacks::create_playback(
-        &mut db,
-        &auth.principal,
-        playbacks::CreatePlaybackRequest {
-            id: nanoid(),
-            play_id: request.play_id,
-            client_name: auth.client_name,
-            queue: request.queue,
-            mutation: PlaybackMutation {
-                position_ms: request.position_ms,
-                duration_ms: request.duration_ms,
-                state: request.state.or(Some(PlaybackState::Playing)),
-                rate_permille,
-                counts_as_listen: request.counts_as_listen,
+    let mut writer = STATE.db.writer().await;
+    let report = writer.write_outside_catalog(|db| -> Result<_, AppError> {
+        auth.principal.require(db)?;
+        playbacks::create_playback(
+            db,
+            &auth.principal,
+            playbacks::CreatePlaybackRequest {
+                id: nanoid(),
+                play_id: request.play_id,
+                client_name: auth.client_name,
+                queue: request.queue,
+                mutation: PlaybackMutation {
+                    position_ms: request.position_ms,
+                    duration_ms: request.duration_ms,
+                    state: request.state.or(Some(PlaybackState::Playing)),
+                    rate_permille,
+                    counts_as_listen: request.counts_as_listen,
+                },
+                now_ms: current_ms,
+                reporting_connection: reporting_connection(
+                    &auth.principal,
+                    request.connection_session_key.as_deref(),
+                ),
             },
-            now_ms: current_ms,
-            reporting_connection: reporting_connection(
-                &auth.principal,
-                request.connection_session_key.as_deref(),
-            ),
-        },
-    )
-    .map_err(map_playback_error)?;
+        )
+        .map_err(map_playback_error)
+    })?;
+    let update = report.finish(&mut writer);
+    drop(writer);
     let response = playback_to_response(
         &update.playback,
         Some(&playbacks::CurrentSession::from(&update.session)),
@@ -536,7 +544,6 @@ async fn create_playback(
         PlaybackInc::default(),
         &[],
     );
-    drop(db);
     dispatch_playback_update(&update.session, update.event);
     dispatch_evicted_updates(update.evicted_playbacks);
     Ok((StatusCode::CREATED, Json(response)))
@@ -555,13 +562,15 @@ async fn get_playback(
     } else {
         None
     };
-    let db = STATE.db.read().await;
-    let record = resolve_visible_playback(&db, &principal, &id, current_ms)?;
-    let connections = snapshots
-        .map(|snapshots| remote_connections::join(&db, &principal, snapshots, current_ms))
-        .transpose()
-        .map_err(map_playback_error)?
-        .unwrap_or_default();
+    let (record, connections) = STATE.db.read(|db| -> Result<_, AppError> {
+        let record = resolve_visible_playback(db, &principal, &id, current_ms)?;
+        let connections = snapshots
+            .map(|snapshots| remote_connections::join(db, &principal, snapshots, current_ms))
+            .transpose()
+            .map_err(map_playback_error)?
+            .unwrap_or_default();
+        Ok((record, connections))
+    })?;
     Ok(Json(playback_to_response(
         &record.playback,
         record.current_session.as_ref(),
@@ -579,12 +588,14 @@ async fn delete_playback(
 ) -> Result<StatusCode, AppError> {
     let principal = require_principal(bearer_credential(&headers)).await?;
     let current_ms = now_ms()?;
-    let mut db = STATE.db.write().await;
-    let record = resolve_owned_playback_projection(&db, &principal, &id, current_ms)?;
-    if let Some(deleted) = playbacks::delete(&mut db, record.db_id).map_err(map_playback_error)? {
+    let mut writer = STATE.db.writer().await;
+    let deleted = writer.write_outside_catalog(|db| -> Result<_, AppError> {
+        let record = resolve_owned_playback_projection(db, &principal, &id, current_ms)?;
+        playbacks::delete(db, record.db_id).map_err(map_playback_error)
+    })?;
+    if let Some(deleted) = deleted {
         deleted.finish().await;
     }
-    drop(db);
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -53,13 +53,13 @@ use super::{
     },
     cover_path_buffers_for_library,
     cover_paths,
-    deduplicate_release_scope_locked,
     dispatch::{
         dispatch_refresh,
         dispatch_sync_filter,
     },
     read_active_providers,
     refresh_providers_for,
+    write_release_dedup,
 };
 
 struct LibraryRefreshGuard {
@@ -210,19 +210,17 @@ pub(crate) async fn refresh_release_metadata_for_scan(
             break;
         }
         if dirty || context.is_none() {
-            let rebuilt = {
-                let db = STATE.db.read().await;
+            let rebuilt = STATE.db.read(|db| -> anyhow::Result<_> {
                 let replaced = match release_public_id.as_deref() {
-                    Some(id) => !node_is_entity(&db, release_id, id)?,
+                    Some(id) => !node_is_entity(db, release_id, id)?,
                     None => false,
                 };
-                if replaced || lyra_db::releases::get_by_id(&db, release_id)?.is_none() {
+                if replaced || lyra_db::releases::get_by_id(db, release_id)?.is_none() {
                     Ok(None)
                 } else {
-                    build_release_context(&db, release_id, Some(library_db_id), &schemes).map(Some)
+                    build_release_context(db, release_id, Some(library_db_id), &schemes).map(Some)
                 }
-            };
-            // Settling persists the run, which takes the write lock the read above would block.
+            });
             let rebuilt = match rebuilt {
                 Ok(rebuilt) => rebuilt,
                 Err(err) if providers_called.is_empty() => {
@@ -272,8 +270,9 @@ pub(crate) async fn refresh_release_metadata_for_scan(
 }
 
 async fn scan_library_exists(library_db_id: DbId) -> Result<(), ProviderServiceError> {
-    let db = STATE.db.read().await;
-    lyra_db::libraries::get_by_id(&db, library_db_id)?
+    STATE
+        .db
+        .read(|db| lyra_db::libraries::get_by_id(db, library_db_id))?
         .ok_or(ProviderServiceError::LibraryNotFound(library_db_id.0))?;
     Ok(())
 }
@@ -283,13 +282,12 @@ async fn refresh_locked_library(
     options: &LibraryRefreshOptions<'_>,
     progress: SyncRunProgress,
 ) -> Result<usize, ProviderServiceError> {
-    let releases = {
-        let db = STATE.db.read().await;
-        lyra_db::libraries::get_by_id(&db, library_db_id)?
+    let releases = STATE.db.read(|db| -> Result<_, ProviderServiceError> {
+        lyra_db::libraries::get_by_id(db, library_db_id)?
             .ok_or(ProviderServiceError::LibraryNotFound(library_db_id.0))?;
         // Providers aren't asked about releases none of whose files are there.
-        let availability = crate::services::catalog::Availability::of(&db)?;
-        lyra_db::releases::get(&db, library_db_id)?
+        let availability = crate::services::catalog::Availability::of(db)?;
+        Ok(lyra_db::releases::get(db, library_db_id)?
             .into_iter()
             .filter(|release| {
                 release
@@ -298,8 +296,8 @@ async fn refresh_locked_library(
                     .map(DbId::from)
                     .is_some_and(|id| availability.release(id))
             })
-            .collect::<Vec<_>>()
-    };
+            .collect::<Vec<_>>())
+    })?;
 
     let providers = read_active_providers().await?.only(options.provider_id);
     let refreshers = refresh_providers_for(
@@ -350,15 +348,16 @@ async fn refresh_locked_library(
             }
 
             if dirty_releases.remove(&node_id) {
-                let rebuilt = {
-                    let db = STATE.db.read().await;
-                    if !node_is_entity(&db, node_id, &release.id)? {
-                        Err(None)
+                let rebuilt = STATE.db.read(|db| -> anyhow::Result<_> {
+                    if !node_is_entity(db, node_id, &release.id)? {
+                        Ok(Err(None))
                     } else {
-                        build_release_context(&db, node_id, Some(library_db_id), &schemes)
-                            .map_err(|err| Some(format!("{err:#}")))
+                        Ok(
+                            build_release_context(db, node_id, Some(library_db_id), &schemes)
+                                .map_err(|err| Some(format!("{err:#}"))),
+                        )
                     }
-                };
+                })?;
                 match rebuilt {
                     Ok(context) => {
                         context_cache.insert(node_id, context);
@@ -460,10 +459,9 @@ async fn refresh_locked_library(
             }
         }
 
-        let artists = {
-            let db = STATE.db.read().await;
-            lyra_db::artists::get_by_library(&db, library_db_id)
-        };
+        let artists = STATE
+            .db
+            .read(|db| lyra_db::artists::get_by_library(db, library_db_id));
         let artists = match artists {
             Ok(artists) => ListedArtist::list(artists),
             Err(err) => {
@@ -495,7 +493,7 @@ async fn refresh_locked_library(
 
 /// Merges what the providers' refreshes made duplicates of, with the releases a shared barcode
 /// links. Without providers, only releases merge, and only by their barcodes. Returns whether
-/// anything may have been merged away, which a failure partway also leaves open.
+/// anything was merged away.
 pub(crate) async fn deduplicate_after_providers(
     registry: &RwLock<ProviderRegistry>,
     provider_ids: &HashSet<String>,
@@ -503,13 +501,7 @@ pub(crate) async fn deduplicate_after_providers(
 ) -> bool {
     if provider_ids.is_empty() {
         let declarations = ReleaseDedupDeclarations::of(&*registry.read().await);
-        let mut db_write = STATE.db.write().await;
-        return deduplicate_release_scope_locked(
-            &mut db_write,
-            library_db_id,
-            provider_ids,
-            &declarations,
-        );
+        return write_release_dedup(library_db_id, provider_ids, &declarations).await;
     }
     let (declared_artist_ids, declarations) = {
         let registry = registry.read().await;
@@ -518,24 +510,25 @@ pub(crate) async fn deduplicate_after_providers(
             ReleaseDedupDeclarations::of(&registry),
         )
     };
-    let mut db_write = STATE.db.write().await;
-    let artists_merged = match deduplicate_artists_by_external_id(
-        &mut db_write,
-        &declared_artist_ids,
-        &STATE.generation().merge_journal,
-    ) {
-        Ok(merged) => merged > 0,
+    let mut writer = STATE.db.writer().await;
+    let artists = writer.write(|db| deduplicate_artists_by_external_id(db, &declared_artist_ids));
+    let artists_merged = match artists {
+        Ok(merges) => {
+            let merged = !merges.is_empty();
+            STATE.generation().merge_journal.record(merges);
+            merged
+        }
         Err(err) => {
             tracing::warn!(
                 ?provider_ids,
                 error = %format_args!("{err:#}"),
                 "artist deduplication failed during metadata refresh"
             );
-            true
+            false
         }
     };
-    deduplicate_release_scope_locked(&mut db_write, library_db_id, provider_ids, &declarations)
-        || artists_merged
+    drop(writer);
+    write_release_dedup(library_db_id, provider_ids, &declarations).await || artists_merged
 }
 
 /// One unit of work: asks a provider about a release, unless its sync filter turns the release

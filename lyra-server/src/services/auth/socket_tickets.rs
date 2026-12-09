@@ -123,8 +123,7 @@ pub(crate) async fn redeem(ticket: &str) -> AuthResult<Option<ResolvedAuth>> {
         return Ok(None);
     };
 
-    let db = STATE.db.read().await;
-    let Some(principal) = grant.holder.principal(&*db)? else {
+    let Some(principal) = STATE.db.read(|db| grant.holder.principal(db))? else {
         return Ok(None);
     };
     Ok(Some(ResolvedAuth {
@@ -140,11 +139,11 @@ mod tests {
     use crate::services::auth::AuthCredential;
 
     async fn session_auth(name: &str) -> anyhow::Result<ResolvedAuth> {
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            let user = lyra_db::fixtures::test_user(name)?;
-            lyra_db::users::create(&mut db, &user)?
-        };
+        let user = lyra_db::fixtures::test_user(name)?;
+        let user_db_id = STATE
+            .db
+            .write(|db| lyra_db::users::create(db, &user))
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         Ok(super::super::require_auth(Some(&session.token)).await?)
@@ -179,12 +178,15 @@ mod tests {
         };
 
         let issued = issue(&auth);
-        {
-            let mut db = STATE.db.write().await;
-            let (session_id, _) = lyra_db::users::find_session_by_public_id(&*db, public_id)?
-                .expect("the session exists");
-            lyra_db::users::revoke_session_by_id(&mut db, session_id)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let (session_id, _) = lyra_db::users::find_session_by_public_id(db, public_id)?
+                    .expect("the session exists");
+                lyra_db::users::revoke_session_by_id(db, session_id)?;
+                Ok(())
+            })
+            .await?;
         assert!(redeem(&issued.ticket).await?.is_none());
         Ok(())
     }

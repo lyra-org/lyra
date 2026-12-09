@@ -185,35 +185,35 @@ pub(crate) async fn send(
         },
     };
 
-    // Held through the send, so a user deleted meanwhile commands nothing. Handoffs verify their
-    // owner under their own guard.
-    let db = STATE.db.read().await;
-    let target_user_db_id = lyra_db::users::find_db_id_by_public_id(&*db, &target.user_public_id)?
-        .ok_or(ControlError::UserNotFound)?;
-    // Only after `resolve`, so a controller that may not command the target learns nothing about
-    // the tracks it named.
-    if let ForwardedCommand::PlayTracks {
-        track_ids, source, ..
-    } = &forwarded
-    {
-        if !queues::tracks_accessible_to_user(&*db, target_user_db_id, track_ids)
-            .map_err(anyhow::Error::from)?
+    STATE.db.read(|db| {
+        let target_user_db_id =
+            lyra_db::users::find_db_id_by_public_id(db, &target.user_public_id)?
+                .ok_or(ControlError::UserNotFound)?;
+        // Only after `resolve`, so a controller that may not command the target learns nothing
+        // about the tracks it named.
+        if let ForwardedCommand::PlayTracks {
+            track_ids, source, ..
+        } = &forwarded
         {
-            return Err(ControlError::TrackUnavailable);
+            if !queues::tracks_accessible_to_user(db, target_user_db_id, track_ids)
+                .map_err(anyhow::Error::from)?
+            {
+                return Err(ControlError::TrackUnavailable);
+            }
+            if let Some(source) = source {
+                let target_principal =
+                    Principal::load(db, target_user_db_id)?.ok_or(ControlError::UserNotFound)?;
+                queues::source::validate(db, &target_principal, source).map_err(
+                    |error| match error {
+                        SourceError::NotFound(..) => ControlError::SourceUnavailable,
+                        SourceError::Internal(error) => ControlError::Internal(error),
+                    },
+                )?;
+            }
         }
-        if let Some(source) = source {
-            let target_principal =
-                Principal::load(&*db, target_user_db_id)?.ok_or(ControlError::UserNotFound)?;
-            queues::source::validate(&*db, &target_principal, source).map_err(
-                |error| match error {
-                    SourceError::NotFound(..) => ControlError::SourceUnavailable,
-                    SourceError::Internal(error) => ControlError::Internal(error),
-                },
-            )?;
-        }
-    }
+        Ok::<_, ControlError>(())
+    })?;
     registry::send_to_connection(target.connection_id, OutgoingMessage::Command(forwarded)).await?;
-    drop(db);
 
     if let Ok(now_ms) = playbacks::now_ms() {
         bindings::mark_command_dispatched(
@@ -289,6 +289,8 @@ async fn resolve(
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+
+    use lyra_db::DbAccessMut;
 
     use super::*;
     use crate::services::remote::testing as fixture;
@@ -433,11 +435,13 @@ mod tests {
         declare(&speaker, &[RemoteAction::PlayTracks]).await;
         declare(&admins, &[RemoteAction::PlayTracks]).await;
         let track = fixture::track("Track").await?;
-        let release = {
-            let mut db = STATE.db.write().await;
-            let release_db_id = lyra_db::fixtures::insert_release(&mut db, "Hidden")?;
-            lyra_db::lookup::find_id_by_db_id(&*db, release_db_id)?.expect("release id")
-        };
+        let release = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let release_db_id = lyra_db::fixtures::insert_release(db, "Hidden")?;
+                Ok(lyra_db::lookup::find_id_by_db_id(db, release_db_id)?.expect("release id"))
+            })
+            .await?;
 
         let error = send(
             Controller::User(&admin.principal.user_public_id),
@@ -476,18 +480,21 @@ mod tests {
             })
         );
 
-        {
-            let mut db = STATE.db.write().await;
-            let library = lyra_db::test_db::insert_library(&mut db, "Open", "/tmp/lyra-open")?;
-            let track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &track)?.expect("track");
-            lyra_db::fixtures::connect(&mut db, library, track_db_id)?;
-            lyra_db::libraries::grant_access(
-                &mut db,
-                listener.db_id,
-                library,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = lyra_db::test_db::insert_library(db, "Open", "/tmp/lyra-open")?;
+                let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &track)?.expect("track");
+                lyra_db::fixtures::connect(db, library, track_db_id)?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    listener.db_id,
+                    library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+                Ok(())
+            })
+            .await?;
         let listener_controls = Controller::User(&listener.principal.user_public_id);
         let error = send(
             listener_controls,
@@ -711,57 +718,61 @@ mod tests {
         alice: &fixture::TestUser,
         current_index: u64,
     ) -> anyhow::Result<(String, String, String)> {
-        let mut db = STATE.db.write().await;
-        let mut track = |title: &str| -> anyhow::Result<(agdb::DbId, String)> {
-            let track_db_id = lyra_db::fixtures::insert_track(&mut db, title)?;
-            Ok((
-                track_db_id,
-                lyra_db::lookup::find_id_by_db_id(&*db, track_db_id)?.expect("public id"),
-            ))
-        };
-        let (_, kept) = track("Kept")?;
-        let (missing_db_id, missing) = track("Missing")?;
-        let play_id = lyra_db::nanoid();
-        let created = crate::services::playbacks::create_playback(
-            &mut db,
-            &alice.principal,
-            crate::services::playbacks::CreatePlaybackRequest {
-                id: lyra_db::nanoid(),
-                play_id: play_id.clone(),
-                client_name: None,
-                queue: crate::services::playbacks::QueueSnapshot {
-                    track_ids: vec![kept.clone(), missing],
-                    current_index,
-                    ..crate::services::playbacks::QueueSnapshot::single(kept.clone())
+        let mut writer = STATE.db.writer().await;
+        let (report, play_id, kept) = writer.write(|db| -> anyhow::Result<_> {
+            let mut track = |title: &str| -> anyhow::Result<(agdb::DbId, String)> {
+                let track_db_id = lyra_db::fixtures::insert_track(db, title)?;
+                Ok((
+                    track_db_id,
+                    lyra_db::lookup::find_id_by_db_id(db, track_db_id)?.expect("public id"),
+                ))
+            };
+            let (_, kept) = track("Kept")?;
+            let (missing_db_id, missing) = track("Missing")?;
+            let play_id = lyra_db::nanoid();
+            let report = crate::services::playbacks::create_playback(
+                db,
+                &alice.principal,
+                crate::services::playbacks::CreatePlaybackRequest {
+                    id: lyra_db::nanoid(),
+                    play_id: play_id.clone(),
+                    client_name: None,
+                    queue: crate::services::playbacks::QueueSnapshot {
+                        track_ids: vec![kept.clone(), missing],
+                        current_index,
+                        ..crate::services::playbacks::QueueSnapshot::single(kept.clone())
+                    },
+                    mutation: crate::services::playback_sessions::PlaybackMutation {
+                        position_ms: Some(0),
+                        duration_ms: Some(100_000),
+                        state: Some(lyra_db::PlaybackState::Playing),
+                        ..Default::default()
+                    },
+                    now_ms: crate::services::playback_sessions::now_ms()?,
+                    reporting_connection: Some(crate::services::playbacks::ReportingConnection {
+                        user_public_id: alice.principal.user_public_id.clone(),
+                        session_key: "remote".to_string(),
+                    }),
                 },
-                mutation: crate::services::playback_sessions::PlaybackMutation {
-                    position_ms: Some(0),
-                    duration_ms: Some(100_000),
-                    state: Some(lyra_db::PlaybackState::Playing),
-                    ..Default::default()
-                },
-                now_ms: crate::services::playback_sessions::now_ms()?,
-                reporting_connection: Some(crate::services::playbacks::ReportingConnection {
-                    user_public_id: alice.principal.user_public_id.clone(),
-                    session_key: "remote".to_string(),
-                }),
-            },
-        )?;
-        db.exec_mut(agdb::QueryBuilder::remove().ids(missing_db_id).query())?;
-        Ok((created.playback.id, play_id, kept))
+            )?;
+            db.exec_mut(agdb::QueryBuilder::remove().ids(missing_db_id).query())?;
+            Ok((report, play_id, kept))
+        })?;
+        Ok((report.finish(&mut writer).playback.id, play_id, kept))
     }
 
     /// The stored queue's revision and tracks.
     async fn stored_queue(playback_id: &str) -> anyhow::Result<(u64, Vec<String>)> {
-        let db = STATE.db.read().await;
-        let playback_db_id =
-            lyra_db::lookup::find_node_id_by_id(&*db, playback_id)?.expect("playback");
-        let queue = lyra_db::playbacks::get_by_id(&*db, playback_db_id)?
-            .expect("playback")
-            .queue()
-            .expect("queue-backed")
-            .clone();
-        Ok((queue.revision, queue.track_ids))
+        STATE.db.read(|db| {
+            let playback_db_id =
+                lyra_db::lookup::find_node_id_by_id(db, playback_id)?.expect("playback");
+            let queue = lyra_db::playbacks::get_by_id(db, playback_db_id)?
+                .expect("playback")
+                .queue()
+                .expect("queue-backed")
+                .clone();
+            Ok((queue.revision, queue.track_ids))
+        })
     }
 
     /// Hands the playback, driven by `remote`, off to `speaker` from revision 1 and returns the

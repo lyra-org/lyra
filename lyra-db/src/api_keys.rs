@@ -3,10 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use crate::nanoid;
 use agdb::{
     CountComparison,
-    DbAny,
     DbElement,
     DbId,
     QueryBuilder,
@@ -30,7 +31,7 @@ pub struct ApiKey {
 }
 
 pub fn create(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
     name: &str,
     key_hash: &str,
@@ -56,21 +57,19 @@ pub fn create(
         last_used_at_ms: None,
     };
 
-    db.transaction_mut(|t| -> anyhow::Result<DbId> {
-        let api_key_db_id = t
-            .exec_mut(QueryBuilder::insert().element(&api_key).query())?
-            .ids()[0];
+    let api_key_db_id = db
+        .exec_mut(QueryBuilder::insert().element(&api_key).query())?
+        .ids()[0];
 
-        t.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from(api_key_db_id)
-                .to(user_db_id)
-                .query(),
-        )?;
+    db.exec_mut(
+        QueryBuilder::insert()
+            .edges()
+            .from(api_key_db_id)
+            .to(user_db_id)
+            .query(),
+    )?;
 
-        Ok(api_key_db_id)
-    })
+    Ok(api_key_db_id)
 }
 
 pub fn get_by_id(db: &impl super::DbAccess, api_key_db_id: DbId) -> anyhow::Result<Option<ApiKey>> {
@@ -155,7 +154,7 @@ pub fn get_owner_id(
         .find_map(|element| (element.to.0 > 0).then_some(element.to)))
 }
 
-pub fn delete_by_id(db: &mut impl super::DbAccess, api_key_db_id: DbId) -> anyhow::Result<bool> {
+pub fn delete_by_id(db: &mut impl super::DbAccessMut, api_key_db_id: DbId) -> anyhow::Result<bool> {
     if get_by_id(db, api_key_db_id)?.is_none() {
         return Ok(false);
     }
@@ -165,11 +164,12 @@ pub fn delete_by_id(db: &mut impl super::DbAccess, api_key_db_id: DbId) -> anyho
 }
 
 pub fn update_last_used_at(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::OutsideCatalogMut,
     api_key_db_id: DbId,
     last_used_at_ms: i64,
 ) -> anyhow::Result<()> {
-    db.exec_mut(
+    super::ExecOutside::exec_outside(
+        db,
         QueryBuilder::insert()
             .values_uniform([("last_used_at_ms", last_used_at_ms).into()])
             .ids(api_key_db_id)
@@ -179,7 +179,7 @@ pub fn update_last_used_at(
 }
 
 pub fn delete_all_for_user(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     user_db_id: DbId,
 ) -> anyhow::Result<Vec<DbId>> {
     let api_keys = list_for_user(db, user_db_id)?;
@@ -206,7 +206,7 @@ mod tests {
         users,
     };
 
-    fn create_test_user(db: &mut DbAny, username: &str) -> anyhow::Result<DbId> {
+    fn create_test_user(db: &mut impl DbAccessMut, username: &str) -> anyhow::Result<DbId> {
         users::create(db, &test_user(username)?)
     }
 

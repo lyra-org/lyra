@@ -3,11 +3,13 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use super::*;
 
 impl Old for Artists {
     fn old_candidates(
-        db: &DbAny,
+        db: &impl DbAccess,
         viewer: &Viewer,
         filter: &ArtistFilter,
     ) -> Result<Vec<DbId>, CatalogError> {
@@ -69,7 +71,7 @@ impl Old for Artists {
     }
 
     fn old_rows(
-        db: &DbAny,
+        db: &impl DbAccess,
         viewer: &Viewer,
         filter: &ArtistFilter,
         ids: Vec<DbId>,
@@ -181,7 +183,7 @@ impl Old for Artists {
 /// The releases counts and totals cover: the visible ones within the filter's library, releases
 /// and genres, or `None` for every release.
 fn counted_releases(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     filter: &ArtistFilter,
 ) -> anyhow::Result<Option<HashSet<DbId>>> {
@@ -201,7 +203,7 @@ fn counted_releases(
 
 /// The artists holding a credit the filter allows on an owner the viewer can see.
 fn credited_artists(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     filter: &ArtistFilter,
 ) -> anyhow::Result<HashSet<DbId>> {
@@ -278,7 +280,7 @@ fn credited_artists(
 ///
 /// Reads whichever side has fewer edges: each browsable artist's credits, or every release and
 /// track the releases hold. Both sides keep the same artists, so the choice changes only the cost.
-fn credited_anywhere(db: &DbAny, releases: Vec<DbId>) -> anyhow::Result<HashSet<DbId>> {
+fn credited_anywhere(db: &impl DbAccess, releases: Vec<DbId>) -> anyhow::Result<HashSet<DbId>> {
     if releases.is_empty() {
         return Ok(HashSet::new());
     }
@@ -292,7 +294,11 @@ fn credited_anywhere(db: &DbAny, releases: Vec<DbId>) -> anyhow::Result<HashSet<
 
 /// Whether the artists' incoming edges, which hold their credits, are fewer than the releases'
 /// outgoing ones, which lead to their tracks and credits.
-fn reads_by_artist(db: &DbAny, artists: &[DbId], releases: &[DbId]) -> anyhow::Result<bool> {
+fn reads_by_artist(
+    db: &impl DbAccess,
+    artists: &[DbId],
+    releases: &[DbId],
+) -> anyhow::Result<bool> {
     let artist_edges = db
         .exec(QueryBuilder::select().edge_count_to().ids(artists).query())?
         .result;
@@ -309,7 +315,7 @@ fn reads_by_artist(db: &DbAny, artists: &[DbId], releases: &[DbId]) -> anyhow::R
 
 /// The `artists` credited on `releases` or on their tracks, read from each artist's credits.
 fn credited_by_artist(
-    db: &DbAny,
+    db: &impl DbAccess,
     artists: Vec<DbId>,
     releases: &HashSet<DbId>,
 ) -> anyhow::Result<HashSet<DbId>> {
@@ -337,7 +343,7 @@ fn credited_by_artist(
 
 /// The `artists` credited on `releases` or on their tracks, read from each release and track.
 fn credited_by_owner(
-    db: &DbAny,
+    db: &impl DbAccess,
     artists: &HashSet<DbId>,
     releases: Vec<DbId>,
 ) -> anyhow::Result<HashSet<DbId>> {
@@ -356,7 +362,11 @@ fn credited_by_owner(
 }
 
 /// Whether the artist holds a credit on a visible release or on a track of one.
-fn credited_on_visible(db: &DbAny, artist: DbId, visible: &HashSet<DbId>) -> anyhow::Result<bool> {
+fn credited_on_visible(
+    db: &impl DbAccess,
+    artist: DbId,
+    visible: &HashSet<DbId>,
+) -> anyhow::Result<bool> {
     for owner in lyra_db::credits::crediting_owner_ids(db, artist)? {
         if visible.contains(&owner)
             || lyra_db::graph::inbound_neighbor_ids(db, owner, "Release")?
@@ -369,7 +379,7 @@ fn credited_on_visible(db: &DbAny, artist: DbId, visible: &HashSet<DbId>) -> any
     Ok(false)
 }
 
-fn credited_artist_ids(db: &DbAny, owner: DbId) -> anyhow::Result<Vec<DbId>> {
+fn credited_artist_ids(db: &impl DbAccess, owner: DbId) -> anyhow::Result<Vec<DbId>> {
     lyra_db::credits::credited_artist_ids(db, &[owner])
 }
 
@@ -383,6 +393,6 @@ fn artist_fields(keys: &[ArtistKey]) -> Vec<&'static str> {
 }
 
 /// The artists browsing reaches: those a release or track credits.
-fn all_artists(db: &DbAny) -> anyhow::Result<Vec<DbId>> {
+fn all_artists(db: &impl DbAccess) -> anyhow::Result<Vec<DbId>> {
     lyra_db::artists::credited_ids(db, None)
 }

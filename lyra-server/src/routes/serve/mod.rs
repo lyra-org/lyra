@@ -458,6 +458,7 @@ pub(crate) mod tests {
     };
     use axum::response::IntoResponse;
     use lyra_db::{
+        DbAccessMut,
         Library,
         Permission,
         User,
@@ -479,48 +480,50 @@ pub(crate) mod tests {
         username: &str,
         permissions: Vec<Permission>,
     ) -> anyhow::Result<HeaderMap> {
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id = lyra_db::users::create(
-                &mut db,
-                &User {
-                    db_id: None,
-                    id: nanoid(),
-                    username: username.to_string(),
-                    password: "unused".to_string(),
-                },
-            )?;
-            let role_name = if permissions.is_empty() {
-                lyra_db::roles::BUILTIN_USER_ROLE.to_string()
-            } else {
-                let role_name = format!("download-test-{}", nanoid());
-                lyra_db::roles::create(
-                    &mut db,
-                    &Role {
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id = lyra_db::users::create(
+                    db,
+                    &User {
                         db_id: None,
                         id: nanoid(),
-                        name: role_name.clone(),
-                        permissions,
+                        username: username.to_string(),
+                        password: "unused".to_string(),
                     },
                 )?;
-                role_name
-            };
-            lyra_db::roles::ensure_user_has_role(&mut db, user_db_id, &role_name)?;
-            let library_ids = lyra_db::libraries::get(&*db)?
-                .into_iter()
-                .filter_map(|library| library.db_id)
-                .collect::<Vec<_>>();
-            for library_db_id in library_ids {
-                lyra_db::libraries::grant_access(
-                    &mut db,
-                    user_db_id,
-                    library_db_id,
-                    lyra_db::libraries::AccessKind::ReadWrite,
-                )?;
-            }
-            user_db_id
-        };
+                let role_name = if permissions.is_empty() {
+                    lyra_db::roles::BUILTIN_USER_ROLE.to_string()
+                } else {
+                    let role_name = format!("download-test-{}", nanoid());
+                    lyra_db::roles::create(
+                        db,
+                        &Role {
+                            db_id: None,
+                            id: nanoid(),
+                            name: role_name.clone(),
+                            permissions,
+                        },
+                    )?;
+                    role_name
+                };
+                lyra_db::roles::ensure_user_has_role(db, user_db_id, &role_name)?;
+                let library_ids = lyra_db::libraries::get(db)?
+                    .into_iter()
+                    .filter_map(|library| library.db_id)
+                    .collect::<Vec<_>>();
+                for library_db_id in library_ids {
+                    lyra_db::libraries::grant_access(
+                        db,
+                        user_db_id,
+                        library_db_id,
+                        lyra_db::libraries::AccessKind::ReadWrite,
+                    )?;
+                }
+                Ok(user_db_id)
+            })
+            .await?;
 
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
@@ -619,16 +622,18 @@ pub(crate) mod tests {
         let headers = create_user_with_permissions("token-holder", vec![]).await?;
         let query = playback_url_query(&track_id, &headers, "hls_url", "").await?;
 
-        let recycled_track_id = {
-            let mut db = STATE.db.write().await;
-            let track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &track_id)?
-                .ok_or_else(|| anyhow::anyhow!("track missing"))?;
-            db.exec_mut(agdb::QueryBuilder::remove().ids(track_db_id).query())?;
-            let recycled = lyra_db::fixtures::insert_track(&mut db, "Recycled")?;
-            assert_eq!(recycled, track_db_id, "agdb must reuse the track DbId");
-            lyra_db::lookup::find_id_by_db_id(&*db, recycled)?
-                .ok_or_else(|| anyhow::anyhow!("recycled track has no public id"))?
-        };
+        let recycled_track_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &track_id)?
+                    .ok_or_else(|| anyhow::anyhow!("track missing"))?;
+                db.exec_mut(agdb::QueryBuilder::remove().ids(track_db_id).query())?;
+                let recycled = lyra_db::fixtures::insert_track(db, "Recycled")?;
+                assert_eq!(recycled, track_db_id, "agdb must reuse the track DbId");
+                lyra_db::lookup::find_id_by_db_id(db, recycled)?
+                    .ok_or_else(|| anyhow::anyhow!("recycled track has no public id"))
+            })
+            .await?;
 
         let response = super::stream_routes()
             .oneshot(
@@ -650,11 +655,14 @@ pub(crate) mod tests {
         let track_id = prepare_streamable_track(&test_dir).await?;
         let headers = create_user_with_permissions("departed", vec![]).await?;
         let auth = crate::services::auth::require_auth(bearer_credential(&headers)).await?;
-        {
-            let mut db = STATE.db.write().await;
-            let user_db_id = auth.principal.require(&*db)?;
-            db.transaction_mut(|t| lyra_db::users::delete_user(t, user_db_id))?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = auth.principal.require(db)?;
+                lyra_db::users::delete_user(db, user_db_id)?;
+                Ok(())
+            })
+            .await?;
 
         let status = AppError::from(
             crate::services::delivery::validate_and_get_track_source(
@@ -707,44 +715,45 @@ pub(crate) mod tests {
         let track_id = prepare_streamable_track(&test_dir).await?;
         let headers = create_user_with_permissions("fallback-listener", vec![]).await?;
         let auth = crate::services::auth::require_auth(bearer_credential(&headers)).await?;
-        let (fallback, file_ms) = {
-            let mut db = STATE.db.write().await;
-            let track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &track_id)?.expect("track");
-            let [fallback]: [lyra_db::TrackSource; 1] =
-                lyra_db::track_sources::get_by_track(&db, track_db_id)?
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("the fixture has one source"))?;
-            let file_ms = fallback
-                .file_duration_ms
-                .expect("the scan read the file's length");
-            let mut track = lyra_db::tracks::get_by_id(&*db, track_db_id)?.expect("track");
-            track.set_duration_ms(file_ms + 60_000);
-            lyra_db::tracks::update(&mut db, &track)?;
+        let (fallback, file_ms) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let track_db_id =
+                    lyra_db::lookup::find_node_id_by_id(db, &track_id)?.expect("track");
+                let [fallback]: [lyra_db::TrackSource; 1] =
+                    lyra_db::track_sources::get_by_track(db, track_db_id)?
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("the fixture has one source"))?;
+                let file_ms = fallback
+                    .file_duration_ms
+                    .expect("the scan read the file's length");
+                let mut track = lyra_db::tracks::get_by_id(db, track_db_id)?.expect("track");
+                track.set_duration_ms(file_ms + 60_000);
+                lyra_db::tracks::update(db, &track)?;
 
-            let gone = lyra_db::Entry {
-                db_id: None,
-                id: nanoid(),
-                full_path: test_dir.join("gone.flac"),
-                kind: lyra_db::entries::EntryKind::File,
-                file_kind: Some("audio".to_string()),
-                name: "gone.flac".to_string(),
-                hash: None,
-                size: 1,
-                file_modified_at_ms: 1,
-                file_created_at_ms: 1,
-                synced_at_ms: None,
-                missing_at_ms: None,
-                rejected_at_ms: None,
-                lrc_size: None,
-                lrc_modified_at_ms: None,
-            };
-            let gone = db
-                .exec_mut(agdb::QueryBuilder::insert().element(&gone).query())?
-                .ids()[0];
-            lyra_db::entries::set_missing(&mut *db, &[gone], 1)?;
-            db.transaction_mut(|t| {
+                let gone = lyra_db::Entry {
+                    db_id: None,
+                    id: nanoid(),
+                    full_path: test_dir.join("gone.flac"),
+                    kind: lyra_db::entries::EntryKind::File,
+                    file_kind: Some("audio".to_string()),
+                    name: "gone.flac".to_string(),
+                    hash: None,
+                    size: 1,
+                    file_modified_at_ms: 1,
+                    file_created_at_ms: 1,
+                    synced_at_ms: None,
+                    missing_at_ms: None,
+                    rejected_at_ms: None,
+                    lrc_size: None,
+                    lrc_modified_at_ms: None,
+                };
+                let gone = db
+                    .exec_mut(agdb::QueryBuilder::insert().element(&gone).query())?
+                    .ids()[0];
+                lyra_db::entries::set_missing(db, &[gone], 1)?;
                 lyra_db::track_sources::upsert(
-                    t,
+                    db,
                     track_db_id,
                     gone,
                     lyra_db::track_sources::TrackSourceUpsert {
@@ -757,10 +766,10 @@ pub(crate) mod tests {
                         gain: Default::default(),
                     },
                     None,
-                )
-            })?;
-            (fallback.id, file_ms)
-        };
+                )?;
+                Ok((fallback.id, file_ms))
+            })
+            .await?;
         let access = |purpose| crate::services::delivery::TrackAccess::Credential {
             holder: auth.holder(),
             purpose,
@@ -866,7 +875,9 @@ pub(crate) mod tests {
             .track_ids
             .first()
             .ok_or_else(|| anyhow::anyhow!("prepare_fixture produced no track ids"))?;
-        lyra_db::lookup::find_id_by_db_id(&*STATE.db.read().await, agdb::DbId(track_db_id))?
+        STATE
+            .db
+            .read(|db| lyra_db::lookup::find_id_by_db_id(db, agdb::DbId(track_db_id)))?
             .ok_or_else(|| anyhow::anyhow!("fixture track has no public id"))
     }
 
@@ -1303,11 +1314,14 @@ pub(crate) mod tests {
         let query = playback_url_query(&track_id, &headers, "stream_url", "").await?;
         let principal =
             crate::services::auth::require_authenticated(bearer_credential(&headers)).await?;
-        {
-            let mut db = STATE.db.write().await;
-            let user_db_id = principal.require(&*db)?;
-            db.transaction_mut(|t| lyra_db::users::delete_user(t, user_db_id))?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = principal.require(db)?;
+                lyra_db::users::delete_user(db, user_db_id)?;
+                Ok(())
+            })
+            .await?;
 
         let (status, _, _) = send(Method::GET, format!("/{track_id}?{query}")).await?;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -1319,7 +1333,7 @@ pub(crate) mod tests {
     async fn user_db_id(headers: &HeaderMap) -> anyhow::Result<agdb::DbId> {
         let principal =
             crate::services::auth::require_authenticated(bearer_credential(headers)).await?;
-        Ok(principal.require(&*STATE.db.read().await)?)
+        Ok(STATE.db.read(|db| principal.require(db))?)
     }
 
     fn bearer(secret: &str) -> HeaderMap {
@@ -1387,11 +1401,12 @@ pub(crate) mod tests {
         );
 
         let user = user_db_id(&headers).await?;
-        lyra_db::roles::ensure_user_has_role(
-            &mut *STATE.db.write().await,
-            user,
-            lyra_db::roles::BUILTIN_USER_ROLE,
-        )?;
+        STATE
+            .db
+            .write(|db| {
+                lyra_db::roles::ensure_user_has_role(db, user, lyra_db::roles::BUILTIN_USER_ROLE)
+            })
+            .await?;
         assert_eq!(
             send_download(format!("/{track_id}?{query}")).await?,
             StatusCode::FORBIDDEN
@@ -1410,16 +1425,19 @@ pub(crate) mod tests {
         let query = playback_url_query(&track_id, &headers, "stream_url", "").await?;
 
         let user = user_db_id(&headers).await?;
-        {
-            let mut db = STATE.db.write().await;
-            let libraries = lyra_db::libraries::get(&*db)?
-                .into_iter()
-                .filter_map(|library| library.db_id)
-                .collect::<Vec<_>>();
-            for library in libraries {
-                lyra_db::libraries::revoke_access(&mut *db, user, library)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let libraries = lyra_db::libraries::get(db)?
+                    .into_iter()
+                    .filter_map(|library| library.db_id)
+                    .collect::<Vec<_>>();
+                for library in libraries {
+                    lyra_db::libraries::revoke_access(db, user, library)?;
+                }
+                Ok(())
+            })
+            .await?;
 
         let (status, _, _) = send(Method::GET, format!("/{track_id}?{query}")).await?;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -1667,17 +1685,20 @@ pub(crate) mod tests {
             crate::services::auth::require_authenticated(bearer_credential(&headers)).await?;
         let segment = start_bearer_hls(&track_id, &headers).await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            let user_db_id = principal.require(&*db)?;
-            let library_ids = lyra_db::libraries::get(&*db)?
-                .into_iter()
-                .filter_map(|library| library.db_id)
-                .collect::<Vec<_>>();
-            for library_db_id in library_ids {
-                lyra_db::libraries::revoke_access(&mut db, user_db_id, library_db_id)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = principal.require(db)?;
+                let library_ids = lyra_db::libraries::get(db)?
+                    .into_iter()
+                    .filter_map(|library| library.db_id)
+                    .collect::<Vec<_>>();
+                for library_db_id in library_ids {
+                    lyra_db::libraries::revoke_access(db, user_db_id, library_db_id)?;
+                }
+                Ok(())
+            })
+            .await?;
         assert_eq!(hls_segment_status(&segment).await?, StatusCode::NOT_FOUND);
 
         crate::services::hls::state::test_helpers::reset_hls_state_for_test().await;
@@ -1694,9 +1715,8 @@ pub(crate) mod tests {
         config.auth.enabled = false;
         crate::services::testing::publish_config(config);
         crate::services::auth::ensure_default_user(&STATE.config()).await?;
-        let default_db_id = crate::services::auth::require_authenticated(None)
-            .await?
-            .require(&*STATE.db.read().await)?;
+        let default_principal = crate::services::auth::require_authenticated(None).await?;
+        let default_db_id = STATE.db.read(|db| default_principal.require(db))?;
         let session =
             crate::services::testing::create_session(default_db_id, Default::default()).await?;
         let segment = start_bearer_hls(&track_id, &bearer_headers(&session.token)).await?;
@@ -1756,11 +1776,12 @@ pub(crate) mod tests {
             .map_err(|_| anyhow::anyhow!("a caller who may download is granted access"))?;
 
         let user = user_db_id(&headers).await?;
-        lyra_db::roles::ensure_user_has_role(
-            &mut *STATE.db.write().await,
-            user,
-            lyra_db::roles::BUILTIN_USER_ROLE,
-        )?;
+        STATE
+            .db
+            .write(|db| {
+                lyra_db::roles::ensure_user_has_role(db, user, lyra_db::roles::BUILTIN_USER_ROLE)
+            })
+            .await?;
         let status = AppError::from(
             crate::services::delivery::validate_and_get_track_source(&track_id, &access)
                 .await
@@ -1885,36 +1906,42 @@ pub(crate) mod tests {
             &target,
         )?;
         std::os::unix::fs::symlink(outside.path(), test_dir.join("linked"))?;
-        let library = lyra_db::libraries::get(&*STATE.db.read().await)?
+        let library = STATE
+            .db
+            .read(|db| lyra_db::libraries::get(db))?
             .into_iter()
             .next()
             .ok_or_else(|| anyhow::anyhow!("library missing"))?;
-        let library = STATE.db.write().await.transaction_mut(|t| {
-            lyra_db::libraries::update(
-                t,
-                &Library {
-                    follow_links: Some(true),
-                    ..library
-                },
-            )
-            .map_err(anyhow::Error::from)
-        })?;
+        let library = STATE
+            .db
+            .write(|db| {
+                lyra_db::libraries::update(
+                    db,
+                    &Library {
+                        follow_links: Some(true),
+                        ..library
+                    },
+                )
+                .map_err(anyhow::Error::from)
+            })
+            .await?;
         crate::services::libraries::sync_library(&STATE.db.get(), &library).await?;
-        let track_id = {
-            let db = STATE.db.read().await;
+        let track_id = STATE.db.read(|db| -> anyhow::Result<_> {
             let entry = lyra_db::entries::load_existing(
-                &*db,
+                db,
                 library.db_id.expect("stored library has an id"),
             )?
             .into_iter()
             .find(|entry| entry.full_path == test_dir.join("linked/elsewhere.flac"))
             .ok_or_else(|| anyhow::anyhow!("the linked file was not scanned"))?;
-            lyra_db::tracks::get_by_entry(&db, entry.db_id.expect("stored entry has an id"))?
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("the linked file has no track"))?
-                .id
-        };
+            Ok(
+                lyra_db::tracks::get_by_entry(db, entry.db_id.expect("stored entry has an id"))?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("the linked file has no track"))?
+                    .id,
+            )
+        })?;
         let headers = create_user_with_permissions("linked-listener", vec![]).await?;
         let query = playback_url_query(&track_id, &headers, "stream_url", "").await?;
 
@@ -1937,23 +1964,24 @@ pub(crate) mod tests {
         std::fs::copy(&path, &target)?;
         std::fs::remove_file(&path)?;
         std::os::unix::fs::symlink(&target, &path)?;
-        {
-            let mut db = STATE.db.write().await;
-            let library = lyra_db::libraries::get(&*db)?
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("library missing"))?;
-            db.transaction_mut(|t| {
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = lyra_db::libraries::get(db)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("library missing"))?;
                 lyra_db::libraries::update(
-                    t,
+                    db,
                     &Library {
                         follow_links: Some(true),
                         ..library
                     },
                 )
-                .map_err(anyhow::Error::from)
-            })?;
-        }
+                .map_err(anyhow::Error::from)?;
+                Ok(())
+            })
+            .await?;
         let headers = create_user_with_permissions("followed-listener", vec![]).await?;
         let query = playback_url_query(&track_id, &headers, "stream_url", "").await?;
 

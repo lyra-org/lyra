@@ -13,7 +13,7 @@ nightly = []
 testing = []
 
 [dependencies]
-agdb = { version = "0.16.2", features = ["serde"] }
+agdb = { version = "0.18.0", features = ["serde"] }
 anyhow = { workspace = true }
 blake3 = { workspace = true }
 lofty = { workspace = true }
@@ -31,6 +31,7 @@ unicode-normalization = "0.1"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
 tracing-subscriber = { workspace = true }
 
 [lints]

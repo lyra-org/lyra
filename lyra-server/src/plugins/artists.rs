@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use harmony_luau as luau;
 use harmony_luau::IntoLuauReturn;
 #[cfg(feature = "docgen")]
@@ -20,10 +22,7 @@ use serde::Serialize;
 
 use std::collections::HashMap;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use crate::plugins::args::UniqueIds;
 use crate::plugins::{
@@ -125,7 +124,10 @@ impl ArtistsModule {
         ids: UniqueIds,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        catalog::keyed_table(&db, ids.0, lookups::get::<Artists>).await
+        catalog::keyed_table(&db, ids.0, |db, viewer, ids| {
+            lookups::get::<Artists>(db, viewer, ids)
+        })
+        .await
     }
 
     #[harmony(
@@ -139,27 +141,28 @@ impl ArtistsModule {
     ) -> luau::runtime::Result<luau::ReturnValues> {
         let mut request = query.0;
         scopes.check(&request.query)?;
-        let (db, viewer) = db.read().await?;
-        request.resolve_ids(&db)?;
-        let page =
-            services::catalog::page(&db, &viewer, &request.query, request.offset, request.limit)
-                .and_then(|page| {
-                    catalog::counted(
-                        &db,
-                        &viewer,
-                        &request.query,
-                        page,
-                        &[
-                            ("release_count", ArtistKey::ReleaseCount),
-                            ("track_count", ArtistKey::TrackCount),
-                            ("total_duration", ArtistKey::TotalDuration),
-                        ],
-                        |artist| artist.db_id.clone().map(DbId::from),
-                        |artist| artist,
-                    )
-                })
-                .map_err(catalog::error)?;
-        catalog::page_table(page)?.into_luau_return()
+        db.read(|db, viewer| {
+            request.resolve_ids(db)?;
+            let page =
+                services::catalog::page(db, &viewer, &request.query, request.offset, request.limit)
+                    .and_then(|page| {
+                        catalog::counted(
+                            db,
+                            &viewer,
+                            &request.query,
+                            page,
+                            &[
+                                ("release_count", ArtistKey::ReleaseCount),
+                                ("track_count", ArtistKey::TrackCount),
+                                ("total_duration", ArtistKey::TotalDuration),
+                            ],
+                            |artist| artist.db_id.clone().map(DbId::from),
+                            |artist| artist,
+                        )
+                    })
+                    .map_err(catalog::error)?;
+            catalog::page_table(page)?.into_luau_return()
+        })
     }
 
     #[harmony(
@@ -182,7 +185,10 @@ impl ArtistsModule {
         release_ids: UniqueIds,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        catalog::keyed_table(&db, release_ids.0, lookups::artists_by_owner::<Releases>).await
+        catalog::keyed_table(&db, release_ids.0, |db, viewer, ids| {
+            lookups::artists_by_owner::<Releases>(db, viewer, ids)
+        })
+        .await
     }
 
     #[harmony(
@@ -193,7 +199,10 @@ impl ArtistsModule {
         track_ids: UniqueIds,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        catalog::keyed_table(&db, track_ids.0, lookups::artists_by_owner::<Tracks>).await
+        catalog::keyed_table(&db, track_ids.0, |db, viewer, ids| {
+            lookups::artists_by_owner::<Tracks>(db, viewer, ids)
+        })
+        .await
     }
 
     // Unscoped: public artwork routes resolve names without a caller.
@@ -208,10 +217,11 @@ impl ArtistsModule {
         if name.is_empty() {
             return Ok(None);
         }
-        let db = db.read().await;
-        lyra_db::artists::find_by_scan_name(&*db, name)?
-            .map(|id| ids::public_id(&*db, id))
-            .transpose()
+        db.read(|db| {
+            lyra_db::artists::find_by_scan_name(db, name)?
+                .map(|id| ids::public_id(db, id))
+                .transpose()
+        })
     }
 
     #[harmony(
@@ -222,12 +232,15 @@ impl ArtistsModule {
         ids: UniqueIds,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        catalog::keyed_table(&db, ids.0, relation_infos).await
+        catalog::keyed_table(&db, ids.0, |db, viewer, ids| {
+            relation_infos(db, viewer, ids)
+        })
+        .await
     }
 }
 
 fn relation_infos(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     ids: &[DbId],
 ) -> Result<HashMap<DbId, Vec<ArtistRelationInfo>>, CatalogError> {

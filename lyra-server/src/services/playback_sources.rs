@@ -3,10 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 use lyra_transcode::{
     AudioCodec,
     AudioFormat,
@@ -56,7 +55,7 @@ pub(crate) struct PlaybackSource {
 /// The sources `track` can play from, its primary one first. This only reads the database, for
 /// [`first_allowed`] to look at the disk once the read is over.
 pub(crate) fn candidates(
-    db: &DbAny,
+    db: &impl DbAccess,
     track: &Track,
     include_entry: bool,
 ) -> anyhow::Result<Vec<PlaybackSource>> {
@@ -113,7 +112,10 @@ pub(crate) struct SourceFile {
 
 /// The sources of the track `track_db_id` that have a file, each with it, in the order playback
 /// tries them: its primary one first, then the rest as they rank for primary.
-pub(crate) fn source_files(db: &DbAny, track_db_id: DbId) -> anyhow::Result<Vec<SourceFile>> {
+pub(crate) fn source_files(
+    db: &impl DbAccess,
+    track_db_id: DbId,
+) -> anyhow::Result<Vec<SourceFile>> {
     use lyra_db::track_sources::primary::{
         PrimaryCandidate,
         compare,

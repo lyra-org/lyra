@@ -6,6 +6,8 @@
 //! Each user's listens to each track, as the listens lists filter, sort and page them: by
 //! internal ids throughout, so only the rows of the page shown need their public ids.
 
+use lyra_db::DbAccess;
+
 use std::{
     cmp::Ordering,
     collections::{
@@ -14,10 +16,7 @@ use std::{
     },
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use super::ListenStats;
 use crate::services::{
@@ -54,7 +53,7 @@ pub(crate) enum SortKey {
 /// `unique_track_id_pairs`, every track sharing one of those external ids with it. Only the ones
 /// `principal` can access.
 pub(crate) fn counted_tracks(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     track_db_id: DbId,
     unique_track_id_pairs: Option<&HashSet<(String, String)>>,
@@ -75,7 +74,7 @@ pub(crate) fn counted_tracks(
 /// A summary for each track one of `users` listened to that `principal` sees, as the catalog
 /// lists tracks for it, whether or not they can play.
 pub(crate) fn of_users(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     users: &[DbId],
 ) -> Result<Vec<Summary>, CatalogError> {
@@ -104,7 +103,7 @@ pub(crate) fn of_users(
 /// The user's listens to the `counted` tracks as one summary of `track_db_id`, which a user
 /// without any still gets.
 pub(crate) fn of_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     user_db_id: DbId,
     track_db_id: DbId,
     counted: &[DbId],
@@ -123,7 +122,7 @@ pub(crate) fn of_track(
 /// [`of_track`] for each of `users` who listened to one of the `counted` tracks `principal` sees
 /// in the catalog.
 pub(crate) fn of_track_by_users(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     users: &[DbId],
     track_db_id: DbId,
@@ -145,7 +144,7 @@ pub(crate) fn of_track_by_users(
 
 /// The tracks among `tracks` the catalog shows `principal`, or `None` when it shows them all.
 fn seen(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     tracks: &[DbId],
 ) -> Result<Option<HashSet<DbId>>, CatalogError> {
@@ -201,6 +200,8 @@ pub(crate) fn sort(
 
 #[cfg(test)]
 mod tests {
+    use agdb::DbAny;
+    use lyra_db::DbAccessMut;
     use lyra_db::fixtures::{
         connect,
         insert_listen,
@@ -285,7 +286,7 @@ mod tests {
     }
 
     /// A release holding one track, in `library`.
-    fn track_in(db: &mut DbAny, library: DbId, title: &str) -> anyhow::Result<DbId> {
+    fn track_in(db: &mut impl DbAccessMut, library: DbId, title: &str) -> anyhow::Result<DbId> {
         let release = insert_release(db, title)?;
         let track = insert_track(db, title)?;
         connect(db, library, release)?;

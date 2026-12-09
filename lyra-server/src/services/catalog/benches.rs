@@ -121,7 +121,11 @@ fn name(index: usize, kind: &str) -> String {
     )
 }
 
-fn insert_track(db: &mut DbAny, index: usize, number: u32) -> anyhow::Result<DbId> {
+fn insert_track(
+    db: &mut impl lyra_db::DbAccessMut,
+    index: usize,
+    number: u32,
+) -> anyhow::Result<DbId> {
     let track = Track {
         db_id: None,
         id: nanoid(),

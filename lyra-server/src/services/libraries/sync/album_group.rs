@@ -5,6 +5,8 @@
 
 //! Reading an album group's files and applying what they yield.
 
+use lyra_db::DbAccessMut;
+
 use std::{
     collections::{
         BTreeMap,
@@ -20,10 +22,7 @@ use std::{
     time::Instant,
 };
 
-use agdb::{
-    DbAnyTransactionMut,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::{
     DbAsync,
     entries::EntryKind,
@@ -559,15 +558,14 @@ impl GroupPlan {
         // tracks of its own is applied, as a new one is.
         let synced =
             |entry_id: &&DbId| !files.unsynced.contains(*entry_id) && !unread.contains(*entry_id);
-        let (stored, rejected, unapplied) = {
-            let db = db.read().await;
-            let stored = stored_cue_segments(&*db, &files.sheets)?;
+        let (stored, rejected, unapplied) = db.read(|db| -> anyhow::Result<_> {
+            let stored = stored_cue_segments(db, &files.sheets)?;
             let segmented = stored
                 .iter()
                 .map(|segment| segment.audio)
                 .collect::<HashSet<_>>();
             let has_tracks = |entry_id: DbId| -> anyhow::Result<bool> {
-                Ok(!lyra_db::track_sources::depending_on(&*db, entry_id)?.is_empty())
+                Ok(!lyra_db::track_sources::depending_on(db, entry_id)?.is_empty())
             };
             let mut rejected = Vec::new();
             for record in &parsed.skipped {
@@ -591,8 +589,8 @@ impl GroupPlan {
                     unapplied.push(entry_id);
                 }
             }
-            (stored, rejected, unapplied)
-        };
+            Ok((stored, rejected, unapplied))
+        })?;
         unyielding.extend(&rejected);
 
         // A changed sheet that references anything was reread: a segment it no longer references
@@ -802,7 +800,7 @@ impl SetCommit<'_> {
     /// Returns the files it held.
     fn write(
         &self,
-        t: &mut DbAnyTransactionMut<'_>,
+        t: &mut impl DbAccessMut,
         releases: &[Option<DbId>],
     ) -> anyhow::Result<Vec<DbId>> {
         #[cfg(test)]
@@ -840,7 +838,7 @@ impl Settlement<'_> {
     /// their tracks, unable to play, rather than lose them to a read that offers nothing in their
     /// place. A held file left with no sources, as the write or the batches before it took its
     /// last, is held no more. Returns the files it held.
-    fn write(&self, t: &mut DbAnyTransactionMut<'_>) -> anyhow::Result<Vec<DbId>> {
+    fn write(&self, t: &mut impl DbAccessMut) -> anyhow::Result<Vec<DbId>> {
         prune_sources(t, &self.drops)?;
         let mut held = Vec::new();
         for &entry_id in self
@@ -874,13 +872,13 @@ async fn unsync_missed(
     if missed.is_empty() {
         return Ok(());
     }
-    let mut db_write = db.write().await;
-    db_write.transaction_mut(|t| -> anyhow::Result<()> {
+    db.write(|db| -> anyhow::Result<()> {
         progress.check_cancelled()?;
         #[cfg(test)]
         super::tests::before_missed_unsync()?;
-        lyra_db::entries::mark_unsynced(t, missed)
+        lyra_db::entries::mark_unsynced(db, missed)
     })
+    .await
 }
 
 /// Writes, in a write of its own, the settlement of what waits on no set. A cancelled run commits
@@ -893,19 +891,22 @@ async fn settle_unyielding(
     if settlement.unyielding.is_empty() && settlement.drops.is_empty() {
         return Ok(Vec::new());
     }
-    let mut db_write = db.write().await;
-    let held = db_write.transaction_mut(|t| -> anyhow::Result<Vec<DbId>> {
-        progress.check_cancelled()?;
-        #[cfg(test)]
-        super::tests::before_settlement_commit()?;
-        let held = settlement.write(t)?;
-        #[cfg(test)]
-        super::tests::in_settlement();
-        progress.check_cancelled()?;
-        Ok(held)
-    })?;
-    crate::services::covers::discard_listed_cover_files(&*db_write);
-    crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db_write);
+    let held = db
+        .write(|db| -> anyhow::Result<Vec<DbId>> {
+            progress.check_cancelled()?;
+            #[cfg(test)]
+            super::tests::before_settlement_commit()?;
+            let held = settlement.write(db)?;
+            #[cfg(test)]
+            super::tests::in_settlement();
+            progress.check_cancelled()?;
+            Ok(held)
+        })
+        .await?;
+    db.read(|db| {
+        crate::services::covers::discard_listed_cover_files(db);
+        crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(db);
+    });
     Ok(held)
 }
 
@@ -945,9 +946,9 @@ async fn apply_linked_batches(
 
     let track_count = batches.iter().map(Vec::len).sum::<usize>();
     let mut failed_batch = None;
-    let mut db_write = db.write().await;
+    let mut writer = db.writer().await;
     let started = Instant::now();
-    let result = db_write.transaction_mut(|t| -> anyhow::Result<(Vec<Option<DbId>>, Vec<DbId>)> {
+    let result = writer.write(|t| -> anyhow::Result<(Vec<Option<DbId>>, Vec<DbId>)> {
         let mut releases = Vec::with_capacity(batches.len());
         for (index, batch) in batches.into_iter().enumerate() {
             progress.check_cancelled()?;
@@ -969,11 +970,13 @@ async fn apply_linked_batches(
         progress.check_cancelled()?;
         Ok((releases, held))
     });
+    drop(writer);
     if result.is_ok() {
-        crate::services::covers::discard_listed_cover_files(&*db_write);
-        crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db_write);
+        db.read(|db| {
+            crate::services::covers::discard_listed_cover_files(db);
+            crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(db);
+        });
     }
-    drop(db_write);
     tracing::info!(
         library_db_id = library_db_id.0,
         run_id = %progress.run_id(),

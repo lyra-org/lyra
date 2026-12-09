@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -10,7 +12,6 @@ use std::collections::{
 use std::fmt;
 
 use agdb::{
-    DbAny,
     DbElement,
     DbError,
     DbId,
@@ -144,15 +145,7 @@ pub fn get_for_album_tracks(
     Ok(ext_ids)
 }
 
-pub fn get_for_entity(db: &DbAny, node_id: DbId) -> anyhow::Result<Vec<ExternalId>> {
-    get_for_entity_inside_tx(db, node_id)
-}
-
-/// Transaction-capable variant of [`get_for_entity`].
-pub fn get_for_entity_inside_tx(
-    db: &impl DbAccess,
-    node_id: DbId,
-) -> anyhow::Result<Vec<ExternalId>> {
+pub fn get_for_entity(db: &impl DbAccess, node_id: DbId) -> anyhow::Result<Vec<ExternalId>> {
     let ids: Vec<ExternalId> = db
         .exec(
             QueryBuilder::select()
@@ -323,48 +316,23 @@ fn matching_external_id_ids(
 }
 
 pub fn get(
-    db: &DbAny,
-    node_id: DbId,
-    provider_id: &str,
-    id_type: &str,
-) -> anyhow::Result<Option<ExternalId>> {
-    get_inside_tx(db, node_id, provider_id, id_type)
-}
-
-/// Transaction-capable variant of [`get`].
-pub fn get_inside_tx(
     db: &impl DbAccess,
     node_id: DbId,
     provider_id: &str,
     id_type: &str,
 ) -> anyhow::Result<Option<ExternalId>> {
-    let ids = get_for_entity_inside_tx(db, node_id)?;
+    let ids = get_for_entity(db, node_id)?;
     Ok(ids
         .into_iter()
         .find(|id| id.provider_id == provider_id && id.id_type == id_type))
 }
 
-pub fn upsert(
-    db: &mut DbAny,
-    node_id: DbId,
-    provider_id: &str,
-    id_type: &str,
-    id_value: &str,
-    source: IdSource,
-) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| -> anyhow::Result<DbId> {
-        upsert_inside_tx(t, node_id, provider_id, id_type, id_value, source)
-    })
-}
-
-/// Transaction-capable variant of [`upsert`].
-///
 /// Values are stored trimmed. A manual write keeps the resolved value beneath it, and a resolved
 /// write under a manual value updates only that kept value. A resolved write of one of the
 /// entity's aliases leaves a resolved value it already has: the lookup that led here found the
 /// entity through the alias, so the value names the same thing and the entity's ID stays stable.
-pub fn upsert_inside_tx(
-    db: &mut impl DbAccess,
+pub fn upsert(
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     provider_id: &str,
     id_type: &str,
@@ -372,7 +340,7 @@ pub fn upsert_inside_tx(
     source: IdSource,
 ) -> anyhow::Result<DbId> {
     let id_value = id_value.trim();
-    let existing = get_inside_tx(db, node_id, provider_id, id_type)?;
+    let existing = get(db, node_id, provider_id, id_type)?;
 
     if source == IdSource::Resolved
         && let Some(existing) = &existing
@@ -452,8 +420,8 @@ pub fn upsert_inside_tx(
 /// type. `node_id`'s values win, except that a manual value takes effect over
 /// a resolved one, keeping it beneath, and a resolved value fills in where
 /// `node_id` has none. Empty values say nothing, on either side.
-pub fn merge_inside_tx(
-    db: &mut impl DbAccess,
+pub fn merge(
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     external_id: &ExternalId,
 ) -> anyhow::Result<()> {
@@ -509,7 +477,7 @@ impl IdValues {
 /// Moves what `external_id` can give `node_id`. Returns `node_id`'s manual value when it differs
 /// from `external_id`'s, which then stays out.
 fn merge_values(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     external_id: &ExternalId,
 ) -> anyhow::Result<Option<String>> {
@@ -518,7 +486,7 @@ fn merge_values(
         id_type,
         ..
     } = external_id;
-    let current = get_inside_tx(db, node_id, provider_id, id_type)?
+    let current = get(db, node_id, provider_id, id_type)?
         .as_ref()
         .map(IdValues::of)
         .unwrap_or_default();
@@ -528,7 +496,7 @@ fn merge_values(
     if merged.resolved != current.resolved
         && let Some(resolved) = &merged.resolved
     {
-        upsert_inside_tx(
+        upsert(
             db,
             node_id,
             provider_id,
@@ -540,7 +508,7 @@ fn merge_values(
     if merged.manual != current.manual
         && let Some(manual) = &merged.manual
     {
-        upsert_inside_tx(db, node_id, provider_id, id_type, manual, IdSource::Manual)?;
+        upsert(db, node_id, provider_id, id_type, manual, IdSource::Manual)?;
     }
     Ok(current.manual.filter(|kept| {
         incoming
@@ -564,7 +532,7 @@ fn has_alias(
 
 /// Adds `id_value` to `node_id`'s aliases unless it is blank or one already.
 fn ensure_alias(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     provider_id: &str,
     id_type: &str,
@@ -596,11 +564,11 @@ fn ensure_alias(
     Ok(())
 }
 
-/// Moves `loser`'s IDs onto `winner` as [`merge_inside_tx`] does, adding the aliases
+/// Moves `loser`'s IDs onto `winner` as [`merge`] does, adding the aliases
 /// [`absorb_plan`] names.
-pub fn absorb_inside_tx(db: &mut impl DbAccess, winner: DbId, loser: DbId) -> anyhow::Result<()> {
+pub fn absorb(db: &mut impl DbAccessMut, winner: DbId, loser: DbId) -> anyhow::Result<()> {
     let aliases = absorb_plan(db, winner, &[loser])?;
-    for external_id in get_for_entity_inside_tx(db, loser)? {
+    for external_id in get_for_entity(db, loser)? {
         merge_values(db, winner, &external_id)?;
     }
     for alias in aliases {
@@ -626,7 +594,7 @@ pub fn absorb_plan(
 ) -> anyhow::Result<Vec<ExternalIdAlias>> {
     type Pair = (String, String);
 
-    let mut rows: HashMap<Pair, IdValues> = get_for_entity_inside_tx(db, winner)?
+    let mut rows: HashMap<Pair, IdValues> = get_for_entity(db, winner)?
         .iter()
         .map(|row| {
             (
@@ -656,7 +624,7 @@ pub fn absorb_plan(
     };
 
     for &loser in losers {
-        for row in get_for_entity_inside_tx(db, loser)? {
+        for row in get_for_entity(db, loser)? {
             let pair = (row.provider_id.clone(), row.id_type.clone());
             let incoming = IdValues::of(&row);
             let current = rows.entry(pair.clone()).or_default();
@@ -684,14 +652,14 @@ pub fn absorb_plan(
 
 /// Keeps `node_id`'s resolved value as an alias when `id_value`, about to be written, would
 /// replace it.
-pub(crate) fn keep_replaced_inside_tx(
-    db: &mut impl DbAccess,
+pub(crate) fn keep_replaced(
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     provider_id: &str,
     id_type: &str,
     id_value: &str,
 ) -> anyhow::Result<()> {
-    let row = get_inside_tx(db, node_id, provider_id, id_type)?;
+    let row = get(db, node_id, provider_id, id_type)?;
     match row.as_ref().and_then(ExternalId::resolved_value) {
         Some(current) if current != id_value.trim() => {
             ensure_alias(db, node_id, provider_id, id_type, current)
@@ -702,7 +670,7 @@ pub(crate) fn keep_replaced_inside_tx(
 
 /// Removes the alias. Returns false when `node_id` had none with that value.
 pub fn remove_alias(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     provider_id: &str,
     id_type: &str,
@@ -726,13 +694,13 @@ pub fn remove_alias(
 
 /// Removes the manual value, so the resolved one takes effect again. Returns
 /// false when there was no manual value.
-pub fn remove_manual_inside_tx(
-    db: &mut impl DbAccess,
+pub fn remove_manual(
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     provider_id: &str,
     id_type: &str,
 ) -> anyhow::Result<bool> {
-    let Some(existing) = get_inside_tx(db, node_id, provider_id, id_type)? else {
+    let Some(existing) = get(db, node_id, provider_id, id_type)? else {
         return Ok(false);
     };
     if existing.source != IdSource::Manual {
@@ -772,10 +740,10 @@ pub fn remove_manual_inside_tx(
 /// Forgets what providers resolved `node_id` to: its resolved values, its unmatched markers and
 /// the values merges kept as its aliases, so the next refresh matches it afresh. The values a user
 /// set stay. Returns whether anything went.
-pub fn forget_resolved_inside_tx(db: &mut impl DbAccess, node_id: DbId) -> anyhow::Result<bool> {
+pub fn forget_resolved(db: &mut impl DbAccessMut, node_id: DbId) -> anyhow::Result<bool> {
     let mut removed = Vec::new();
     let mut overridden = Vec::new();
-    for external_id in get_for_entity_inside_tx(db, node_id)? {
+    for external_id in get_for_entity(db, node_id)? {
         let Some(db_id) = external_id.db_id.clone().map(DbId::from) else {
             continue;
         };
@@ -807,7 +775,10 @@ pub fn forget_resolved_inside_tx(db: &mut impl DbAccess, node_id: DbId) -> anyho
 
 /// Remove every `ExternalId` and `ExternalIdAlias` attached to an owner. Call before deleting the
 /// owner so the `external_ids` root edge doesn't keep orphaned rows alive.
-pub(crate) fn remove_all_for_owner(db: &mut impl DbAccess, owner_id: DbId) -> anyhow::Result<()> {
+pub(crate) fn remove_all_for_owner(
+    db: &mut impl DbAccessMut,
+    owner_id: DbId,
+) -> anyhow::Result<()> {
     let ids: Vec<DbId> = db
         .exec(
             QueryBuilder::search()
@@ -841,6 +812,7 @@ pub(crate) fn remove_all_for_owner(db: &mut impl DbAccess, owner_id: DbId) -> an
 mod tests {
     use super::*;
     use crate::test_db::TestDb;
+    use agdb::DbAny;
     use agdb::{
         DbValue,
         QueryBuilder,
@@ -855,7 +827,7 @@ mod tests {
         Ok(TestDb::initialized()?.into_inner())
     }
 
-    fn insert_entity(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn insert_entity(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         let result = db.exec_mut(QueryBuilder::insert().nodes().count(1).query())?;
         result
             .elements
@@ -972,7 +944,7 @@ mod tests {
         Ok(())
     }
 
-    fn get_release_id(db: &DbAny, node_id: DbId) -> anyhow::Result<ExternalId> {
+    fn get_release_id(db: &impl DbAccess, node_id: DbId) -> anyhow::Result<ExternalId> {
         get(db, node_id, "musicbrainz", "release_id")?.ok_or_else(|| anyhow!("release_id missing"))
     }
 
@@ -1085,7 +1057,7 @@ mod tests {
             IdSource::Manual,
         )?;
 
-        assert!(remove_manual_inside_tx(
+        assert!(remove_manual(
             &mut db,
             node_id,
             "musicbrainz",
@@ -1104,7 +1076,7 @@ mod tests {
             .expect("external id element");
         assert_eq!(element_value(&element, "resolved_value"), None);
 
-        assert!(!remove_manual_inside_tx(
+        assert!(!remove_manual(
             &mut db,
             node_id,
             "musicbrainz",
@@ -1127,14 +1099,14 @@ mod tests {
             IdSource::Manual,
         )?;
 
-        assert!(remove_manual_inside_tx(
+        assert!(remove_manual(
             &mut db,
             node_id,
             "musicbrainz",
             "release_id"
         )?);
         assert!(get_for_entity(&db, node_id)?.is_empty());
-        assert!(!remove_manual_inside_tx(
+        assert!(!remove_manual(
             &mut db,
             node_id,
             "musicbrainz",
@@ -1166,7 +1138,7 @@ mod tests {
             IdSource::Manual,
         )?;
         let source = get_release_id(&db, from)?;
-        db.transaction_mut(|t| merge_inside_tx(t, to, &source))?;
+        db.transaction_mut(|t| merge(t, to, &source))?;
 
         let copied = get_release_id(&db, to)?;
         assert_eq!(copied.id_value, "user");
@@ -1262,7 +1234,7 @@ mod tests {
                 }
             }
             let source_id = get_release_id(&db, merged)?;
-            db.transaction_mut(|t| merge_inside_tx(t, into, &source_id))?;
+            db.transaction_mut(|t| merge(t, into, &source_id))?;
 
             let result = get_release_id(&db, into)?;
             let case = format!("{into_values:?} <- {merged_values:?}");
@@ -1352,7 +1324,7 @@ mod tests {
         Ok(())
     }
 
-    fn aliases_of(db: &DbAny, node_id: DbId) -> anyhow::Result<Vec<String>> {
+    fn aliases_of(db: &impl DbAccess, node_id: DbId) -> anyhow::Result<Vec<String>> {
         let mut values: Vec<String> = get_aliases_for_entity(db, node_id)?
             .into_iter()
             .map(|alias| alias.id_value)
@@ -1361,7 +1333,7 @@ mod tests {
         Ok(values)
     }
 
-    fn rows_of_kind(db: &DbAny, kind: &str) -> anyhow::Result<usize> {
+    fn rows_of_kind(db: &impl DbAccess, kind: &str) -> anyhow::Result<usize> {
         Ok(db
             .exec(
                 QueryBuilder::search()
@@ -1392,7 +1364,7 @@ mod tests {
     fn absorbing_keeps_a_differing_value_that_still_finds_the_winner() -> anyhow::Result<()> {
         let (mut db, winner, loser) = two_entities("a", "b", IdSource::Resolved)?;
 
-        absorb_inside_tx(&mut db, winner, loser)?;
+        absorb(&mut db, winner, loser)?;
         db.exec_mut(QueryBuilder::remove().ids(loser).query())?;
         remove_loser_rows(&mut db)?;
 
@@ -1404,7 +1376,7 @@ mod tests {
     }
 
     /// Rows left by removing an entity's node alone, as `remove_all_for_owner` would have taken.
-    fn remove_loser_rows(db: &mut DbAny) -> anyhow::Result<()> {
+    fn remove_loser_rows(db: &mut impl DbAccessMut) -> anyhow::Result<()> {
         let orphans: Vec<DbId> = db
             .exec(
                 QueryBuilder::search()
@@ -1428,7 +1400,7 @@ mod tests {
         let holder = insert_entity(&mut db)?;
         upsert(&mut db, holder, "p", "t", "b", IdSource::Resolved)?;
 
-        absorb_inside_tx(&mut db, winner, loser)?;
+        absorb(&mut db, winner, loser)?;
 
         let mut expected = vec![winner, loser, holder];
         expected.sort_by_key(|id| id.0);
@@ -1448,7 +1420,7 @@ mod tests {
         upsert(&mut db, loser, "p", "t", "other", IdSource::Manual)?;
 
         let kept = absorb_plan(&db, winner, &[loser])?;
-        absorb_inside_tx(&mut db, winner, loser)?;
+        absorb(&mut db, winner, loser)?;
 
         assert_eq!(aliases_of(&db, winner)?, ["other", "resolved"]);
         let mut predicted: Vec<String> = kept.into_iter().map(|alias| alias.id_value).collect();
@@ -1467,8 +1439,8 @@ mod tests {
         upsert(&mut db, same, "p", "t", "b", IdSource::Resolved)?;
 
         assert!(absorb_plan(&db, winner, &[loser, same])?.is_empty());
-        absorb_inside_tx(&mut db, winner, loser)?;
-        absorb_inside_tx(&mut db, winner, same)?;
+        absorb(&mut db, winner, loser)?;
+        absorb(&mut db, winner, same)?;
 
         assert_eq!(get(&db, winner, "p", "t")?.expect("row").id_value, "b");
         assert!(aliases_of(&db, winner)?.is_empty());
@@ -1490,8 +1462,8 @@ mod tests {
             .collect();
         assert_eq!(planned, ["a"]);
 
-        absorb_inside_tx(&mut db, winner, first)?;
-        absorb_inside_tx(&mut db, winner, second)?;
+        absorb(&mut db, winner, first)?;
+        absorb(&mut db, winner, second)?;
         for loser in [first, second] {
             remove_all_for_owner(&mut db, loser)?;
         }
@@ -1510,7 +1482,7 @@ mod tests {
     fn the_winners_own_value_stays_findable_under_a_losers_manual_value() -> anyhow::Result<()> {
         let (mut db, winner, loser) = two_entities("a", "b", IdSource::Manual)?;
 
-        absorb_inside_tx(&mut db, winner, loser)?;
+        absorb(&mut db, winner, loser)?;
         remove_all_for_owner(&mut db, loser)?;
 
         assert_eq!(get(&db, winner, "p", "t")?.expect("row").id_value, "b");
@@ -1523,7 +1495,7 @@ mod tests {
         let (mut db, winner, loser) = two_entities("r", "r", IdSource::Resolved)?;
         upsert(&mut db, winner, "p", "t", "m", IdSource::Manual)?;
 
-        absorb_inside_tx(&mut db, winner, loser)?;
+        absorb(&mut db, winner, loser)?;
         remove_all_for_owner(&mut db, loser)?;
 
         assert_eq!(get_owner(&db, "p", "t", "r", None)?, Some(winner));
@@ -1536,9 +1508,9 @@ mod tests {
         let third = insert_entity(&mut db)?;
         upsert(&mut db, third, "p", "t", "c", IdSource::Resolved)?;
 
-        absorb_inside_tx(&mut db, second, third)?;
-        absorb_inside_tx(&mut db, first, second)?;
-        absorb_inside_tx(&mut db, first, second)?;
+        absorb(&mut db, second, third)?;
+        absorb(&mut db, first, second)?;
+        absorb(&mut db, first, second)?;
 
         assert_eq!(aliases_of(&db, first)?, ["b", "c"]);
         Ok(())
@@ -1547,7 +1519,7 @@ mod tests {
     #[test]
     fn a_resolved_write_of_an_alias_leaves_the_id_stable() -> anyhow::Result<()> {
         let (mut db, winner, loser) = two_entities("a", "b", IdSource::Resolved)?;
-        absorb_inside_tx(&mut db, winner, loser)?;
+        absorb(&mut db, winner, loser)?;
 
         for value in ["b", "a", "b", "b", "a"] {
             upsert(&mut db, winner, "p", "t", value, IdSource::Resolved)?;
@@ -1560,7 +1532,7 @@ mod tests {
     #[test]
     fn a_new_resolved_value_or_a_manual_alias_write_goes_through() -> anyhow::Result<()> {
         let (mut db, winner, loser) = two_entities("a", "b", IdSource::Resolved)?;
-        absorb_inside_tx(&mut db, winner, loser)?;
+        absorb(&mut db, winner, loser)?;
 
         upsert(&mut db, winner, "p", "t", "c", IdSource::Resolved)?;
         assert_eq!(get(&db, winner, "p", "t")?.expect("row").id_value, "c");
@@ -1575,7 +1547,7 @@ mod tests {
     #[test]
     fn an_alias_written_where_no_resolved_value_exists_goes_through() -> anyhow::Result<()> {
         let (mut db, winner, loser) = two_entities("a", "b", IdSource::Resolved)?;
-        absorb_inside_tx(&mut db, winner, loser)?;
+        absorb(&mut db, winner, loser)?;
         upsert(&mut db, winner, "p", "t", "m", IdSource::Manual)?;
         // Without a resolved value beneath the manual one.
         let row = get(&db, winner, "p", "t")?.expect("row");
@@ -1599,7 +1571,7 @@ mod tests {
         let (mut db, winner, loser) = two_entities("a", "b", IdSource::Resolved)?;
 
         for id in get_for_entity(&db, loser)? {
-            merge_inside_tx(&mut db, winner, &id)?;
+            merge(&mut db, winner, &id)?;
         }
 
         assert!(aliases_of(&db, winner)?.is_empty());
@@ -1609,7 +1581,7 @@ mod tests {
     #[test]
     fn removing_an_alias_stops_it_resolving() -> anyhow::Result<()> {
         let (mut db, winner, loser) = two_entities("a", "b", IdSource::Resolved)?;
-        absorb_inside_tx(&mut db, winner, loser)?;
+        absorb(&mut db, winner, loser)?;
         db.exec_mut(QueryBuilder::remove().ids(loser).query())?;
         remove_loser_rows(&mut db)?;
 
@@ -1625,7 +1597,7 @@ mod tests {
     #[test]
     fn removing_an_owners_ids_takes_its_aliases() -> anyhow::Result<()> {
         let (mut db, winner, loser) = two_entities("a", "b", IdSource::Resolved)?;
-        absorb_inside_tx(&mut db, winner, loser)?;
+        absorb(&mut db, winner, loser)?;
 
         remove_all_for_owner(&mut db, winner)?;
 

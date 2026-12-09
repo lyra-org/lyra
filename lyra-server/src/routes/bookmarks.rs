@@ -118,10 +118,19 @@ async fn set_bookmark(
     let input = BookmarkInput::new(request.position_ms, request.comment)
         .map_err(|err| AppError::bad_request(err.to_string()))?;
 
-    let mut db = STATE.db.write().await;
-    let track_db_id = resolve_target(&*db, &track_id, || track_not_found(&track_id))?;
-    let outcome = bookmark_service::set_for_principal(&mut db, &principal, track_db_id, &input)?;
-    mutation_response(outcome, &track_id)
+    let outcome = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let track_db_id = resolve_target(db, &track_id, || track_not_found(&track_id))?;
+            Ok(bookmark_service::set_for_principal(
+                db,
+                &principal,
+                track_db_id,
+                &input,
+            )?)
+        })
+        .await?;
+    mutation_response(outcome.announce(), &track_id)
 }
 
 async fn get_bookmark(
@@ -131,11 +140,12 @@ async fn get_bookmark(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     validate_target_id(&track_id)?;
 
-    let db = STATE.db.read().await;
-    let bookmark = match lyra_db::lookup::find_node_id_by_id(&*db, &track_id)? {
-        Some(track_db_id) => bookmark_service::get_for_principal(&db, &principal, track_db_id)?,
-        None => None,
-    };
+    let bookmark = STATE.db.read(|db| -> Result<_, AppError> {
+        Ok(match lyra_db::lookup::find_node_id_by_id(db, &track_id)? {
+            Some(track_db_id) => bookmark_service::get_for_principal(db, &principal, track_db_id)?,
+            None => None,
+        })
+    })?;
     Ok(Json(BookmarkStateResponse { bookmark }))
 }
 
@@ -146,11 +156,19 @@ async fn delete_bookmark(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     validate_target_id(&track_id)?;
 
-    let mut db = STATE.db.write().await;
-    principal.require(&db)?;
-    let track_db_id = resolve_target(&*db, &track_id, || track_not_found(&track_id))?;
-    let outcome = bookmark_service::remove_for_principal(&mut db, &principal, track_db_id)?;
-    mutation_response(outcome, &track_id)
+    let outcome = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            principal.require(db)?;
+            let track_db_id = resolve_target(db, &track_id, || track_not_found(&track_id))?;
+            Ok(bookmark_service::remove_for_principal(
+                db,
+                &principal,
+                track_db_id,
+            )?)
+        })
+        .await?;
+    mutation_response(outcome.announce(), &track_id)
 }
 
 async fn check_bookmarks(
@@ -161,7 +179,7 @@ async fn check_bookmarks(
         &headers,
         request.track_ids,
         "bookmark check",
-        bookmark_service::for_principal,
+        |db, principal, track_db_ids| bookmark_service::for_principal(db, principal, track_db_ids),
     )
     .await?;
     Ok(Json(CheckBookmarksResponse { bookmarks }))
@@ -315,27 +333,29 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
 
-        let (user_db_id, track_id, release_id) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("bookmarks-admin")?)?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            let library = insert_library(&mut db, "Bookmarks", "/tmp/lyra-bookmarks-route")?;
-            let release = insert_release(&mut db, "Release")?;
-            let track = insert_track(&mut db, "Bookmarked Track")?;
-            connect(&mut db, library, release)?;
-            connect(&mut db, library, track)?;
-            (
-                user_db_id,
-                lyra_db::lookup::find_id_by_db_id(&db, track)?.unwrap(),
-                lyra_db::lookup::find_id_by_db_id(&db, release)?.unwrap(),
-            )
-        };
+        let (user_db_id, track_id, release_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("bookmarks-admin")?)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                let library = insert_library(db, "Bookmarks", "/tmp/lyra-bookmarks-route")?;
+                let release = insert_release(db, "Release")?;
+                let track = insert_track(db, "Bookmarked Track")?;
+                connect(db, library, release)?;
+                connect(db, library, track)?;
+                Ok((
+                    user_db_id,
+                    lyra_db::lookup::find_id_by_db_id(db, track)?.unwrap(),
+                    lyra_db::lookup::find_id_by_db_id(db, release)?.unwrap(),
+                ))
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         let authorization = format!("Bearer {}", session.token);

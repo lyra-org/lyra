@@ -3,10 +3,12 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::{
-    DbAny,
-    DbId,
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
 };
+
+use agdb::DbId;
 use harmony_luau as luau;
 use harmony_luau::{
     DescribeInterface,
@@ -93,8 +95,8 @@ impl<'vm> luau::FromLuau<'vm> for GenreQuery {
 }
 
 impl GenreQuery {
-    /// The query with every id it names resolved under the guard it reads through.
-    fn resolve(self, db: &DbAny) -> luau::runtime::Result<catalog::PagedQuery<Genres>> {
+    /// The query with every id it names resolved in the read it is part of.
+    fn resolve(self, db: &impl DbAccess) -> luau::runtime::Result<catalog::PagedQuery<Genres>> {
         let Self {
             mut request,
             releases,
@@ -147,25 +149,26 @@ impl GenresModule {
         #[context] scopes: catalog::PersonalScopes,
     ) -> luau::runtime::Result<luau::OwnedTable> {
         scopes.check(&query.request.query)?;
-        let (db, viewer) = db.read().await?;
-        let request = query.resolve(&db)?;
-        let page =
-            services::catalog::page(&db, &viewer, &request.query, request.offset, request.limit)
-                .map_err(catalog::error)?;
-        let page = catalog::counted(
-            &db,
-            &viewer,
-            &request.query,
-            page,
-            &[
-                ("release_count", GenreKey::ReleaseCount),
-                ("track_count", GenreKey::TrackCount),
-            ],
-            |genre| genre.db_id.clone().map(DbId::from),
-            GenreRecord::from,
-        )
-        .map_err(catalog::error)?;
-        catalog::page_table(page)
+        db.read(|db, viewer| {
+            let request = query.resolve(db)?;
+            let page =
+                services::catalog::page(db, &viewer, &request.query, request.offset, request.limit)
+                    .map_err(catalog::error)?;
+            let page = catalog::counted(
+                db,
+                &viewer,
+                &request.query,
+                page,
+                &[
+                    ("release_count", GenreKey::ReleaseCount),
+                    ("track_count", GenreKey::TrackCount),
+                ],
+                |genre| genre.db_id.clone().map(DbId::from),
+                GenreRecord::from,
+            )
+            .map_err(catalog::error)?;
+            catalog::page_table(page)
+        })
     }
 
     #[harmony(
@@ -180,13 +183,16 @@ impl GenresModule {
             return Ok(None);
         }
         let db = crate::plugins::db::get(&vm)?;
-        let mut db = db.write().await;
-        if !caller.manages_libraries_now(&db)? {
-            return Ok(None);
-        }
-        let genre_id =
-            resolve_genre_from_request(&mut db, &request).map_err(crate::plugins::runtime_error)?;
-        ids::public_id(&*db, genre_id).map(Some)
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                if !caller.manages_libraries_now(db)? {
+                    return Ok(None);
+                }
+                let genre_id = resolve_genre_from_request(db, &request)
+                    .map_err(crate::plugins::runtime_error)?;
+                Ok(ids::public_id(db, genre_id).map(Some)?)
+            })
+            .await?)
     }
 
     #[harmony(
@@ -207,18 +213,22 @@ impl GenresModule {
             return Err(refused());
         }
         let db = crate::plugins::db::get(&vm)?;
-        let mut db = db.write().await;
-        if !caller.manages_libraries_now(&db)? {
-            return Err(refused());
-        }
-        let genre = |id: &str, name: &str| {
-            ids::db_id_of(&db, id, "Genre")?
-                .ok_or_else(|| crate::plugins::runtime_error(format!("{name} {id} is not a genre")))
-        };
-        let child = genre(&child_id, "child_id")?;
-        let parent = genre(&parent_id, "parent_id")?;
-        lyra_db::genres::link_to_parent(&mut db, child, parent)
-            .map_err(crate::plugins::runtime_error)
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                if !caller.manages_libraries_now(db)? {
+                    return Err(refused().into());
+                }
+                let genre = |id: &str, name: &str| {
+                    ids::db_id_of(db, id, "Genre")?.ok_or_else(|| {
+                        crate::plugins::runtime_error(format!("{name} {id} is not a genre"))
+                    })
+                };
+                let child = genre(&child_id, "child_id")?;
+                let parent = genre(&parent_id, "parent_id")?;
+                Ok(lyra_db::genres::link_to_parent(db, child, parent)
+                    .map_err(crate::plugins::runtime_error)?)
+            })
+            .await?)
     }
 
     #[harmony(
@@ -272,12 +282,13 @@ impl GenresModule {
         if trimmed.is_empty() {
             return Ok(luau::Value::Nil);
         }
-        let db = db.read().await;
-        let genre = match lyra_db::genres::find_by_name(&db, &trimmed)? {
-            Some(db_id) => lyra_db::genres::get_by_id(&db, db_id)?,
-            None => None,
-        };
-        optional_genre_value(&db, genre)
+        db.read(|db| {
+            let genre = match lyra_db::genres::find_by_name(db, &trimmed)? {
+                Some(db_id) => lyra_db::genres::get_by_id(db, db_id)?,
+                None => None,
+            };
+            optional_genre_value(db, genre)
+        })
     }
 }
 
@@ -307,7 +318,7 @@ fn genre_request_from_table(table: luau::Table) -> luau::runtime::Result<GenreRe
 }
 
 fn resolve_genre_from_request(
-    db: &mut agdb::DbAny,
+    db: &mut impl DbAccessMut,
     request: &GenreResolveRequest,
 ) -> anyhow::Result<DbId> {
     let aliases_owned = request
@@ -358,7 +369,7 @@ impl From<services::catalog::Listed<lyra_db::genres::Genre>> for GenreRecord {
 }
 
 fn optional_genre_value(
-    db: &DbAny,
+    db: &impl DbAccess,
     genre: Option<lyra_db::genres::Genre>,
 ) -> luau::runtime::Result<luau::Value> {
     let Some(genre) = genre else {

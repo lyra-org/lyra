@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 mod app;
 mod artists;
 mod bookmarks;
@@ -162,7 +164,7 @@ impl CatalogTotals {
     /// The totals of each of `ids` the viewer can see under `filter`, read through `keys`: the
     /// release count, track count and total duration sort keys, in that order.
     pub(crate) fn of<C: crate::services::catalog::pipeline::Catalog>(
-        db: &agdb::DbAny,
+        db: &impl DbAccess,
         viewer: &crate::services::catalog::Viewer,
         filter: &C::Filter,
         ids: Vec<DbId>,
@@ -360,7 +362,7 @@ impl ArtistCreditQuery {
     /// ID naming no artist the viewer sees is not found, as a missing one is.
     pub(crate) fn resolve(
         self,
-        db: &agdb::DbAny,
+        db: &impl DbAccess,
         viewer: &crate::services::catalog::Viewer,
     ) -> Result<Option<crate::services::catalog::ArtistCredit>, AppError> {
         use crate::services::catalog::{
@@ -489,7 +491,7 @@ impl IdsQuery {
 /// The entities of catalog `C` that the public `ids` name, in order. An ID naming nothing the
 /// viewer sees is not found as a `kind`, as a missing one is.
 pub(crate) fn visible_db_ids<C: crate::services::catalog::pipeline::Catalog>(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     viewer: &crate::services::catalog::Viewer,
     ids: &[String],
     kind: &str,
@@ -694,7 +696,7 @@ pub(crate) fn parse_text_query(query: Option<String>) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn ids_status(db: &agdb::DbAny, ids: &str) -> axum::http::StatusCode {
+    fn ids_status(db: &impl DbAccess, ids: &str) -> axum::http::StatusCode {
         match IdsQuery::new(ids).resolve(db) {
             Ok(_) => axum::http::StatusCode::OK,
             Err(err) => axum::response::IntoResponse::into_response(err).status(),

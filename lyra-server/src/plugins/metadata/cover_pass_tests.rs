@@ -164,20 +164,22 @@ async fn the_pass_refreshes_an_artist_before_fetching_its_cover() -> Result<()> 
     let (base_url, server) = image_server().await?;
     let plugin = TempPluginDir::new(&base_url)?;
     let runtime = publish_test_runtime(&plugin).await?;
-    let (artist_db_id, listed) = {
-        let mut db = STATE.db.write().await;
-        let artist = lyra_db::fixtures::insert_artist(&mut db, "Artist")?;
-        lyra_db::external_ids::upsert(
-            &mut db,
-            artist,
-            PLUGIN_ID,
-            "artist_id",
-            "wrong",
-            lyra_db::IdSource::Resolved,
-        )?;
-        let record = lyra_db::artists::get_by_id(&db, artist)?.expect("artist");
-        (artist, ListedArtist::list(vec![record]))
-    };
+    let (artist_db_id, listed) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let artist = lyra_db::fixtures::insert_artist(db, "Artist")?;
+            lyra_db::external_ids::upsert(
+                db,
+                artist,
+                PLUGIN_ID,
+                "artist_id",
+                "wrong",
+                lyra_db::IdSource::Resolved,
+            )?;
+            let record = lyra_db::artists::get_by_id(&*db, artist)?.expect("artist");
+            Ok((artist, ListedArtist::list(vec![record])))
+        })
+        .await?;
     let covers_root = tempfile::tempdir()?;
 
     let synced = sync_artist_covers(
@@ -192,14 +194,15 @@ async fn the_pass_refreshes_an_artist_before_fetching_its_cover() -> Result<()> 
     )
     .await?;
 
-    let db = STATE.db.read().await;
-    let stored = lyra_db::artists::get_by_id(&db, artist_db_id)?.expect("artist");
-    let id =
-        lyra_db::external_ids::get(&db, artist_db_id, PLUGIN_ID, "artist_id")?.expect("stored id");
-    let cover =
-        lyra_db::covers::get_source(&db, artist_db_id, lyra_db::covers::CoverSource::Provider)?
-            .expect("provider cover");
-    drop(db);
+    let (stored, id, cover) = STATE.db.read(|db| -> anyhow::Result<_> {
+        let stored = lyra_db::artists::get_by_id(db, artist_db_id)?.expect("artist");
+        let id = lyra_db::external_ids::get(db, artist_db_id, PLUGIN_ID, "artist_id")?
+            .expect("stored id");
+        let cover =
+            lyra_db::covers::get_source(db, artist_db_id, lyra_db::covers::CoverSource::Provider)?
+                .expect("provider cover");
+        Ok((stored, id, cover))
+    })?;
     runtime.shutdown().await?;
     server.abort();
 

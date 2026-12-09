@@ -99,13 +99,19 @@ impl FavoritesModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<bool> {
-        let mut db = db.write().await;
-        let viewer = ids::viewer_of(&*db, &principal)?;
-        let Some(target) = ids::visible_db_id(&db, &viewer, &target_id)? else {
-            return Ok(false);
-        };
-        let outcome = favorite_service::add_for_principal(&mut db, &principal, target)?;
-        Ok(outcome == favorite_service::MutationOutcome::Applied)
+        let outcome = db
+            .write(|db| -> anyhow::Result<_> {
+                let viewer = ids::viewer_of(db, &principal)?;
+                let Some(target) = ids::visible_db_id(db, &viewer, &target_id)? else {
+                    return Ok(None);
+                };
+                Ok(Some(favorite_service::add_for_principal(
+                    db, &principal, target,
+                )?))
+            })
+            .await?;
+        Ok(outcome.map(favorite_service::Written::announce)
+            == Some(favorite_service::MutationOutcome::Applied))
     }
 
     #[harmony(
@@ -116,13 +122,19 @@ impl FavoritesModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<bool> {
-        let mut db = db.write().await;
-        crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let Some(target) = ids::db_id(&*db, &target_id)? else {
-            return Ok(false);
-        };
-        let outcome = favorite_service::remove_for_principal(&mut db, &principal, target)?;
-        Ok(outcome == favorite_service::MutationOutcome::Applied)
+        let outcome = db
+            .write(|db| -> anyhow::Result<_> {
+                crate::plugins::auth::require_user_db_id(&principal, db)?;
+                let Some(target) = ids::db_id(db, &target_id)? else {
+                    return Ok(None);
+                };
+                Ok(Some(favorite_service::remove_for_principal(
+                    db, &principal, target,
+                )?))
+            })
+            .await?;
+        Ok(outcome.map(favorite_service::Written::announce)
+            == Some(favorite_service::MutationOutcome::Applied))
     }
 
     #[harmony(
@@ -134,11 +146,12 @@ impl FavoritesModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let targets = Resolved::of(&*db, target_ids.0)?;
-        let viewer = ids::viewer_of(&*db, &principal)?;
-        let favorited = favorite_service::favorited_at_seen_by(&db, &viewer, targets.db_ids())?;
-        Ok(targets.keyed(favorited))
+        db.read(|db| {
+            let targets = Resolved::of(db, target_ids.0)?;
+            let viewer = ids::viewer_of(db, &principal)?;
+            let favorited = favorite_service::favorited_at_seen_by(db, &viewer, targets.db_ids())?;
+            Ok(targets.keyed(favorited))
+        })
     }
 
     #[harmony(returns(Vec<String>))]
@@ -149,22 +162,23 @@ impl FavoritesModule {
     ) -> luau::runtime::Result<luau::OwnedTable> {
         let kind =
             FavoriteKind::try_from(entity.as_str()).map_err(crate::plugins::runtime_error)?;
-        let db = db.read().await;
-        let user_db_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let ids = favorite_service::list_ids(&db, user_db_id, kind)?;
-        let viewer = ids::viewer_of(&*db, &principal)?;
-        let mut visible_ids = Vec::new();
-        for id in ids {
-            let visible = if kind == FavoriteKind::Playlist {
-                viewer.sees_playlist(&*db, id)?
-            } else {
-                crate::services::auth::access::entity_accessible(&db, &principal, id)?
-            };
-            if visible {
-                visible_ids.push(id);
+        db.read(|db| {
+            let user_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+            let ids = favorite_service::list_ids(db, user_db_id, kind)?;
+            let viewer = ids::viewer_of(db, &principal)?;
+            let mut visible_ids = Vec::new();
+            for id in ids {
+                let visible = if kind == FavoriteKind::Playlist {
+                    viewer.sees_playlist(db, id)?
+                } else {
+                    crate::services::auth::access::entity_accessible(db, &principal, id)?
+                };
+                if visible {
+                    visible_ids.push(id);
+                }
             }
-        }
-        ids::public_id_list(&*db, &visible_ids)
+            ids::public_id_list(db, &visible_ids)
+        })
     }
 
     #[harmony(

@@ -118,66 +118,67 @@ async fn get_track_lyrics(
     Query(query): Query<LyricsQuery>,
 ) -> Result<Response, AppError> {
     let principal = require_authenticated(bearer_credential(&headers)).await?;
-    let db = &*STATE.db.read().await;
-    let not_found = || AppError::not_found(format!("No lyrics for track: {id}"));
+    STATE.db.read(|db| -> Result<_, AppError> {
+        let not_found = || AppError::not_found(format!("No lyrics for track: {id}"));
 
-    let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?.ok_or_else(not_found)?;
-    crate::services::auth::access::require_entity_accessible(
-        db,
-        &principal,
-        track_db_id,
-        not_found,
-    )?;
-    let track = lyra_db::tracks::get_by_id(db, track_db_id)?.ok_or_else(not_found)?;
+        let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?.ok_or_else(not_found)?;
+        crate::services::auth::access::require_entity_accessible(
+            db,
+            &principal,
+            track_db_id,
+            not_found,
+        )?;
+        let track = lyra_db::tracks::get_by_id(db, track_db_id)?.ok_or_else(not_found)?;
 
-    let format = parse_lyrics_format(query.format.as_deref())?;
-    let provider_filter =
-        crate::routes::providers::parse_provider_filter(query.provider.as_deref())?;
-    let require_synced = format == "lrc";
-    let candidates = lyrics_service::visible_for_track(db, track_db_id, Some(&principal))?;
-    let providers = crate::services::providers::active_providers(db)?;
-    let language_hint = lyrics_service::normalize_language_hint(query.language.as_deref())
-        .map_err(|error| AppError::bad_request(error.to_string()))?;
+        let format = parse_lyrics_format(query.format.as_deref())?;
+        let provider_filter =
+            crate::routes::providers::parse_provider_filter(query.provider.as_deref())?;
+        let require_synced = format == "lrc";
+        let candidates = lyrics_service::visible_for_track(db, track_db_id, Some(&principal))?;
+        let providers = crate::services::providers::active_providers(db)?;
+        let language_hint = lyrics_service::normalize_language_hint(query.language.as_deref())
+            .map_err(|error| AppError::bad_request(error.to_string()))?;
 
-    let ranking = lyrics_service::Ranking {
-        provider_id: provider_filter,
-        language_hint: language_hint.as_deref(),
-        require_synced,
-    };
-    let winner =
-        lyrics_service::pick_preferred(&candidates, &providers, ranking, track.duration_ms)
-            .ok_or_else(|| {
-                let selected_without_format = require_synced
-                    && lyrics_service::pick_preferred(
-                        &candidates,
-                        &providers,
-                        lyrics_service::Ranking {
-                            require_synced: false,
-                            ..ranking
-                        },
-                        track.duration_ms,
-                    )
-                    .is_some();
-                if selected_without_format {
-                    AppError::not_acceptable(format!(
-                        "Selected lyrics do not have meaningful synced content for track: {id}"
-                    ))
-                } else {
-                    not_found()
-                }
-            })?;
+        let ranking = lyrics_service::Ranking {
+            provider_id: provider_filter,
+            language_hint: language_hint.as_deref(),
+            require_synced,
+        };
+        let winner =
+            lyrics_service::pick_preferred(&candidates, &providers, ranking, track.duration_ms)
+                .ok_or_else(|| {
+                    let selected_without_format = require_synced
+                        && lyrics_service::pick_preferred(
+                            &candidates,
+                            &providers,
+                            lyrics_service::Ranking {
+                                require_synced: false,
+                                ..ranking
+                            },
+                            track.duration_ms,
+                        )
+                        .is_some();
+                    if selected_without_format {
+                        AppError::not_acceptable(format!(
+                            "Selected lyrics do not have meaningful synced content for track: {id}"
+                        ))
+                    } else {
+                        not_found()
+                    }
+                })?;
 
-    let Some(winner_db_id) = winner.db_id.clone().map(Into::into) else {
-        return Err(not_found());
-    };
-    let detail = lyra_db::lyrics::get_detail(db, winner_db_id)?.ok_or_else(not_found)?;
+        let Some(winner_db_id) = winner.db_id.clone().map(Into::into) else {
+            return Err(not_found());
+        };
+        let detail = lyra_db::lyrics::get_detail(db, winner_db_id)?.ok_or_else(not_found)?;
 
-    match format.as_str() {
-        "json" => Ok(lyrics_response_json(detail).into_response()),
-        "plain" => Ok(lyrics_response_plain(detail).into_response()),
-        "lrc" => Ok(lyrics_response_lrc(detail).into_response()),
-        _ => unreachable!("format validated above"),
-    }
+        match format.as_str() {
+            "json" => Ok(lyrics_response_json(detail).into_response()),
+            "plain" => Ok(lyrics_response_plain(detail).into_response()),
+            "lrc" => Ok(lyrics_response_lrc(detail).into_response()),
+            _ => unreachable!("format validated above"),
+        }
+    })
 }
 
 async fn get_track_lyrics_candidates(
@@ -186,34 +187,35 @@ async fn get_track_lyrics_candidates(
     Query(query): Query<LyricsCandidatesQuery>,
 ) -> Result<Json<LyricsCandidatesResponse>, AppError> {
     let principal = require_authenticated(bearer_credential(&headers)).await?;
-    let db = &*STATE.db.read().await;
-    let not_found = || AppError::not_found(format!("Track not found: {id}"));
-    let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?.ok_or_else(not_found)?;
-    crate::services::auth::access::require_entity_accessible(
-        db,
-        &principal,
-        track_db_id,
-        not_found,
-    )?;
-    let track = lyra_db::tracks::get_by_id(db, track_db_id)?
-        .ok_or_else(|| AppError::not_found(format!("Track not found: {id}")))?;
+    STATE.db.read(|db| -> Result<_, AppError> {
+        let not_found = || AppError::not_found(format!("Track not found: {id}"));
+        let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?.ok_or_else(not_found)?;
+        crate::services::auth::access::require_entity_accessible(
+            db,
+            &principal,
+            track_db_id,
+            not_found,
+        )?;
+        let track = lyra_db::tracks::get_by_id(db, track_db_id)?
+            .ok_or_else(|| AppError::not_found(format!("Track not found: {id}")))?;
 
-    let format = parse_lyrics_format(query.format.as_deref())?;
-    let require_synced = format == "lrc";
-    let language_hint = lyrics_service::normalize_language_hint(query.language.as_deref())
-        .map_err(|error| AppError::bad_request(error.to_string()))?;
-    let candidates = lyrics_service::visible_for_track(db, track_db_id, Some(&principal))?;
-    let providers = crate::services::providers::active_providers(db)?;
-    let ranking = lyrics_service::Ranking {
-        language_hint: language_hint.as_deref(),
-        require_synced,
-        ..lyrics_service::Ranking::default()
-    };
-    let items = lyrics_service::rank(&candidates, &providers, ranking, track.duration_ms)
-        .into_iter()
-        .map(|lyrics| lyrics_candidate_summary(lyrics, track.duration_ms))
-        .collect();
-    Ok(Json(LyricsCandidatesResponse { items }))
+        let format = parse_lyrics_format(query.format.as_deref())?;
+        let require_synced = format == "lrc";
+        let language_hint = lyrics_service::normalize_language_hint(query.language.as_deref())
+            .map_err(|error| AppError::bad_request(error.to_string()))?;
+        let candidates = lyrics_service::visible_for_track(db, track_db_id, Some(&principal))?;
+        let providers = crate::services::providers::active_providers(db)?;
+        let ranking = lyrics_service::Ranking {
+            language_hint: language_hint.as_deref(),
+            require_synced,
+            ..lyrics_service::Ranking::default()
+        };
+        let items = lyrics_service::rank(&candidates, &providers, ranking, track.duration_ms)
+            .into_iter()
+            .map(|lyrics| lyrics_candidate_summary(lyrics, track.duration_ms))
+            .collect();
+        Ok(Json(LyricsCandidatesResponse { items }))
+    })
 }
 
 async fn put_personal_track_lyrics(
@@ -229,25 +231,29 @@ async fn put_personal_track_lyrics(
     let input = lyrics_service::input_from_upload(content_type, &body, query.language, now)
         .map_err(lyrics_upload_error_to_app_error)?;
 
-    let mut db = STATE.db.write().await;
-    let track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &id)?
-        .ok_or_else(|| AppError::not_found(format!("Track not found: {id}")))?;
-    crate::services::auth::access::require_entity_accessible(
-        &*db,
-        &principal,
-        track_db_id,
-        || AppError::not_found(format!("Track not found: {id}")),
-    )?;
-    let detail = lyrics_service::upsert_personal_lyrics_by_db_id(
-        &mut db,
-        track_db_id,
-        &id,
-        &principal,
-        input,
-    )
-    .map_err(lyrics_upload_error_to_app_error)?;
+    STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
+                .ok_or_else(|| AppError::not_found(format!("Track not found: {id}")))?;
+            crate::services::auth::access::require_entity_accessible(
+                db,
+                &principal,
+                track_db_id,
+                || AppError::not_found(format!("Track not found: {id}")),
+            )?;
+            let detail = lyrics_service::upsert_personal_lyrics_by_db_id(
+                db,
+                track_db_id,
+                &id,
+                &principal,
+                input,
+            )
+            .map_err(lyrics_upload_error_to_app_error)?;
 
-    Ok(lyrics_response_json(detail))
+            Ok(lyrics_response_json(detail))
+        })
+        .await
 }
 
 async fn delete_personal_track_lyrics(
@@ -255,13 +261,17 @@ async fn delete_personal_track_lyrics(
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     let principal = require_authenticated(bearer_credential(&headers)).await?;
-    let mut db = STATE.db.write().await;
-    let Some(track_db_id) = lyra_db::lookup::find_node_id_by_id(&*db, &id)? else {
-        return Ok(StatusCode::NO_CONTENT);
-    };
-    lyrics_service::delete_personal_lyrics_for_track_by_db_id(&mut db, track_db_id, &principal)
-        .map_err(lyrics_upload_error_to_app_error)?;
-    Ok(StatusCode::NO_CONTENT)
+    STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let Some(track_db_id) = lyra_db::lookup::find_node_id_by_id(db, &id)? else {
+                return Ok(StatusCode::NO_CONTENT);
+            };
+            lyrics_service::delete_personal_lyrics_for_track_by_db_id(db, track_db_id, &principal)
+                .map_err(lyrics_upload_error_to_app_error)?;
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
 }
 
 async fn put_shared_track_lyrics(
@@ -277,18 +287,22 @@ async fn put_shared_track_lyrics(
     validate_upload_content_type(content_type)?;
     let input = lyrics_service::input_from_upload(content_type, &body, query.language, now)
         .map_err(lyrics_upload_error_to_app_error)?;
-    let mut db = STATE.db.write().await;
-    let track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &id)?
-        .ok_or_else(|| AppError::not_found(format!("Track not found: {id}")))?;
-    crate::services::auth::access::require_entity_accessible(
-        &*db,
-        &principal,
-        track_db_id,
-        || AppError::not_found(format!("Track not found: {id}")),
-    )?;
-    let detail = lyrics_service::upsert_shared_lyrics_by_db_id(&mut db, track_db_id, input)
-        .map_err(lyrics_upload_error_to_app_error)?;
-    Ok(lyrics_response_json(detail))
+    STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
+                .ok_or_else(|| AppError::not_found(format!("Track not found: {id}")))?;
+            crate::services::auth::access::require_entity_accessible(
+                db,
+                &principal,
+                track_db_id,
+                || AppError::not_found(format!("Track not found: {id}")),
+            )?;
+            let detail = lyrics_service::upsert_shared_lyrics_by_db_id(db, track_db_id, input)
+                .map_err(lyrics_upload_error_to_app_error)?;
+            Ok(lyrics_response_json(detail))
+        })
+        .await
 }
 
 async fn delete_shared_track_lyrics(
@@ -297,18 +311,22 @@ async fn delete_shared_track_lyrics(
 ) -> Result<StatusCode, AppError> {
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     require_permission(&principal, lyra_db::Permission::ManageMetadata)?;
-    let mut db = STATE.db.write().await;
-    let track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &id)?
-        .ok_or_else(|| AppError::not_found(format!("Track not found: {id}")))?;
-    crate::services::auth::access::require_entity_accessible(
-        &*db,
-        &principal,
-        track_db_id,
-        || AppError::not_found(format!("Track not found: {id}")),
-    )?;
-    lyrics_service::delete_shared_lyrics_for_track_by_db_id(&mut db, track_db_id)
-        .map_err(lyrics_upload_error_to_app_error)?;
-    Ok(StatusCode::NO_CONTENT)
+    STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
+                .ok_or_else(|| AppError::not_found(format!("Track not found: {id}")))?;
+            crate::services::auth::access::require_entity_accessible(
+                db,
+                &principal,
+                track_db_id,
+                || AppError::not_found(format!("Track not found: {id}")),
+            )?;
+            lyrics_service::delete_shared_lyrics_for_track_by_db_id(db, track_db_id)
+                .map_err(lyrics_upload_error_to_app_error)?;
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
 }
 
 async fn refresh_track_lyrics(
@@ -317,8 +335,7 @@ async fn refresh_track_lyrics(
 ) -> Result<Json<LyricsRefreshResponse>, AppError> {
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     require_permission(&principal, lyra_db::Permission::SyncMetadata)?;
-    let track_db_id = {
-        let db = &*STATE.db.read().await;
+    let track_db_id = STATE.db.read(|db| -> Result<_, AppError> {
         let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
             .ok_or_else(|| AppError::not_found(format!("No track: {id}")))?;
         crate::services::auth::access::require_entity_accessible(
@@ -327,8 +344,8 @@ async fn refresh_track_lyrics(
             track_db_id,
             || AppError::not_found(format!("No track: {id}")),
         )?;
-        track_db_id
-    };
+        Ok(track_db_id)
+    })?;
 
     let outcome = lyrics_service::providers::dispatch_for_track_identity(
         track_db_id,
@@ -662,6 +679,7 @@ fn refresh_track_lyrics_docs(op: TransformOperation) -> TransformOperation {
 #[cfg(test)]
 mod tests {
     use agdb::DbId;
+    use lyra_db::DbAccessMut;
 
     use super::*;
     use crate::services::testing::runtime_test_lock;
@@ -700,7 +718,7 @@ mod tests {
     }
 
     fn create_user_with_permissions(
-        db: &mut agdb::DbAny,
+        db: &mut impl DbAccessMut,
         username: &str,
         permissions: Vec<lyra_db::Permission>,
     ) -> anyhow::Result<DbId> {
@@ -721,7 +739,7 @@ mod tests {
 
     /// A 4 s track in its own library, returning its ids and the library's.
     fn insert_library_track(
-        db: &mut agdb::DbAny,
+        db: &mut impl DbAccessMut,
         name: &str,
     ) -> anyhow::Result<(DbId, String, DbId)> {
         let library = insert_library(db, name, &format!("/tmp/lyra-{name}"))?;
@@ -736,7 +754,7 @@ mod tests {
         Ok((track, track_row.id, library))
     }
 
-    fn grant_library(db: &mut agdb::DbAny, user: DbId, library: DbId) -> anyhow::Result<()> {
+    fn grant_library(db: &mut impl DbAccessMut, user: DbId, library: DbId) -> anyhow::Result<()> {
         lyra_db::libraries::grant_access(
             db,
             user,
@@ -747,7 +765,7 @@ mod tests {
 
     /// Synced lyrics from an enabled provider at `position`.
     fn insert_provider_lyrics(
-        db: &mut agdb::DbAny,
+        db: &mut impl DbAccessMut,
         track: DbId,
         provider_id: &str,
         position: u32,
@@ -794,7 +812,10 @@ mod tests {
         provider_id: &str,
         callback: crate::services::plugin_dispatch::PluginCallbackHandle,
     ) -> anyhow::Result<()> {
-        lyra_db::providers::register(&mut *STATE.db.write().await, provider_id)?;
+        STATE
+            .db
+            .write(|db| lyra_db::providers::register(db, provider_id))
+            .await?;
         let registry = crate::services::providers::provider_registry();
         let mut registry = registry.write().await;
         registry.register(
@@ -835,22 +856,22 @@ mod tests {
     async fn refresh_requires_sync_metadata_before_track_access() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         super::super::setup_route_test().await?;
-        let (track_id, listener, hidden_syncer) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let (_, track_id, library) = insert_library_track(&mut db, "refresh-access")?;
-            let listener = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("refresh-listener")?,
-            )?;
-            grant_library(&mut db, listener, library)?;
-            let hidden_syncer = create_user_with_permissions(
-                &mut db,
-                "refresh-hidden-syncer",
-                vec![lyra_db::Permission::SyncMetadata],
-            )?;
-            (track_id, listener, hidden_syncer)
-        };
+        let (track_id, listener, hidden_syncer) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let (_, track_id, library) = insert_library_track(db, "refresh-access")?;
+                let listener =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("refresh-listener")?)?;
+                grant_library(db, listener, library)?;
+                let hidden_syncer = create_user_with_permissions(
+                    db,
+                    "refresh-hidden-syncer",
+                    vec![lyra_db::Permission::SyncMetadata],
+                )?;
+                Ok((track_id, listener, hidden_syncer))
+            })
+            .await?;
 
         let listener_headers = bearer_headers_for_user(listener).await?;
         for id in [track_id.clone(), "missing-track-public-id".to_string()] {
@@ -877,18 +898,20 @@ mod tests {
         let _guard = runtime_test_lock().await;
         super::super::setup_route_test().await?;
         let dispatch = crate::services::testing::FakePluginDispatch::install();
-        let (track, track_id, syncer) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let (track, track_id, library) = insert_library_track(&mut db, "refresh-outcome")?;
-            let syncer = create_user_with_permissions(
-                &mut db,
-                "refresh-syncer",
-                vec![lyra_db::Permission::SyncMetadata],
-            )?;
-            grant_library(&mut db, syncer, library)?;
-            (track, track_id, syncer)
-        };
+        let (track, track_id, syncer) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let (track, track_id, library) = insert_library_track(db, "refresh-outcome")?;
+                let syncer = create_user_with_permissions(
+                    db,
+                    "refresh-syncer",
+                    vec![lyra_db::Permission::SyncMetadata],
+                )?;
+                grant_library(db, syncer, library)?;
+                Ok((track, track_id, syncer))
+            })
+            .await?;
         let failing = dispatch.add(crate::services::testing::FakeResponse::Error(
             "upstream 503".to_string(),
         ));
@@ -922,30 +945,32 @@ mod tests {
     async fn candidates_follow_language_like_get_lyrics() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         super::super::setup_route_test().await?;
-        let (track_id, reader) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let (track, track_id, library) = insert_library_track(&mut db, "candidates-language")?;
-            let reader = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("candidates-reader")?,
-            )?;
-            grant_library(&mut db, reader, library)?;
-            insert_provider_lyrics(&mut db, track, "first_provider", 0, "eng", Vec::new())?;
-            insert_provider_lyrics(
-                &mut db,
-                track,
-                "second_provider",
-                1,
-                "jpn",
-                vec![lyra_db::lyrics::WordInput {
-                    ts_ms: 1_000,
-                    char_start: 0,
-                    char_end: 4,
-                }],
-            )?;
-            (track_id, reader)
-        };
+        let (track_id, reader) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let (track, track_id, library) = insert_library_track(db, "candidates-language")?;
+                let reader = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("candidates-reader")?,
+                )?;
+                grant_library(db, reader, library)?;
+                insert_provider_lyrics(db, track, "first_provider", 0, "eng", Vec::new())?;
+                insert_provider_lyrics(
+                    db,
+                    track,
+                    "second_provider",
+                    1,
+                    "jpn",
+                    vec![lyra_db::lyrics::WordInput {
+                        ts_ms: 1_000,
+                        char_start: 0,
+                        char_end: 4,
+                    }],
+                )?;
+                Ok((track_id, reader))
+            })
+            .await?;
         let headers = bearer_headers_for_user(reader).await?;
 
         for (language, expected_first) in [
@@ -992,21 +1017,23 @@ mod tests {
     async fn candidates_reject_bad_language_after_the_access_check() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         super::super::setup_route_test().await?;
-        let (track_id, reader, outsider) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let (_, track_id, library) = insert_library_track(&mut db, "candidates-bad-language")?;
-            let reader = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("bad-language-reader")?,
-            )?;
-            let outsider = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("bad-language-outsider")?,
-            )?;
-            grant_library(&mut db, reader, library)?;
-            (track_id, reader, outsider)
-        };
+        let (track_id, reader, outsider) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let (_, track_id, library) = insert_library_track(db, "candidates-bad-language")?;
+                let reader = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("bad-language-reader")?,
+                )?;
+                let outsider = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("bad-language-outsider")?,
+                )?;
+                grant_library(db, reader, library)?;
+                Ok((track_id, reader, outsider))
+            })
+            .await?;
 
         for (user, expected) in [
             (reader, StatusCode::BAD_REQUEST),
@@ -1026,78 +1053,80 @@ mod tests {
         let _guard = runtime_test_lock().await;
         super::super::setup_route_test().await?;
 
-        let (track_db_id, track_public_id, library_db_id, alice_id, bob_id, admin_id) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let library = insert_library(&mut db, "Lyrics Routes", "/tmp/lyra-lyrics-routes")?;
-            let release = insert_release(&mut db, "Lyrics Release")?;
-            let track = insert_track(&mut db, "Lyrics Track")?;
-            connect(&mut db, library, release)?;
-            lyra_db::fixtures::link_track(&mut db, release, track)?;
-            let mut track_row = lyra_db::tracks::get_by_id(&db, track)?
-                .ok_or_else(|| anyhow::anyhow!("track missing"))?;
-            track_row.duration_ms = Some(4_000);
-            lyra_db::tracks::update(&mut db, &track_row)?;
+        let (track_db_id, track_public_id, library_db_id, alice_id, bob_id, admin_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let library = insert_library(db, "Lyrics Routes", "/tmp/lyra-lyrics-routes")?;
+                let release = insert_release(db, "Lyrics Release")?;
+                let track = insert_track(db, "Lyrics Track")?;
+                connect(db, library, release)?;
+                lyra_db::fixtures::link_track(db, release, track)?;
+                let mut track_row = lyra_db::tracks::get_by_id(db, track)?
+                    .ok_or_else(|| anyhow::anyhow!("track missing"))?;
+                track_row.duration_ms = Some(4_000);
+                lyra_db::tracks::update(db, &track_row)?;
 
-            let alice = lyra_db::fixtures::test_user("lyrics-alice")?;
-            let bob = lyra_db::fixtures::test_user("lyrics-bob")?;
-            let admin = lyra_db::fixtures::test_user("lyrics-admin")?;
-            let alice_id = lyra_db::users::create(&mut db, &alice)?;
-            let bob_id = lyra_db::users::create(&mut db, &bob)?;
-            let admin_id = lyra_db::users::create(&mut db, &admin)?;
-            lyra_db::libraries::grant_access(
-                &mut db,
-                alice_id,
-                library,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-            lyra_db::libraries::grant_access(
-                &mut db,
-                bob_id,
-                library,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                admin_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
+                let alice = lyra_db::fixtures::test_user("lyrics-alice")?;
+                let bob = lyra_db::fixtures::test_user("lyrics-bob")?;
+                let admin = lyra_db::fixtures::test_user("lyrics-admin")?;
+                let alice_id = lyra_db::users::create(db, &alice)?;
+                let bob_id = lyra_db::users::create(db, &bob)?;
+                let admin_id = lyra_db::users::create(db, &admin)?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    alice_id,
+                    library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    bob_id,
+                    library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    admin_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
 
-            lyra_db::providers::upsert(
-                &mut db,
-                &lyra_db::ProviderConfig {
-                    db_id: None,
-                    provider_id: "route-provider".to_string(),
-                    position: 0,
-                    enabled: true,
-                },
-            )?;
-            lyra_db::lyrics::upsert_from_plugin(
-                &mut db,
-                track,
-                lyra_db::lyrics::LyricsInput {
-                    language: "eng".to_string(),
-                    plain_text: "provider lyrics".to_string(),
-                    lines: vec![
-                        lyra_db::lyrics::LineInput {
-                            ts_ms: 1_000,
-                            text: "provider one".to_string(),
-                            words: Vec::new(),
-                        },
-                        lyra_db::lyrics::LineInput {
-                            ts_ms: 3_000,
-                            text: "provider two".to_string(),
-                            words: Vec::new(),
-                        },
-                    ],
-                    last_checked_at_ms: 1,
-                },
-                "provider-row".to_string(),
-                "route-provider",
-                Some(4_000),
-            )?;
-            (track, track_row.id, library, alice_id, bob_id, admin_id)
-        };
+                lyra_db::providers::upsert(
+                    db,
+                    &lyra_db::ProviderConfig {
+                        db_id: None,
+                        provider_id: "route-provider".to_string(),
+                        position: 0,
+                        enabled: true,
+                    },
+                )?;
+                lyra_db::lyrics::upsert_from_plugin(
+                    db,
+                    track,
+                    lyra_db::lyrics::LyricsInput {
+                        language: "eng".to_string(),
+                        plain_text: "provider lyrics".to_string(),
+                        lines: vec![
+                            lyra_db::lyrics::LineInput {
+                                ts_ms: 1_000,
+                                text: "provider one".to_string(),
+                                words: Vec::new(),
+                            },
+                            lyra_db::lyrics::LineInput {
+                                ts_ms: 3_000,
+                                text: "provider two".to_string(),
+                                words: Vec::new(),
+                            },
+                        ],
+                        last_checked_at_ms: 1,
+                    },
+                    "provider-row".to_string(),
+                    "route-provider",
+                    Some(4_000),
+                )?;
+                Ok((track, track_row.id, library, alice_id, bob_id, admin_id))
+            })
+            .await?;
 
         let alice_headers = bearer_headers_for_user(alice_id).await?;
         let bob_headers = bearer_headers_for_user(bob_id).await?;
@@ -1241,10 +1270,13 @@ mod tests {
             Some("provider-row")
         );
 
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::libraries::revoke_access(&mut db, alice_id, library_db_id)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::libraries::revoke_access(db, alice_id, library_db_id)?;
+                Ok(())
+            })
+            .await?;
         assert_eq!(
             route_ok(
                 delete_personal_track_lyrics(alice_headers.clone(), Path(track_public_id.clone()))
@@ -1262,9 +1294,14 @@ mod tests {
             )?,
             StatusCode::NO_CONTENT
         );
-        let db = STATE.db.read().await;
-        assert!(lyra_db::lyrics::find_personal(&*db, track_db_id, alice_id)?.is_none());
-        assert!(lyra_db::lyrics::find_personal(&*db, track_db_id, bob_id)?.is_some());
+        let (alice_lyrics, bob_lyrics) = STATE.db.read(|db| -> anyhow::Result<_> {
+            Ok((
+                lyra_db::lyrics::find_personal(db, track_db_id, alice_id)?,
+                lyra_db::lyrics::find_personal(db, track_db_id, bob_id)?,
+            ))
+        })?;
+        assert!(alice_lyrics.is_none());
+        assert!(bob_lyrics.is_some());
         Ok(())
     }
 }

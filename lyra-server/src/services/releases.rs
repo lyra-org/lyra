@@ -3,12 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::HashMap;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use lyra_db::{
     Entry,
@@ -60,7 +59,7 @@ pub(crate) struct ReleaseDetails {
 }
 
 pub(crate) fn list_details_for_releases(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     includes: ReleaseIncludes,
     releases: Vec<Release>,
@@ -159,7 +158,7 @@ pub(crate) fn list_details_for_releases(
 }
 
 pub(crate) fn get_details(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     release_db_id: DbId,
     includes: ReleaseIncludes,
@@ -178,10 +177,10 @@ pub(crate) fn get_details(
 #[cfg(test)]
 mod tests {
     use agdb::{
-        DbAny,
         DbId,
         QueryBuilder,
     };
+    use lyra_db::DbAccessMut;
     use lyra_db::roots::{
         self,
         Root,
@@ -210,7 +209,7 @@ mod tests {
     use std::collections::HashSet;
 
     fn insert_release(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         title: &str,
         sort_title: Option<&str>,
         year: Option<u32>,

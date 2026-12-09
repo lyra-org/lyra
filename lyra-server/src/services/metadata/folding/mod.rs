@@ -38,7 +38,7 @@ pub(crate) use preview::{
     release_merge_plans,
 };
 pub(crate) use releases::{
-    merge_release_into_inside_tx,
+    merge_release_into,
     release_library_ids,
     select_release_merge_winner,
 };

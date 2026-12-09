@@ -27,6 +27,7 @@ use axum::{
         Response,
     },
 };
+use lyra_db::DbAccessMut;
 use tokio::sync::oneshot;
 
 const TEST_PLAY_ID: &str = "route-test-play-0001";
@@ -47,54 +48,61 @@ async fn reported_reads_share_the_supplied_expiry_cutoff() -> anyhow::Result<()>
     let principal = require_principal(bearer_credential(&fixture.headers))
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let mut db = STATE.db.write().await;
-    let track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &fixture.first_track_id)?.unwrap();
     let observed_at = 1_000;
-    crate::services::playbacks::report_reported_playback(
-        &mut db,
-        crate::services::playbacks::ReportedPlaybackRequest {
-            plugin_id: "external",
-            user_db_id: fixture.user_db_id,
-            session_key: "player",
-            track_db_id,
-            play_id: None,
-            client_name: None,
-            mutation: PlaybackMutation {
-                state: Some(PlaybackState::Playing),
-                ..Default::default()
+    let mut writer = STATE.db.writer().await;
+    let report = writer.write(|db| -> anyhow::Result<_> {
+        let track_db_id =
+            lyra_db::lookup::find_node_id_by_id(db, &fixture.first_track_id)?.unwrap();
+        Ok(crate::services::playbacks::report_reported_playback(
+            db,
+            crate::services::playbacks::ReportedPlaybackRequest {
+                plugin_id: "external",
+                user_db_id: fixture.user_db_id,
+                session_key: "player",
+                track_db_id,
+                play_id: None,
+                client_name: None,
+                mutation: PlaybackMutation {
+                    state: Some(PlaybackState::Playing),
+                    ..Default::default()
+                },
+                now_ms: observed_at,
+                active_event: sessions::ActiveEvent::Started,
             },
-            now_ms: observed_at,
-            active_event: sessions::ActiveEvent::Started,
-        },
-    )?;
-    let playback = lyra_db::playbacks::get_reported(
-        &*db,
-        fixture.user_db_id,
-        "external",
-        "player",
-        observed_at,
-    )?
-    .unwrap();
-    let id = playback.db_id.unwrap();
-    let session_id = lyra_db::playbacks::get_current_session_id(&*db, id)?.unwrap();
-    let cutoff = lyra_db::playback_sessions::get_by_id(&*db, session_id)?
-        .unwrap()
-        .live_until_ms;
-    for (current_ms, visible) in [(cutoff, true), (cutoff + 1, false)] {
-        assert_eq!(
-            !playbacks::list_visible_projections(&db, &principal, false, current_ms)?.is_empty(),
-            visible,
-        );
-        assert_eq!(
-            playbacks::get_visible_detail(&db, id, &principal, current_ms)?.is_some(),
-            visible,
-        );
-        assert_eq!(
-            playbacks::get_owned_projection(&db, id, fixture.user_db_id, current_ms)?.is_some(),
-            visible,
-        );
-    }
-    Ok(())
+        )?)
+    })?;
+    report.finish(&mut writer);
+    drop(writer);
+    STATE.db.read(|db| -> anyhow::Result<_> {
+        let playback = lyra_db::playbacks::get_reported(
+            db,
+            fixture.user_db_id,
+            "external",
+            "player",
+            observed_at,
+        )?
+        .unwrap();
+        let id = playback.db_id.unwrap();
+        let session_id = lyra_db::playbacks::get_current_session_id(db, id)?.unwrap();
+        let cutoff = lyra_db::playback_sessions::get_by_id(db, session_id)?
+            .unwrap()
+            .live_until_ms;
+        for (current_ms, visible) in [(cutoff, true), (cutoff + 1, false)] {
+            assert_eq!(
+                !playbacks::list_visible_projections(db, &principal, false, current_ms)?.is_empty(),
+                visible,
+            );
+            assert_eq!(
+                playbacks::get_visible_detail(db, id, &principal, current_ms)?.is_some(),
+                visible,
+            );
+            assert_eq!(
+                playbacks::get_owned_projection(db, id, fixture.user_db_id, current_ms)?.is_some(),
+                visible,
+            );
+        }
+        Ok(())
+    })
 }
 
 async fn setup_admin_with_tracks() -> anyhow::Result<RouteFixture> {
@@ -102,26 +110,28 @@ async fn setup_admin_with_tracks() -> anyhow::Result<RouteFixture> {
     for connection in remote_registry::list_connections().await {
         remote_registry::unregister(connection.connection_id).await;
     }
-    let (user_db_id, user_public_id, first_track_id, second_track_id) = {
-        let mut db = STATE.db.write().await;
-        lyra_db::roles::ensure_builtin_roles(&mut db)?;
-        let user = lyra_db::fixtures::test_user(&format!("playback-route-{}", nanoid()))?;
-        let user_public_id = user.id.clone();
-        let user_db_id = lyra_db::users::create(&mut db, &user)?;
-        lyra_db::roles::ensure_user_has_role(
-            &mut db,
-            user_db_id,
-            lyra_db::roles::BUILTIN_ADMIN_ROLE,
-        )?;
-        let first_track_db_id = lyra_db::fixtures::insert_track(&mut db, "First")?;
-        let second_track_db_id = lyra_db::fixtures::insert_track(&mut db, "Second")?;
-        (
-            user_db_id,
-            user_public_id,
-            resolve_id(&*db, first_track_db_id)?,
-            resolve_id(&*db, second_track_db_id)?,
-        )
-    };
+    let (user_db_id, user_public_id, first_track_id, second_track_id) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            lyra_db::roles::ensure_builtin_roles(db)?;
+            let user = lyra_db::fixtures::test_user(&format!("playback-route-{}", nanoid()))?;
+            let user_public_id = user.id.clone();
+            let user_db_id = lyra_db::users::create(db, &user)?;
+            lyra_db::roles::ensure_user_has_role(
+                db,
+                user_db_id,
+                lyra_db::roles::BUILTIN_ADMIN_ROLE,
+            )?;
+            let first_track_db_id = lyra_db::fixtures::insert_track(db, "First")?;
+            let second_track_db_id = lyra_db::fixtures::insert_track(db, "Second")?;
+            Ok((
+                user_db_id,
+                user_public_id,
+                resolve_id(db, first_track_db_id)?,
+                resolve_id(db, second_track_db_id)?,
+            ))
+        })
+        .await?;
     let session = crate::services::testing::create_session(user_db_id, Default::default()).await?;
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, format!("Bearer {}", session.token).parse()?);
@@ -464,16 +474,17 @@ async fn a_queue_is_shuffled_while_it_has_an_unshuffled_order() -> anyhow::Resul
     .await
     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     let stored = || async {
-        let db = STATE.db.read().await;
-        let playback_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &created.id)?.unwrap();
-        anyhow::Ok(
-            lyra_db::playbacks::get_by_id(&*db, playback_db_id)?
-                .unwrap()
-                .queue()
-                .unwrap()
-                .unshuffled_track_ids
-                .clone(),
-        )
+        STATE.db.read(|db| {
+            let playback_db_id = lyra_db::lookup::find_node_id_by_id(db, &created.id)?.unwrap();
+            anyhow::Ok(
+                lyra_db::playbacks::get_by_id(db, playback_db_id)?
+                    .unwrap()
+                    .queue()
+                    .unwrap()
+                    .unshuffled_track_ids
+                    .clone(),
+            )
+        })
     };
     let Json(queue) = queue::get_queue(
         headers.clone(),
@@ -571,59 +582,62 @@ async fn a_queue_keeps_the_source_it_plays_from() -> anyhow::Result<()> {
     let fixture = setup_admin_with_tracks().await?;
     let headers = fixture.headers;
     let track = fixture.first_track_id;
-    let (playlist, entities) = {
-        let mut db = STATE.db.write().await;
-        let release = lyra_db::fixtures::insert_release(&mut db, "Release")?;
-        let artist = lyra_db::fixtures::insert_artist(&mut db, "Artist")?;
-        lyra_db::genres::sync_release_genres(&mut *db, release, &["Rock".to_string()])?;
-        lyra_db::labels::sync_release_labels(
-            &mut db,
-            release,
-            &[lyra_db::labels::LabelInput {
-                name: "Label".to_string(),
-                catalog_number: None,
-                external_id: None,
-            }],
-        )?;
-        let playlist = lyra_db::playlists::create(
-            &mut db,
-            &lyra_db::Playlist {
-                db_id: None,
-                id: nanoid(),
-                name: "Mix".to_string(),
-                description: None,
-                is_public: None,
-                created_at_ms: None,
-                updated_at_ms: None,
-                revision: 1,
-                created_request_id: None,
-            },
-            fixture.user_db_id,
-        )?;
-        let genre = lyra_db::genres::find_by_name(&*db, "Rock")?.unwrap();
-        let label = lyra_db::labels::find_by_name(&*db, "Label")?.unwrap();
-        let empty_genre = lyra_db::genres::resolve_by_name(&mut *db, "Empty")?;
-        let empty_label = lyra_db::labels::resolve(
-            &mut db,
-            &lyra_db::labels::ResolveLabel {
-                name: "Empty",
-                external_id: None,
-            },
-        )?;
-        let entities = [
-            ("playlist", playlist),
-            ("release", release),
-            ("artist", artist),
-            ("genre", genre),
-            ("label", label),
-            ("genre", empty_genre),
-            ("label", empty_label),
-        ]
-        .into_iter()
-        .map(|(kind, db_id)| Ok((kind, resolve_id(&*db, db_id)?)))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-        (playlist, entities)
-    };
+    let (playlist, entities) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let release = lyra_db::fixtures::insert_release(db, "Release")?;
+            let artist = lyra_db::fixtures::insert_artist(db, "Artist")?;
+            lyra_db::genres::sync_release_genres(db, release, &["Rock".to_string()])?;
+            lyra_db::labels::sync_release_labels(
+                db,
+                release,
+                &[lyra_db::labels::LabelInput {
+                    name: "Label".to_string(),
+                    catalog_number: None,
+                    external_id: None,
+                }],
+            )?;
+            let playlist = lyra_db::playlists::create(
+                db,
+                &lyra_db::Playlist {
+                    db_id: None,
+                    id: nanoid(),
+                    name: "Mix".to_string(),
+                    description: None,
+                    is_public: None,
+                    created_at_ms: None,
+                    updated_at_ms: None,
+                    revision: 1,
+                    created_request_id: None,
+                },
+                fixture.user_db_id,
+                &[],
+            )?;
+            let genre = lyra_db::genres::find_by_name(db, "Rock")?.unwrap();
+            let label = lyra_db::labels::find_by_name(db, "Label")?.unwrap();
+            let empty_genre = lyra_db::genres::resolve_by_name(db, "Empty")?;
+            let empty_label = lyra_db::labels::resolve(
+                db,
+                &lyra_db::labels::ResolveLabel {
+                    name: "Empty",
+                    external_id: None,
+                },
+            )?;
+            let entities = [
+                ("playlist", playlist),
+                ("release", release),
+                ("artist", artist),
+                ("genre", genre),
+                ("label", label),
+                ("genre", empty_genre),
+                ("label", empty_label),
+            ]
+            .into_iter()
+            .map(|(kind, db_id)| Ok((kind, resolve_id(db, db_id)?)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+            Ok((playlist, entities))
+        })
+        .await?;
     let create = |source: serde_json::Value| {
         let headers = headers.clone();
         let track = track.clone();
@@ -746,7 +760,10 @@ async fn a_queue_keeps_the_source_it_plays_from() -> anyhow::Result<()> {
     );
     assert_eq!(replace(5, Some(playlist_source)).await?["revision"], 6);
 
-    lyra_db::playlists::delete(&mut *STATE.db.write().await, playlist)?;
+    STATE
+        .db
+        .write(|db| lyra_db::playlists::delete(db, playlist))
+        .await?;
     let read = queue(created.clone()).await?;
     assert_eq!(
         read["source"],
@@ -755,11 +772,10 @@ async fn a_queue_keeps_the_source_it_plays_from() -> anyhow::Result<()> {
     );
     assert_eq!(read["pruned"], false);
     assert_eq!(read["revision"], 6);
-    {
-        let db = STATE.db.read().await;
-        let playback_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &created)?.unwrap();
+    STATE.db.read(|db| -> anyhow::Result<_> {
+        let playback_db_id = lyra_db::lookup::find_node_id_by_id(db, &created)?.unwrap();
         assert!(
-            lyra_db::playbacks::get_by_id(&*db, playback_db_id)?
+            lyra_db::playbacks::get_by_id(db, playback_db_id)?
                 .unwrap()
                 .queue()
                 .unwrap()
@@ -767,7 +783,8 @@ async fn a_queue_keeps_the_source_it_plays_from() -> anyhow::Result<()> {
                 .is_none(),
             "the playlist took the source with it"
         );
-    }
+        Ok(())
+    })?;
     let error = replace(
         6,
         Some(serde_json::json!({ "kind": "playlist", "id": playlist_id })),
@@ -822,11 +839,14 @@ async fn the_queue_gives_the_position_to_resume_its_current_track_from() -> anyh
     assert_eq!(queue.position_ms, 1_500);
     assert!(!queue.pruned, "a fully playable queue is the stored one");
 
-    {
-        let mut db = STATE.db.write().await;
-        let first = lyra_db::lookup::find_node_id_by_id(&*db, &fixture.first_track_id)?.unwrap();
-        db.exec_mut(agdb::QueryBuilder::remove().ids(first).query())?;
-    }
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let first = lyra_db::lookup::find_node_id_by_id(db, &fixture.first_track_id)?.unwrap();
+            db.exec_mut(agdb::QueryBuilder::remove().ids(first).query())?;
+            Ok(())
+        })
+        .await?;
     let Json(queue) = get(Some(1))
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
@@ -872,25 +892,28 @@ async fn replacing_a_pruned_queue_lets_progress_follow_it() -> anyhow::Result<()
     .await
     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
 
-    {
-        let mut db = STATE.db.write().await;
-        let hidden = lyra_db::test_db::insert_library(&mut db, "Hidden", "/lyra-hidden")?;
-        let visible = lyra_db::test_db::insert_library(&mut db, "Visible", "/lyra-visible")?;
-        let first = lyra_db::lookup::find_node_id_by_id(&*db, &fixture.first_track_id)?.unwrap();
-        let second = lyra_db::lookup::find_node_id_by_id(&*db, &second_track_id)?.unwrap();
-        lyra_db::fixtures::connect(&mut db, hidden, first)?;
-        lyra_db::fixtures::connect(&mut db, visible, second)?;
-        lyra_db::libraries::grant_access(
-            &mut db,
-            fixture.user_db_id,
-            visible,
-            lyra_db::libraries::AccessKind::ReadWrite,
-        )?;
-        let user_role = lyra_db::roles::get_by_name(&db, lyra_db::roles::BUILTIN_USER_ROLE)?
-            .and_then(|role| role.db_id)
-            .unwrap();
-        lyra_db::roles::assign_role_to_user(&mut db, fixture.user_db_id, user_role)?;
-    }
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let hidden = lyra_db::test_db::insert_library(db, "Hidden", "/lyra-hidden")?;
+            let visible = lyra_db::test_db::insert_library(db, "Visible", "/lyra-visible")?;
+            let first = lyra_db::lookup::find_node_id_by_id(db, &fixture.first_track_id)?.unwrap();
+            let second = lyra_db::lookup::find_node_id_by_id(db, &second_track_id)?.unwrap();
+            lyra_db::fixtures::connect(db, hidden, first)?;
+            lyra_db::fixtures::connect(db, visible, second)?;
+            lyra_db::libraries::grant_access(
+                db,
+                fixture.user_db_id,
+                visible,
+                lyra_db::libraries::AccessKind::ReadWrite,
+            )?;
+            let user_role = lyra_db::roles::get_by_name(db, lyra_db::roles::BUILTIN_USER_ROLE)?
+                .and_then(|role| role.db_id)
+                .unwrap();
+            lyra_db::roles::assign_role_to_user(db, fixture.user_db_id, user_role)?;
+            Ok(())
+        })
+        .await?;
 
     let get = || {
         queue::get_queue(
@@ -1131,11 +1154,11 @@ async fn same_track_handoff_completes_on_exact_tokened_progress() -> anyhow::Res
     .await
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let target_id = registered.connection_id;
-    let continued_play_id = {
-        let db = STATE.db.read().await;
-        let now_ms = crate::services::playback_sessions::now_ms()?;
-        playbacks::plan_handoff_queue(&*db, fixture.user_db_id, &created.id, 2, now_ms)?.play_id
-    };
+    let now_ms = crate::services::playback_sessions::now_ms()?;
+    let continued_play_id = STATE
+        .db
+        .read(|db| playbacks::plan_handoff_queue(db, fixture.user_db_id, &created.id, 2, now_ms))?
+        .play_id;
     assert_eq!(
         continued_play_id.as_deref(),
         Some(TEST_PLAY_ID),
@@ -1239,11 +1262,10 @@ async fn changed_track_handoff_progress_creates_session_and_completes() -> anyho
     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     assert_eq!(replaced.revision, 2);
 
-    {
-        let db = STATE.db.read().await;
-        let now_ms = crate::services::playback_sessions::now_ms()?;
-        playbacks::plan_handoff_queue(&*db, fixture.user_db_id, &created.id, 2, now_ms)?.play_id
-    };
+    let now_ms = crate::services::playback_sessions::now_ms()?;
+    STATE
+        .db
+        .read(|db| playbacks::plan_handoff_queue(db, fixture.user_db_id, &created.id, 2, now_ms))?;
     let registered = remote_registry::register(
         fixture.user_public_id.clone(),
         Some("Target".to_string()),
@@ -1331,12 +1353,15 @@ async fn queue_replacement_cannot_overtake_committed_handoff_finish() -> anyhow:
 
     let committed = {
         let current_ms = now_ms().map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let mut db = STATE.db.write().await;
-        let playback_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &created.id)?
-            .expect("created playback should remain present");
-        let current_track_db_id =
-            lyra_db::lookup::find_node_id_by_id(&*db, &fixture.first_track_id)?
-                .expect("created track should remain present");
+        let mut writer = STATE.db.writer().await;
+        let (playback_db_id, current_track_db_id) = STATE.db.read(|db| -> anyhow::Result<_> {
+            let playback_db_id = lyra_db::lookup::find_node_id_by_id(db, &created.id)?
+                .expect("created playback should remain present");
+            let current_track_db_id =
+                lyra_db::lookup::find_node_id_by_id(db, &fixture.first_track_id)?
+                    .expect("created track should remain present");
+            Ok((playback_db_id, current_track_db_id))
+        })?;
         let claim = handoffs::claim_progress(
             &handoff_token,
             &fixture.user_public_id,
@@ -1346,26 +1371,30 @@ async fn queue_replacement_cannot_overtake_committed_handoff_finish() -> anyhow:
         )
         .await
         .map_err(anyhow::Error::msg)?;
-        let update = playbacks::report_progress(
-            &mut db,
-            playbacks::ReportProgressRequest {
-                play_id: TEST_PLAY_ID.to_string(),
-                playback_db_id,
-                user_db_id: fixture.user_db_id,
-                client_name: Some("Target".to_string()),
-                queue_revision: 1,
-                current_track_db_id,
-                mutation: PlaybackMutation {
-                    position_ms: Some(100),
-                    duration_ms: Some(100_000),
-                    state: Some(PlaybackState::Playing),
-                    ..PlaybackMutation::default()
+        let report = writer.write_outside_catalog(|db| {
+            playbacks::report_progress(
+                db,
+                playbacks::ReportProgressRequest {
+                    play_id: TEST_PLAY_ID.to_string(),
+                    playback_db_id,
+                    user_db_id: fixture.user_db_id,
+                    client_name: Some("Target".to_string()),
+                    queue_revision: 1,
+                    current_track_db_id,
+                    mutation: PlaybackMutation {
+                        position_ms: Some(100),
+                        duration_ms: Some(100_000),
+                        state: Some(PlaybackState::Playing),
+                        ..PlaybackMutation::default()
+                    },
+                    now_ms: current_ms,
+                    require_full_queue_access: true,
+                    reporting_connection: None,
                 },
-                now_ms: current_ms,
-                require_full_queue_access: true,
-                reporting_connection: None,
-            },
-        )?;
+            )
+        })?;
+        let update = report.finish(&mut writer);
+        drop(writer);
         claim.commit(handoffs::AppliedProgress {
             user_public_id: fixture.user_public_id.clone(),
             playback_db_id,
@@ -1382,7 +1411,7 @@ async fn queue_replacement_cannot_overtake_committed_handoff_finish() -> anyhow:
         .await
         .expect("handoff finish should report after acquiring the DB read guard");
     assert!(
-        STATE.db.get().try_write().is_err(),
+        STATE.db.get().try_writer().is_none(),
         "handoff finish must retain the DB guard while waiting for the registry"
     );
 
@@ -1430,15 +1459,18 @@ async fn a_listen_is_announced_even_when_its_handoff_then_fails() -> anyhow::Res
     let _guard = crate::services::testing::runtime_test_lock().await;
     let fixture = setup_admin_with_tracks().await?;
     let dispatch = crate::services::testing::record_plugin_dispatch();
-    {
-        // A 10 s track counts after 2 s, within the latency allowance of a single report.
-        let mut db = STATE.db.write().await;
-        let track_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &fixture.first_track_id)?
-            .expect("track exists");
-        let mut track = lyra_db::tracks::get_by_id(&*db, track_db_id)?.expect("track exists");
-        track.duration_ms = Some(10_000);
-        lyra_db::tracks::update(&mut db, &track)?;
-    }
+    // A 10 s track counts after 2 s, within the latency allowance of a single report.
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &fixture.first_track_id)?
+                .expect("track exists");
+            let mut track = lyra_db::tracks::get_by_id(db, track_db_id)?.expect("track exists");
+            track.duration_ms = Some(10_000);
+            lyra_db::tracks::update(db, &track)?;
+            Ok(())
+        })
+        .await?;
     let (_, Json(created)) = create_playback(
         fixture.headers.clone(),
         Json(PlaybackCreateRequest {
@@ -1475,12 +1507,15 @@ async fn a_listen_is_announced_even_when_its_handoff_then_fails() -> anyhow::Res
     // The progress route's steps: claim, report, commit, then finish once the DB is released.
     let committed = {
         let current_ms = now_ms().map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let mut db = STATE.db.write().await;
-        let playback_db_id =
-            lyra_db::lookup::find_node_id_by_id(&*db, &created.id)?.expect("playback exists");
-        let current_track_db_id =
-            lyra_db::lookup::find_node_id_by_id(&*db, &fixture.first_track_id)?
-                .expect("track exists");
+        let mut writer = STATE.db.writer().await;
+        let (playback_db_id, current_track_db_id) = STATE.db.read(|db| -> anyhow::Result<_> {
+            let playback_db_id =
+                lyra_db::lookup::find_node_id_by_id(db, &created.id)?.expect("playback exists");
+            let current_track_db_id =
+                lyra_db::lookup::find_node_id_by_id(db, &fixture.first_track_id)?
+                    .expect("track exists");
+            Ok((playback_db_id, current_track_db_id))
+        })?;
         let claim = handoffs::claim_progress(
             &handoff_token,
             &fixture.user_public_id,
@@ -1490,26 +1525,30 @@ async fn a_listen_is_announced_even_when_its_handoff_then_fails() -> anyhow::Res
         )
         .await
         .map_err(anyhow::Error::msg)?;
-        let update = playbacks::report_progress(
-            &mut db,
-            playbacks::ReportProgressRequest {
-                play_id: TEST_PLAY_ID.to_string(),
-                playback_db_id,
-                user_db_id: fixture.user_db_id,
-                client_name: Some("Target".to_string()),
-                queue_revision: 1,
-                current_track_db_id,
-                mutation: PlaybackMutation {
-                    position_ms: Some(5_000),
-                    duration_ms: Some(10_000),
-                    state: Some(PlaybackState::Playing),
-                    ..PlaybackMutation::default()
+        let report = writer.write_outside_catalog(|db| {
+            playbacks::report_progress(
+                db,
+                playbacks::ReportProgressRequest {
+                    play_id: TEST_PLAY_ID.to_string(),
+                    playback_db_id,
+                    user_db_id: fixture.user_db_id,
+                    client_name: Some("Target".to_string()),
+                    queue_revision: 1,
+                    current_track_db_id,
+                    mutation: PlaybackMutation {
+                        position_ms: Some(5_000),
+                        duration_ms: Some(10_000),
+                        state: Some(PlaybackState::Playing),
+                        ..PlaybackMutation::default()
+                    },
+                    now_ms: current_ms,
+                    require_full_queue_access: true,
+                    reporting_connection: None,
                 },
-                now_ms: current_ms,
-                require_full_queue_access: true,
-                reporting_connection: None,
-            },
-        )?;
+            )
+        })?;
+        let update = report.finish(&mut writer);
+        drop(writer);
         claim.commit(handoffs::AppliedProgress {
             user_public_id: fixture.user_public_id.clone(),
             playback_db_id,
@@ -1614,14 +1653,14 @@ async fn reported_playback_shares_collection_and_rejects_queue_operations() -> a
     )
     .await
     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let track_db_id = {
-        let db = STATE.db.read().await;
-        lyra_db::lookup::find_node_id_by_id(&*db, &fixture.second_track_id)?.unwrap()
-    };
-    {
-        let mut db = STATE.db.write().await;
-        crate::services::playbacks::report_reported_playback(
-            &mut db,
+    let track_db_id = STATE
+        .db
+        .read(|db| lyra_db::lookup::find_node_id_by_id(db, &fixture.second_track_id))?
+        .unwrap();
+    let mut writer = STATE.db.writer().await;
+    let report = writer.write(|db| -> anyhow::Result<_> {
+        Ok(crate::services::playbacks::report_reported_playback(
+            db,
             crate::services::playbacks::ReportedPlaybackRequest {
                 plugin_id: "external",
                 user_db_id: fixture.user_db_id,
@@ -1638,8 +1677,10 @@ async fn reported_playback_shares_collection_and_rejects_queue_operations() -> a
                 now_ms: sessions::now_ms()?,
                 active_event: sessions::ActiveEvent::Started,
             },
-        )?;
-    }
+        )?)
+    })?;
+    report.finish(&mut writer);
+    drop(writer);
     let Json(page) = list_playbacks(
         fixture.headers.clone(),
         Query(PlaybackQuery {
@@ -1720,13 +1761,15 @@ async fn reported_playback_shares_collection_and_rejects_queue_operations() -> a
     };
     assert_eq!(conflict_body(progress_error).await?, unavailable);
 
-    let other_user_id = {
-        let mut db = STATE.db.write().await;
-        let user = lyra_db::fixtures::test_user(&format!("other-playback-user-{}", nanoid()))?;
-        let user_id = lyra_db::users::create(&mut db, &user)?;
-        lyra_db::roles::ensure_user_has_role(&mut db, user_id, lyra_db::roles::BUILTIN_ADMIN_ROLE)?;
-        user_id
-    };
+    let other_user_id = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let user = lyra_db::fixtures::test_user(&format!("other-playback-user-{}", nanoid()))?;
+            let user_id = lyra_db::users::create(db, &user)?;
+            lyra_db::roles::ensure_user_has_role(db, user_id, lyra_db::roles::BUILTIN_ADMIN_ROLE)?;
+            Ok(user_id)
+        })
+        .await?;
     let other_session =
         crate::services::testing::create_session(other_user_id, Default::default()).await?;
     let mut other_headers = HeaderMap::new();
@@ -1749,10 +1792,10 @@ async fn reported_playback_shares_collection_and_rejects_queue_operations() -> a
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     assert!(other_page.items.is_empty());
-    {
-        let mut db = STATE.db.write().await;
-        crate::services::playbacks::report_reported_playback(
-            &mut db,
+    let mut writer = STATE.db.writer().await;
+    let report = writer.write(|db| -> anyhow::Result<_> {
+        Ok(crate::services::playbacks::report_reported_playback(
+            db,
             crate::services::playbacks::ReportedPlaybackRequest {
                 plugin_id: "external",
                 user_db_id: fixture.user_db_id,
@@ -1767,8 +1810,10 @@ async fn reported_playback_shares_collection_and_rejects_queue_operations() -> a
                 now_ms: sessions::now_ms()?,
                 active_event: sessions::ActiveEvent::Progress,
             },
-        )?;
-    }
+        )?)
+    })?;
+    report.finish(&mut writer);
+    drop(writer);
     let Json(active) = list_playbacks(
         fixture.headers.clone(),
         Query(PlaybackQuery {
@@ -1874,8 +1919,9 @@ async fn progress_with_a_new_play_id_starts_a_new_track_session() -> anyhow::Res
     let next_session = current_session_id(&created.id).await?;
     assert_ne!(next_session, first_session);
     {
-        let db = STATE.db.read().await;
-        let replaced = lyra_db::playback_sessions::get_by_id(&*db, first_session.unwrap())?
+        let replaced = STATE
+            .db
+            .read(|db| lyra_db::playback_sessions::get_by_id(db, first_session.unwrap()))?
             .expect("the replaced session is kept");
         assert_eq!(replaced.state, PlaybackState::Paused);
         assert_eq!(
@@ -2057,13 +2103,16 @@ async fn a_repeated_create_names_the_playback_its_play_created() -> anyhow::Resu
     )
     .await
     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    {
-        let mut db = STATE.db.write().await;
-        let replaced =
-            lyra_db::playback_sessions::find_by_play_id(&*db, fixture.user_db_id, TEST_PLAY_ID)?
-                .expect("the replaced session is kept for a while");
-        lyra_db::playback_sessions::delete(&mut db, replaced)?;
-    }
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let replaced =
+                lyra_db::playback_sessions::find_by_play_id(db, fixture.user_db_id, TEST_PLAY_ID)?
+                    .expect("the replaced session is kept for a while");
+            lyra_db::playback_sessions::delete(db, replaced)?;
+            Ok(())
+        })
+        .await?;
     assert_eq!(
         repeated(vec![fixture.first_track_id.clone()]).await?,
         expected,
@@ -2132,11 +2181,12 @@ async fn a_position_past_the_duration_reads_as_the_end() -> anyhow::Result<()> {
 }
 
 async fn current_session_id(playback_public_id: &str) -> anyhow::Result<Option<DbId>> {
-    let db = STATE.db.read().await;
-    let playback_db_id = lyra_db::lookup::find_node_id_by_id(&*db, playback_public_id)?
-        .ok_or_else(|| anyhow::anyhow!("playback missing"))?;
-    Ok(lyra_db::playbacks::get_current_session_id(
-        &*db,
-        playback_db_id,
-    )?)
+    STATE.db.read(|db| {
+        let playback_db_id = lyra_db::lookup::find_node_id_by_id(db, playback_public_id)?
+            .ok_or_else(|| anyhow::anyhow!("playback missing"))?;
+        Ok(lyra_db::playbacks::get_current_session_id(
+            db,
+            playback_db_id,
+        )?)
+    })
 }

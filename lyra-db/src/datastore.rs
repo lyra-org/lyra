@@ -3,10 +3,13 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    ExecOutside,
+    OutsideCatalogMut,
+};
+
 use agdb::{
     Comparison,
-    DbAny,
-    DbAnyTransactionMut,
     DbElement,
     DbId,
     QueryBuilder,
@@ -85,26 +88,28 @@ pub fn get_entry(
     Ok(find_entry(db, datastore_id, key)?.filter(|entry| entry.is_live(now_ms)))
 }
 
-pub fn upsert_entry(db: &mut DbAny, datastore_id: DbId, write: EntryWrite) -> anyhow::Result<()> {
-    db.transaction_mut(|t| upsert(t, datastore_id, write))
+pub fn upsert_entry(
+    db: &mut impl OutsideCatalogMut,
+    datastore_id: DbId,
+    write: EntryWrite,
+) -> anyhow::Result<()> {
+    upsert(db, datastore_id, write)
 }
 
 /// Writes every entry in one transaction.
 pub fn upsert_many(
-    db: &mut DbAny,
+    db: &mut impl OutsideCatalogMut,
     datastore_id: DbId,
     writes: Vec<EntryWrite>,
 ) -> anyhow::Result<()> {
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        for write in writes {
-            upsert(t, datastore_id, write)?;
-        }
-        Ok(())
-    })
+    for write in writes {
+        upsert(db, datastore_id, write)?;
+    }
+    Ok(())
 }
 
 fn upsert(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl OutsideCatalogMut,
     datastore_id: DbId,
     write: EntryWrite,
 ) -> anyhow::Result<()> {
@@ -116,13 +121,13 @@ fn upsert(
         value: write.value,
         expires_at_ms: write.expires_at_ms,
     };
-    let result = t.exec_mut(QueryBuilder::insert().element(&entry).query())?;
+    let result = t.exec_outside(QueryBuilder::insert().element(&entry).query())?;
 
     match existing_db_id.map(DbId::from) {
         Some(entry_db_id) => {
             // An insert keeps fields the new element omits.
             if entry.expires_at_ms.is_none() {
-                t.exec_mut(
+                t.exec_outside(
                     QueryBuilder::remove()
                         .values(["expires_at_ms"])
                         .ids(entry_db_id)
@@ -136,7 +141,7 @@ fn upsert(
                 .first()
                 .copied()
                 .ok_or_else(|| anyhow!("datastore upsert returned no id"))?;
-            t.exec_mut(
+            t.exec_outside(
                 QueryBuilder::insert()
                     .edges()
                     .from(datastore_id)
@@ -150,47 +155,47 @@ fn upsert(
 
 /// Removes the entry under `key`. Returns whether a live entry was removed.
 pub fn remove_entry(
-    db: &mut DbAny,
+    db: &mut impl OutsideCatalogMut,
     datastore_id: DbId,
     key: &str,
     now_ms: u64,
 ) -> anyhow::Result<bool> {
-    db.transaction_mut(|t| -> anyhow::Result<bool> {
-        let Some(entry) = find_entry(t, datastore_id, key)? else {
-            return Ok(false);
-        };
-        let Some(entry_db_id) = entry.db_id.clone().map(DbId::from) else {
-            return Ok(false);
-        };
-        t.exec_mut(QueryBuilder::remove().ids(entry_db_id).query())?;
-        Ok(entry.is_live(now_ms))
-    })
+    let Some(entry) = find_entry(db, datastore_id, key)? else {
+        return Ok(false);
+    };
+    let Some(entry_db_id) = entry.db_id.clone().map(DbId::from) else {
+        return Ok(false);
+    };
+    db.exec_outside(QueryBuilder::remove().ids(entry_db_id).query())?;
+    Ok(entry.is_live(now_ms))
 }
 
 /// Removes every entry. Returns the number of live entries removed.
-pub fn clear_entries(db: &mut DbAny, datastore_id: DbId, now_ms: u64) -> anyhow::Result<usize> {
-    db.transaction_mut(|t| -> anyhow::Result<usize> {
-        let entries: Vec<DataStoreEntry> = t
-            .exec(
-                QueryBuilder::select()
-                    .elements::<DataStoreEntry>()
-                    .search()
-                    .from(datastore_id)
-                    .query(),
-            )?
-            .try_into()?;
+pub fn clear_entries(
+    db: &mut impl OutsideCatalogMut,
+    datastore_id: DbId,
+    now_ms: u64,
+) -> anyhow::Result<usize> {
+    let entries: Vec<DataStoreEntry> = db
+        .exec(
+            QueryBuilder::select()
+                .elements::<DataStoreEntry>()
+                .search()
+                .from(datastore_id)
+                .query(),
+        )?
+        .try_into()?;
 
-        let ids: Vec<DbId> = entries
-            .iter()
-            .filter_map(|e| e.db_id.clone().map(DbId::from))
-            .collect();
-        if ids.is_empty() {
-            return Ok(0);
-        }
+    let ids: Vec<DbId> = entries
+        .iter()
+        .filter_map(|e| e.db_id.clone().map(DbId::from))
+        .collect();
+    if ids.is_empty() {
+        return Ok(0);
+    }
 
-        t.exec_mut(QueryBuilder::remove().ids(&ids).query())?;
-        Ok(entries.iter().filter(|e| e.is_live(now_ms)).count())
-    })
+    db.exec_outside(QueryBuilder::remove().ids(&ids).query())?;
+    Ok(entries.iter().filter(|e| e.is_live(now_ms)).count())
 }
 
 pub fn list_ids(db: &impl DbAccess) -> anyhow::Result<Vec<DbId>> {
@@ -214,33 +219,31 @@ pub fn list_ids(db: &impl DbAccess) -> anyhow::Result<Vec<DbId>> {
 /// Removes up to `limit` entries of one datastore that expired by `now_ms`,
 /// without reading their values. Returns the number removed.
 pub fn remove_expired_entries(
-    db: &mut DbAny,
+    db: &mut impl OutsideCatalogMut,
     datastore_id: DbId,
     now_ms: u64,
     limit: u64,
 ) -> anyhow::Result<usize> {
-    db.transaction_mut(|t| -> anyhow::Result<usize> {
-        let ids = t
-            .exec(
-                QueryBuilder::search()
-                    .from(datastore_id)
-                    .limit(limit)
-                    .where_()
-                    .key("expires_at_ms")
-                    .value(Comparison::LessThanOrEqual(now_ms.into()))
-                    .query(),
-            )?
-            .ids();
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        t.exec_mut(QueryBuilder::remove().ids(&ids).query())?;
-        Ok(ids.len())
-    })
+    let ids = db
+        .exec(
+            QueryBuilder::search()
+                .from(datastore_id)
+                .limit(limit)
+                .where_()
+                .key("expires_at_ms")
+                .value(Comparison::LessThanOrEqual(now_ms.into()))
+                .query(),
+        )?
+        .ids();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    db.exec_outside(QueryBuilder::remove().ids(&ids).query())?;
+    Ok(ids.len())
 }
 
 /// The store `plugin_id` holds under `name`.
-pub fn find(db: &DbAny, plugin_id: &str, name: &str) -> anyhow::Result<Option<DataStore>> {
+pub fn find(db: &impl DbAccess, plugin_id: &str, name: &str) -> anyhow::Result<Option<DataStore>> {
     let mut datastore: Vec<DataStore> = db
         .exec(
             QueryBuilder::select()
@@ -267,42 +270,46 @@ pub fn find(db: &DbAny, plugin_id: &str, name: &str) -> anyhow::Result<Option<Da
     }
 }
 
-pub fn get_or_create(db: &mut DbAny, plugin_id: &str, name: String) -> anyhow::Result<DataStore> {
+pub fn get_or_create(
+    db: &mut impl OutsideCatalogMut,
+    plugin_id: &str,
+    name: String,
+) -> anyhow::Result<DataStore> {
     if let Some(datastore) = find(db, plugin_id, &name)? {
         return Ok(datastore);
     }
 
-    db.transaction_mut(|t| -> anyhow::Result<DataStore> {
-        let datastore_id = nanoid();
-        let datastore = DataStore {
-            db_id: None,
-            id: datastore_id.clone(),
-            plugin_id: plugin_id.to_string(),
-            name: name.clone(),
-        };
-        let result = t.exec_mut(QueryBuilder::insert().element(&datastore).query())?;
-        let result_id = result.ids()[0];
-        t.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from("datastore")
-                .to(result_id)
-                .query(),
-        )?;
+    let datastore_id = nanoid();
+    let datastore = DataStore {
+        db_id: None,
+        id: datastore_id.clone(),
+        plugin_id: plugin_id.to_string(),
+        name: name.clone(),
+    };
+    let result = db.exec_outside(QueryBuilder::insert().element(&datastore).query())?;
+    let result_id = result.ids()[0];
+    db.exec_outside(
+        QueryBuilder::insert()
+            .edges()
+            .from("datastore")
+            .to(result_id)
+            .query(),
+    )?;
 
-        Ok(DataStore {
-            db_id: Some(result_id.into()),
-            id: datastore_id,
-            plugin_id: plugin_id.to_string(),
-            name,
-        })
+    Ok(DataStore {
+        db_id: Some(result_id.into()),
+        id: datastore_id,
+        plugin_id: plugin_id.to_string(),
+        name,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DbAccessMut;
     use crate::test_db::new_test_db;
+    use agdb::DbAny;
 
     #[test]
     fn get_or_create_returns_the_persisted_id() -> anyhow::Result<()> {
@@ -370,7 +377,7 @@ mod tests {
         }
     }
 
-    fn new_store(db: &mut DbAny, name: &str) -> anyhow::Result<DbId> {
+    fn new_store(db: &mut impl DbAccessMut, name: &str) -> anyhow::Result<DbId> {
         Ok(store_id(&get_or_create(db, "demo", name.to_string())?))
     }
 

@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::HashMap;
 
 #[cfg(feature = "docgen")]
@@ -389,26 +391,26 @@ async fn build_provider_responses(
             })
             .collect::<Vec<_>>()
     };
-    let db = STATE.db.read().await;
-
-    providers
-        .into_iter()
-        .map(|(config, options, display_name)| {
-            let options = option_responses(&db, &config.provider_id, &options);
-            ProviderResponse {
-                provider_id: config.provider_id,
-                display_name,
-                position: config.position,
-                enabled: config.enabled,
-                options,
-            }
-        })
-        .collect()
+    STATE.db.read(|db| {
+        providers
+            .into_iter()
+            .map(|(config, options, display_name)| {
+                let options = option_responses(db, &config.provider_id, &options);
+                ProviderResponse {
+                    provider_id: config.provider_id,
+                    display_name,
+                    position: config.position,
+                    enabled: config.enabled,
+                    options,
+                }
+            })
+            .collect()
+    })
 }
 
 /// The declared options, each available once `plugin_id` has the settings it requires.
 pub(super) fn option_responses(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     plugin_id: &str,
     options: &[OptionDeclaration],
 ) -> Vec<OptionResponse> {
@@ -446,11 +448,11 @@ pub(super) fn option_responses(
 
 /// Checks whether all required settings for an option have non-empty values.
 fn check_settings_availability(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     plugin_id: &str,
     required_settings: &[String],
 ) -> (bool, Option<String>) {
-    let plugin_settings = match lyra_db::settings::plugins::find_with(db, plugin_id) {
+    let plugin_settings = match lyra_db::settings::plugins::find(db, plugin_id) {
         Ok(Some(ps)) => ps,
         Ok(None) => {
             return (
@@ -485,7 +487,7 @@ fn check_settings_availability(
             )),
         );
     };
-    let all_entries = match lyra_db::settings::get_all_settings_with(db, plugin_db_id) {
+    let all_entries = match lyra_db::settings::get_all_settings(db, plugin_db_id) {
         Ok(entries) => entries,
         Err(err) => {
             tracing::warn!(
@@ -927,12 +929,12 @@ mod tests {
     use crate::services::entities::build_release_context;
     use crate::services::providers::IdSchemes;
     use agdb::{
-        DbAny,
         DbId,
         QueryBuilder,
     };
     use anyhow::anyhow;
     use axum::http::StatusCode;
+    use lyra_db::DbAccessMut;
     use lyra_db::nanoid;
     use lyra_db::roots::{
         self,
@@ -1002,82 +1004,8 @@ mod tests {
         new_test_db,
     };
 
-    #[tokio::test]
-    async fn provider_response_database_wait_releases_registry_for_queued_writer()
-    -> anyhow::Result<()> {
-        let _guard = crate::services::testing::runtime_test_lock().await;
-        crate::plugins::testing::init_default_test_state()?;
-        let plugin_id = crate::services::plugin_scope::PluginId::new("provider-lock-test")?;
-        let provider_id = "provider-lock-test".to_string();
-        let registry = provider_registry();
-        {
-            let mut registry = registry.write().await;
-            registry.register(
-                plugin_id.clone(),
-                provider_id.clone(),
-                Some("Lock Test Provider".to_string()),
-            )?;
-            registry
-                .declare_option(
-                    &provider_id,
-                    crate::services::options::OptionDeclaration {
-                        name: "cached".into(),
-                        label: "Use cache".into(),
-                        option_type: OptionType::Boolean,
-                        default: serde_json::json!(true),
-                        requires_settings: Vec::new(),
-                    },
-                )
-                .map_err(anyhow::Error::msg)?;
-        }
-
-        let db_write = STATE.db.write().await;
-        let registry_read = registry.read().await;
-        let response = build_provider_responses(vec![lyra_db::ProviderConfig {
-            db_id: None,
-            provider_id: provider_id.clone(),
-            position: 0,
-            enabled: true,
-        }]);
-        tokio::pin!(response);
-        assert!(futures::poll!(&mut response).is_pending());
-
-        let registry_writer = registry.write();
-        tokio::pin!(registry_writer);
-        assert!(futures::poll!(&mut registry_writer).is_pending());
-        drop(registry_read);
-        let mut registry_write =
-            tokio::time::timeout(std::time::Duration::from_secs(1), &mut registry_writer)
-                .await
-                .expect("provider response retained the registry while waiting for the database");
-        registry_write
-            .declare_option(
-                &provider_id,
-                crate::services::options::OptionDeclaration {
-                    name: "new-option".into(),
-                    label: "Added after snapshot".into(),
-                    option_type: OptionType::Boolean,
-                    default: serde_json::json!(false),
-                    requires_settings: Vec::new(),
-                },
-            )
-            .map_err(anyhow::Error::msg)?;
-        drop(registry_write);
-        drop(db_write);
-
-        let response = tokio::time::timeout(std::time::Duration::from_secs(1), response).await?;
-        assert_eq!(response.len(), 1);
-        assert_eq!(response[0].provider_id, provider_id);
-        assert_eq!(response[0].display_name, "Lock Test Provider");
-        assert_eq!(response[0].options.len(), 1);
-        assert_eq!(response[0].options[0].name, "cached");
-        assert!(response[0].options[0].available);
-        crate::services::providers::teardown_plugin_providers(&plugin_id).await;
-        Ok(())
-    }
-
     fn insert_track(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         title: &str,
         disc: Option<u32>,
         track: Option<u32>,
@@ -1108,32 +1036,30 @@ mod tests {
     }
 
     fn connect_track_to_entry_source(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         track_db_id: DbId,
         entry_db_id: DbId,
     ) -> anyhow::Result<()> {
         let source_key = format!("entry:{}:embedded", entry_db_id.0);
-        db.transaction_mut(|t| {
-            lyra_db::track_sources::upsert(
-                t,
-                track_db_id,
-                entry_db_id,
-                lyra_db::track_sources::TrackSourceUpsert {
-                    source_kind: "embedded_tags".to_string(),
-                    source_key,
-                    is_primary: true,
-                    start_ms: None,
-                    end_ms: None,
-                    format: Default::default(),
-                    gain: Default::default(),
-                },
-                None,
-            )
-        })?;
+        lyra_db::track_sources::upsert(
+            db,
+            track_db_id,
+            entry_db_id,
+            lyra_db::track_sources::TrackSourceUpsert {
+                source_kind: "embedded_tags".to_string(),
+                source_key,
+                is_primary: true,
+                start_ms: None,
+                end_ms: None,
+                format: Default::default(),
+                gain: Default::default(),
+            },
+            None,
+        )?;
         Ok(())
     }
 
-    fn insert_entry(db: &mut DbAny, full_path: &str) -> anyhow::Result<DbId> {
+    fn insert_entry(db: &mut impl DbAccessMut, full_path: &str) -> anyhow::Result<DbId> {
         let entry = Entry {
             db_id: None,
             id: nanoid(),
@@ -1511,42 +1437,47 @@ mod tests {
 
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        let (syncer, listener, shown, hidden) = {
-            let mut db = STATE.db.write().await;
-            let user = |db: &mut DbAny, name: &str, permissions| -> anyhow::Result<DbId> {
-                let user = lyra_db::users::create(db, &lyra_db::fixtures::test_user(name)?)?;
-                let role = lyra_db::roles::create(
-                    db,
-                    &lyra_db::roles::Role {
-                        db_id: None,
-                        id: nanoid(),
-                        name: format!("{name}-role"),
-                        permissions,
-                    },
-                )?;
-                lyra_db::roles::assign_role_to_user(db, user, role)?;
-                Ok(user)
-            };
-            let syncer = user(&mut db, "syncer", vec![lyra_db::Permission::SyncMetadata])?;
-            let listener = user(&mut db, "listener", Vec::new())?;
-            let shown_library = lyra_db::test_db::insert_library(&mut db, "Shown", "/shown")?;
-            let hidden_library = lyra_db::test_db::insert_library(&mut db, "Hidden", "/hidden")?;
-            for user in [syncer, listener] {
-                lyra_db::libraries::grant_access(
-                    &mut db,
-                    user,
-                    shown_library,
-                    lyra_db::libraries::AccessKind::ReadWrite,
-                )?;
-            }
-            let shown = insert_release(&mut db, "Shown")?;
-            let hidden = insert_release(&mut db, "Hidden")?;
-            connect(&mut db, shown_library, shown)?;
-            connect(&mut db, hidden_library, hidden)?;
-            let public = |id| lyra_db::lookup::find_id_by_db_id(&*db, id);
-            let (shown, hidden) = (public(shown)?, public(hidden)?);
-            (syncer, listener, shown.expect("id"), hidden.expect("id"))
-        };
+        let (syncer, listener, shown, hidden) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user = |db: &mut lyra_db::DbWrite<'_, '_>,
+                            name: &str,
+                            permissions|
+                 -> anyhow::Result<DbId> {
+                    let user = lyra_db::users::create(db, &lyra_db::fixtures::test_user(name)?)?;
+                    let role = lyra_db::roles::create(
+                        db,
+                        &lyra_db::roles::Role {
+                            db_id: None,
+                            id: nanoid(),
+                            name: format!("{name}-role"),
+                            permissions,
+                        },
+                    )?;
+                    lyra_db::roles::assign_role_to_user(db, user, role)?;
+                    Ok(user)
+                };
+                let syncer = user(db, "syncer", vec![lyra_db::Permission::SyncMetadata])?;
+                let listener = user(db, "listener", Vec::new())?;
+                let shown_library = lyra_db::test_db::insert_library(db, "Shown", "/shown")?;
+                let hidden_library = lyra_db::test_db::insert_library(db, "Hidden", "/hidden")?;
+                for user in [syncer, listener] {
+                    lyra_db::libraries::grant_access(
+                        db,
+                        user,
+                        shown_library,
+                        lyra_db::libraries::AccessKind::ReadWrite,
+                    )?;
+                }
+                let shown = insert_release(db, "Shown")?;
+                let hidden = insert_release(db, "Hidden")?;
+                connect(db, shown_library, shown)?;
+                connect(db, hidden_library, hidden)?;
+                let public = |id| lyra_db::lookup::find_id_by_db_id(db, id);
+                let (shown, hidden) = (public(shown)?, public(hidden)?);
+                Ok((syncer, listener, shown.expect("id"), hidden.expect("id")))
+            })
+            .await?;
         let token = |user| async move {
             let session =
                 crate::services::testing::create_session(user, Default::default()).await?;
@@ -1671,87 +1602,92 @@ mod tests {
                     .map_err(anyhow::Error::msg)?;
             }
         }
-        let (listener, ids) = {
-            let mut db = STATE.db.write().await;
-            let library = |db: &mut DbAny, name: &str, language: &str| -> anyhow::Result<DbId> {
-                let library = lyra_db::test_db::insert_library(db, name, &format!("/{name}"))?;
-                db.exec_mut(
-                    QueryBuilder::insert()
-                        .values_uniform([("language", language).into()])
-                        .ids(library)
-                        .query(),
+        let (listener, ids) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = |db: &mut lyra_db::DbWrite<'_, '_>,
+                               name: &str,
+                               language: &str|
+                 -> anyhow::Result<DbId> {
+                    let library = lyra_db::test_db::insert_library(db, name, &format!("/{name}"))?;
+                    db.exec_mut(
+                        QueryBuilder::insert()
+                            .values_uniform([("language", language).into()])
+                            .ids(library)
+                            .query(),
+                    )?;
+                    Ok(library)
+                };
+                let hidden_library = library(db, "hidden", "jpn")?;
+                let shown_library = library(db, "shown", "eng")?;
+                let other_library = library(db, "other", "fra")?;
+                let listener =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("listener")?)?;
+                for library in [shown_library, other_library] {
+                    lyra_db::libraries::grant_access(
+                        db,
+                        listener,
+                        library,
+                        lyra_db::libraries::AccessKind::ReadWrite,
+                    )?;
+                }
+                let shared = insert_release(db, "Shared")?;
+                let first = insert_release(db, "First")?;
+                let slow = insert_release(db, "Slow")?;
+                let last = insert_release(db, "Last")?;
+                let hidden = insert_release(db, "Hidden")?;
+                let bare = insert_release(db, "Bare")?;
+                let track = lyra_db::fixtures::insert_track(db, "Track")?;
+                let artist = insert_artist(db, "Artist")?;
+                connect(db, hidden_library, shared)?;
+                for release in [shared, first, slow, last, bare] {
+                    connect(db, shown_library, release)?;
+                }
+                connect(db, hidden_library, hidden)?;
+                lyra_db::fixtures::link_track(db, shared, track)?;
+                lyra_db::fixtures::connect_credit(
+                    db,
+                    shared,
+                    artist,
+                    lyra_db::CreditType::Artist,
+                    None,
+                    0,
                 )?;
-                Ok(library)
-            };
-            let hidden_library = library(&mut db, "hidden", "jpn")?;
-            let shown_library = library(&mut db, "shown", "eng")?;
-            let other_library = library(&mut db, "other", "fra")?;
-            let listener =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("listener")?)?;
-            for library in [shown_library, other_library] {
-                lyra_db::libraries::grant_access(
-                    &mut db,
-                    listener,
-                    library,
-                    lyra_db::libraries::AccessKind::ReadWrite,
-                )?;
-            }
-            let shared = insert_release(&mut db, "Shared")?;
-            let first = insert_release(&mut db, "First")?;
-            let slow = insert_release(&mut db, "Slow")?;
-            let last = insert_release(&mut db, "Last")?;
-            let hidden = insert_release(&mut db, "Hidden")?;
-            let bare = insert_release(&mut db, "Bare")?;
-            let track = lyra_db::fixtures::insert_track(&mut db, "Track")?;
-            let artist = insert_artist(&mut db, "Artist")?;
-            connect(&mut db, hidden_library, shared)?;
-            for release in [shared, first, slow, last, bare] {
-                connect(&mut db, shown_library, release)?;
-            }
-            connect(&mut db, hidden_library, hidden)?;
-            lyra_db::fixtures::link_track(&mut db, shared, track)?;
-            lyra_db::fixtures::connect_credit(
-                &mut db,
-                shared,
-                artist,
-                lyra_db::CreditType::Artist,
-                None,
-                0,
-            )?;
-            for (node, id_type, value) in [
-                (shared, "thing_id", "r1"),
-                (shared, "localized_id", "l1"),
-                (first, "thing_id", "f1"),
-                (first, "localized_id", "f2"),
-                (slow, "thing_id", "s1"),
-                (slow, "stalled_id", "s2"),
-                (last, "thing_id", "z1"),
-                (last, "localized_id", "z2"),
-                (hidden, "thing_id", "h1"),
-                (track, "thing_id", "t1"),
-                (artist, "thing_id", "a1"),
-            ] {
-                external_ids::upsert(&mut db, node, "demo", id_type, value, IdSource::Resolved)?;
-            }
-            let mut ids = HashMap::new();
-            for (key, node) in [
-                ("shared", shared),
-                ("first", first),
-                ("slow", slow),
-                ("last", last),
-                ("hidden", hidden),
-                ("bare", bare),
-                ("track", track),
-                ("artist", artist),
-                ("shown_library", shown_library),
-                ("hidden_library", hidden_library),
-                ("other_library", other_library),
-            ] {
-                let id = lyra_db::lookup::find_id_by_db_id(&*db, node)?.expect("public id");
-                ids.insert(key.to_string(), id);
-            }
-            (listener, ids)
-        };
+                for (node, id_type, value) in [
+                    (shared, "thing_id", "r1"),
+                    (shared, "localized_id", "l1"),
+                    (first, "thing_id", "f1"),
+                    (first, "localized_id", "f2"),
+                    (slow, "thing_id", "s1"),
+                    (slow, "stalled_id", "s2"),
+                    (last, "thing_id", "z1"),
+                    (last, "localized_id", "z2"),
+                    (hidden, "thing_id", "h1"),
+                    (track, "thing_id", "t1"),
+                    (artist, "thing_id", "a1"),
+                ] {
+                    external_ids::upsert(db, node, "demo", id_type, value, IdSource::Resolved)?;
+                }
+                let mut ids = HashMap::new();
+                for (key, node) in [
+                    ("shared", shared),
+                    ("first", first),
+                    ("slow", slow),
+                    ("last", last),
+                    ("hidden", hidden),
+                    ("bare", bare),
+                    ("track", track),
+                    ("artist", artist),
+                    ("shown_library", shown_library),
+                    ("hidden_library", hidden_library),
+                    ("other_library", other_library),
+                ] {
+                    let id = lyra_db::lookup::find_id_by_db_id(db, node)?.expect("public id");
+                    ids.insert(key.to_string(), id);
+                }
+                Ok((listener, ids))
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(listener, Default::default()).await?;
         let authorization = format!("Bearer {}", session.token);
@@ -1971,12 +1907,15 @@ mod tests {
         assert_eq!(called(stalled), ["s2"]);
 
         let authenticated = crate::services::testing::user_principal(listener).await?;
-        {
-            let mut db = STATE.db.write().await;
-            let shown_library =
-                lyra_db::lookup::find_node_id_by_id(&*db, &ids["shown_library"])?.expect("library");
-            lyra_db::libraries::revoke_access(&mut db, listener, shown_library)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let shown_library = lyra_db::lookup::find_node_id_by_id(db, &ids["shown_library"])?
+                    .expect("library");
+                lyra_db::libraries::revoke_access(db, listener, shown_library)?;
+                Ok(())
+            })
+            .await?;
         let revoked = entities_links(
             &crate::services::plugin_dispatch::Published::interactive(),
             &authenticated,

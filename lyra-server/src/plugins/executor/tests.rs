@@ -222,10 +222,10 @@ fn seed_caller_principal(context: &mut CallContext, principal: crate::services::
 /// A call context acting as an admin who exists in the shared test DB.
 fn admin_call_context(path: &str) -> Result<CallContext> {
     let mut principal = futures::executor::block_on(async {
-        let user_db_id = {
-            let mut db = crate::services::STATE.db.write().await;
-            lyra_db::test_db::insert_user(&mut db, "dispatch-admin")?
-        };
+        let user_db_id = crate::services::STATE
+            .db
+            .write(|db| lyra_db::test_db::insert_user(db, "dispatch-admin"))
+            .await?;
         crate::services::testing::user_principal(user_db_id).await
     })?;
     principal.permissions = vec![lyra_db::Permission::Admin];
@@ -581,24 +581,23 @@ fn plugin_executor_scopes_personal_lyrics_to_the_dispatch_principal() -> Result<
         library_public_id,
         track_db_id,
         track_public_id,
-    ) = futures::executor::block_on(async {
-        let mut db = crate::services::STATE.db.write().await;
+    ) = futures::executor::block_on(crate::services::STATE.db.write(|db| -> anyhow::Result<_> {
         let alice = lyra_db::fixtures::test_user("lyrics-alice")?;
         let alice_public_id = alice.id.clone();
-        let alice_db_id = lyra_db::users::create(&mut db, &alice)?;
+        let alice_db_id = lyra_db::users::create(db, &alice)?;
         let bob = lyra_db::fixtures::test_user("lyrics-bob")?;
         let bob_public_id = bob.id.clone();
-        let bob_db_id = lyra_db::users::create(&mut db, &bob)?;
+        let bob_db_id = lyra_db::users::create(db, &bob)?;
         let library_db_id =
-            lyra_db::test_db::insert_library(&mut db, "Plugin Lyrics", "/tmp/plugin-lyrics")?;
-        let library_public_id = lyra_db::lookup::find_id_by_db_id(&db, library_db_id)?
+            lyra_db::test_db::insert_library(db, "Plugin Lyrics", "/tmp/plugin-lyrics")?;
+        let library_public_id = lyra_db::lookup::find_id_by_db_id(&*db, library_db_id)?
             .context("inserted library has public id")?;
-        let track_db_id = lyra_db::fixtures::insert_track(&mut db, "Plugin Lyrics Track")?;
-        let track_public_id = lyra_db::lookup::find_id_by_db_id(&db, track_db_id)?
+        let track_db_id = lyra_db::fixtures::insert_track(db, "Plugin Lyrics Track")?;
+        let track_public_id = lyra_db::lookup::find_id_by_db_id(&*db, track_db_id)?
             .context("inserted track has public id")?;
-        lyra_db::fixtures::connect(&mut db, library_db_id, track_db_id)?;
+        lyra_db::fixtures::connect(db, library_db_id, track_db_id)?;
         lyra_db::providers::upsert(
-            &mut db,
+            db,
             &lyra_db::ProviderConfig {
                 db_id: None,
                 provider_id: "test_provider".to_string(),
@@ -607,7 +606,7 @@ fn plugin_executor_scopes_personal_lyrics_to_the_dispatch_principal() -> Result<
             },
         )?;
         lyra_db::lyrics::upsert_from_plugin(
-            &mut db,
+            db,
             track_db_id,
             lyra_db::lyrics::LyricsInput {
                 language: "eng".to_string(),
@@ -628,7 +627,7 @@ fn plugin_executor_scopes_personal_lyrics_to_the_dispatch_principal() -> Result<
             track_db_id,
             track_public_id,
         ))
-    })?;
+    }))?;
 
     let runtime = PluginExecutor::with_database(
         Arc::from(vec![manifest("demo", &["lyra.lyrics"])]),
@@ -766,11 +765,10 @@ fn plugin_executor_scopes_personal_lyrics_to_the_dispatch_principal() -> Result<
         "a track the caller can no longer see answers false"
     );
 
-    let (alice_remaining, bob_remaining) = futures::executor::block_on(async {
-        let db = crate::services::STATE.db.read().await;
+    let (alice_remaining, bob_remaining) = crate::services::STATE.db.read(|db| {
         Ok::<_, anyhow::Error>((
-            lyra_db::lyrics::find_personal(&db, track_db_id, alice_db_id)?,
-            lyra_db::lyrics::find_personal(&db, track_db_id, bob_db_id)?,
+            lyra_db::lyrics::find_personal(db, track_db_id, alice_db_id)?,
+            lyra_db::lyrics::find_personal(db, track_db_id, bob_db_id)?,
         ))
     })?;
     assert!(alice_remaining.is_none());
@@ -1047,12 +1045,12 @@ fn plugin_executor_bounds_similar_release_result_before_json_conversion() -> Res
 fn releases_similar_dispatches_provider_on_current_executor() -> Result<()> {
     let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
     crate::plugins::testing::init_default_test_state()?;
-    let (seed, candidate_public_id) = futures::executor::block_on(async {
-        let mut db = crate::services::STATE.db.write().await;
-        let seed = lyra_db::fixtures::insert_release(&mut db, "Seed")?;
-        let candidate = lyra_db::fixtures::insert_release(&mut db, "Candidate")?;
-        Ok::<_, anyhow::Error>((public_id(&*db, seed)?, public_id(&*db, candidate)?))
-    })?;
+    let (seed, candidate_public_id) =
+        futures::executor::block_on(crate::services::STATE.db.write(|db| -> anyhow::Result<_> {
+            let seed = lyra_db::fixtures::insert_release(db, "Seed")?;
+            let candidate = lyra_db::fixtures::insert_release(db, "Candidate")?;
+            Ok::<_, anyhow::Error>((public_id(&*db, seed)?, public_id(&*db, candidate)?))
+        }))?;
     let runtime = PluginExecutor::with_database(
         Arc::from(vec![manifest("demo", &["lyra.metadata", "lyra.releases"])]),
         default_server_info(),
@@ -1087,11 +1085,11 @@ fn releases_similar_dispatches_provider_on_current_executor() -> Result<()> {
 fn releases_similar_requires_a_dispatch_principal() -> Result<()> {
     let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
     crate::plugins::testing::init_default_test_state()?;
-    let seed = futures::executor::block_on(async {
-        let mut db = crate::services::STATE.db.write().await;
-        let seed = lyra_db::fixtures::insert_release(&mut db, "Seed")?;
-        public_id(&*db, seed)
-    })?;
+    let seed =
+        futures::executor::block_on(crate::services::STATE.db.write(|db| -> anyhow::Result<_> {
+            let seed = lyra_db::fixtures::insert_release(db, "Seed")?;
+            public_id(&*db, seed)
+        }))?;
     let runtime = PluginExecutor::with_database(
         Arc::from(vec![manifest("demo", &["lyra.releases"])]),
         default_server_info(),
@@ -1121,12 +1119,12 @@ fn releases_similar_requires_a_dispatch_principal() -> Result<()> {
 fn awaited_background_similar_provider_result_survives_executor_polling() -> Result<()> {
     let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
     crate::plugins::testing::init_default_test_state()?;
-    let (seed, candidate_public_id) = futures::executor::block_on(async {
-        let mut db = crate::services::STATE.db.write().await;
-        let seed = lyra_db::fixtures::insert_release(&mut db, "Seed")?;
-        let candidate = lyra_db::fixtures::insert_release(&mut db, "Candidate")?;
-        Ok::<_, anyhow::Error>((public_id(&*db, seed)?, public_id(&*db, candidate)?))
-    })?;
+    let (seed, candidate_public_id) =
+        futures::executor::block_on(crate::services::STATE.db.write(|db| -> anyhow::Result<_> {
+            let seed = lyra_db::fixtures::insert_release(db, "Seed")?;
+            let candidate = lyra_db::fixtures::insert_release(db, "Candidate")?;
+            Ok::<_, anyhow::Error>((public_id(&*db, seed)?, public_id(&*db, candidate)?))
+        }))?;
     let runtime = PluginExecutor::with_database(
         Arc::from(vec![manifest(
             "demo",
@@ -1181,11 +1179,11 @@ fn awaited_background_similar_provider_result_survives_executor_polling() -> Res
 fn cancelling_awaited_similar_release_call_keeps_executor_usable() -> Result<()> {
     let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
     crate::plugins::testing::init_default_test_state()?;
-    let seed = futures::executor::block_on(async {
-        let mut db = crate::services::STATE.db.write().await;
-        let seed = lyra_db::fixtures::insert_release(&mut db, "Seed")?;
-        public_id(&*db, seed)
-    })?;
+    let seed =
+        futures::executor::block_on(crate::services::STATE.db.write(|db| -> anyhow::Result<_> {
+            let seed = lyra_db::fixtures::insert_release(db, "Seed")?;
+            public_id(&*db, seed)
+        }))?;
     let runtime = PluginExecutor::with_database(
         Arc::from(vec![manifest(
             "demo",
@@ -1675,10 +1673,10 @@ async fn plugin_executor_binds_host_resolved_principal_to_api_responses() -> Res
     crate::plugins::testing::init_library_test_state(test_dir.clone()).await?;
 
     let user = lyra_db::fixtures::test_user("dispatch-auth-user")?;
-    let user_db_id = {
-        let mut db = crate::services::STATE.db.write().await;
-        lyra_db::users::create(&mut db, &user)?
-    };
+    let user_db_id = crate::services::STATE
+        .db
+        .write(|db| lyra_db::users::create(db, &user))
+        .await?;
     let token = crate::services::testing::create_session(user_db_id, Default::default())
         .await?
         .token;
@@ -1755,20 +1753,21 @@ async fn plugin_executor_treats_expired_session_as_unauthenticated() -> Result<(
     crate::services::testing::publish_config(config);
 
     let (token, session_id) = {
-        let user_id = {
-            let mut db = crate::services::STATE.db.write().await;
-            lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("expired-plugin-session")?,
-            )?
-        };
+        let user = lyra_db::fixtures::test_user("expired-plugin-session")?;
+        let user_id = crate::services::STATE
+            .db
+            .write(|db| lyra_db::users::create(db, &user))
+            .await?;
         let session = crate::services::testing::create_session(user_id, Default::default()).await?;
-        let db = crate::services::STATE.db.read().await;
-        let (_, _, session_id) = lyra_db::users::find_by_session_token_hash(
-            &db,
-            &crate::services::auth::hash_secret(&session.token),
-        )?
-        .context("created session")?;
+        let (_, _, session_id) = crate::services::STATE
+            .db
+            .read(|db| {
+                lyra_db::users::find_by_session_token_hash(
+                    db,
+                    &crate::services::auth::hash_secret(&session.token),
+                )
+            })?
+            .context("created session")?;
         (session.token, session_id)
     };
 
@@ -1801,25 +1800,32 @@ async fn plugin_executor_treats_expired_session_as_unauthenticated() -> Result<(
     assert_eq!(response.status, 204);
     assert!(response.auth.is_some());
 
-    crate::services::STATE.db.write().await.exec_mut(
-        agdb::QueryBuilder::insert()
-            .values_uniform([("expires_at_ms", lyra_db::users::now_ms() - 1).into()])
-            .ids(session_id)
-            .query(),
-    )?;
+    crate::services::STATE
+        .db
+        .write(|db| {
+            lyra_db::DbAccessMut::exec_mut(
+                db,
+                agdb::QueryBuilder::insert()
+                    .values_uniform([("expires_at_ms", lyra_db::users::now_ms() - 1).into()])
+                    .ids(session_id)
+                    .query(),
+            )
+        })
+        .await?;
     let response = runtime.dispatch_api_handler(request())?;
     assert_eq!(response.status, 401);
     assert!(response.auth.is_none());
-    {
-        let db = crate::services::STATE.db.read().await;
-        assert!(
-            lyra_db::users::find_by_session_token_hash(
-                &db,
-                &crate::services::auth::hash_secret(&token),
-            )?
+    assert!(
+        crate::services::STATE
+            .db
+            .read(|db| {
+                lyra_db::users::find_by_session_token_hash(
+                    db,
+                    &crate::services::auth::hash_secret(&token),
+                )
+            })?
             .is_none()
-        );
-    }
+    );
     Ok(())
 }
 
@@ -1928,10 +1934,10 @@ async fn websocket_spawned_work_acts_as_the_verified_socket_principal() -> Resul
     let _guard = crate::services::testing::runtime_test_lock().await;
     crate::plugins::testing::init_default_test_state()?;
     crate::plugins::api::initialize_registry(Default::default(), None).await;
-    let user_db_id = {
-        let mut db = crate::services::STATE.db.write().await;
-        lyra_db::test_db::insert_user(&mut db, "socket-owner")?
-    };
+    let user_db_id = crate::services::STATE
+        .db
+        .write(|db| lyra_db::test_db::insert_user(db, "socket-owner"))
+        .await?;
     let principal = crate::services::testing::user_principal(user_db_id).await?;
     let connection = crate::services::remote::registry::register(
         principal.user_public_id.clone(),
@@ -1985,10 +1991,13 @@ async fn websocket_spawned_work_acts_as_the_verified_socket_principal() -> Resul
 
     inbound_tx.send("probe".to_string()).await?;
     let allowed = next_websocket_frame(&runtime, &mut outbound_rx);
-    {
-        let mut db = crate::services::STATE.db.write().await;
-        lyra_db::users::delete_user(&mut db, user_db_id)?;
-    }
+    crate::services::STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            lyra_db::users::delete_user(db, user_db_id)?;
+            Ok(())
+        })
+        .await?;
     inbound_tx.send("probe".to_string()).await?;
     let stale = next_websocket_frame(&runtime, &mut outbound_rx);
     state.request_close();
@@ -2958,6 +2967,7 @@ fn cover_artwork_bindings_serve_anonymous_public_routes() -> Result<()> {
             created_request_id: None,
         },
         owner,
+        &[],
     )?;
     database.transaction_mut(|t| lyra_db::playlists::add_track(t, playlist, track))?;
     lyra_db::covers::display::sync_playlist_cover(&mut database, playlist)?;

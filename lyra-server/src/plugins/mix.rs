@@ -349,10 +349,9 @@ impl MixModule {
             .await
             .register(plugin_id.clone(), id.clone())?;
 
-        let mut db = db.write().await;
-        lyra_db::mixers::register(&mut db, &id, display_name.as_deref())?;
+        db.write(|db| lyra_db::mixers::register(db, &id, display_name.as_deref()))
+            .await?;
 
-        drop(db);
         Mixer::class().create(&vm, &context.origin, Mixer { plugin_id, id })
     }
 

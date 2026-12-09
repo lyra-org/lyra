@@ -5,16 +5,15 @@
 
 //! The IDs that say releases are one, and how automatic merging pairs the releases they link.
 
+use lyra_db::DbAccess;
+
 use std::collections::{
     BTreeMap,
     BTreeSet,
     HashSet,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use super::release_library_ids;
 use crate::services::metadata::id_links::{
@@ -96,7 +95,7 @@ pub(crate) fn pair_linked<D>(
 /// link when their provider is in `provider_scope`, and barcodes, which always link. Values of any
 /// provider keep releases apart.
 pub(crate) fn release_links(
-    db: &DbAny,
+    db: &impl DbAccess,
     library_db_id: DbId,
     declared: &DeclaredIds,
     provider_scope: Option<&HashSet<String>>,

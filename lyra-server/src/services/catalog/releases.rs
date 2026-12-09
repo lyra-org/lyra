@@ -3,10 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 
 use super::{
     ArtistCredit,
@@ -307,7 +306,7 @@ impl Catalog for Releases {
         Some(links.releases_of_artists(&links.artists_seen(cx.index.artists.matching(word))))
     }
 
-    fn hydrate(db: &DbAny, ids: &[DbId]) -> anyhow::Result<Vec<super::Listed<Release>>> {
+    fn hydrate(db: &impl DbAccess, ids: &[DbId]) -> anyhow::Result<Vec<super::Listed<Release>>> {
         let releases = lyra_db::graph::bulk_fetch_typed(db, ids.to_vec(), "Release")?;
         super::listed(db, ids, releases, super::index::Snapshot::release_available)
     }

@@ -177,13 +177,17 @@ async fn create_tag(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     validate_target_id(&request.target_id)?;
 
-    let mut db = STATE.db.write().await;
-    let user_db_id = principal.require(&db)?;
-    let tag = NewTag::parse(&request.tag, request.color.as_str())?;
-    let target_db_id = resolve_target(&*db, &request.target_id, || {
-        TagServiceError::NotTargetable.into()
-    })?;
-    let outcome = tag_service::create(&mut db, user_db_id, target_db_id, &tag)?;
+    let outcome = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let user_db_id = principal.require(db)?;
+            let tag = NewTag::parse(&request.tag, request.color.as_str())?;
+            let target_db_id = resolve_target(db, &request.target_id, || {
+                TagServiceError::NotTargetable.into()
+            })?;
+            Ok(tag_service::create(db, user_db_id, target_db_id, &tag)?)
+        })
+        .await?;
     match outcome {
         CreateResult::Created => Ok(StatusCode::CREATED),
         CreateResult::Reused => Ok(StatusCode::NO_CONTENT),
@@ -197,9 +201,10 @@ async fn list_tags(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     let page_request = query.page.resolve();
 
-    let db = STATE.db.read().await;
-    let user_db_id = principal.require(&db)?;
-    let tags = tag_service::list_for_user(&db, user_db_id)?;
+    let tags = STATE.db.read(|db| -> Result<_, AppError> {
+        let user_db_id = principal.require(db)?;
+        Ok(tag_service::list_for_user(db, user_db_id)?)
+    })?;
     Ok(Json(page_request.slice(tags).map(tag_to_response)))
 }
 
@@ -212,9 +217,10 @@ async fn get_tag(
         return Err(AppError::bad_request(format!("malformed tag id: {id}")));
     }
 
-    let db = STATE.db.read().await;
-    let user_db_id = principal.require(&db)?;
-    let tag = tag_service::get_by_public_id(&db, user_db_id, &id)?;
+    let tag = STATE.db.read(|db| -> Result<_, AppError> {
+        let user_db_id = principal.require(db)?;
+        Ok(tag_service::get_by_public_id(db, user_db_id, &id)?)
+    })?;
     Ok(Json(tag_to_response(tag)))
 }
 
@@ -229,10 +235,11 @@ async fn list_tag_targets(
     }
     let page_request = query.page.resolve();
 
-    let db = STATE.db.read().await;
-    let user_db_id = principal.require(&db)?;
-    let tag_db_id = tag_service::resolve_owned_tag_id(&db, user_db_id, &id)?;
-    let targets = tag_service::list_targets(&db, user_db_id, tag_db_id)?;
+    let targets = STATE.db.read(|db| -> Result<_, AppError> {
+        let user_db_id = principal.require(db)?;
+        let tag_db_id = tag_service::resolve_owned_tag_id(db, user_db_id, &id)?;
+        Ok(tag_service::list_targets(db, user_db_id, tag_db_id)?)
+    })?;
     Ok(Json(page_request.slice(targets)))
 }
 
@@ -246,13 +253,14 @@ async fn get_tag_target_state(
     }
     validate_target_id(&target_id)?;
 
-    let db = STATE.db.read().await;
-    let user_db_id = principal.require(&db)?;
-    let tag = tag_service::get_by_public_id(&db, user_db_id, &id)?;
-    let tagged = match lyra_db::lookup::find_node_id_by_id(&*db, &target_id)? {
-        Some(target_db_id) => tag_service::has_target(&db, user_db_id, target_db_id, &tag.tag)?,
-        None => false,
-    };
+    let tagged = STATE.db.read(|db| -> Result<_, AppError> {
+        let user_db_id = principal.require(db)?;
+        let tag = tag_service::get_by_public_id(db, user_db_id, &id)?;
+        Ok(match lyra_db::lookup::find_node_id_by_id(db, &target_id)? {
+            Some(target_db_id) => tag_service::has_target(db, user_db_id, target_db_id, &tag.tag)?,
+            None => false,
+        })
+    })?;
     Ok(Json(TargetStateResponse { tagged }))
 }
 
@@ -266,16 +274,20 @@ async fn update_tag(
         return Err(AppError::bad_request(format!("malformed tag id: {id}")));
     }
 
-    let mut db = STATE.db.write().await;
-    let user_db_id = principal.require(&db)?;
-    let tag_db_id = tag_service::resolve_owned_tag_id(&db, user_db_id, &id)?;
-    let tag = tag_service::update(
-        &mut db,
-        user_db_id,
-        tag_db_id,
-        request.tag.as_deref(),
-        request.color.map(TagColor::as_str),
-    )?;
+    let tag = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let user_db_id = principal.require(db)?;
+            let tag_db_id = tag_service::resolve_owned_tag_id(db, user_db_id, &id)?;
+            Ok(tag_service::update(
+                db,
+                user_db_id,
+                tag_db_id,
+                request.tag.as_deref(),
+                request.color.map(TagColor::as_str),
+            )?)
+        })
+        .await?;
     Ok(Json(tag_to_response(tag)))
 }
 
@@ -285,10 +297,14 @@ async fn delete_tag(headers: HeaderMap, Path(id): Path<String>) -> Result<Status
         return Err(AppError::bad_request(format!("malformed tag id: {id}")));
     }
 
-    let mut db = STATE.db.write().await;
-    let user_db_id = principal.require(&db)?;
-    let tag_db_id = tag_service::resolve_owned_tag_id(&db, user_db_id, &id)?;
-    tag_service::delete(&mut db, user_db_id, tag_db_id)?;
+    STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let user_db_id = principal.require(db)?;
+            let tag_db_id = tag_service::resolve_owned_tag_id(db, user_db_id, &id)?;
+            Ok(tag_service::delete(db, user_db_id, tag_db_id)?)
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -302,11 +318,21 @@ async fn delete_tag_target(
     }
     validate_target_id(&target_id)?;
 
-    let mut db = STATE.db.write().await;
-    let user_db_id = principal.require(&db)?;
-    let tag = tag_service::get_by_public_id(&db, user_db_id, &id)?;
-    let target_db_id = resolve_target(&*db, &target_id, || TagServiceError::NotTargetable.into())?;
-    tag_service::remove_target(&mut db, user_db_id, target_db_id, &tag.tag)?;
+    STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let user_db_id = principal.require(db)?;
+            let tag = tag_service::get_by_public_id(db, user_db_id, &id)?;
+            let target_db_id =
+                resolve_target(db, &target_id, || TagServiceError::NotTargetable.into())?;
+            Ok(tag_service::remove_target(
+                db,
+                user_db_id,
+                target_db_id,
+                &tag.tag,
+            )?)
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -511,26 +537,28 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("tags-pages")?)?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            let library = insert_library(&mut db, "Tag Pages", "/tmp/lyra-tags-pages")?;
-            for index in 0..5 {
-                let track = insert_track(&mut db, &format!("Tagged {index}"))?;
-                connect(&mut db, library, track)?;
-                tag_service::create(&mut db, user_db_id, track, &NewTag::parse("Mood", "blue")?)?;
-                let own = NewTag::parse(&format!("Tag {index}"), "blue")?;
-                tag_service::create(&mut db, user_db_id, track, &own)?;
-            }
-            user_db_id
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("tags-pages")?)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                let library = insert_library(db, "Tag Pages", "/tmp/lyra-tags-pages")?;
+                for index in 0..5 {
+                    let track = insert_track(db, &format!("Tagged {index}"))?;
+                    connect(db, library, track)?;
+                    tag_service::create(db, user_db_id, track, &NewTag::parse("Mood", "blue")?)?;
+                    let own = NewTag::parse(&format!("Tag {index}"), "blue")?;
+                    tag_service::create(db, user_db_id, track, &own)?;
+                }
+                Ok(user_db_id)
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         let auth = format!("Bearer {}", session.token);
@@ -551,27 +579,27 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
 
-        let (user_db_id, track_id, user_id) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("tags-route-admin")?,
-            )?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            let library = insert_library(&mut db, "Tags", "/tmp/lyra-tags-route")?;
-            let track = insert_track(&mut db, "Tagged Track")?;
-            connect(&mut db, library, track)?;
-            (
-                user_db_id,
-                lyra_db::lookup::find_id_by_db_id(&db, track)?.unwrap(),
-                lyra_db::lookup::find_id_by_db_id(&db, user_db_id)?.unwrap(),
-            )
-        };
+        let (user_db_id, track_id, user_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("tags-route-admin")?)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                let library = insert_library(db, "Tags", "/tmp/lyra-tags-route")?;
+                let track = insert_track(db, "Tagged Track")?;
+                connect(db, library, track)?;
+                Ok((
+                    user_db_id,
+                    lyra_db::lookup::find_id_by_db_id(db, track)?.unwrap(),
+                    lyra_db::lookup::find_id_by_db_id(db, user_db_id)?.unwrap(),
+                ))
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         let auth = format!("Bearer {}", session.token);
@@ -628,13 +656,12 @@ mod tests {
                 .0,
             StatusCode::NO_CONTENT,
         );
-        let tag_id = {
-            let db = STATE.db.read().await;
-            lyra_db::tags::list_for_user(&db, user_db_id)?
+        let tag_id = STATE.db.read(|db| -> anyhow::Result<_> {
+            Ok(lyra_db::tags::list_for_user(db, user_db_id)?
                 .pop()
                 .expect("tag created")
-                .id
-        };
+                .id)
+        })?;
 
         let state = |target: &str| format!("/{tag_id}/targets/{target}");
         for (target, tagged) in [
@@ -696,46 +723,46 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
 
-        let (owner, viewer, visible, visible_id, hidden_id, tag_id) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let owner = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("tags-route-owner")?,
-            )?;
-            let viewer = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("tags-route-viewer")?,
-            )?;
-            let visible_library =
-                insert_library(&mut db, "Visible", "/tmp/lyra-tags-route-visible")?;
-            let hidden_library = insert_library(&mut db, "Hidden", "/tmp/lyra-tags-route-hidden")?;
-            for user in [owner, viewer] {
-                lyra_db::libraries::grant_access(
-                    &mut *db,
-                    user,
-                    visible_library,
-                    lyra_db::libraries::AccessKind::ReadWrite,
+        let (owner, viewer, visible, visible_id, hidden_id, tag_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let owner =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("tags-route-owner")?)?;
+                let viewer = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("tags-route-viewer")?,
                 )?;
-            }
-            let visible = insert_track(&mut db, "Visible Track")?;
-            let hidden = insert_track(&mut db, "Hidden Track")?;
-            connect(&mut db, visible_library, visible)?;
-            connect(&mut db, hidden_library, hidden)?;
-            tag_service::create(&mut db, owner, visible, &NewTag::parse("Mood", "blue")?)?;
-            let tag_id = lyra_db::tags::list_for_user(&db, owner)?
-                .pop()
-                .expect("tag created")
-                .id;
-            (
-                owner,
-                viewer,
-                visible,
-                lyra_db::lookup::find_id_by_db_id(&db, visible)?.unwrap(),
-                lyra_db::lookup::find_id_by_db_id(&db, hidden)?.unwrap(),
-                tag_id,
-            )
-        };
+                let visible_library =
+                    insert_library(db, "Visible", "/tmp/lyra-tags-route-visible")?;
+                let hidden_library = insert_library(db, "Hidden", "/tmp/lyra-tags-route-hidden")?;
+                for user in [owner, viewer] {
+                    lyra_db::libraries::grant_access(
+                        db,
+                        user,
+                        visible_library,
+                        lyra_db::libraries::AccessKind::ReadWrite,
+                    )?;
+                }
+                let visible = insert_track(db, "Visible Track")?;
+                let hidden = insert_track(db, "Hidden Track")?;
+                connect(db, visible_library, visible)?;
+                connect(db, hidden_library, hidden)?;
+                tag_service::create(db, owner, visible, &NewTag::parse("Mood", "blue")?)?;
+                let tag_id = lyra_db::tags::list_for_user(db, owner)?
+                    .pop()
+                    .expect("tag created")
+                    .id;
+                Ok((
+                    owner,
+                    viewer,
+                    visible,
+                    lyra_db::lookup::find_id_by_db_id(db, visible)?.unwrap(),
+                    lyra_db::lookup::find_id_by_db_id(db, hidden)?.unwrap(),
+                    tag_id,
+                ))
+            })
+            .await?;
         let session = crate::services::testing::create_session(viewer, Default::default()).await?;
         let auth = format!("Bearer {}", session.token);
         let routes = me_tag_routes();
@@ -784,8 +811,11 @@ mod tests {
             StatusCode::CREATED,
         );
 
-        let db = STATE.db.read().await;
-        assert!(lyra_db::tags::has_target(&*db, owner, visible, "Mood")?);
+        assert!(
+            STATE
+                .db
+                .read(|db| lyra_db::tags::has_target(db, owner, visible, "Mood"))?
+        );
         Ok(())
     }
 }

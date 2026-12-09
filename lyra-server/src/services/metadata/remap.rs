@@ -6,13 +6,14 @@
 //! Remapping a missing track onto the track whose file it now is: the missing track keeps its
 //! identity and what users attached to it, and takes over the other's file and place.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::collections::HashSet;
 
-use agdb::{
-    DbAny,
-    DbAnyTransactionMut,
-    DbId,
-};
+use agdb::DbId;
 
 use super::layers::MANUAL_SOURCE_ID;
 use crate::services::{
@@ -37,6 +38,12 @@ pub(crate) enum RemapError {
     Internal(#[from] anyhow::Error),
 }
 
+impl From<agdb::DbError> for RemapError {
+    fn from(error: agdb::DbError) -> Self {
+        Self::Internal(error.into())
+    }
+}
+
 /// Remaps the unavailable track `missing_id` onto the available track `target_id`: the missing
 /// track takes over the target's file, its place on its release and in its chain, and its tags'
 /// metadata, keeping its own manual edits and filling them with the target's; favorites,
@@ -49,14 +56,13 @@ pub(crate) async fn remap(
     target_id: &str,
 ) -> Result<(), RemapError> {
     let _guard = library_mutation_guard().await;
-    let libraries = {
-        let db = STATE.db.read().await;
+    let libraries = STATE.db.read(|db| -> Result<_, RemapError> {
         let mut libraries = HashSet::new();
         for id in [missing_id, target_id] {
-            libraries.extend(libraries_of(&db, principal, id)?);
+            libraries.extend(libraries_of(db, principal, id)?);
         }
-        libraries
-    };
+        Ok(libraries)
+    })?;
     for library in &libraries {
         if library_has_active_run(library).await? {
             return Err(RemapError::Conflict(
@@ -65,36 +71,45 @@ pub(crate) async fn remap(
         }
     }
 
-    let hls_sweep = {
-        let mut db = STATE.db.write().await;
-        let missing = track_db_id(&db, missing_id)?;
-        let target = track_db_id(&db, target_id)?;
-        if missing == target {
-            return Err(RemapError::Conflict(
-                "a track can't be remapped onto itself".to_string(),
-            ));
-        }
-        if lyra_db::track_sources::track_available(&*db, missing)? {
-            return Err(RemapError::Conflict(format!(
-                "track {missing_id} can still play"
-            )));
-        }
-        if !lyra_db::track_sources::track_available(&*db, target)? {
-            return Err(RemapError::Conflict(format!(
-                "track {target_id} can't play"
-            )));
-        }
-        db.transaction_mut(|t| take_over(t, missing, target))?;
-        crate::services::covers::discard_listed_cover_files(&*db);
-        crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db)
-    };
+    STATE
+        .db
+        .write(|db| -> Result<(), RemapError> {
+            let missing = track_db_id(db, missing_id)?;
+            let target = track_db_id(db, target_id)?;
+            if missing == target {
+                return Err(RemapError::Conflict(
+                    "a track can't be remapped onto itself".to_string(),
+                ));
+            }
+            if lyra_db::track_sources::track_available(db, missing)? {
+                return Err(RemapError::Conflict(format!(
+                    "track {missing_id} can still play"
+                )));
+            }
+            if !lyra_db::track_sources::track_available(db, target)? {
+                return Err(RemapError::Conflict(format!(
+                    "track {target_id} can't play"
+                )));
+            }
+            take_over(db, missing, target)?;
+            Ok(())
+        })
+        .await?;
+    let hls_sweep = STATE.db.read(|db| {
+        crate::services::covers::discard_listed_cover_files(db);
+        crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(db)
+    });
     // Public HLS sessions serve without checking the database, so none may outlive the remap.
     hls_sweep.wait().await;
     Ok(())
 }
 
 /// The public ids of the libraries holding the track `id`, each one `principal` manages.
-fn libraries_of(db: &DbAny, principal: &Principal, id: &str) -> Result<Vec<String>, RemapError> {
+fn libraries_of(
+    db: &impl DbAccess,
+    principal: &Principal,
+    id: &str,
+) -> Result<Vec<String>, RemapError> {
     let track = track_db_id(db, id)?;
     crate::services::auth::access::require_entity_accessible(db, principal, track, || {
         RemapError::NotFound(id.to_string())
@@ -112,14 +127,14 @@ fn libraries_of(db: &DbAny, principal: &Principal, id: &str) -> Result<Vec<Strin
     Ok(libraries)
 }
 
-fn track_db_id(db: &DbAny, id: &str) -> Result<DbId, RemapError> {
+fn track_db_id(db: &impl DbAccess, id: &str) -> Result<DbId, RemapError> {
     lyra_db::lookup::find_node_id_by_id(db, id)?
         .filter(|track| lyra_db::graph::is_kind(db, *track, "Track").unwrap_or(false))
         .ok_or_else(|| RemapError::NotFound(id.to_string()))
 }
 
 /// `missing` takes `target`'s place and file, and `target` goes.
-fn take_over(t: &mut DbAnyTransactionMut<'_>, missing: DbId, target: DbId) -> anyhow::Result<()> {
+fn take_over(t: &mut impl DbAccessMut, missing: DbId, target: DbId) -> anyhow::Result<()> {
     use lyra_db::graph::{
         inbound_neighbor_ids,
         neighbor_ids,
@@ -160,24 +175,25 @@ fn take_over(t: &mut DbAnyTransactionMut<'_>, missing: DbId, target: DbId) -> an
     // The metadata: tags follow the file, manual edits the identity.
     for layer in lyra_db::metadata::layers::get_for_entity(t, missing)? {
         if layer.source_id != MANUAL_SOURCE_ID {
-            lyra_db::metadata::layers::remove_inside_tx(t, missing, &layer.source_id)?;
+            lyra_db::metadata::layers::remove(t, missing, &layer.source_id)?;
         }
     }
     super::cleanup::migrate_metadata(t, missing, target)?;
-    for external_id in lyra_db::external_ids::get_for_entity_inside_tx(t, target)? {
-        lyra_db::external_ids::merge_inside_tx(t, missing, &external_id)?;
+    for external_id in lyra_db::external_ids::get_for_entity(t, target)? {
+        lyra_db::external_ids::merge(t, missing, &external_id)?;
     }
 
     // What users attached to the target.
     super::folding::move_user_data(t, target, missing)?;
 
-    lyra_db::metadata::cascade_remove_entities_in_txn(t, &[target])?;
-    super::merging::apply_merged_metadata_to_entity_inside_tx(t, missing)?;
+    lyra_db::metadata::cascade_remove_entities(t, &[target])?;
+    super::merging::apply_merged_metadata_to_entity(t, missing)?;
     lyra_db::orphans::collect(t, left)
 }
 
 #[cfg(test)]
 mod tests {
+    use agdb::DbAny;
     use lyra_db::fixtures::{
         insert_listen,
         insert_track,

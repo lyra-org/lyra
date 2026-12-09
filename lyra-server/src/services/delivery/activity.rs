@@ -53,8 +53,8 @@ pub(crate) async fn is_playing() -> anyhow::Result<bool> {
         return Ok(true);
     }
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-    let db = STATE.db.read().await;
-    Ok(lyra_db::playback_sessions::get(&db)?.iter().any(|session| {
+    let sessions = STATE.db.read(|db| lyra_db::playback_sessions::get(db))?;
+    Ok(sessions.iter().any(|session| {
         matches!(
             session.state,
             PlaybackState::Playing | PlaybackState::Buffering
@@ -105,14 +105,14 @@ mod tests {
             live_until_ms: 0,
             created_at_ms: reported_at_ms,
         };
-        let session_db_id = {
-            let mut db = STATE.db.write().await;
-            let user = lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("player")?)?;
-            let track = lyra_db::fixtures::insert_track(&mut db, "Long")?;
-            db.transaction_mut(|t| {
-                crate::services::playback_sessions::insert_session(t, &mut session, track, user)
-            })?
-        };
+        let session_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user = lyra_db::users::create(db, &lyra_db::fixtures::test_user("player")?)?;
+                let track = lyra_db::fixtures::insert_track(db, "Long")?;
+                crate::services::playback_sessions::insert_session(db, &mut session, track, user)
+            })
+            .await?;
         assert!(
             is_playing().await?,
             "ten minutes unreported, a twenty-minute track still plays"
@@ -120,30 +120,30 @@ mod tests {
 
         session.db_id = Some(session_db_id);
         session.state = PlaybackState::Paused;
-        {
-            let mut db = STATE.db.write().await;
-            db.transaction_mut(|t| {
+        STATE
+            .db
+            .write(|db| {
                 crate::services::playback_sessions::update_session(
-                    t,
+                    db,
                     &mut session,
                     crate::services::playback_sessions::Reporter::Present,
                 )
-            })?;
-        }
+            })
+            .await?;
         assert!(!is_playing().await?, "a live paused session plays nothing");
 
         session.state = PlaybackState::Playing;
         session.duration_ms = Some(60_000);
-        {
-            let mut db = STATE.db.write().await;
-            db.transaction_mut(|t| {
+        STATE
+            .db
+            .write(|db| {
                 crate::services::playback_sessions::update_session(
-                    t,
+                    db,
                     &mut session,
                     crate::services::playback_sessions::Reporter::Present,
                 )
-            })?;
-        }
+            })
+            .await?;
         assert!(
             !is_playing().await?,
             "past its live window it no longer plays"

@@ -3,8 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use agdb::{
-    DbAny,
     DbElement,
     DbId,
     DbValue,
@@ -64,23 +65,21 @@ pub fn exists(db: &impl crate::DbAccess, node_id: DbId) -> anyhow::Result<bool> 
     Ok(metadata_entity_type(db, node_id)?.is_some())
 }
 
-pub fn set_locked(db: &mut DbAny, node_id: DbId, locked: bool) -> anyhow::Result<bool> {
-    db.transaction_mut(|t| -> anyhow::Result<bool> {
-        let result = t.exec(QueryBuilder::select().ids(node_id).query())?;
-        let Some(element) = result.elements.first() else {
-            return Ok(false);
-        };
-        let Some(_entity_type) = classify_element(element) else {
-            return Ok(false);
-        };
+pub fn set_locked(db: &mut impl DbAccessMut, node_id: DbId, locked: bool) -> anyhow::Result<bool> {
+    let result = db.exec(QueryBuilder::select().ids(node_id).query())?;
+    let Some(element) = result.elements.first() else {
+        return Ok(false);
+    };
+    let Some(_entity_type) = classify_element(element) else {
+        return Ok(false);
+    };
 
-        t.exec_mut(
-            QueryBuilder::insert()
-                .values([[("locked", locked).into()]])
-                .ids(node_id)
-                .query(),
-        )?;
+    db.exec_mut(
+        QueryBuilder::insert()
+            .values([[("locked", locked).into()]])
+            .ids(node_id)
+            .query(),
+    )?;
 
-        Ok(true)
-    })
+    Ok(true)
 }

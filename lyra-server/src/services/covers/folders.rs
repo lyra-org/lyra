@@ -14,10 +14,7 @@ use std::{
     },
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use anyhow::Result;
 use lyra_db::{
     DbAccess,
@@ -145,7 +142,7 @@ impl AudioFolders {
     /// no audio to go by, such as one outside the library, is no release's.
     pub(super) fn claim(
         &self,
-        db: &DbAny,
+        db: &impl DbAccess,
         dir: &Path,
         release_id: DbId,
         depth: FolderDepth,
@@ -169,7 +166,7 @@ impl AudioFolders {
 }
 
 struct ClaimWalk<'a> {
-    db: &'a DbAny,
+    db: &'a dyn lyra_db::DbAccess,
     release_id: DbId,
     depth: FolderDepth,
     found_audio: bool,
@@ -182,7 +179,7 @@ impl ClaimWalk<'_> {
             return Ok(false);
         };
         for file in &folder.files {
-            let releases = lyra_db::entries::release_ids(self.db, file.entry_id)?;
+            let releases = lyra_db::entries::release_ids(&self.db, file.entry_id)?;
             if releases.is_empty() && file.read {
                 continue;
             }

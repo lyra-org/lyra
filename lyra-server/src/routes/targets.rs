@@ -8,10 +8,7 @@
 
 use std::collections::HashMap;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use axum::http::HeaderMap;
 
 use crate::{
@@ -54,7 +51,11 @@ pub(super) async fn dense_lookup<T>(
     headers: &HeaderMap,
     submitted: Vec<String>,
     label: &str,
-    lookup: impl FnOnce(&DbAny, &Principal, &[DbId]) -> anyhow::Result<HashMap<DbId, T>>,
+    lookup: impl FnOnce(
+        &lyra_db::DbRead<'_, '_>,
+        &Principal,
+        &[DbId],
+    ) -> anyhow::Result<HashMap<DbId, T>>,
 ) -> Result<HashMap<String, Option<T>>, AppError> {
     let principal = require_authenticated(bearer_credential(headers)).await?;
     if submitted.len() > CHECK_TARGET_CAP {
@@ -64,15 +65,17 @@ pub(super) async fn dense_lookup<T>(
         )));
     }
 
-    let db = STATE.db.read().await;
     let mut values: HashMap<String, Option<T>> = submitted
         .into_iter()
         .map(|target_id| (target_id, None))
         .collect();
     let target_ids: Vec<&str> = values.keys().map(String::as_str).collect();
-    let resolved = lyra_db::lookup::find_node_ids_by_ids(&*db, &target_ids)?;
-    let target_db_ids: Vec<DbId> = resolved.values().copied().collect();
-    let mut found = lookup(&db, &principal, &target_db_ids)?;
+    let (resolved, mut found) = STATE.db.read(|db| -> Result<_, AppError> {
+        let resolved = lyra_db::lookup::find_node_ids_by_ids(db, &target_ids)?;
+        let target_db_ids: Vec<DbId> = resolved.values().copied().collect();
+        let found = lookup(db, &principal, &target_db_ids)?;
+        Ok((resolved, found))
+    })?;
     for (target_id, target_db_id) in resolved {
         if let Some(value) = found.remove(&target_db_id) {
             values.insert(target_id, Some(value));

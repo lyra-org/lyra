@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 #[cfg(feature = "docgen")]
 mod types;
 
@@ -105,11 +107,10 @@ impl EntitiesModule {
         id: String,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<Option<String>> {
-        let (db, viewer) = db.read().await?;
-        match ids::visible_db_id(&db, &viewer, &id)? {
-            Some(id) => ids::kind(&db, id),
+        db.read(|db, viewer| match ids::visible_db_id(db, &viewer, &id)? {
+            Some(id) => ids::kind(db, id),
             None => Ok(None),
-        }
+        })
     }
 
     #[harmony(
@@ -176,7 +177,7 @@ impl EntitiesModule {
 /// The node `library_id` names, which must be a library a restricted viewer sees; one it doesn't
 /// counts as none.
 fn visible_library(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     viewer: &crate::services::catalog::Viewer,
     library_id: &str,
 ) -> luau::runtime::Result<Option<agdb::DbId>> {
@@ -195,7 +196,7 @@ fn visible_library(
     }
 }
 
-/// Projects under one DB read, then resolves the `links` include after the lock is released.
+/// Projects under one DB read, then resolves the `links` include after it.
 /// Generators run on the calling VM, as its plugin sees the providers: during a reload the
 /// published runtime is another VM's.
 async fn project_with_links(
@@ -205,7 +206,7 @@ async fn project_with_links(
     includes: &[EntityInclude],
     library_id: Option<String>,
     project: impl FnOnce(
-        &agdb::DbAny,
+        &lyra_db::DbRead<'_, '_>,
         &crate::services::catalog::Viewer,
         Option<agdb::DbId>,
         &mut IdIncludes<'_>,
@@ -213,20 +214,19 @@ async fn project_with_links(
 ) -> luau::runtime::Result<Vec<EntityProjectionInfo>> {
     let calls = crate::plugins::executor::VmCalls::of(vm, context)?;
     let links = IdLinkResolver::new(&calls).await;
-    let (mut projections, targets) = {
-        let (db, viewer) = scoped.read().await?;
+    let (mut projections, targets) = scoped.read(|db, viewer| {
         let library_id = match library_id {
-            Some(library_id) => visible_library(&db, &viewer, &library_id)?,
+            Some(library_id) => visible_library(db, &viewer, &library_id)?,
             None => None,
         };
         let mut id_includes = IdIncludes::new(links.schemes(), includes);
-        let projections = project(&db, &viewer, library_id, &mut id_includes)?;
+        let projections = project(db, &viewer, library_id, &mut id_includes)?;
         let targets = id_includes
             .into_link_rows()
-            .map(|rows| links.targets(&db, &viewer, rows, library_id))
+            .map(|rows| links.targets(db, &viewer, rows, library_id))
             .transpose()?;
-        (projections, targets)
-    };
+        Ok((projections, targets))
+    })?;
     if let Some(targets) = targets {
         apply_id_links(&mut projections, &links.resolve(targets).await);
     }

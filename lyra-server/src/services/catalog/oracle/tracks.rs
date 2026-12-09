@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use super::*;
 use lyra_db::roots::{
     self,
@@ -11,7 +13,7 @@ use lyra_db::roots::{
 
 impl Old for Tracks {
     fn old_shuffle_units(
-        db: &DbAny,
+        db: &impl DbAccess,
         viewer: &Viewer,
         ids: &[DbId],
     ) -> anyhow::Result<HashMap<DbId, ShuffleUnit>> {
@@ -31,7 +33,7 @@ impl Old for Tracks {
     }
 
     fn old_candidates(
-        db: &DbAny,
+        db: &impl DbAccess,
         viewer: &Viewer,
         filter: &TrackFilter,
     ) -> Result<Vec<DbId>, CatalogError> {
@@ -123,7 +125,7 @@ impl Old for Tracks {
     }
 
     fn old_rows(
-        db: &DbAny,
+        db: &impl DbAccess,
         viewer: &Viewer,
         _filter: &TrackFilter,
         ids: Vec<DbId>,
@@ -260,7 +262,11 @@ fn track_fields(keys: &[TrackKey]) -> Vec<&'static str> {
 struct TrackReleases(HashMap<DbId, Vec<DbId>>);
 
 impl TrackReleases {
-    fn of(db: &DbAny, tracks: &[DbId], visible: &Option<HashSet<DbId>>) -> anyhow::Result<Self> {
+    fn of(
+        db: &impl DbAccess,
+        tracks: &[DbId],
+        visible: &Option<HashSet<DbId>>,
+    ) -> anyhow::Result<Self> {
         let mut releases = HashMap::new();
         for track in tracks {
             releases.insert(
@@ -303,7 +309,7 @@ impl TrackReleases {
 
 /// Each of `releases`' place in title order: its title's order key, then its date, undated
 /// last, then its id.
-fn title_places(db: &DbAny, releases: &[DbId]) -> anyhow::Result<HashMap<DbId, u64>> {
+fn title_places(db: &impl DbAccess, releases: &[DbId]) -> anyhow::Result<HashMap<DbId, u64>> {
     let fields = lyra_db::graph::select_fields(db, releases, &["release_title", "release_date"])?;
     let mut ordered = fields
         .iter()
@@ -324,6 +330,6 @@ fn title_places(db: &DbAny, releases: &[DbId]) -> anyhow::Result<HashMap<DbId, u
         .collect())
 }
 
-fn all_tracks(db: &DbAny) -> anyhow::Result<Vec<DbId>> {
+fn all_tracks(db: &impl DbAccess) -> anyhow::Result<Vec<DbId>> {
     roots::member_ids(db, Root::Tracks)
 }

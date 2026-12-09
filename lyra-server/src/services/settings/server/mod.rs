@@ -122,9 +122,11 @@ pub(crate) fn permission(key: &str) -> Option<lyra_db::Permission> {
 }
 
 /// The permissions resetting the stored settings takes: each stored setting's.
-pub(crate) fn stored_permissions(db: &mut agdb::DbAny) -> Result<Vec<lyra_db::Permission>> {
+pub(crate) fn stored_permissions(
+    db: &mut impl lyra_db::OutsideCatalogMut,
+) -> Result<Vec<lyra_db::Permission>> {
     lyra_db::settings::server::ensure(db)?;
-    Ok(lyra_db::settings::server::get_all_with(db)?
+    Ok(lyra_db::settings::server::get_all(db)?
         .iter()
         .filter_map(|entry| permission(&entry.key))
         .collect())
@@ -214,9 +216,9 @@ pub(crate) struct StoredSetting {
     pub(crate) value: serde_json::Value,
 }
 
-pub(crate) fn load_stored(db: &mut agdb::DbAny) -> Result<Vec<StoredSetting>> {
+pub(crate) fn load_stored(db: &mut impl lyra_db::OutsideCatalogMut) -> Result<Vec<StoredSetting>> {
     lyra_db::settings::server::ensure(db)?;
-    lyra_db::settings::server::get_all_with(db)?
+    lyra_db::settings::server::get_all(db)?
         .into_iter()
         .map(|entry| {
             let value = serde_json::from_str(&entry.value).with_context(|| {
@@ -232,14 +234,14 @@ pub(crate) fn load_stored(db: &mut agdb::DbAny) -> Result<Vec<StoredSetting>> {
 
 /// Removes every stored server setting and returns the keys removed. The
 /// parent node is kept (or created) so the next start reads an empty set.
-pub(crate) fn reset_stored(db: &mut agdb::DbAny) -> Result<Vec<String>> {
+pub(crate) fn reset_stored(db: &mut impl lyra_db::OutsideCatalogMut) -> Result<Vec<String>> {
     lyra_db::settings::server::ensure(db)?;
-    let mut keys: Vec<String> = lyra_db::settings::server::get_all_with(db)?
+    let mut keys: Vec<String> = lyra_db::settings::server::get_all(db)?
         .into_iter()
         .map(|entry| entry.key)
         .collect();
     keys.sort_unstable();
-    db.transaction_mut(|t| lyra_db::settings::server::clear_with(t))?;
+    lyra_db::settings::server::clear(db)?;
     Ok(keys)
 }
 
@@ -311,6 +313,7 @@ pub(crate) fn resolve(
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccess;
     use std::path::PathBuf;
 
     use agdb::DbId;
@@ -608,9 +611,9 @@ mod tests {
         Ok(())
     }
 
-    fn stored_parent(db: &agdb::DbAny) -> anyhow::Result<DbId> {
+    fn stored_parent(db: &impl DbAccess) -> anyhow::Result<DbId> {
         Ok(DbId::from(
-            lyra_db::settings::server::find_with(db)?
+            lyra_db::settings::server::find(db)?
                 .and_then(|node| node.db_id)
                 .expect("ensure creates the parent"),
         ))
@@ -622,13 +625,8 @@ mod tests {
         assert!(load_stored(&mut db)?.is_empty());
 
         let parent = stored_parent(&db)?;
-        lyra_db::settings::upsert_setting_with(
-            &mut db,
-            parent,
-            "auth.enabled".into(),
-            "false".into(),
-        )?;
-        lyra_db::settings::upsert_setting_with(
+        lyra_db::settings::upsert_setting(&mut db, parent, "auth.enabled".into(), "false".into())?;
+        lyra_db::settings::upsert_setting(
             &mut db,
             parent,
             "sync.interval_secs".into(),
@@ -655,12 +653,7 @@ mod tests {
         let mut db = lyra_db::test_db::new_test_db()?;
         load_stored(&mut db)?;
         let parent = stored_parent(&db)?;
-        lyra_db::settings::upsert_setting_with(
-            &mut db,
-            parent,
-            "auth.enabled".into(),
-            "nope".into(),
-        )?;
+        lyra_db::settings::upsert_setting(&mut db, parent, "auth.enabled".into(), "nope".into())?;
 
         let error = load_stored(&mut db).expect_err("malformed JSON should fail");
         assert!(error.to_string().contains("'auth.enabled'"));

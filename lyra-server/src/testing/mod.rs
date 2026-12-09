@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 mod fixture;
 mod harness;
 
@@ -26,7 +31,6 @@ use std::time::{
 };
 
 use agdb::{
-    DbAny,
     DbId,
     QueryBuilder,
 };
@@ -103,165 +107,162 @@ pub async fn prepare_fixture(
     library: &LibraryFixtureConfig,
     raw_tags: Vec<lyra_metadata::RawTrackTags>,
 ) -> anyhow::Result<PreparedFixture> {
-    let mut db = STATE.db.write().await;
-    let directory = library.directory.clone();
-    let path_key = lyra_db::libraries::path_key_for(&directory);
-    let created_library = db.transaction_mut(
-        |t| -> Result<lyra_db::Library, lyra_db::libraries::LibraryCreateError> {
-            lyra_db::libraries::create_system(
-                t,
-                lyra_db::libraries::LibraryInsert {
-                    id: nanoid(),
-                    name: "Harmony Test Library".to_string(),
-                    path: directory,
-                    path_key,
-                    language: library.language.clone(),
-                    country: library.country.clone(),
-                    follow_links: false,
-                },
-            )
-        },
-    )?;
-    let library_db_id = created_library
-        .db_id
-        .ok_or_else(|| anyhow::anyhow!("library insert missing db_id"))?;
+    STATE.db.write(|db| -> anyhow::Result<PreparedFixture> {
+        let directory = library.directory.clone();
+        let path_key = lyra_db::libraries::path_key_for(&directory);
+        let created_library = lyra_db::libraries::create_system(
+            db,
+            lyra_db::libraries::LibraryInsert {
+                id: nanoid(),
+                name: "Harmony Test Library".to_string(),
+                path: directory,
+                path_key,
+                language: library.language.clone(),
+                country: library.country.clone(),
+                follow_links: false,
+            },
+        )?;
+        let library_db_id = created_library
+            .db_id
+            .ok_or_else(|| anyhow::anyhow!("library insert missing db_id"))?;
 
-    // Grouped, normalized and ordered as a library scan parses them.
-    let mut path_to_entry: HashMap<PathBuf, (DbId, String)> = HashMap::new();
-    let mut tracks_by_entry: BTreeMap<DbId, Vec<services::metadata::TrackMetadata>> =
-        BTreeMap::new();
-    // A fixture's file paths are relative to its library, or absolute under it.
-    let processed = services::metadata::mapping::process_tags(
-        raw_tags
-            .into_iter()
-            .map(|raw| {
-                let folder = services::metadata::ingestion::source_dir_of(
-                    &library.directory,
-                    &library.directory.join(&raw.file_path),
-                );
-                (
-                    raw,
-                    Some(folder).filter(|folder| *folder != library.directory),
-                )
-            })
-            .collect(),
-    );
-    if !processed.rejected.is_empty() {
-        let rejected = processed
-            .rejected
-            .iter()
-            .map(|rejected| format!("{} (missing {:?})", rejected.file_path, rejected.missing))
-            .collect::<Vec<_>>();
-        anyhow::bail!(
-            "raw_tags rows a library scan would skip: {}",
-            rejected.join(", ")
+        // Grouped, normalized and ordered as a library scan parses them.
+        let mut path_to_entry: HashMap<PathBuf, (DbId, String)> = HashMap::new();
+        let mut tracks_by_entry: BTreeMap<DbId, Vec<services::metadata::TrackMetadata>> =
+            BTreeMap::new();
+        // A fixture's file paths are relative to its library, or absolute under it.
+        let processed = services::metadata::mapping::process_tags(
+            raw_tags
+                .into_iter()
+                .map(|raw| {
+                    let folder = services::metadata::ingestion::source_dir_of(
+                        &library.directory,
+                        &library.directory.join(&raw.file_path),
+                    );
+                    (
+                        raw,
+                        Some(folder).filter(|folder| *folder != library.directory),
+                    )
+                })
+                .collect(),
         );
-    }
-    for track in processed.tracks {
-        let file_path = PathBuf::from(
-            track
-                .file_path
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("processed track is missing file_path"))?,
-        );
-        let (entry_db_id, entry_public_id) = match path_to_entry.get(&file_path) {
-            Some(entry) => entry.clone(),
-            None => {
-                let entry = insert_file_entry(&mut db, library_db_id, &file_path)?;
-                path_to_entry.insert(file_path.clone(), entry.clone());
-                entry
-            }
-        };
-        // Most fixtures name files that don't exist; only real ones have a format to read.
-        let format = if file_path.is_file() {
-            services::metadata::read_source_format(&file_path)?
-        } else {
-            lyra_db::track_sources::SourceFormat::default()
-        };
-        tracks_by_entry.entry(entry_db_id).or_default().push(
-            services::metadata::embedded_track_metadata(
-                entry_db_id,
-                &entry_public_id,
-                format,
-                track,
-            ),
-        );
-    }
-    // Grouped as a sync groups the library's files, so fixtures coalesce as a scan would.
-    let entries = path_to_entry
-        .iter()
-        .map(|(path, (entry_db_id, _))| {
-            let mut entry = lyra_db::entries::get_by_id(&*db, *entry_db_id)?
-                .ok_or_else(|| anyhow::anyhow!("fixture entry missing"))?;
-            entry.full_path = library.directory.join(path);
-            Ok(entry)
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let mut tracks_by_dir: BTreeMap<(usize, PathBuf), Vec<services::metadata::TrackMetadata>> =
-        BTreeMap::new();
-    for (key, group) in services::metadata::ingestion::album_groups(&library.directory, entries)
-        .into_iter()
-        .enumerate()
-    {
-        for entry in &group.entries {
-            let Some(tracks) = entry.db_id.and_then(|id| tracks_by_entry.remove(&id)) else {
-                continue;
+        if !processed.rejected.is_empty() {
+            let rejected = processed
+                .rejected
+                .iter()
+                .map(|rejected| format!("{} (missing {:?})", rejected.file_path, rejected.missing))
+                .collect::<Vec<_>>();
+            anyhow::bail!(
+                "raw_tags rows a library scan would skip: {}",
+                rejected.join(", ")
+            );
+        }
+        for track in processed.tracks {
+            let file_path = PathBuf::from(
+                track
+                    .file_path
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("processed track is missing file_path"))?,
+            );
+            let (entry_db_id, entry_public_id) = match path_to_entry.get(&file_path) {
+                Some(entry) => entry.clone(),
+                None => {
+                    let entry = insert_file_entry(db, library_db_id, &file_path)?;
+                    path_to_entry.insert(file_path.clone(), entry.clone());
+                    entry
+                }
             };
-            tracks_by_dir
-                .entry((key, group.candidate_dir(&entry.full_path)))
-                .or_default()
-                .extend(tracks);
+            // Most fixtures name files that don't exist; only real ones have a format to read.
+            let format = if file_path.is_file() {
+                services::metadata::read_source_format(&file_path)?
+            } else {
+                lyra_db::track_sources::SourceFormat::default()
+            };
+            tracks_by_entry.entry(entry_db_id).or_default().push(
+                services::metadata::embedded_track_metadata(
+                    entry_db_id,
+                    &entry_public_id,
+                    format,
+                    track,
+                ),
+            );
         }
-    }
-    let parsed_groups = tracks_by_dir
-        .into_iter()
-        .map(|((coalesce_group_key, source_dir), mut metadata)| {
-            services::metadata::sort_track_metadata(&mut metadata);
-            services::metadata::ingestion::ParsedMetadataGroup {
-                coalesce_group_key,
-                source_dir,
-                metadata,
+        // Grouped as a sync groups the library's files, so fixtures coalesce as a scan would.
+        let entries = path_to_entry
+            .iter()
+            .map(|(path, (entry_db_id, _))| {
+                let mut entry = lyra_db::entries::get_by_id(&*db, *entry_db_id)?
+                    .ok_or_else(|| anyhow::anyhow!("fixture entry missing"))?;
+                entry.full_path = library.directory.join(path);
+                Ok(entry)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut tracks_by_dir: BTreeMap<(usize, PathBuf), Vec<services::metadata::TrackMetadata>> =
+            BTreeMap::new();
+        for (key, group) in services::metadata::ingestion::album_groups(&library.directory, entries)
+            .into_iter()
+            .enumerate()
+        {
+            for entry in &group.entries {
+                let Some(tracks) = entry.db_id.and_then(|id| tracks_by_entry.remove(&id)) else {
+                    continue;
+                };
+                tracks_by_dir
+                    .entry((key, group.candidate_dir(&entry.full_path)))
+                    .or_default()
+                    .extend(tracks);
             }
+        }
+        let parsed_groups = tracks_by_dir
+            .into_iter()
+            .map(|((coalesce_group_key, source_dir), mut metadata)| {
+                services::metadata::sort_track_metadata(&mut metadata);
+                services::metadata::ingestion::ParsedMetadataGroup {
+                    coalesce_group_key,
+                    source_dir,
+                    metadata,
+                }
+            })
+            .collect();
+        let mut coalesced = services::metadata::ingestion::coalesce_disc_groups(parsed_groups);
+        if coalesced.is_empty() {
+            anyhow::bail!("raw_tags produced no coalesced release groups");
+        }
+        if coalesced.len() != 1 {
+            anyhow::bail!(
+                "raw_tags produced {} release groups; lyra-harmony-test expects exactly one release context",
+                coalesced.len()
+            );
+        }
+        let metadata = coalesced.pop().expect("coalesced release group");
+
+        services::metadata::ingestion::apply_whole_read(db, library_db_id, metadata)?;
+
+        let mut track_db_ids = BTreeSet::new();
+        for &(entry_db_id, _) in path_to_entry.values() {
+            for track in lyra_db::tracks::get_by_entry(&*db, entry_db_id)? {
+                if let Some(track_db_id) = track.db_id {
+                    track_db_ids.insert(DbId::from(track_db_id));
+                }
+            }
+        }
+        let first_track_db_id = *track_db_ids
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("fixture ingestion produced no tracks"))?;
+        let mut releases = lyra_db::releases::get_by_track(&*db, first_track_db_id)?;
+        let release = releases
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("fixture ingestion produced no release"))?;
+        let release_db_id = release
+            .db_id
+            .ok_or_else(|| anyhow::anyhow!("fixture release missing db_id"))?;
+
+        Ok(PreparedFixture {
+            library_id: library_db_id.0,
+            release_id: DbId::from(release_db_id).0,
+            track_ids: track_db_ids.into_iter().map(|id| id.0).collect(),
         })
-        .collect();
-    let mut coalesced = services::metadata::ingestion::coalesce_disc_groups(parsed_groups);
-    if coalesced.is_empty() {
-        anyhow::bail!("raw_tags produced no coalesced release groups");
-    }
-    if coalesced.len() != 1 {
-        anyhow::bail!(
-            "raw_tags produced {} release groups; lyra-harmony-test expects exactly one release context",
-            coalesced.len()
-        );
-    }
-    let metadata = coalesced.pop().expect("coalesced release group");
-
-    services::metadata::ingestion::apply_whole_read(&mut db, library_db_id, metadata)?;
-
-    let mut track_db_ids = BTreeSet::new();
-    for &(entry_db_id, _) in path_to_entry.values() {
-        for track in lyra_db::tracks::get_by_entry(&db, entry_db_id)? {
-            if let Some(track_db_id) = track.db_id {
-                track_db_ids.insert(DbId::from(track_db_id));
-            }
-        }
-    }
-    let first_track_db_id = *track_db_ids
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("fixture ingestion produced no tracks"))?;
-    let mut releases = lyra_db::releases::get_by_track(&db, first_track_db_id)?;
-    let release = releases
-        .pop()
-        .ok_or_else(|| anyhow::anyhow!("fixture ingestion produced no release"))?;
-    let release_db_id = release
-        .db_id
-        .ok_or_else(|| anyhow::anyhow!("fixture release missing db_id"))?;
-
-    Ok(PreparedFixture {
-        library_id: library_db_id.0,
-        release_id: DbId::from(release_db_id).0,
-        track_ids: track_db_ids.into_iter().map(|id| id.0).collect(),
-    })
+    }).await
 }
 
 /// The plugin with the nearest manifest at or above the test path.
@@ -413,11 +414,16 @@ pub async fn exec_plugins(
     crate::plugins::STATE.publish_runtime(&crate::services::STATE.generation(), runtime.clone());
     runtime.exec_all().await?;
 
-    let mut db = STATE.db.write().await;
-    for mut provider in lyra_db::providers::get(&db)? {
-        provider.enabled = provider.provider_id == plugin.id();
-        lyra_db::providers::upsert(&mut db, &provider)?;
-    }
+    STATE
+        .db
+        .write(|db| -> anyhow::Result<()> {
+            for mut provider in lyra_db::providers::get(&*db)? {
+                provider.enabled = provider.provider_id == plugin.id();
+                lyra_db::providers::upsert(db, &provider)?;
+            }
+            Ok(())
+        })
+        .await?;
 
     Ok(isolated)
 }
@@ -466,31 +472,33 @@ pub async fn run_luau_plugin_test_file(
         services::testing::publish_config(config);
     }
 
-    let (run_as, seeded) = {
-        let mut db = STATE.db.write().await;
-        let (run_as, seeded) = match fixture {
-            Some(fixture) => {
-                let (seeded, run_as) = fixture
-                    .seed(&mut db)
-                    .with_context(|| format!("seed fixture for {}", test_path.display()))?;
-                (run_as, Some(seeded))
-            }
-            None => (None, None),
-        };
-        let user_db_id = match run_as {
-            Some(user_db_id) => user_db_id,
-            None => {
-                let user = lyra_db::users::User {
-                    db_id: None,
-                    id: nanoid(),
-                    username: LUAU_TEST_USERNAME.to_string(),
-                    password: String::new(),
-                };
-                lyra_db::users::create(&mut db, &user)?
-            }
-        };
-        (user_db_id, seeded)
-    };
+    let (run_as, seeded) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let (run_as, seeded) = match fixture {
+                Some(fixture) => {
+                    let (seeded, run_as) = fixture
+                        .seed(db)
+                        .with_context(|| format!("seed fixture for {}", test_path.display()))?;
+                    (run_as, Some(seeded))
+                }
+                None => (None, None),
+            };
+            let user_db_id = match run_as {
+                Some(user_db_id) => user_db_id,
+                None => {
+                    let user = lyra_db::users::User {
+                        db_id: None,
+                        id: nanoid(),
+                        username: LUAU_TEST_USERNAME.to_string(),
+                        password: String::new(),
+                    };
+                    lyra_db::users::create(db, &user)?
+                }
+            };
+            Ok((user_db_id, seeded))
+        })
+        .await?;
     let auth = services::testing::session_auth(run_as).await?;
 
     let isolated = TempPluginsDir::new(plugin)?;
@@ -597,7 +605,9 @@ pub async fn run_luau_plugin_test_file(
 
 pub async fn refresh_release(release_id: i64) -> anyhow::Result<()> {
     let db_id = DbId(release_id);
-    let public_id = lyra_db::lookup::find_id_by_db_id(&*STATE.db.read().await, db_id)?
+    let public_id = STATE
+        .db
+        .read(|db| lyra_db::lookup::find_id_by_db_id(db, db_id))?
         .context("release has no public id")?;
     services::providers::refresh_entity_metadata(
         &services::plugin_dispatch::Published::interactive(),
@@ -623,61 +633,61 @@ pub async fn sync_provider(provider_id: &str) -> anyhow::Result<()> {
 }
 
 pub async fn snapshot_fixture(prepared: &PreparedFixture) -> anyhow::Result<FixtureSnapshot> {
-    let db = STATE.db.read().await;
     let track_ids: Vec<DbId> = prepared.track_ids.iter().copied().map(DbId).collect();
-
-    let mut release_ids = BTreeSet::new();
-    for track_id in &track_ids {
-        for release in lyra_db::releases::get_by_track(&db, *track_id)? {
-            if let Some(release_id) = release.db_id {
-                release_ids.insert(DbId::from(release_id));
+    STATE.db.read(|db| -> anyhow::Result<FixtureSnapshot> {
+        let mut release_ids = BTreeSet::new();
+        for track_id in &track_ids {
+            for release in lyra_db::releases::get_by_track(&db, *track_id)? {
+                if let Some(release_id) = release.db_id {
+                    release_ids.insert(DbId::from(release_id));
+                }
             }
         }
-    }
 
-    let release = match release_ids.iter().next().copied() {
-        Some(release_id) => Some(snapshot_release(&db, release_id)?),
-        None => None,
-    };
+        let release = match release_ids.iter().next().copied() {
+            Some(release_id) => Some(snapshot_release(&db, release_id)?),
+            None => None,
+        };
 
-    let mut artist_ids = BTreeSet::new();
-    if let Some(release_id) = release_ids.iter().next().copied() {
-        for artist in lyra_db::artists::get(&db, release_id)? {
-            if let Some(artist_id) = artist.db_id {
-                artist_ids.insert(DbId::from(artist_id));
+        let mut artist_ids = BTreeSet::new();
+        if let Some(release_id) = release_ids.iter().next().copied() {
+            for artist in lyra_db::artists::get(&db, release_id)? {
+                if let Some(artist_id) = artist.db_id {
+                    artist_ids.insert(DbId::from(artist_id));
+                }
             }
         }
-    }
-    for track_id in &track_ids {
-        for artist in lyra_db::artists::get(&db, *track_id)? {
-            if let Some(artist_id) = artist.db_id {
-                artist_ids.insert(DbId::from(artist_id));
+        for track_id in &track_ids {
+            for artist in lyra_db::artists::get(&db, *track_id)? {
+                if let Some(artist_id) = artist.db_id {
+                    artist_ids.insert(DbId::from(artist_id));
+                }
             }
         }
-    }
 
-    let mut artists_snapshot: Vec<EntitySnapshot> = artist_ids
-        .into_iter()
-        .map(|artist_id| snapshot_artist(&db, artist_id))
-        .collect::<anyhow::Result<_>>()?;
-    artists_snapshot.sort_by_key(|a| a.node_id);
+        let mut artists_snapshot: Vec<EntitySnapshot> = artist_ids
+            .into_iter()
+            .map(|artist_id| snapshot_artist(&db, artist_id))
+            .collect::<anyhow::Result<_>>()?;
+        artists_snapshot.sort_by_key(|a| a.node_id);
 
-    let mut tracks: Vec<EntitySnapshot> = track_ids
-        .into_iter()
-        .filter(|track_id| matches!(lyra_db::tracks::get_by_id(&db, *track_id), Ok(Some(_))))
-        .map(|track_id| snapshot_track(&db, track_id))
-        .collect::<anyhow::Result<_>>()?;
-    tracks.sort_by_key(|a| a.node_id);
+        let mut tracks: Vec<EntitySnapshot> = track_ids
+            .into_iter()
+            .filter(|track_id| matches!(lyra_db::tracks::get_by_id(&db, *track_id), Ok(Some(_))))
+            .map(|track_id| snapshot_track(&db, track_id))
+            .collect::<anyhow::Result<_>>()?;
+        tracks.sort_by_key(|a| a.node_id);
 
-    Ok(FixtureSnapshot {
-        release,
-        artists: artists_snapshot,
-        tracks,
+        Ok(FixtureSnapshot {
+            release,
+            artists: artists_snapshot,
+            tracks,
+        })
     })
 }
 
 fn insert_file_entry(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     library_db_id: DbId,
     full_path: &Path,
 ) -> anyhow::Result<(DbId, String)> {
@@ -719,25 +729,25 @@ fn insert_file_entry(
     Ok((entry_db_id, entry.id))
 }
 
-fn snapshot_release(db: &DbAny, release_db_id: DbId) -> anyhow::Result<EntitySnapshot> {
+fn snapshot_release(db: &impl DbAccess, release_db_id: DbId) -> anyhow::Result<EntitySnapshot> {
     let release = lyra_db::releases::get_by_id(db, release_db_id)?
         .with_context(|| format!("release {} disappeared during snapshot", release_db_id.0))?;
     snapshot_entity(db, release_db_id, &release)
 }
 
-fn snapshot_artist(db: &DbAny, artist_db_id: DbId) -> anyhow::Result<EntitySnapshot> {
+fn snapshot_artist(db: &impl DbAccess, artist_db_id: DbId) -> anyhow::Result<EntitySnapshot> {
     let artist = lyra_db::artists::get_by_id(db, artist_db_id)?
         .with_context(|| format!("artist {} disappeared during snapshot", artist_db_id.0))?;
     snapshot_entity(db, artist_db_id, &artist)
 }
 
-fn snapshot_track(db: &DbAny, track_db_id: DbId) -> anyhow::Result<EntitySnapshot> {
+fn snapshot_track(db: &impl DbAccess, track_db_id: DbId) -> anyhow::Result<EntitySnapshot> {
     let track = lyra_db::tracks::get_by_id(db, track_db_id)?
         .with_context(|| format!("track {} disappeared during snapshot", track_db_id.0))?;
     snapshot_entity(db, track_db_id, &track)
 }
 
-fn snapshot_credits(db: &DbAny, owner_id: DbId) -> anyhow::Result<Vec<CreditSnapshot>> {
+fn snapshot_credits(db: &impl DbAccess, owner_id: DbId) -> anyhow::Result<Vec<CreditSnapshot>> {
     let mut snapshots = Vec::new();
     for link in lyra_db::credits::links_for_owner(db, owner_id)? {
         let credit_artist_ids = external_ids_map(db, link.artist_id)?;
@@ -765,7 +775,7 @@ fn snapshot_credits(db: &DbAny, owner_id: DbId) -> anyhow::Result<Vec<CreditSnap
 }
 
 fn snapshot_entity<T: Serialize>(
-    db: &DbAny,
+    db: &impl DbAccess,
     node_id: DbId,
     entity: &T,
 ) -> anyhow::Result<EntitySnapshot> {
@@ -789,7 +799,7 @@ fn serialize_fields<T: Serialize>(
     Ok(fields)
 }
 
-fn external_ids_map(db: &DbAny, node_id: DbId) -> anyhow::Result<BTreeMap<String, String>> {
+fn external_ids_map(db: &impl DbAccess, node_id: DbId) -> anyhow::Result<BTreeMap<String, String>> {
     let mut ids = BTreeMap::new();
     for external_id in lyra_db::external_ids::get_for_entity(db, node_id)? {
         ids.insert(external_id.id_type, external_id.id_value);
@@ -798,7 +808,7 @@ fn external_ids_map(db: &DbAny, node_id: DbId) -> anyhow::Result<BTreeMap<String
 }
 
 fn merged_provider_fields(
-    db: &DbAny,
+    db: &impl DbAccess,
     node_id: DbId,
 ) -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
     let layers = lyra_db::metadata::layers::get_for_entity(db, node_id)?;
@@ -934,8 +944,9 @@ mod tests {
         )
         .await?;
 
-        let db = STATE.db.read().await;
-        let names: Vec<String> = lyra_db::artists::get(&db, DbId(prepared.release_id))?
+        let names: Vec<String> = STATE
+            .db
+            .read(|db| lyra_db::artists::get(db, DbId(prepared.release_id)))?
             .into_iter()
             .map(|artist| artist.artist_name)
             .collect();
@@ -990,11 +1001,11 @@ mod tests {
             ],
         )
         .await?;
-        let db = STATE.db.read().await;
-        let release =
-            lyra_db::releases::get_by_id(&*db, DbId(prepared.release_id))?.context("release")?;
+        let release = STATE
+            .db
+            .read(|db| lyra_db::releases::get_by_id(db, DbId(prepared.release_id)))?
+            .context("release")?;
         assert_eq!(release.release_title, "Covers");
-        drop(db);
         drop(_guard);
 
         let _guard = initialize_runtime(&config).await?;

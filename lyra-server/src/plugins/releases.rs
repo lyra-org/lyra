@@ -181,7 +181,10 @@ impl ReleasesModule {
         ids: UniqueIds,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        catalog::keyed_table(&db, ids.0, lookups::get::<Releases>).await
+        catalog::keyed_table(&db, ids.0, |db, viewer, ids| {
+            lookups::get::<Releases>(db, viewer, ids)
+        })
+        .await
     }
 
     #[harmony(
@@ -195,26 +198,27 @@ impl ReleasesModule {
     ) -> luau::runtime::Result<luau::ReturnValues> {
         let mut request = query.0;
         scopes.check(&request.query)?;
-        let (db, viewer) = db.read().await?;
-        request.resolve_ids(&db)?;
-        let page =
-            services::catalog::page(&db, &viewer, &request.query, request.offset, request.limit)
-                .and_then(|page| {
-                    catalog::counted(
-                        &db,
-                        &viewer,
-                        &request.query,
-                        page,
-                        &[
-                            ("track_count", ReleaseKey::TrackCount),
-                            ("total_duration", ReleaseKey::TotalDuration),
-                        ],
-                        |release| release.db_id.clone().map(DbId::from),
-                        |release| release,
-                    )
-                })
-                .map_err(catalog::error)?;
-        catalog::page_table(page)?.into_luau_return()
+        db.read(|db, viewer| {
+            request.resolve_ids(db)?;
+            let page =
+                services::catalog::page(db, &viewer, &request.query, request.offset, request.limit)
+                    .and_then(|page| {
+                        catalog::counted(
+                            db,
+                            &viewer,
+                            &request.query,
+                            page,
+                            &[
+                                ("track_count", ReleaseKey::TrackCount),
+                                ("total_duration", ReleaseKey::TotalDuration),
+                            ],
+                            |release| release.db_id.clone().map(DbId::from),
+                            |release| release,
+                        )
+                    })
+                    .map_err(catalog::error)?;
+            catalog::page_table(page)?.into_luau_return()
+        })
     }
 
     #[harmony(
@@ -249,7 +253,10 @@ impl ReleasesModule {
         track_ids: UniqueIds,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        catalog::keyed_table(&db, track_ids.0, lookups::releases_by_track).await
+        catalog::keyed_table(&db, track_ids.0, |db, viewer, ids| {
+            lookups::releases_by_track(db, viewer, ids)
+        })
+        .await
     }
 
     #[harmony(
@@ -260,7 +267,10 @@ impl ReleasesModule {
         genre_ids: UniqueIds,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        catalog::keyed_table(&db, genre_ids.0, lookups::releases_by_genre).await
+        catalog::keyed_table(&db, genre_ids.0, |db, viewer, ids| {
+            lookups::releases_by_genre(db, viewer, ids)
+        })
+        .await
     }
 
     #[harmony(
@@ -293,14 +303,17 @@ impl ReleasesModule {
     ) -> luau::runtime::Result<luau::Value> {
         crate::services::auth::require_permission(&principal, lyra_db::Permission::ManageMetadata)
             .map_err(crate::plugins::errors::auth_error)?;
-        let mut db = db.write().await;
-        let release_db_id =
-            ids::visible_to(&db, &principal, &release_id, "Release")?.ok_or_else(|| {
-                crate::plugins::runtime_error(format!("release not found: {release_id}"))
-            })?;
-        let chains = chain_service::replace(&mut db, &principal, release_db_id, &chains.0)
-            .map_err(crate::plugins::runtime_error)?;
-        harmony_luau::serializable_to_luau_owned(chains)
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let release_db_id = ids::visible_to(db, &principal, &release_id, "Release")?
+                    .ok_or_else(|| {
+                        crate::plugins::runtime_error(format!("release not found: {release_id}"))
+                    })?;
+                let chains = chain_service::replace(db, &principal, release_db_id, &chains.0)
+                    .map_err(crate::plugins::runtime_error)?;
+                Ok(harmony_luau::serializable_to_luau_owned(chains)?)
+            })
+            .await?)
     }
 
     #[harmony(
@@ -328,7 +341,7 @@ impl ReleasesModule {
         let calls = crate::plugins::executor::VmCalls::of(vm, context)?;
 
         Ok(luau::ScheduledFuture::new(async move {
-            let Some(release_db_id) = ids::db_id(&*db.read().await, &release_id)? else {
+            let Some(release_db_id) = db.read(|db| ids::db_id(db, &release_id))? else {
                 return Ok(luau::Value::Nil);
             };
             let options =
@@ -338,7 +351,7 @@ impl ReleasesModule {
             else {
                 return Ok(luau::Value::Nil);
             };
-            let availability = services::catalog::Availability::of(&*db.read().await)?;
+            let availability = db.read(|db| services::catalog::Availability::of(db))?;
             let releases = releases
                 .into_iter()
                 .map(|release| services::catalog::Listed {

@@ -3,10 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use crate::nanoid;
 use agdb::{
     CountComparison,
-    DbAny,
     DbElement,
     DbError,
     DbId,
@@ -508,7 +509,7 @@ fn slot_of(db: &impl DbAccess, row: &Lyrics) -> anyhow::Result<Option<Slot>> {
 
 /// Moves `from`'s lyrics rows onto `to` for the slots `to` has none of; `to` keeps its own, and
 /// the rows of `from` it already has a slot for stay with `from`.
-pub fn retarget_missing(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<()> {
+pub fn retarget_missing(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow::Result<()> {
     let mut taken = std::collections::HashSet::new();
     for row in track_rows(db, to)? {
         taken.extend(slot_of(db, &row)?);
@@ -779,7 +780,7 @@ fn edge_u32(edge: &DbElement, key: &str) -> Option<u32> {
 /// Stamps `kind = Provider`. One active row is retained per `(track, provider)`;
 /// a changed upstream ID replaces the existing row in place.
 pub fn upsert_from_plugin(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     track_id: DbId,
     input: LyricsInput,
     provider_lyrics_id: String,
@@ -791,52 +792,46 @@ pub fn upsert_from_plugin(
         "lyrics id cannot be empty"
     );
     crate::providers::validate_provider_id(provider_id)?;
-    db.transaction_mut(|t| -> anyhow::Result<DbId> {
-        upsert_inner(
-            t,
-            track_id,
-            input,
-            LyricsIdentity::Provider {
-                provider_lyrics_id,
-                provider_id,
-            },
-            max_ts_ms,
-        )
-    })
+    upsert_inner(
+        db,
+        track_id,
+        input,
+        LyricsIdentity::Provider {
+            provider_lyrics_id,
+            provider_id,
+        },
+        max_ts_ms,
+    )
 }
 
 pub fn upsert_personal(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     track_id: DbId,
     input: LyricsInput,
     owner_db_id: DbId,
     max_ts_ms: Option<u64>,
 ) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| -> anyhow::Result<DbId> {
-        anyhow::ensure!(
-            super::users::get_by_id(t, owner_db_id)?.is_some(),
-            "personal lyrics owner {} is not a user",
-            owner_db_id.0
-        );
-        upsert_inner(
-            t,
-            track_id,
-            input,
-            LyricsIdentity::Personal { owner_db_id },
-            max_ts_ms,
-        )
-    })
+    anyhow::ensure!(
+        super::users::get_by_id(db, owner_db_id)?.is_some(),
+        "personal lyrics owner {} is not a user",
+        owner_db_id.0
+    );
+    upsert_inner(
+        db,
+        track_id,
+        input,
+        LyricsIdentity::Personal { owner_db_id },
+        max_ts_ms,
+    )
 }
 
 pub fn upsert_shared(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     track_id: DbId,
     input: LyricsInput,
     max_ts_ms: Option<u64>,
 ) -> anyhow::Result<DbId> {
-    db.transaction_mut(|t| -> anyhow::Result<DbId> {
-        upsert_inner(t, track_id, input, LyricsIdentity::Shared, max_ts_ms)
-    })
+    upsert_inner(db, track_id, input, LyricsIdentity::Shared, max_ts_ms)
 }
 
 enum LyricsIdentity<'a> {
@@ -856,7 +851,7 @@ enum LyricsIdentity<'a> {
 }
 
 fn upsert_inner(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     track_id: DbId,
     input: LyricsInput,
     identity: LyricsIdentity<'_>,
@@ -868,7 +863,7 @@ fn upsert_inner(
 
 /// Writes a row of `track_id`, or for a local identity of its track source, from validated input.
 fn write_row(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     track_id: DbId,
     mut input: LyricsInput,
     identity: LyricsIdentity<'_>,
@@ -1035,7 +1030,7 @@ enum Parent {
 }
 
 fn link(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     from: DbId,
     lyrics_db_id: DbId,
     key: Option<&str>,
@@ -1049,7 +1044,7 @@ fn link(
 }
 
 fn insert_children(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     lyrics_db_id: DbId,
     lines: &[LineInput],
 ) -> anyhow::Result<()> {
@@ -1105,7 +1100,7 @@ fn insert_children(
     Ok(())
 }
 
-fn remove_children(db: &mut impl DbAccess, lyrics_db_id: DbId) -> anyhow::Result<()> {
+fn remove_children(db: &mut impl DbAccessMut, lyrics_db_id: DbId) -> anyhow::Result<()> {
     // Graph walk: Lyrics -[edge]-> LyricLine -[edge]-> LyricWord, so lines
     // sit at distance 2 and words at distance 4 from the Lyrics node.
     let line_ids: Vec<DbId> = db
@@ -1154,32 +1149,32 @@ fn remove_children(db: &mut impl DbAccess, lyrics_db_id: DbId) -> anyhow::Result
 }
 
 #[cfg(test)]
-pub(crate) fn delete_by_db_id(db: &mut DbAny, lyrics_db_id: DbId) -> anyhow::Result<()> {
-    db.transaction_mut(|t| remove_row(t, lyrics_db_id))
+pub(crate) fn delete_by_db_id(db: &mut impl DbAccessMut, lyrics_db_id: DbId) -> anyhow::Result<()> {
+    remove_row(db, lyrics_db_id)
 }
 
-pub fn delete_personal(db: &mut DbAny, track_id: DbId, owner_db_id: DbId) -> anyhow::Result<bool> {
-    db.transaction_mut(|t| -> anyhow::Result<bool> {
-        let Some(row) = find_personal(t, track_id, owner_db_id)? else {
-            return Ok(false);
-        };
-        remove_row(t, node_id(&row)?)?;
-        Ok(true)
-    })
+pub fn delete_personal(
+    db: &mut impl DbAccessMut,
+    track_id: DbId,
+    owner_db_id: DbId,
+) -> anyhow::Result<bool> {
+    let Some(row) = find_personal(db, track_id, owner_db_id)? else {
+        return Ok(false);
+    };
+    remove_row(db, node_id(&row)?)?;
+    Ok(true)
 }
 
-pub fn delete_shared(db: &mut DbAny, track_id: DbId) -> anyhow::Result<bool> {
-    db.transaction_mut(|t| -> anyhow::Result<bool> {
-        let Some(row) = find_shared(t, track_id)? else {
-            return Ok(false);
-        };
-        remove_row(t, node_id(&row)?)?;
-        Ok(true)
-    })
+pub fn delete_shared(db: &mut impl DbAccessMut, track_id: DbId) -> anyhow::Result<bool> {
+    let Some(row) = find_shared(db, track_id)? else {
+        return Ok(false);
+    };
+    remove_row(db, node_id(&row)?)?;
+    Ok(true)
 }
 
-pub(crate) fn delete_personal_for_owner_in_txn(
-    db: &mut impl DbAccess,
+pub(crate) fn delete_personal_for_owner(
+    db: &mut impl DbAccessMut,
     owner_db_id: DbId,
 ) -> anyhow::Result<()> {
     let lyrics_ids: Vec<DbId> = db
@@ -1208,10 +1203,7 @@ pub(crate) fn delete_personal_for_owner_in_txn(
 }
 
 /// Removes the rows hanging off the track, every kind but local, and returns whether it had any.
-pub(crate) fn delete_for_track_in_txn(
-    db: &mut impl DbAccess,
-    track_id: DbId,
-) -> anyhow::Result<bool> {
+pub fn delete_for_track(db: &mut impl DbAccessMut, track_id: DbId) -> anyhow::Result<bool> {
     if !is_track(db, track_id)? {
         return Ok(false);
     }
@@ -1238,12 +1230,7 @@ pub(crate) fn delete_for_track_in_txn(
     Ok(any)
 }
 
-/// [`delete_for_track_in_txn`] in a transaction of its own.
-pub fn delete_for_track(db: &mut DbAny, track_id: DbId) -> anyhow::Result<bool> {
-    db.transaction_mut(|t| -> anyhow::Result<bool> { delete_for_track_in_txn(t, track_id) })
-}
-
-fn remove_row(db: &mut impl DbAccess, lyrics_db_id: DbId) -> anyhow::Result<()> {
+fn remove_row(db: &mut impl DbAccessMut, lyrics_db_id: DbId) -> anyhow::Result<()> {
     remove_children(db, lyrics_db_id)?;
     db.exec_mut(QueryBuilder::remove().ids(lyrics_db_id).query())?;
     Ok(())
@@ -1263,7 +1250,7 @@ pub struct RejectedRow {
 /// doesn't, or whose language is invalid, is left out, and the row stored in its language stays.
 /// With `prune_missing`, a stored row in a language no row gave goes.
 pub fn sync_local(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     source_id: DbId,
     origin: LocalOrigin,
     rows: Vec<LyricsInput>,
@@ -1313,7 +1300,10 @@ pub fn sync_local(
 
 /// Removes the elements `ids`, raw, with the local rows of the track sources among them, which
 /// nothing would reach once their source is gone. Every removal of track sources goes through it.
-pub(crate) fn remove_with_local_rows(db: &mut impl DbAccess, ids: &[DbId]) -> anyhow::Result<()> {
+pub(crate) fn remove_with_local_rows(
+    db: &mut impl DbAccessMut,
+    ids: &[DbId],
+) -> anyhow::Result<()> {
     for source_id in super::graph::existing_ids(db, ids, "TrackSource")? {
         for row in local_for_source(db, source_id)? {
             remove_row(db, node_id(&row)?)?;
@@ -1336,6 +1326,7 @@ fn node_id(row: &Lyrics) -> anyhow::Result<DbId> {
 
 #[cfg(test)]
 mod tests {
+    use agdb::DbAny;
     use std::ops::{
         Deref,
         DerefMut,
@@ -1386,7 +1377,7 @@ mod tests {
     }
 
     fn upsert_from_plugin(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         track_id: DbId,
         input: TestPluginInput,
         max_ts_ms: Option<u64>,
@@ -2282,7 +2273,10 @@ mod tests {
 
     /// A track playing a file of a library through one source, as `(library, track, entry,
     /// source)`.
-    fn sourced_track(db: &mut DbAny, name: &str) -> anyhow::Result<(DbId, DbId, DbId, DbId)> {
+    fn sourced_track(
+        db: &mut impl DbAccessMut,
+        name: &str,
+    ) -> anyhow::Result<(DbId, DbId, DbId, DbId)> {
         let library = test_db::insert_library(db, "Music", "/music")?;
         let track = crate::fixtures::insert_track(db, name)?;
         let entry = crate::fixtures::insert_file_entry(db, library, name)?;
@@ -2292,25 +2286,23 @@ mod tests {
 
     /// The languages of the rows left out.
     fn sync_local_rows(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         source: DbId,
         origin: LocalOrigin,
         rows: Vec<LyricsInput>,
         prune_missing: bool,
     ) -> anyhow::Result<Vec<String>> {
-        let rejected = db.transaction_mut(|t| {
-            sync_local(t, source, origin, rows, prune_missing, Some(60_000))
-        })?;
+        let rejected = sync_local(db, source, origin, rows, prune_missing, Some(60_000))?;
         Ok(rejected.into_iter().map(|row| row.language).collect())
     }
 
-    fn exists(db: &DbAny, id: DbId) -> bool {
+    fn exists(db: &impl DbAccess, id: DbId) -> bool {
         db.exec(QueryBuilder::select().ids(id).query())
             .is_ok_and(|result| !result.elements.is_empty())
     }
 
     /// The ids of a row's node, lines and words.
-    fn row_nodes(db: &DbAny, row: &Lyrics) -> anyhow::Result<Vec<DbId>> {
+    fn row_nodes(db: &impl DbAccess, row: &Lyrics) -> anyhow::Result<Vec<DbId>> {
         let id = node_id(row)?;
         let mut ids = vec![id];
         ids.extend(
@@ -2480,7 +2472,7 @@ mod tests {
 
     #[test]
     fn rows_stored_before_local_lyrics_read_back() -> anyhow::Result<()> {
-        let mut db = test_db::new_test_db()?;
+        let db = test_db::new_test_db()?;
         let row = db
             .exec_mut(
                 QueryBuilder::insert()

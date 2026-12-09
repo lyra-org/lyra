@@ -56,10 +56,7 @@ pub(super) async fn choose_mixers(
     request: &MixRequest,
     requirements: &MixRequirements,
 ) -> Result<MixerChoice, MixError> {
-    let configs = {
-        let db = STATE.db.read().await;
-        lyra_db::mixers::get(&db)?
-    };
+    let configs = STATE.db.read(|db| lyra_db::mixers::get(db))?;
     let registry = mixers.read().await;
     let pinned = request.mixer.as_deref();
     if let Some(pinned) = pinned {
@@ -268,16 +265,15 @@ pub(super) async fn dispatch<S: CallSource>(
             }
         };
         let mut dispatched = tracks_from_mixer_result(entries).await?;
-        dispatched.tracks = {
-            let db = STATE.db.read().await;
+        dispatched.tracks = STATE.db.read(|db| {
             finalize_mixer_tracks(
-                &db,
+                db,
                 dispatched.tracks,
                 request.shape,
                 viewer,
                 request.limit.unwrap_or(DEFAULT_LIMIT),
-            )?
-        };
+            )
+        })?;
         if dispatched.tracks.is_empty() {
             tracing::debug!(mixer = %mixer_id, "mixer returned no accessible tracks, trying next");
         } else {
@@ -317,14 +313,16 @@ async fn tracks_from_mixer_result(entries: Vec<MixHandlerTrack>) -> anyhow::Resu
         });
     }
 
-    let db = STATE.db.read().await;
-    let mut ids = Vec::with_capacity(track_ids.len());
-    for track_id in &track_ids {
-        if let Some(id) = lyra_db::lookup::find_node_id_by_id(&*db, track_id)? {
-            ids.push(id);
+    let (ids, tracks_by_id) = STATE.db.read(|db| -> anyhow::Result<_> {
+        let mut ids = Vec::with_capacity(track_ids.len());
+        for track_id in &track_ids {
+            if let Some(id) = lyra_db::lookup::find_node_id_by_id(db, track_id)? {
+                ids.push(id);
+            }
         }
-    }
-    let tracks_by_id = lyra_db::tracks::get_existing_by_ids(&db, &ids)?;
+        let tracks_by_id = lyra_db::tracks::get_existing_by_ids(db, &ids)?;
+        Ok((ids, tracks_by_id))
+    })?;
     let tracks = ids
         .iter()
         .filter_map(|id| tracks_by_id.get(id).cloned())
@@ -404,19 +402,21 @@ mod tests {
         let old_second = old.add(FakeResponse::Value(serde_json::json!([])));
         register_mixer("first", first).await?;
         register_mixer("second", old_second).await?;
-        let (track_public_id, seeds, viewer) = {
-            let mut db = STATE.db.write().await;
-            let track = lyra_db::fixtures::insert_track(&mut db, "Track")?;
-            let viewer = MixViewer {
-                principal: None,
-                accessible_library_ids: None,
-                playlists: Default::default(),
-            };
-            let seeds = ResolvedSeeds::resolve(&db, &MixRequest::default(), &viewer)
-                .map_err(|err| anyhow::anyhow!("seeds: {err:?}"))?;
-            let public_id = lyra_db::tracks::get_by_id(&db, track)?.expect("track").id;
-            (public_id, seeds, viewer)
-        };
+        let (track_public_id, seeds, viewer) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let track = lyra_db::fixtures::insert_track(db, "Track")?;
+                let viewer = MixViewer {
+                    principal: None,
+                    accessible_library_ids: None,
+                    playlists: Default::default(),
+                };
+                let seeds = ResolvedSeeds::resolve(db, &MixRequest::default(), &viewer)
+                    .map_err(|err| anyhow::anyhow!("seeds: {err:?}"))?;
+                let public_id = lyra_db::tracks::get_by_id(db, track)?.expect("track").id;
+                Ok((public_id, seeds, viewer))
+            })
+            .await?;
         let requirements = MixRequirements {
             seed_types: Vec::new(),
             seed_count: 0,
@@ -466,7 +466,10 @@ mod tests {
         init_default_test_state()?;
         let fake = FakePluginDispatch::install();
         let handler = fake.add(FakeResponse::Stall);
-        lyra_db::mixers::register(&mut *STATE.db.write().await, "slow", None)?;
+        STATE
+            .db
+            .write(|db| lyra_db::mixers::register(db, "slow", None))
+            .await?;
         {
             let registry = crate::services::mix::mix_registry();
             let mut registry = registry.write().await;

@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -53,7 +55,11 @@ pub fn edge_exists(db: &impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<b
     Ok(!direct_edge_ids(db, from, to)?.is_empty())
 }
 
-pub fn remove_edges_between(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<bool> {
+pub fn remove_edges_between(
+    db: &mut impl DbAccessMut,
+    from: DbId,
+    to: DbId,
+) -> anyhow::Result<bool> {
     let edge_ids = direct_edge_ids(db, from, to)?;
     if edge_ids.is_empty() {
         return Ok(false);
@@ -75,7 +81,7 @@ pub enum RetargetLookup {
 
 /// Moves the edges reaching `from` out of `kind` nodes onto `to`, with their values.
 pub fn retarget_inbound(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     kind: &str,
     from: DbId,
     to: DbId,
@@ -122,7 +128,7 @@ pub fn retarget_inbound(
     Ok(())
 }
 
-pub fn ensure_owned_edge(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<bool> {
+pub fn ensure_owned_edge(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow::Result<bool> {
     if edge_exists(db, from, to)? {
         return Ok(false);
     }
@@ -435,7 +441,7 @@ pub(crate) fn fetch_typed_by_id<T: DbType<ValueType = T>>(
     if !is_element_type(&element, discriminator) {
         return Ok(None);
     }
-    Ok(Some(T::from_db_element(&element)?))
+    Ok(Some(T::from_db_element(element)?))
 }
 
 /// Nodes of the expected `DbElement` discriminator type whose `index` key holds `value`, up to
@@ -503,7 +509,8 @@ pub(crate) fn fetch_typed_by_index<T: DbType<ValueType = T>>(
     discriminator: &str,
 ) -> anyhow::Result<Option<T>> {
     select_typed_by_index(db, index, value, discriminator, 1)?
-        .first()
+        .into_iter()
+        .next()
         .map(T::from_db_element)
         .transpose()
         .map_err(Into::into)
@@ -518,7 +525,7 @@ pub(crate) fn fetch_all_typed_by_index<T: DbType<ValueType = T>>(
     discriminator: &str,
 ) -> anyhow::Result<Vec<T>> {
     select_typed_by_index(db, index, value, discriminator, 0)?
-        .iter()
+        .into_iter()
         .map(|element| T::from_db_element(element).map_err(Into::into))
         .collect()
 }
@@ -542,7 +549,7 @@ pub fn bulk_fetch_typed<T: DbType<ValueType = T>>(
         if !element_has_discriminator(&element, &key, &value) {
             continue;
         }
-        map.insert(element.id, T::from_db_element(&element)?);
+        map.insert(element.id, T::from_db_element(element)?);
     }
     Ok(map)
 }
@@ -554,15 +561,11 @@ mod tests {
     struct FailingDb(agdb::DbErrorType);
 
     impl DbAccess for FailingDb {
-        fn exec<T: agdb::Query>(&self, _query: T) -> Result<agdb::QueryResult, agdb::DbError> {
-            Err(agdb::DbError::db(self.0, "lookup failed"))
-        }
-
-        fn exec_mut<T: agdb::QueryMut>(
-            &mut self,
-            _query: T,
+        fn exec_wrapped(
+            &self,
+            _query: &mut dyn crate::WrappedQuery,
         ) -> Result<agdb::QueryResult, agdb::DbError> {
-            unreachable!()
+            Err(agdb::DbError::db(self.0, "lookup failed"))
         }
     }
 
@@ -608,7 +611,7 @@ mod tests {
 
     #[test]
     fn typed_index_lookup_skips_edges_and_other_types() -> anyhow::Result<()> {
-        let mut db = super::super::test_db::new_test_db()?;
+        let db = super::super::test_db::new_test_db()?;
         db.exec_mut(QueryBuilder::insert().index("lookup_key").query())?;
         let other = db
             .exec_mut(

@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    ExecOutside,
+    OutsideCatalogMut,
+};
+
 use std::{
     collections::{
         HashMap,
@@ -355,18 +360,18 @@ pub fn get_profile(
 }
 
 fn save_profile(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     profile_db_id: DbId,
     profile: &DisplayCoverProfile,
 ) -> anyhow::Result<()> {
     let mut profile = profile.clone();
     profile.db_id = Some(profile_db_id.into());
-    db.exec_mut(QueryBuilder::insert().element(&profile).query())?;
+    db.exec_outside(QueryBuilder::insert().element(&profile).query())?;
     Ok(())
 }
 
 pub(crate) fn ensure_profile(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     scope: DisplayCoverScope,
     target: &DisplayCoverTarget<'_>,
     user: Option<&DisplayCoverUser<'_>>,
@@ -402,12 +407,12 @@ pub(crate) fn ensure_profile(
         updated_at_ms: now_ms,
     };
     let profile_db_id = db
-        .exec_mut(QueryBuilder::insert().element(&profile).query())?
+        .exec_outside(QueryBuilder::insert().element(&profile).query())?
         .ids()
         .first()
         .copied()
         .ok_or_else(|| anyhow::anyhow!("display cover profile insert returned no id"))?;
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from(target.db_id)
@@ -415,7 +420,7 @@ pub(crate) fn ensure_profile(
             .query(),
     )?;
     if let Some(user) = user {
-        db.exec_mut(
+        db.exec_outside(
             QueryBuilder::insert()
                 .edges()
                 .from(user.db_id)
@@ -428,7 +433,7 @@ pub(crate) fn ensure_profile(
 }
 
 fn update_profile_listens(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     profile_db_id: DbId,
     mut profile: DisplayCoverProfile,
     active_listener_delta: u64,
@@ -519,7 +524,7 @@ fn candidate_values(
 }
 
 fn upsert_candidate(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     update: CandidateUpdate<'_>,
 ) -> anyhow::Result<DisplayCoverCandidate> {
     let identity = candidate_identity(update.profile_public_id, update.release_public_id);
@@ -551,7 +556,7 @@ fn upsert_candidate(
 
     if candidate.edge_id.0 == 0 {
         candidate.edge_id = db
-            .exec_mut(
+            .exec_outside(
                 QueryBuilder::insert()
                     .edges()
                     .from(update.profile_db_id)
@@ -563,7 +568,7 @@ fn upsert_candidate(
             .copied()
             .ok_or_else(|| anyhow::anyhow!("display cover candidate edge missing id"))?;
     }
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .values_uniform(candidate_values(&identity, &candidate, update.now_ms))
             .ids(candidate.edge_id)
@@ -664,18 +669,21 @@ fn winner_values(
     ]
 }
 
-fn remove_winner(db: &mut impl DbAccess, identity: &str) -> anyhow::Result<()> {
+fn remove_winner(db: &mut impl OutsideCatalogMut, identity: &str) -> anyhow::Result<()> {
     if let Some(existing) = find_edge_by_identity(db, identity)? {
-        db.exec_mut(QueryBuilder::remove().ids(existing.id).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(existing.id).query())?;
     }
     Ok(())
 }
 
-fn replace_winner(db: &mut impl DbAccess, update: &WinnerUpdate<'_>) -> anyhow::Result<()> {
+fn replace_winner(
+    db: &mut impl OutsideCatalogMut,
+    update: &WinnerUpdate<'_>,
+) -> anyhow::Result<()> {
     let identity = winner_identity(update.profile_public_id, update.winner_kind);
     remove_winner(db, &identity)?;
     let edge_id = db
-        .exec_mut(
+        .exec_outside(
             QueryBuilder::insert()
                 .edges()
                 .from(update.profile_db_id)
@@ -686,7 +694,7 @@ fn replace_winner(db: &mut impl DbAccess, update: &WinnerUpdate<'_>) -> anyhow::
         .first()
         .copied()
         .ok_or_else(|| anyhow::anyhow!("display cover winner edge missing id"))?;
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .values_uniform(winner_values(
                 &identity,
@@ -702,7 +710,7 @@ fn replace_winner(db: &mut impl DbAccess, update: &WinnerUpdate<'_>) -> anyhow::
 }
 
 fn set_winner_if_better(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     profile: &DisplayCoverProfile,
     update: WinnerUpdate<'_>,
 ) -> anyhow::Result<()> {
@@ -781,7 +789,7 @@ fn genre_target(
 }
 
 pub(crate) fn ensure_genre_release_random_candidate(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     genre_db_id: DbId,
     release_db_id: DbId,
     now_ms: u64,
@@ -836,7 +844,7 @@ pub(crate) fn ensure_genre_release_random_candidate(
 }
 
 pub fn sync_release_random_candidates(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     release_db_id: DbId,
 ) -> anyhow::Result<()> {
     if releases::get_by_id(db, release_db_id)?.is_none() || super::get(db, release_db_id)?.is_none()
@@ -902,7 +910,10 @@ pub fn playlist_cover_sources(
 /// Playlist membership is authoritative and fully known at call time, so the
 /// winner is replaced outright rather than accumulated through candidate edges
 /// the way listen-driven genre winners are.
-pub fn sync_playlist_cover(db: &mut impl DbAccess, playlist_db_id: DbId) -> anyhow::Result<()> {
+pub fn sync_playlist_cover(
+    db: &mut impl OutsideCatalogMut,
+    playlist_db_id: DbId,
+) -> anyhow::Result<()> {
     #[cfg(any(test, feature = "testing"))]
     PLAYLIST_COVER_SYNC_COUNT.with(|count| count.set(count.get().saturating_add(1)));
 
@@ -944,7 +955,7 @@ pub fn sync_playlist_cover(db: &mut impl DbAccess, playlist_db_id: DbId) -> anyh
 }
 
 fn mark_profile_current(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     profile_db_id: DbId,
     profile: &mut DisplayCoverProfile,
     now_ms: u64,
@@ -961,7 +972,7 @@ fn mark_profile_current(
 /// Remove a playlist's display-cover profile before deleting the playlist node.
 /// The playlist's public id is required to locate the separately rooted profile.
 pub(crate) fn remove_playlist_cover_profile(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
 ) -> anyhow::Result<()> {
     let Some(playlist) = playlists::get_by_id(db, playlist_db_id)? else {
@@ -976,18 +987,18 @@ pub(crate) fn remove_playlist_cover_profile(
     let Some((profile_db_id, _)) = find_profile_by_identity(db, &identity)? else {
         return Ok(());
     };
-    db.exec_mut(QueryBuilder::remove().ids(profile_db_id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(profile_db_id).query())?;
     Ok(())
 }
 
 /// Remove every display-cover profile of a genre before deleting the genre node.
 pub(crate) fn remove_genre_cover_profiles(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     genre_db_id: DbId,
 ) -> anyhow::Result<()> {
     let profiles = graph::neighbor_ids(db, genre_db_id, "DisplayCoverProfile")?;
     if !profiles.is_empty() {
-        db.exec_mut(QueryBuilder::remove().ids(profiles).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(profiles).query())?;
     }
     Ok(())
 }
@@ -999,7 +1010,7 @@ pub(crate) fn remove_genre_cover_profiles(
 /// Dirty profiles delegate to [`sync_playlist_cover`] before they can be marked
 /// current.
 pub(crate) fn offer_playlist_cover_candidate(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     release_db_id: DbId,
 ) -> anyhow::Result<()> {
@@ -1044,7 +1055,7 @@ pub(crate) fn offer_playlist_cover_candidate(
 
 /// A track joined a playlist: offer each of its releases as a cover candidate.
 pub fn offer_track_to_playlist_cover(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     track_db_id: DbId,
 ) -> anyhow::Result<()> {
@@ -1077,7 +1088,7 @@ fn playlists_for_release(db: &impl DbAccess, release_db_id: DbId) -> anyhow::Res
 /// A release gained a cover: offer it to every playlist holding one of its
 /// tracks without rescanning each playlist's entries.
 pub fn offer_release_to_playlist_covers(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     release_db_id: DbId,
 ) -> anyhow::Result<()> {
     for playlist_db_id in playlists_for_release(db, release_db_id)? {
@@ -1089,7 +1100,7 @@ pub fn offer_release_to_playlist_covers(
 /// A release lost its cover, so playlists holding its current tracks need a
 /// full recompute in case it was their winner.
 pub(crate) fn resync_playlist_covers_for_release(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     release_db_id: DbId,
 ) -> anyhow::Result<()> {
     for playlist_db_id in playlists_for_release(db, release_db_id)? {
@@ -1101,7 +1112,7 @@ pub(crate) fn resync_playlist_covers_for_release(
 /// Counts the user's listen of the track towards the display covers of its releases' genres. The
 /// caller records it in the transaction that stores the listen, for a `track_db_id` it loaded.
 pub fn record_genre_listen(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     track_db_id: DbId,
     user_db_id: DbId,
     listened_at_ms: u64,
@@ -1348,7 +1359,7 @@ fn ranked_candidates(
 /// Moves the profile's winners that point at `leaving` to the best of its other candidates that
 /// still has a cover, ranked as the winner kind ranks them, or removes them when none is left.
 fn replace_winners_on(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     profile_db_id: DbId,
     profile: &DisplayCoverProfile,
     leaving: DbId,
@@ -1411,7 +1422,7 @@ fn replace_winners_on(
 /// moves to the next candidate with a cover, in the same transaction, so the genre shows that one
 /// at once. Only the profiles whose winner it was are touched.
 pub(crate) fn repair_genre_covers_for_release(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     release_db_id: DbId,
 ) -> anyhow::Result<()> {
     let now_ms = now_ms();
@@ -1428,7 +1439,7 @@ pub(crate) fn repair_genre_covers_for_release(
 /// candidates for, with the listen counts those candidates kept: it wins wherever it now ranks
 /// first. The counts are not changed.
 pub(crate) fn reclaim_genre_wins_for_release(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     release_db_id: DbId,
 ) -> anyhow::Result<()> {
     let now_ms = now_ms();
@@ -1470,7 +1481,7 @@ pub(crate) fn reclaim_genre_wins_for_release(
 /// Takes a release that is leaving `genre_db_id` out of the genre's display covers: its
 /// candidates go, and each winner that showed it moves to the next candidate with a cover.
 pub(crate) fn remove_release_from_genre_covers(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     genre_db_id: DbId,
     release_db_id: DbId,
 ) -> anyhow::Result<()> {
@@ -1481,7 +1492,7 @@ pub(crate) fn remove_release_from_genre_covers(
             continue;
         }
         if is_role(&edge, "candidate") {
-            db.exec_mut(QueryBuilder::remove().ids(edge.id).query())?;
+            db.exec_outside(QueryBuilder::remove().ids(edge.id).query())?;
         }
         if repaired.insert(profile_db_id) {
             replace_winners_on(db, profile_db_id, &profile, release_db_id, now_ms)?;
@@ -1491,7 +1502,7 @@ pub(crate) fn remove_release_from_genre_covers(
 }
 
 pub(crate) fn offer_release_to_playlists_with_track(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     release_db_id: DbId,
     track_db_id: DbId,
 ) -> anyhow::Result<()> {
@@ -1502,7 +1513,7 @@ pub(crate) fn offer_release_to_playlists_with_track(
 }
 
 pub(crate) fn resync_playlists_with_track(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     track_db_id: DbId,
 ) -> anyhow::Result<()> {
     for playlist_db_id in playlists::get_by_track(db, track_db_id)? {
@@ -1529,7 +1540,7 @@ pub fn playlist_ids_for_tracks(
 }
 
 pub fn sync_playlist_covers(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_ids: &[DbId],
 ) -> anyhow::Result<()> {
     for playlist_db_id in playlist_db_ids.iter().copied() {
@@ -1560,6 +1571,7 @@ pub fn profile_is_clean(profile: &DisplayCoverProfile) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DbAccessMut;
     use crate::{
         covers,
         fixtures::{
@@ -1574,23 +1586,25 @@ mod tests {
         users,
     };
 
-    fn insert_cover(db: &mut agdb::DbAny, release_db_id: DbId, id: &str) -> anyhow::Result<()> {
-        db.transaction_mut(|t| {
-            covers::upsert(
-                t,
-                release_db_id,
-                covers::CoverSource::Local,
-                covers::Cover {
-                    db_id: None,
-                    id: id.to_string(),
-                    path: format!("/tmp/{id}.jpg"),
-                    mime_type: "image/jpeg".to_string(),
-                    hash: "a".repeat(64),
-                    blurhash: None,
-                    provider_id: None,
-                },
-            )
-        })?;
+    fn insert_cover(
+        db: &mut impl DbAccessMut,
+        release_db_id: DbId,
+        id: &str,
+    ) -> anyhow::Result<()> {
+        covers::upsert(
+            db,
+            release_db_id,
+            covers::CoverSource::Local,
+            covers::Cover {
+                db_id: None,
+                id: id.to_string(),
+                path: format!("/tmp/{id}.jpg"),
+                mime_type: "image/jpeg".to_string(),
+                hash: "a".repeat(64),
+                blurhash: None,
+                provider_id: None,
+            },
+        )?;
         Ok(())
     }
 
@@ -1647,7 +1661,10 @@ mod tests {
         Ok(())
     }
 
-    fn insert_playlist(db: &mut agdb::DbAny, user_db_id: DbId) -> anyhow::Result<(DbId, String)> {
+    fn insert_playlist(
+        db: &mut impl DbAccessMut,
+        user_db_id: DbId,
+    ) -> anyhow::Result<(DbId, String)> {
         let playlist = crate::playlists::Playlist {
             db_id: None,
             id: nanoid(),
@@ -1659,7 +1676,7 @@ mod tests {
             revision: 1,
             created_request_id: None,
         };
-        let playlist_db_id = crate::playlists::create(db, &playlist, user_db_id)?;
+        let playlist_db_id = crate::playlists::create(db, &playlist, user_db_id, &[])?;
         Ok((playlist_db_id, playlist.id))
     }
 
@@ -1974,7 +1991,7 @@ mod tests {
 
     /// Three releases in `genre`, each with a cover and a track the user played `plays` times.
     fn played_genre(
-        db: &mut agdb::DbAny,
+        db: &mut impl DbAccessMut,
         genre: &str,
         plays: [u64; 3],
     ) -> anyhow::Result<(DbId, DbId, [DbId; 3])> {
@@ -2000,7 +2017,7 @@ mod tests {
     /// The release each winner kind of the genre's user and instance profiles shows, and whether
     /// both profiles are clean.
     fn genre_winners(
-        db: &agdb::DbAny,
+        db: &impl DbAccess,
         user_db_id: DbId,
         genre_db_id: DbId,
     ) -> anyhow::Result<([Option<DbId>; 3], bool)> {
@@ -2035,7 +2052,7 @@ mod tests {
         ))
     }
 
-    fn by_random_score(db: &agdb::DbAny, genre_db_id: DbId, releases: &[DbId]) -> Vec<DbId> {
+    fn by_random_score(db: &impl DbAccess, genre_db_id: DbId, releases: &[DbId]) -> Vec<DbId> {
         let genre = genres::get_by_id(db, genre_db_id)
             .expect("genre")
             .expect("genre");
@@ -2158,7 +2175,7 @@ mod tests {
         Ok(())
     }
 
-    fn genre_winners_random(db: &agdb::DbAny, genre_db_id: DbId) -> anyhow::Result<Option<DbId>> {
+    fn genre_winners_random(db: &impl DbAccess, genre_db_id: DbId) -> anyhow::Result<Option<DbId>> {
         let genre = genres::get_by_id(db, genre_db_id)?.expect("genre");
         let Some((_, profile)) = get_profile(
             db,
@@ -2178,7 +2195,7 @@ mod tests {
         let mut db = new_test_db()?;
         let (user, genre, [a, b, c]) = played_genre(&mut db, "Rock", [3, 2, 1])?;
 
-        db.transaction_mut(|t| crate::metadata::cascade_remove_entities_in_txn(t, &[a]))?;
+        db.transaction_mut(|t| crate::metadata::cascade_remove_entities(t, &[a]))?;
 
         assert_eq!(
             genre_winners(&db, user, genre)?,

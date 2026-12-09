@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccess;
+
 #[cfg(feature = "docgen")]
 use std::borrow::Cow;
 
@@ -98,7 +100,7 @@ impl<'de> Deserialize<'de> for ResolveId {
 impl ResolveId {
     /// Resolve this identifier to a `QueryId` suitable for agdb queries.
     /// Nanoid variants require a DB lookup to find the corresponding `DbId`.
-    pub fn to_query_id(&self, db: &agdb::DbAny) -> anyhow::Result<Option<QueryId>> {
+    pub fn to_query_id(&self, db: &impl DbAccess) -> anyhow::Result<Option<QueryId>> {
         match self {
             ResolveId::DbId(id) => Ok(Some(QueryId::Id(*id))),
             ResolveId::Alias(alias) => Ok(Some(QueryId::Alias(alias.clone()))),
@@ -112,7 +114,7 @@ impl ResolveId {
     /// Resolve this identifier to a `DbId`. All variants are resolved to a
     /// concrete node ID — aliases are looked up via agdb, nanoids via the
     /// id→node lookup index.
-    pub fn to_db_id(&self, db: &agdb::DbAny) -> anyhow::Result<Option<DbId>> {
+    pub fn to_db_id(&self, db: &impl DbAccess) -> anyhow::Result<Option<DbId>> {
         match self {
             ResolveId::DbId(id) => Ok(Some(*id)),
             ResolveId::Alias(alias) => {

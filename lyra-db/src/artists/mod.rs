@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    DbAccess,
+    DbAccessMut,
+};
+
 pub mod relations;
 
 use std::cmp::Ordering;
@@ -17,8 +22,6 @@ use std::time::{
 
 use crate::nanoid;
 use agdb::{
-    DbAny,
-    DbAnyTransactionMut,
     DbElement,
     DbError,
     DbId,
@@ -165,7 +168,7 @@ pub fn get(db: &impl super::DbAccess, owner_db_id: DbId) -> anyhow::Result<Vec<A
 }
 
 /// The artists credited on the library's releases or on their tracks, once each.
-pub fn get_by_library(db: &DbAny, library_id: DbId) -> anyhow::Result<Vec<Artist>> {
+pub fn get_by_library(db: &impl DbAccess, library_id: DbId) -> anyhow::Result<Vec<Artist>> {
     let release_ids: Vec<DbId> = super::releases::get_direct(db, library_id)?
         .into_iter()
         .filter_map(|release| release.db_id.map(Into::into))
@@ -175,7 +178,7 @@ pub fn get_by_library(db: &DbAny, library_id: DbId) -> anyhow::Result<Vec<Artist
 
 /// The artists credited on the releases or on their tracks, once each: each release's own
 /// artists in credit order, then its tracks' artists not credited before.
-pub fn get_by_releases(db: &DbAny, release_db_ids: &[DbId]) -> anyhow::Result<Vec<Artist>> {
+pub fn get_by_releases(db: &impl DbAccess, release_db_ids: &[DbId]) -> anyhow::Result<Vec<Artist>> {
     let release_db_ids = super::dedup_positive_ids(release_db_ids);
     let mut tracks_by_release = super::tracks::get_direct_many(db, &release_db_ids)?;
     let mut owners = Vec::new();
@@ -208,7 +211,7 @@ pub fn get_by_releases(db: &DbAny, release_db_ids: &[DbId]) -> anyhow::Result<Ve
 
 /// Each owner's credited artists, once each, in credit order.
 pub fn get_many_by_owner(
-    db: &DbAny,
+    db: &impl DbAccess,
     owner_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<Artist>>> {
     Ok(get_credited_many_by_owner(db, owner_db_ids)?
@@ -483,7 +486,7 @@ pub fn find_by_scan_name(db: &impl super::DbAccess, name: &str) -> anyhow::Resul
 /// Adds `loser`'s scan name and scan aliases to `winner`'s scan aliases, skipping the winner's
 /// own scan name and names another artist goes by or holds as an alias.
 pub fn absorb_scan_names(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     winner: DbId,
     loser: DbId,
 ) -> anyhow::Result<()> {
@@ -521,7 +524,7 @@ pub fn absorb_scan_names(
 /// Creates an artist whose scan name is `artist_name`. Nothing references it yet, so it starts
 /// as a candidate for collection.
 pub fn create(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     artist_name: &str,
     artist_type: Option<ArtistType>,
 ) -> anyhow::Result<DbId> {
@@ -555,14 +558,7 @@ pub fn create(
 }
 
 /// Atomically aligns the stored row to `artist`.
-pub fn update(db: &mut DbAny, artist: &Artist) -> anyhow::Result<()> {
-    db.transaction_mut(|t| update_in_transaction(t, artist))
-}
-
-pub fn update_in_transaction(
-    db: &mut DbAnyTransactionMut<'_>,
-    artist: &Artist,
-) -> anyhow::Result<()> {
+pub fn update(db: &mut impl DbAccessMut, artist: &Artist) -> anyhow::Result<()> {
     let artist_db_id = artist
         .db_id
         .clone()
@@ -576,7 +572,7 @@ pub fn update_in_transaction(
         credited: stored.credited,
         ..artist.clone()
     };
-    super::replace_element_in_transaction(
+    super::replace_element(
         db,
         artist_db_id,
         [
@@ -825,13 +821,17 @@ mod tests {
         Ok(())
     }
 
-    fn merge_scan_names(db: &mut DbAny, winner: DbId, loser: DbId) -> anyhow::Result<()> {
-        db.transaction_mut(|t| absorb_scan_names(t, winner, loser))?;
+    fn merge_scan_names(
+        db: &mut impl DbAccessMut,
+        winner: DbId,
+        loser: DbId,
+    ) -> anyhow::Result<()> {
+        absorb_scan_names(db, winner, loser)?;
         db.exec_mut(QueryBuilder::remove().ids(loser).query())?;
         Ok(())
     }
 
-    fn aliases_of(db: &DbAny, artist_db_id: DbId) -> anyhow::Result<Vec<String>> {
+    fn aliases_of(db: &impl DbAccess, artist_db_id: DbId) -> anyhow::Result<Vec<String>> {
         Ok(get_by_id(db, artist_db_id)?
             .ok_or_else(|| anyhow!("artist exists"))?
             .scan_aliases)

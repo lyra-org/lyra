@@ -21,12 +21,8 @@ use std::{
     },
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use anyhow::Result;
-use tokio::sync::OwnedRwLockReadGuard;
 
 use crate::services::{
     auth::{
@@ -58,7 +54,12 @@ use crate::services::{
         ResolvedSettings,
     },
 };
-use lyra_db::DbAsync;
+use lyra_db::{
+    DbAsync,
+    DbRead,
+    DbWrite,
+    Writer,
+};
 
 #[derive(Clone)]
 pub(crate) struct SwapHandle<T: Clone> {
@@ -115,18 +116,36 @@ impl DbHandle {
         *self.lock.lock().expect("db lock poisoned") = created.lock;
     }
 
-    pub(crate) async fn read(&self) -> OwnedRwLockReadGuard<DbAny> {
-        self.get().read_owned().await
+    /// Shares `db` in place of the current database, keeping the process lock.
+    #[cfg(all(test, feature = "nightly"))]
+    pub(crate) fn replace_with(&self, db: agdb::DbAny) {
+        self.db.replace(DbAsync::new(db));
     }
 
-    pub(crate) async fn write(&self) -> lyra_db::OwnedDbWriteGuard {
-        self.get().write_owned().await
+    /// See [`DbAsync::read`].
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&DbRead<'_, '_>) -> R) -> R {
+        self.get().read(f)
     }
 
-    /// A write lock for changes that leave the catalog as it is; see
-    /// [`lyra_db::DbAsync::write_outside_catalog`].
-    pub(crate) async fn write_outside_catalog(&self) -> lyra_db::OwnedDbWriteGuard {
-        self.get().write_outside_catalog_owned().await
+    /// See [`DbAsync::write`].
+    pub(crate) async fn write<T, E: From<agdb::DbError>>(
+        &self,
+        f: impl FnOnce(&mut DbWrite<'_, '_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.get().write(f).await
+    }
+
+    /// See [`DbAsync::write_outside_catalog`].
+    pub(crate) async fn write_outside_catalog<T, E: From<agdb::DbError>>(
+        &self,
+        f: impl FnOnce(&mut lyra_db::OutsideCatalogWrite<'_, '_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.get().write_outside_catalog(f).await
+    }
+
+    /// See [`DbAsync::writer`].
+    pub(crate) async fn writer(&self) -> Writer {
+        self.get().writer().await
     }
 }
 
@@ -436,16 +455,17 @@ impl AppState {
 /// Reads stored server settings and resolves the runtime config against the
 /// freshly opened, not yet shared database.
 pub(crate) fn resolve_settings(
-    created: &mut lyra_db::Created,
+    created: &lyra_db::Created,
     data_dir: &Path,
     default_server_name: &str,
     library: Option<LibraryConfig>,
     file_settings: FileSettings,
 ) -> Result<ResolvedSettings> {
-    let db = created
-        .unshared_mut()
-        .ok_or_else(|| anyhow::anyhow!("database was shared before settings were resolved"))?;
-    let stored = server_settings::load_stored(db)?;
+    let stored = created
+        .db
+        .try_writer()
+        .ok_or_else(|| anyhow::anyhow!("database was shared before its settings were read"))?
+        .write_outside_catalog(|db| server_settings::load_stored(db))?;
     server_settings::resolve(
         data_dir,
         default_server_name,

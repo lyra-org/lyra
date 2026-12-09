@@ -8,10 +8,7 @@
 
 use std::collections::HashMap;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use harmony_luau as luau;
 use lyra_db::DbAccess;
 
@@ -93,12 +90,16 @@ pub(crate) fn public_id_list(
 }
 
 /// What kind of node `db_id` is, as its stored type names it, such as `"Track"`.
-pub(crate) fn kind(db: &DbAny, db_id: DbId) -> luau::runtime::Result<Option<String>> {
+pub(crate) fn kind(db: &impl DbAccess, db_id: DbId) -> luau::runtime::Result<Option<String>> {
     lyra_db::graph::element_kind(db, db_id).map_err(crate::plugins::runtime_error)
 }
 
 /// The node `id` names when it is a `kind`, such as `"Genre"`.
-pub(crate) fn db_id_of(db: &DbAny, id: &str, kind: &str) -> luau::runtime::Result<Option<DbId>> {
+pub(crate) fn db_id_of(
+    db: &impl DbAccess,
+    id: &str,
+    kind: &str,
+) -> luau::runtime::Result<Option<DbId>> {
     let Some(db_id) = db_id(db, id)? else {
         return Ok(None);
     };
@@ -107,7 +108,7 @@ pub(crate) fn db_id_of(db: &DbAny, id: &str, kind: &str) -> luau::runtime::Resul
 
 /// The node `id` names when `viewer` can see it, so a hidden node reads as missing.
 pub(crate) fn visible_db_id(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     id: &str,
 ) -> luau::runtime::Result<Option<DbId>> {
@@ -122,7 +123,7 @@ pub(crate) fn visible_db_id(
 
 /// [`visible_db_id`] for a node that must be a `kind`, such as `"Track"`.
 pub(crate) fn visible_db_id_of(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     id: &str,
     kind: &str,
@@ -139,7 +140,7 @@ pub(crate) fn visible_db_id_of(
 /// The entries of `values` keyed by nodes `viewer` can see, so a batch read leaves out what a
 /// single-target read would.
 pub(crate) fn seen_by<V>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     values: HashMap<DbId, V>,
 ) -> luau::runtime::Result<HashMap<DbId, V>> {
@@ -155,7 +156,7 @@ pub(crate) fn seen_by<V>(
     Ok(seen)
 }
 
-/// The caller's viewer, verified under the guard `db` was read through.
+/// The caller's viewer, verified in the read or write `db` is.
 pub(crate) fn viewer_of(
     db: &impl DbAccess,
     principal: &crate::services::auth::Principal,
@@ -165,7 +166,7 @@ pub(crate) fn viewer_of(
 
 /// [`visible_db_id_of`] for the dispatch principal's viewer.
 pub(crate) fn visible_to(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &crate::services::auth::Principal,
     id: &str,
     kind: &str,

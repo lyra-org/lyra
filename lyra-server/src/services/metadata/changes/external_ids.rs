@@ -5,10 +5,9 @@
 
 //! Hand edits of an entity's external IDs.
 
-use agdb::{
-    DbAnyTransactionMut,
-    DbId,
-};
+use lyra_db::DbAccessMut;
+
+use agdb::DbId;
 use lyra_db::{
     DbAccess,
     IdSource,
@@ -35,10 +34,7 @@ impl IdKey<'_> {
     }
 
     fn current(&self, db: &impl DbAccess, entity: DbId) -> anyhow::Result<Option<ExternalIdState>> {
-        Ok(
-            external_ids::get_inside_tx(db, entity, self.provider_id, self.id_type)?
-                .map(Into::into),
-        )
+        Ok(external_ids::get(db, entity, self.provider_id, self.id_type)?.map(Into::into))
     }
 }
 
@@ -99,7 +95,7 @@ pub(super) fn preview_set(
 }
 
 pub(super) fn apply_set(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     context: &ChangeContext,
     key: IdKey<'_>,
     id_value: &str,
@@ -109,7 +105,7 @@ pub(super) fn apply_set(
     let (entity, current) = set_target(t, context, key, id_value)?;
     check_expected(current.as_ref(), expected)?;
     check_set_changes(key, current.as_ref(), id_value)?;
-    external_ids::upsert_inside_tx(
+    external_ids::upsert(
         t,
         entity,
         key.provider_id,
@@ -142,7 +138,7 @@ pub(super) fn preview_inherit(
 }
 
 pub(super) fn apply_inherit(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     context: &ChangeContext,
     key: IdKey<'_>,
     expected: &ExternalIdState,
@@ -151,7 +147,7 @@ pub(super) fn apply_inherit(
     let current = key.current(t, entity)?;
     check_expected(current.as_ref(), Some(expected))?;
     manual_record(key, current)?;
-    external_ids::remove_manual_inside_tx(t, entity, key.provider_id, key.id_type)?;
+    external_ids::remove_manual(t, entity, key.provider_id, key.id_type)?;
     Ok(())
 }
 
@@ -209,7 +205,7 @@ pub(super) fn preview_remove_alias(
 
 /// Removes an external ID alias, so a wrong merge stops routing the value to the entity.
 pub(super) fn apply_remove_alias(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     context: &ChangeContext,
     key: IdKey<'_>,
     id_value: &str,

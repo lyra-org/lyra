@@ -186,10 +186,19 @@ async fn set_rating(
     validate_target_id(&target_id)?;
     let rating = parse_rating(request.rating)?;
 
-    let mut db = STATE.db.write().await;
-    let target_db_id = resolve_target(&*db, &target_id, || target_not_found(&target_id))?;
-    let outcome = rating_service::set_for_principal(&mut db, &principal, target_db_id, rating)?;
-    mutation_response(outcome, &target_id)
+    let outcome = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            let target_db_id = resolve_target(db, &target_id, || target_not_found(&target_id))?;
+            Ok(rating_service::set_for_principal(
+                db,
+                &principal,
+                target_db_id,
+                rating,
+            )?)
+        })
+        .await?;
+    mutation_response(outcome.announce(), &target_id)
 }
 
 async fn get_rating(
@@ -199,13 +208,13 @@ async fn get_rating(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     validate_target_id(&target_id)?;
 
-    let db = STATE.db.read().await;
-    let rating = match lyra_db::lookup::find_node_id_by_id(&*db, &target_id)? {
-        Some(target_db_id) => {
-            rating_service::get_for_principal(&db, &principal, target_db_id)?.map(RatingValue::get)
-        }
-        None => None,
-    };
+    let rating = STATE.db.read(|db| -> Result<_, AppError> {
+        Ok(match lyra_db::lookup::find_node_id_by_id(db, &target_id)? {
+            Some(target_db_id) => rating_service::get_for_principal(db, &principal, target_db_id)?
+                .map(RatingValue::get),
+            None => None,
+        })
+    })?;
     Ok(Json(RatingStateResponse { rating }))
 }
 
@@ -216,11 +225,19 @@ async fn delete_rating(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     validate_target_id(&target_id)?;
 
-    let mut db = STATE.db.write().await;
-    principal.require(&db)?;
-    let target_db_id = resolve_target(&*db, &target_id, || target_not_found(&target_id))?;
-    let outcome = rating_service::remove_for_principal(&mut db, &principal, target_db_id)?;
-    mutation_response(outcome, &target_id)
+    let outcome = STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            principal.require(db)?;
+            let target_db_id = resolve_target(db, &target_id, || target_not_found(&target_id))?;
+            Ok(rating_service::remove_for_principal(
+                db,
+                &principal,
+                target_db_id,
+            )?)
+        })
+        .await?;
+    mutation_response(outcome.announce(), &target_id)
 }
 
 fn mutation_response(
@@ -264,7 +281,9 @@ async fn average_ratings(
         &headers,
         request.target_ids,
         "average rating",
-        rating_service::averages_for_principal,
+        |db, principal, target_db_ids| {
+            rating_service::averages_for_principal(db, principal, target_db_ids)
+        },
     )
     .await?;
     Ok(Json(AverageRatingsResponse { averages }))
@@ -473,33 +492,35 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
 
-        let (user_db_id, track_id) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("ratings-check-admin")?,
-            )?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            let library = insert_library(&mut db, "Ratings", "/tmp/lyra-ratings-check-route")?;
-            let track = insert_track(&mut db, "Checked Track")?;
-            connect(&mut db, library, track)?;
-            lyra_db::ratings::upsert(
-                &mut *db,
-                user_db_id,
-                track,
-                lyra_db::ratings::RatingValue::new(2).unwrap(),
-                100,
-            )?;
-            (
-                user_db_id,
-                lyra_db::lookup::find_id_by_db_id(&db, track)?.unwrap(),
-            )
-        };
+        let (user_db_id, track_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("ratings-check-admin")?,
+                )?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                let library = insert_library(db, "Ratings", "/tmp/lyra-ratings-check-route")?;
+                let track = insert_track(db, "Checked Track")?;
+                connect(db, library, track)?;
+                lyra_db::ratings::upsert(
+                    db,
+                    user_db_id,
+                    track,
+                    lyra_db::ratings::RatingValue::new(2).unwrap(),
+                    100,
+                )?;
+                Ok((
+                    user_db_id,
+                    lyra_db::lookup::find_id_by_db_id(db, track)?.unwrap(),
+                ))
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         let authorization = format!("Bearer {}", session.token);
@@ -596,42 +617,44 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
 
-        let (user_db_id, rated_id, unrated_id) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("ratings-average-admin")?,
-            )?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            let other_user_db_id = lyra_db::users::create(
-                &mut db,
-                &lyra_db::fixtures::test_user("ratings-average-other")?,
-            )?;
-            let library = insert_library(&mut db, "Averages", "/tmp/lyra-ratings-average-route")?;
-            let rated = insert_track(&mut db, "Rated Track")?;
-            let unrated = insert_track(&mut db, "Unrated Track")?;
-            connect(&mut db, library, rated)?;
-            connect(&mut db, library, unrated)?;
-            for (user, value) in [(user_db_id, 2), (other_user_db_id, 5)] {
-                lyra_db::ratings::upsert(
-                    &mut *db,
-                    user,
-                    rated,
-                    lyra_db::ratings::RatingValue::new(value).unwrap(),
-                    100,
+        let (user_db_id, rated_id, unrated_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("ratings-average-admin")?,
                 )?;
-            }
-            (
-                user_db_id,
-                lyra_db::lookup::find_id_by_db_id(&db, rated)?.unwrap(),
-                lyra_db::lookup::find_id_by_db_id(&db, unrated)?.unwrap(),
-            )
-        };
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                let other_user_db_id = lyra_db::users::create(
+                    db,
+                    &lyra_db::fixtures::test_user("ratings-average-other")?,
+                )?;
+                let library = insert_library(db, "Averages", "/tmp/lyra-ratings-average-route")?;
+                let rated = insert_track(db, "Rated Track")?;
+                let unrated = insert_track(db, "Unrated Track")?;
+                connect(db, library, rated)?;
+                connect(db, library, unrated)?;
+                for (user, value) in [(user_db_id, 2), (other_user_db_id, 5)] {
+                    lyra_db::ratings::upsert(
+                        db,
+                        user,
+                        rated,
+                        lyra_db::ratings::RatingValue::new(value).unwrap(),
+                        100,
+                    )?;
+                }
+                Ok((
+                    user_db_id,
+                    lyra_db::lookup::find_id_by_db_id(db, rated)?.unwrap(),
+                    lyra_db::lookup::find_id_by_db_id(db, unrated)?.unwrap(),
+                ))
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         let authorization = format!("Bearer {}", session.token);

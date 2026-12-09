@@ -162,13 +162,19 @@ impl BookmarksModule {
         let options = options.unwrap_or_default();
         let input = BookmarkInput::new(position_ms, options.comment)
             .map_err(|err| crate::plugins::runtime_error(err.to_string()))?;
-        let mut db = db.write().await;
-        let viewer = ids::viewer_of(&*db, &principal)?;
-        let Some(track) = ids::visible_db_id(&db, &viewer, &track_id)? else {
-            return Ok(false);
-        };
-        let outcome = bookmark_service::set_for_principal(&mut db, &principal, track, &input)?;
-        Ok(outcome == bookmark_service::MutationOutcome::Applied)
+        let outcome = db
+            .write(|db| -> anyhow::Result<_> {
+                let viewer = ids::viewer_of(db, &principal)?;
+                let Some(track) = ids::visible_db_id(db, &viewer, &track_id)? else {
+                    return Ok(None);
+                };
+                Ok(Some(bookmark_service::set_for_principal(
+                    db, &principal, track, &input,
+                )?))
+            })
+            .await?;
+        Ok(outcome.map(bookmark_service::Written::announce)
+            == Some(bookmark_service::MutationOutcome::Applied))
     }
 
     #[harmony(
@@ -179,13 +185,19 @@ impl BookmarksModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<bool> {
-        let mut db = db.write().await;
-        crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let Some(track) = ids::db_id(&*db, &track_id)? else {
-            return Ok(false);
-        };
-        let outcome = bookmark_service::remove_for_principal(&mut db, &principal, track)?;
-        Ok(outcome == bookmark_service::MutationOutcome::Applied)
+        let outcome = db
+            .write(|db| -> anyhow::Result<_> {
+                crate::plugins::auth::require_user_db_id(&principal, db)?;
+                let Some(track) = ids::db_id(db, &track_id)? else {
+                    return Ok(None);
+                };
+                Ok(Some(bookmark_service::remove_for_principal(
+                    db, &principal, track,
+                )?))
+            })
+            .await?;
+        Ok(outcome.map(bookmark_service::Written::announce)
+            == Some(bookmark_service::MutationOutcome::Applied))
     }
 
     #[harmony(
@@ -197,21 +209,22 @@ impl BookmarksModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let tracks = Resolved::of(&*db, track_ids.0)?;
-        let values = bookmark_service::for_principal(&db, &principal, tracks.db_ids())?
-            .into_iter()
-            .map(|(id, bookmark)| {
-                let record = BookmarkRecord {
-                    position_ms: bookmark.position_ms,
-                    comment: bookmark.comment,
-                    created_at_ms: bookmark.created_at_ms,
-                    updated_at_ms: bookmark.updated_at_ms,
-                };
-                Ok((id, harmony_luau::serializable_to_luau_owned(record)?))
-            })
-            .collect::<luau::runtime::Result<Vec<_>>>()?;
-        Ok(tracks.keyed(values))
+        db.read(|db| {
+            let tracks = Resolved::of(db, track_ids.0)?;
+            let values = bookmark_service::for_principal(db, &principal, tracks.db_ids())?
+                .into_iter()
+                .map(|(id, bookmark)| {
+                    let record = BookmarkRecord {
+                        position_ms: bookmark.position_ms,
+                        comment: bookmark.comment,
+                        created_at_ms: bookmark.created_at_ms,
+                        updated_at_ms: bookmark.updated_at_ms,
+                    };
+                    Ok((id, harmony_luau::serializable_to_luau_owned(record)?))
+                })
+                .collect::<luau::runtime::Result<Vec<_>>>()?;
+            Ok(tracks.keyed(values))
+        })
     }
 
     #[harmony(

@@ -3,15 +3,14 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::{
     HashMap,
     HashSet,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use crate::services::STATE;
 use crate::services::auth::{
@@ -100,8 +99,8 @@ impl MixViewer {
             .ok_or_else(|| anyhow::anyhow!("mixes need a viewer"))
     }
 
-    /// The viewer's `DbId`, verified under `db`'s guard.
-    fn require(&self, db: &DbAny) -> anyhow::Result<DbId> {
+    /// The viewer's `DbId`, verified in `db`'s read or write.
+    fn require(&self, db: &impl DbAccess) -> anyhow::Result<DbId> {
         Ok(self.principal()?.require(db)?)
     }
 }
@@ -118,7 +117,7 @@ pub(crate) struct MixedTrack {
     pub(crate) available: bool,
 }
 
-/// Mixes `request` for `viewer`. Seeds are resolved by public id under each guard taken, so a
+/// Mixes `request` for `viewer`. Seeds are resolved by public id in each read taken, so a
 /// dispatch that outlives a seed's `DbId` fails with [`MixError::SeedNotFound`] as a missing or
 /// hidden seed does.
 ///
@@ -147,10 +146,9 @@ pub(crate) async fn mix_on<S: CallSource>(
     viewer: &MixViewer,
 ) -> Result<Vec<MixedTrack>, MixError> {
     request.validate()?;
-    let resolved = {
-        let db = STATE.db.read().await;
-        ResolvedSeeds::resolve(&db, request, viewer)?
-    };
+    let resolved = STATE
+        .db
+        .read(|db| ResolvedSeeds::resolve(db, request, viewer))?;
     let requirements = request::requirements(request, &resolved.explicit);
     let builtin = (request.mixer.is_none() && request.shape == MixShape::Blend)
         .then(builtin::spec)
@@ -177,49 +175,50 @@ pub(crate) async fn mix_on<S: CallSource>(
         viewer,
     )
     .await?;
-    let db = STATE.db.read().await;
-    resolved.verify(&db, request, viewer)?;
-    let limit = request.limit.unwrap_or(DEFAULT_LIMIT);
-    let (tracks, scores) = match dispatched {
-        Some(dispatched) => (
-            filter_tracks_by_library_visibility(
-                &db,
-                filter_existing_tracks(&db, dispatched.tracks)?,
-                viewer.accessible_library_ids.as_ref(),
-            )?,
-            dispatched.scores,
-        ),
-        None if builtin.is_some() => (
-            filter_existing_tracks(&db, builtin::mix(&db, &resolved, viewer, limit)?)?,
-            HashMap::new(),
-        ),
-        None => (Vec::new(), HashMap::new()),
-    };
-    let tracks = if request.shape == MixShape::Path {
-        tracks
-    } else {
-        let seed = resolved.explicit.first().map(|seed| seed.db_id);
-        let pinned = match seed {
-            Some(seed)
-                if request.pin_seed && lyra_db::track_sources::track_available(&*db, seed)? =>
-            {
-                Some(seed)
-            }
-            _ => None,
+    STATE.db.read(|db| {
+        resolved.verify(db, request, viewer)?;
+        let limit = request.limit.unwrap_or(DEFAULT_LIMIT);
+        let (tracks, scores) = match dispatched {
+            Some(dispatched) => (
+                filter_tracks_by_library_visibility(
+                    db,
+                    filter_existing_tracks(db, dispatched.tracks)?,
+                    viewer.accessible_library_ids.as_ref(),
+                )?,
+                dispatched.scores,
+            ),
+            None if builtin.is_some() => (
+                filter_existing_tracks(db, builtin::mix(db, &resolved, viewer, limit)?)?,
+                HashMap::new(),
+            ),
+            None => (Vec::new(), HashMap::new()),
         };
-        let links = chain_links(&db, &tracks, pinned)?;
-        let tracks = keep_chains_together(tracks, &links);
-        match pinned {
-            Some(pinned) => {
-                let seed = lyra_db::tracks::get_by_id(&db, pinned)?
-                    .ok_or_else(|| MixError::SeedNotFound(request.seeds[0].id.clone()))?;
-                pin_seed_and_truncate(seed, tracks, &links, limit)
+        let tracks = if request.shape == MixShape::Path {
+            tracks
+        } else {
+            let seed = resolved.explicit.first().map(|seed| seed.db_id);
+            let pinned = match seed {
+                Some(seed)
+                    if request.pin_seed && lyra_db::track_sources::track_available(db, seed)? =>
+                {
+                    Some(seed)
+                }
+                _ => None,
+            };
+            let links = chain_links(db, &tracks, pinned)?;
+            let tracks = keep_chains_together(tracks, &links);
+            match pinned {
+                Some(pinned) => {
+                    let seed = lyra_db::tracks::get_by_id(db, pinned)?
+                        .ok_or_else(|| MixError::SeedNotFound(request.seeds[0].id.clone()))?;
+                    pin_seed_and_truncate(seed, tracks, &links, limit)
+                }
+                None => tracks,
             }
-            None => tracks,
-        }
-    };
-    let availability = crate::services::catalog::Availability::of(&db)?;
-    Ok(with_scores(tracks, &scores, &availability))
+        };
+        let availability = crate::services::catalog::Availability::of(db)?;
+        Ok(with_scores(tracks, &scores, &availability))
+    })
 }
 
 fn with_scores(
@@ -243,7 +242,7 @@ fn with_scores(
 
 /// Drops missing or wrong-type tracks, and those that can't play, since a mix is for playing,
 /// keeping the rest in provider order for the chain regrouping that follows.
-fn filter_existing_tracks(db: &DbAny, tracks: Vec<Track>) -> anyhow::Result<Vec<Track>> {
+fn filter_existing_tracks(db: &impl DbAccess, tracks: Vec<Track>) -> anyhow::Result<Vec<Track>> {
     if tracks.is_empty() {
         return Ok(tracks);
     }
@@ -271,7 +270,7 @@ fn filter_existing_tracks(db: &DbAny, tracks: Vec<Track>) -> anyhow::Result<Vec<
 /// Applies server-owned mixer result policy while preserving provider order. Blends truncate to
 /// the limit; paths keep every visible step of the handler's at most [`MAX_LIMIT`].
 fn finalize_mixer_tracks(
-    db: &DbAny,
+    db: &impl DbAccess,
     tracks: Vec<Track>,
     shape: MixShape,
     viewer: &MixViewer,
@@ -287,7 +286,7 @@ fn finalize_mixer_tracks(
 }
 
 fn filter_tracks_by_library_visibility(
-    db: &DbAny,
+    db: &impl DbAccess,
     mut tracks: Vec<Track>,
     accessible_library_ids: Option<&HashSet<String>>,
 ) -> anyhow::Result<Vec<Track>> {
@@ -316,7 +315,7 @@ fn filter_tracks_by_library_visibility(
 
 /// The chain place of each chained track among `tracks` and `extra`.
 fn chain_links(
-    db: &DbAny,
+    db: &impl DbAccess,
     tracks: &[Track],
     extra: Option<DbId>,
 ) -> anyhow::Result<HashMap<DbId, ChainLink>> {
@@ -400,6 +399,7 @@ fn pin_seed_and_truncate(
 #[cfg(test)]
 mod tests {
     use agdb::QueryBuilder;
+    use lyra_db::DbAccessMut;
 
     use super::*;
     use lyra_db::{
@@ -453,24 +453,26 @@ mod tests {
     /// its `DbId`. Returns whether the gap ran and whether a mix came back.
     async fn mix_with_recycled_seed(gap: Option<usize>) -> anyhow::Result<(bool, bool)> {
         crate::services::testing::init_default_test_state()?;
-        let (viewer, seed_db_id, seed_id, library) = {
-            let mut db = STATE.db.write().await;
-            let viewer_id = lyra_db::test_db::insert_user(&mut db, "mix-recycle-viewer")?;
-            let library = insert_library(&mut db, "Recycle Mix", "/tmp/lyra-recycle-mix")?;
-            let seed = insert_track(&mut db, "Seed")?;
-            connect(&mut db, library, seed)?;
-            let seed_id = lyra_db::lookup::find_id_by_db_id(&*db, seed)?.expect("seed public id");
-            (
-                Principal::for_user(&*db, viewer_id, vec![Permission::Admin], HashSet::new()),
-                seed,
-                seed_id,
-                library,
-            )
-        };
+        let (viewer, seed_db_id, seed_id, library) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let viewer_id = lyra_db::test_db::insert_user(db, "mix-recycle-viewer")?;
+                let library = insert_library(db, "Recycle Mix", "/tmp/lyra-recycle-mix")?;
+                let seed = insert_track(db, "Seed")?;
+                connect(db, library, seed)?;
+                let seed_id = lyra_db::lookup::find_id_by_db_id(db, seed)?.expect("seed public id");
+                Ok((
+                    Principal::for_user(db, viewer_id, vec![Permission::Admin], HashSet::new()),
+                    seed,
+                    seed_id,
+                    library,
+                ))
+            })
+            .await?;
         let viewer = MixViewer::for_principal(&viewer);
         let request = blend_of(seed_id);
         let (reached, mix) =
-            crate::services::testing::run_with_recycle_at(gap, mix(&request, &viewer), |db| {
+            crate::services::testing::run_with_recycle_at(gap, mix(&request, &viewer), move |db| {
                 db.exec_mut(QueryBuilder::remove().ids(seed_db_id).query())
                     .expect("remove seed");
                 let recycled = insert_track(db, "Replacement").expect("insert replacement");
@@ -612,7 +614,7 @@ mod tests {
 
     /// Urn: "Libera (Part I) – Saturnine Spheres" → "Libera (Part II) – Ascent of Burning Moths"
     /// → "Eyrie", among songs from another release.
-    fn urn_with_others(db: &mut DbAny) -> anyhow::Result<(DbId, Vec<DbId>, Vec<DbId>)> {
+    fn urn_with_others(db: &mut impl DbAccessMut) -> anyhow::Result<(DbId, Vec<DbId>, Vec<DbId>)> {
         let metal = genres::resolve_by_name(db, "Metal")?;
         let urn = insert_release(db, "Urn")?;
         let portal = insert_release(db, "Portal of I")?;
@@ -670,7 +672,7 @@ mod tests {
     }
 
     /// A blend of `mix` pinned on `seed`, as `pin_seed` orders it.
-    fn instant(db: &DbAny, seed: DbId, mix: &[DbId]) -> anyhow::Result<Vec<DbId>> {
+    fn instant(db: &impl DbAccess, seed: DbId, mix: &[DbId]) -> anyhow::Result<Vec<DbId>> {
         let mut by_id = lyra_db::tracks::get_by_ids(db, mix)?;
         let seed_track = lyra_db::tracks::get_by_id(db, seed)?.expect("seed exists");
         let mix = mix
@@ -741,17 +743,19 @@ mod tests {
     async fn mixes_play_a_chain_together_and_in_order() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
-        let (viewer, genre, chain) = {
-            let mut db = STATE.db.write().await;
-            let viewer_id = lyra_db::test_db::insert_user(&mut db, "mix-chain-viewer")?;
-            let (metal, chain, _) = urn_with_others(&mut db)?;
-            let genre = lyra_db::lookup::find_id_by_db_id(&*db, metal)?.expect("genre public id");
-            (
-                Principal::for_user(&*db, viewer_id, vec![Permission::Admin], HashSet::new()),
-                genre,
-                chain,
-            )
-        };
+        let (viewer, genre, chain) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let viewer_id = lyra_db::test_db::insert_user(db, "mix-chain-viewer")?;
+                let (metal, chain, _) = urn_with_others(db)?;
+                let genre = lyra_db::lookup::find_id_by_db_id(db, metal)?.expect("genre public id");
+                Ok((
+                    Principal::for_user(db, viewer_id, vec![Permission::Admin], HashSet::new()),
+                    genre,
+                    chain,
+                ))
+            })
+            .await?;
         let viewer = MixViewer::for_principal(&viewer);
 
         for _ in 0..16 {
@@ -769,7 +773,7 @@ mod tests {
         Ok(())
     }
 
-    fn track_with_id(db: &mut DbAny, title: &str) -> anyhow::Result<Track> {
+    fn track_with_id(db: &mut impl DbAccessMut, title: &str) -> anyhow::Result<Track> {
         let id = insert_track(db, title)?;
         Ok(lyra_db::tracks::get_by_id(db, id)?.expect("track should exist after insert"))
     }

@@ -308,23 +308,25 @@ impl LyricsModule {
             language_hint: language_hint.as_deref(),
             require_synced: options.require_synced,
         };
-        let db = db.read().await;
-        let tracks = Resolved::of(&*db, track_ids.0)?;
-        let ranked = lyrics_service::ranked_for_tracks(&db, tracks.db_ids(), &principal, ranking)
-            .map_err(crate::plugins::runtime_error)?;
-        let mut values = Vec::with_capacity(ranked.len());
-        for (track_db_id, ranked) in ranked {
-            let summaries = ranked
-                .lyrics
-                .iter()
-                .map(|lyrics| LyricsSummary::new(lyrics, ranked.duration_ms))
-                .collect::<Vec<_>>();
-            values.push((
-                track_db_id,
-                harmony_luau::serializable_to_luau_owned(summaries)?,
-            ));
-        }
-        Ok(tracks.keyed(values))
+        db.read(|db| {
+            let tracks = Resolved::of(db, track_ids.0)?;
+            let ranked =
+                lyrics_service::ranked_for_tracks(db, tracks.db_ids(), &principal, ranking)
+                    .map_err(crate::plugins::runtime_error)?;
+            let mut values = Vec::with_capacity(ranked.len());
+            for (track_db_id, ranked) in ranked {
+                let summaries = ranked
+                    .lyrics
+                    .iter()
+                    .map(|lyrics| LyricsSummary::new(lyrics, ranked.duration_ms))
+                    .collect::<Vec<_>>();
+                values.push((
+                    track_db_id,
+                    harmony_luau::serializable_to_luau_owned(summaries)?,
+                ));
+            }
+            Ok(tracks.keyed(values))
+        })
     }
 
     #[harmony(
@@ -336,22 +338,23 @@ impl LyricsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let ids = Resolved::of(&*db, ids.0)?;
-        let entries = lyrics_service::entries_by_ids(&db, ids.db_ids(), &principal)
-            .map_err(crate::plugins::runtime_error)?;
-        let mut values = Vec::with_capacity(entries.len());
-        for (lyrics_db_id, entry) in entries {
-            values.push((
-                lyrics_db_id,
-                harmony_luau::serializable_to_luau_owned(LyricsInfo::new(
-                    entry.detail,
-                    entry.track_id,
-                    entry.duration_ms,
-                ))?,
-            ));
-        }
-        Ok(ids.keyed(values))
+        db.read(|db| {
+            let ids = Resolved::of(db, ids.0)?;
+            let entries = lyrics_service::entries_by_ids(db, ids.db_ids(), &principal)
+                .map_err(crate::plugins::runtime_error)?;
+            let mut values = Vec::with_capacity(entries.len());
+            for (lyrics_db_id, entry) in entries {
+                values.push((
+                    lyrics_db_id,
+                    harmony_luau::serializable_to_luau_owned(LyricsInfo::new(
+                        entry.detail,
+                        entry.track_id,
+                        entry.duration_ms,
+                    ))?,
+                ));
+            }
+            Ok(ids.keyed(values))
+        })
     }
 
     #[harmony(
@@ -386,22 +389,29 @@ impl LyricsModule {
             lyrics_service::input_from_upload(&content_type, body.as_bytes(), language, now)
                 .map_err(crate::plugins::runtime_error)?;
 
-        let mut db = db.write().await;
-        let Some(track_db_id) = ids::visible_to(&db, &principal, &track_id, "Track")? else {
-            return Ok(luau::Value::Nil);
-        };
-        let detail = lyrics_service::upsert_personal_lyrics_by_db_id(
-            &mut db,
-            track_db_id,
-            &track_id,
-            &principal,
-            input,
-        )
-        .map_err(crate::plugins::runtime_error)?;
-        let duration_ms = lyra_db::tracks::get_by_id(&*db, track_db_id)
-            .map_err(crate::plugins::runtime_error)?
-            .and_then(|track| track.duration_ms);
-        harmony_luau::serializable_to_luau_owned(LyricsInfo::new(detail, track_id, duration_ms))
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let Some(track_db_id) = ids::visible_to(db, &principal, &track_id, "Track")? else {
+                    return Ok(luau::Value::Nil);
+                };
+                let detail = lyrics_service::upsert_personal_lyrics_by_db_id(
+                    db,
+                    track_db_id,
+                    &track_id,
+                    &principal,
+                    input,
+                )
+                .map_err(crate::plugins::runtime_error)?;
+                let duration_ms = lyra_db::tracks::get_by_id(db, track_db_id)
+                    .map_err(crate::plugins::runtime_error)?
+                    .and_then(|track| track.duration_ms);
+                Ok(harmony_luau::serializable_to_luau_owned(LyricsInfo::new(
+                    detail,
+                    track_id,
+                    duration_ms,
+                ))?)
+            })
+            .await?)
     }
 
     #[harmony(
@@ -412,18 +422,21 @@ impl LyricsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<bool> {
-        let mut db = db.write().await;
-        let Some(track_db_id) = ids::db_id(&*db, &track_id)? else {
-            return Ok(false);
-        };
-        let visible = ids::visible_to(&db, &principal, &track_id, "Track")?.is_some();
-        let removed = lyrics_service::delete_personal_lyrics_for_track_by_db_id(
-            &mut db,
-            track_db_id,
-            &principal,
-        )
-        .map_err(crate::plugins::runtime_error)?;
-        Ok(visible && removed)
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let Some(track_db_id) = ids::db_id(db, &track_id)? else {
+                    return Ok(false);
+                };
+                let visible = ids::visible_to(db, &principal, &track_id, "Track")?.is_some();
+                let removed = lyrics_service::delete_personal_lyrics_for_track_by_db_id(
+                    db,
+                    track_db_id,
+                    &principal,
+                )
+                .map_err(crate::plugins::runtime_error)?;
+                Ok(visible && removed)
+            })
+            .await?)
     }
 
     #[harmony(
@@ -436,12 +449,15 @@ impl LyricsModule {
     ) -> luau::runtime::Result<bool> {
         crate::services::auth::require_permission(&principal, lyra_db::Permission::ManageMetadata)
             .map_err(crate::plugins::errors::auth_error)?;
-        let mut db = db.write().await;
-        let Some(track_db_id) = ids::visible_to(&db, &principal, &track_id, "Track")? else {
-            return Ok(false);
-        };
-        lyrics_service::delete_all_lyrics_for_track(&mut db, track_db_id)
-            .map_err(crate::plugins::runtime_error)
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let Some(track_db_id) = ids::visible_to(db, &principal, &track_id, "Track")? else {
+                    return Ok(false);
+                };
+                Ok(lyrics_service::delete_all_lyrics_for_track(db, track_db_id)
+                    .map_err(crate::plugins::runtime_error)?)
+            })
+            .await?)
     }
 }
 

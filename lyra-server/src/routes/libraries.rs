@@ -311,42 +311,38 @@ async fn create_library(
         .transpose()
         .map_err(|e| AppError::bad_request(e.to_string()))?;
 
-    let library = {
-        let mut db_write = STATE.db.write().await;
-        // The caller may have lost Admin while the directory was checked.
-        let principal = principal.current_with(&db_write, Permission::Admin)?;
-        let user_db_id = principal.require(&db_write)?;
-        let outcome = db_write.transaction_mut(
-            |t| -> Result<Library, lyra_db::libraries::LibraryCreateError> {
-                lyra_db::libraries::create_with_creator(
-                    t,
-                    lyra_db::libraries::LibraryInsert {
-                        id: nanoid(),
-                        name: library.name,
-                        path: directory,
-                        path_key,
-                        language,
-                        country,
-                        follow_links: library.follow_links,
-                    },
-                    user_db_id,
-                )
-            },
-        );
-        match outcome {
-            Ok(library) => library,
-            Err(err @ lyra_db::libraries::LibraryCreateError::InvalidName(_)) => {
-                return Err(AppError::bad_request(err.to_string()));
+    let library = STATE
+        .db
+        .write(|db| -> Result<Library, AppError> {
+            // The caller may have lost Admin while the directory was checked.
+            let principal = principal.current_with(db, Permission::Admin)?;
+            let user_db_id = principal.require(db)?;
+            let outcome = lyra_db::libraries::create_with_creator(
+                db,
+                lyra_db::libraries::LibraryInsert {
+                    id: nanoid(),
+                    name: library.name,
+                    path: directory,
+                    path_key,
+                    language,
+                    country,
+                    follow_links: library.follow_links,
+                },
+                user_db_id,
+            );
+            match outcome {
+                Ok(library) => Ok(library),
+                Err(err @ lyra_db::libraries::LibraryCreateError::InvalidName(_)) => {
+                    Err(AppError::bad_request(err.to_string()))
+                }
+                Err(
+                    err @ (lyra_db::libraries::LibraryCreateError::NameInUse(_)
+                    | lyra_db::libraries::LibraryCreateError::PathOverlap { .. }),
+                ) => Err(AppError::conflict(err.to_string())),
+                Err(lyra_db::libraries::LibraryCreateError::Db(e)) => Err(AppError::from(e)),
             }
-            Err(
-                err @ (lyra_db::libraries::LibraryCreateError::NameInUse(_)
-                | lyra_db::libraries::LibraryCreateError::PathOverlap { .. }),
-            ) => {
-                return Err(AppError::conflict(err.to_string()));
-            }
-            Err(lyra_db::libraries::LibraryCreateError::Db(e)) => return Err(AppError::from(e)),
-        }
-    };
+        })
+        .await?;
 
     let library_db_id = library
         .db_id
@@ -385,77 +381,76 @@ async fn update_library(
         ));
     }
 
-    let mut db = STATE.db.write().await;
-    let library_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &id)?
-        .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
-    let library =
-        lyra_db::libraries::get_by_id(&db, library_db_id)?.ok_or_else(|| library_not_found(&id))?;
-    if update
-        .follow_links
-        .is_some_and(|follow| follow != library.follows_links())
-    {
-        principal.current_with(&db, Permission::Admin)?;
-    }
+    let stored = STATE
+        .db
+        .write(|db| -> Result<Library, AppError> {
+            let library_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
+                .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
+            let library = lyra_db::libraries::get_by_id(db, library_db_id)?
+                .ok_or_else(|| library_not_found(&id))?;
+            if update
+                .follow_links
+                .is_some_and(|follow| follow != library.follows_links())
+            {
+                principal.current_with(db, Permission::Admin)?;
+            }
 
-    let mut updated_name = library.name;
-    let mut updated_language = library.language;
-    let mut updated_country = library.country;
-    let updated_purge = update
-        .purge_missing_after_days
-        .unwrap_or(library.purge_missing_after_days);
-    let updated_follow_links = update
-        .follow_links
-        .map(Some)
-        .unwrap_or(library.follow_links);
+            let mut updated_name = library.name;
+            let mut updated_language = library.language;
+            let mut updated_country = library.country;
+            let updated_purge = update
+                .purge_missing_after_days
+                .unwrap_or(library.purge_missing_after_days);
+            let updated_follow_links = update
+                .follow_links
+                .map(Some)
+                .unwrap_or(library.follow_links);
 
-    if let Some(name) = update.name {
-        updated_name = name;
-    }
+            if let Some(name) = update.name {
+                updated_name = name;
+            }
 
-    if let Some(language) = update.language {
-        updated_language = language
-            .map(|value| validate_language(&value))
-            .transpose()
-            .map_err(|e| AppError::bad_request(e.to_string()))?;
-    }
+            if let Some(language) = update.language {
+                updated_language = language
+                    .map(|value| validate_language(&value))
+                    .transpose()
+                    .map_err(|e| AppError::bad_request(e.to_string()))?;
+            }
 
-    if let Some(country) = update.country {
-        updated_country = country
-            .map(|value| validate_country(&value))
-            .transpose()
-            .map_err(|e| AppError::bad_request(e.to_string()))?;
-    }
+            if let Some(country) = update.country {
+                updated_country = country
+                    .map(|value| validate_country(&value))
+                    .transpose()
+                    .map_err(|e| AppError::bad_request(e.to_string()))?;
+            }
 
-    // `name_key` is rederived inside `update`; pass the prior key (not empty)
-    // so reads before overwrite still see a valid value.
-    let updated = Library {
-        db_id: Some(library_db_id),
-        id: library.id,
-        name: updated_name,
-        name_key: library.name_key,
-        path: library.path,
-        path_key: library.path_key,
-        language: updated_language,
-        country: updated_country,
-        purge_missing_after_days: updated_purge,
-        follow_links: updated_follow_links,
-    };
+            // `name_key` is rederived inside `update`; pass the prior key (not empty)
+            // so reads before overwrite still see a valid value.
+            let updated = Library {
+                db_id: Some(library_db_id),
+                id: library.id,
+                name: updated_name,
+                name_key: library.name_key,
+                path: library.path,
+                path_key: library.path_key,
+                language: updated_language,
+                country: updated_country,
+                purge_missing_after_days: updated_purge,
+                follow_links: updated_follow_links,
+            };
 
-    let outcome = db.transaction_mut(
-        |t| -> Result<Library, lyra_db::libraries::LibraryUpdateError> {
-            lyra_db::libraries::update(t, &updated)
-        },
-    );
-    let stored = match outcome {
-        Ok(library) => library,
-        Err(err @ lyra_db::libraries::LibraryUpdateError::InvalidName(_)) => {
-            return Err(AppError::bad_request(err.to_string()));
-        }
-        Err(err @ lyra_db::libraries::LibraryUpdateError::NameInUse(_)) => {
-            return Err(AppError::conflict(err.to_string()));
-        }
-        Err(lyra_db::libraries::LibraryUpdateError::Db(e)) => return Err(AppError::from(e)),
-    };
+            match lyra_db::libraries::update(db, &updated) {
+                Ok(library) => Ok(library),
+                Err(err @ lyra_db::libraries::LibraryUpdateError::InvalidName(_)) => {
+                    Err(AppError::bad_request(err.to_string()))
+                }
+                Err(err @ lyra_db::libraries::LibraryUpdateError::NameInUse(_)) => {
+                    Err(AppError::conflict(err.to_string()))
+                }
+                Err(lyra_db::libraries::LibraryUpdateError::Db(e)) => Err(AppError::from(e)),
+            }
+        })
+        .await?;
 
     Ok(Json(LibraryResponse::from_library(stored, true)))
 }
@@ -471,23 +466,25 @@ async fn delete_library(
             "Wait for the library sync or refresh to finish before deleting it.",
         ));
     }
-    let hls_sweep = {
-        let mut db = STATE.db.write().await;
-        // The caller may have lost the permission or the library while waiting on the guard.
-        let (principal, library) = control::managed_library(&db, &principal, &id)?;
-        let user_db_id = principal.require(&db)?;
-        let library_db_id = library.db_id.ok_or_else(|| library_not_found(&id))?;
-        db.transaction_mut(|t| -> Result<_, AppError> {
+    STATE
+        .db
+        .write(|db| -> Result<_, AppError> {
+            // The caller may have lost the permission or the library while waiting for its turn.
+            let (principal, library) = control::managed_library(db, &principal, &id)?;
+            let user_db_id = principal.require(db)?;
+            let library_db_id = library.db_id.ok_or_else(|| library_not_found(&id))?;
             if !principal.permissions.contains(&Permission::Admin)
-                && !lyra_db::libraries::user_has_access_in_txn(t, user_db_id, library_db_id)?
+                && !lyra_db::libraries::user_has_access(db, user_db_id, library_db_id)?
             {
                 return Err(library_not_found(&id));
             }
-            Ok(lyra_db::libraries::delete(t, &library)?)
-        })?;
-        crate::services::covers::discard_listed_cover_files(&*db);
-        crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db)
-    };
+            Ok(lyra_db::libraries::delete(db, &library)?)
+        })
+        .await?;
+    let hls_sweep = STATE.db.read(|db| {
+        crate::services::covers::discard_listed_cover_files(db);
+        crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(db)
+    });
     // Public HLS sessions serve without checking the database, so none may outlive the response.
     hls_sweep.wait().await;
     // The artists only this library referenced stay candidates if this fails, for the next
@@ -528,8 +525,9 @@ async fn list_libraries(headers: HeaderMap) -> Result<Json<Vec<LibraryResponse>>
     let include_directory =
         lyra_db::roles::has_permission(&principal.permissions, Permission::ManageLibraries);
 
-    let db = STATE.db.read().await;
-    let response: Vec<LibraryResponse> = access::libraries(&*db, &principal)?
+    let response: Vec<LibraryResponse> = STATE
+        .db
+        .read(|db| access::libraries(db, &principal))?
         .into_iter()
         .map(|library| LibraryResponse::from_library(library, include_directory))
         .collect();
@@ -658,25 +656,26 @@ async fn list_library_access(
     Path(id): Path<String>,
 ) -> Result<Json<Vec<LibraryAccessResponse>>, AppError> {
     let _principal = require_manage_libraries_on(bearer_credential(&headers), &id).await?;
-    let db = STATE.db.read().await;
-    let library_db_id =
-        lyra_db::lookup::find_node_id_by_id(&*db, &id)?.ok_or_else(|| library_not_found(&id))?;
-    lyra_db::libraries::get_by_id(&db, library_db_id)?.ok_or_else(|| library_not_found(&id))?;
+    let response = STATE.db.read(|db| -> Result<_, AppError> {
+        let library_db_id =
+            lyra_db::lookup::find_node_id_by_id(db, &id)?.ok_or_else(|| library_not_found(&id))?;
+        lyra_db::libraries::get_by_id(db, library_db_id)?.ok_or_else(|| library_not_found(&id))?;
 
-    let users = lyra_db::libraries::users_with_access(&db, library_db_id)?;
-    let response = users
-        .into_iter()
-        .filter(accounts::is_account)
-        .map(|user| {
-            let role = user.db_id.and_then(|db_id| public_user_role(&db, db_id));
-            LibraryAccessResponse {
-                id: user.id,
-                username: user.username,
-                role,
-                kind: LibraryAccessKind::ReadWrite,
-            }
-        })
-        .collect();
+        let users = lyra_db::libraries::users_with_access(db, library_db_id)?;
+        Ok(users
+            .into_iter()
+            .filter(accounts::is_account)
+            .map(|user| {
+                let role = user.db_id.and_then(|db_id| public_user_role(db, db_id));
+                LibraryAccessResponse {
+                    id: user.id,
+                    username: user.username,
+                    role,
+                    kind: LibraryAccessKind::ReadWrite,
+                }
+            })
+            .collect())
+    })?;
     Ok(Json(response))
 }
 
@@ -686,32 +685,41 @@ async fn grant_library_access(
     Json(request): Json<LibraryGrantAccessRequest>,
 ) -> Result<StatusCode, AppError> {
     let principal = require_manage_libraries_on(bearer_credential(&headers), &id).await?;
-    let mut db = STATE.db.write().await;
-    let user_db_id = principal.require(&db)?;
-    let library_db_id =
-        lyra_db::lookup::find_node_id_by_id(&*db, &id)?.ok_or_else(|| library_not_found(&id))?;
-    lyra_db::libraries::get_by_id(&db, library_db_id)?.ok_or_else(|| library_not_found(&id))?;
+    let granted = STATE
+        .db
+        .write(|db| -> Result<bool, AppError> {
+            let user_db_id = principal.require(db)?;
+            let library_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
+                .ok_or_else(|| library_not_found(&id))?;
+            lyra_db::libraries::get_by_id(db, library_db_id)?
+                .ok_or_else(|| library_not_found(&id))?;
 
-    let target_user = lyra_db::users::get_by_public_id(&db, &request.user_id)?
-        .or_else(|| {
-            lyra_db::users::get_by_username(&db, &request.user_id)
-                .ok()
-                .flatten()
+            let target_user = lyra_db::users::get_by_public_id(db, &request.user_id)?
+                .or_else(|| {
+                    lyra_db::users::get_by_username(db, &request.user_id)
+                        .ok()
+                        .flatten()
+                })
+                .ok_or_else(|| {
+                    AppError::not_found(format!("user not found: {}", request.user_id))
+                })?;
+            let target_user_db_id = target_user.db_id.ok_or_else(|| {
+                AppError::not_found(format!("user has no db_id: {}", request.user_id))
+            })?;
+
+            let authorized = principal.permissions.contains(&Permission::Admin);
+            if !authorized && !lyra_db::libraries::user_has_access(db, user_db_id, library_db_id)? {
+                return Ok(false);
+            }
+            lyra_db::libraries::grant_access(
+                db,
+                target_user_db_id,
+                library_db_id,
+                request.kind.into(),
+            )?;
+            Ok(true)
         })
-        .ok_or_else(|| AppError::not_found(format!("user not found: {}", request.user_id)))?;
-    let target_user_db_id = target_user
-        .db_id
-        .ok_or_else(|| AppError::not_found(format!("user has no db_id: {}", request.user_id)))?;
-
-    let authorized = principal.permissions.contains(&Permission::Admin);
-    let granted = db.transaction_mut(|t| -> anyhow::Result<bool> {
-        if !authorized && !lyra_db::libraries::user_has_access_in_txn(t, user_db_id, library_db_id)?
-        {
-            return Ok(false);
-        }
-        lyra_db::libraries::grant_access(t, target_user_db_id, library_db_id, request.kind.into())?;
-        Ok(true)
-    })?;
+        .await?;
     if !granted {
         return Err(library_not_found(&id));
     }
@@ -723,40 +731,38 @@ async fn revoke_library_access(
     Path((id, user_id)): Path<(String, String)>,
 ) -> Result<StatusCode, AppError> {
     let principal = require_manage_libraries_on(bearer_credential(&headers), &id).await?;
-    let mut db = STATE.db.write().await;
-    let user_db_id = principal.require(&db)?;
-    let library_db_id =
-        lyra_db::lookup::find_node_id_by_id(&*db, &id)?.ok_or_else(|| library_not_found(&id))?;
-    lyra_db::libraries::get_by_id(&db, library_db_id)?.ok_or_else(|| library_not_found(&id))?;
+    let revoked = STATE
+        .db
+        .write(|db| -> Result<bool, AppError> {
+            let user_db_id = principal.require(db)?;
+            let library_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
+                .ok_or_else(|| library_not_found(&id))?;
+            lyra_db::libraries::get_by_id(db, library_db_id)?
+                .ok_or_else(|| library_not_found(&id))?;
 
-    let target_user = lyra_db::users::get_by_public_id(&db, &user_id)?
-        .or_else(|| {
-            lyra_db::users::get_by_username(&db, &user_id)
-                .ok()
-                .flatten()
+            let target_user = lyra_db::users::get_by_public_id(db, &user_id)?
+                .or_else(|| lyra_db::users::get_by_username(db, &user_id).ok().flatten())
+                .ok_or_else(|| AppError::not_found(format!("user not found: {user_id}")))?;
+            let target_user_db_id = target_user
+                .db_id
+                .ok_or_else(|| AppError::not_found(format!("user has no db_id: {user_id}")))?;
+
+            if target_user_db_id == user_db_id {
+                tracing::warn!(
+                    user_public_id = %principal.user_public_id,
+                    library_public_id = %id,
+                    "user revoked their own library access"
+                );
+            }
+
+            let authorized = principal.permissions.contains(&Permission::Admin);
+            if !authorized && !lyra_db::libraries::user_has_access(db, user_db_id, library_db_id)? {
+                return Ok(false);
+            }
+            lyra_db::libraries::revoke_access(db, target_user_db_id, library_db_id)?;
+            Ok(true)
         })
-        .ok_or_else(|| AppError::not_found(format!("user not found: {user_id}")))?;
-    let target_user_db_id = target_user
-        .db_id
-        .ok_or_else(|| AppError::not_found(format!("user has no db_id: {user_id}")))?;
-
-    if target_user_db_id == user_db_id {
-        tracing::warn!(
-            user_public_id = %principal.user_public_id,
-            library_public_id = %id,
-            "user revoked their own library access"
-        );
-    }
-
-    let authorized = principal.permissions.contains(&Permission::Admin);
-    let revoked = db.transaction_mut(|t| -> anyhow::Result<bool> {
-        if !authorized && !lyra_db::libraries::user_has_access_in_txn(t, user_db_id, library_db_id)?
-        {
-            return Ok(false);
-        }
-        lyra_db::libraries::revoke_access(t, target_user_db_id, library_db_id)?;
-        Ok(true)
-    })?;
+        .await?;
     if !revoked {
         return Err(library_not_found(&id));
     }
@@ -855,6 +861,7 @@ pub(crate) fn library_openapi_routes() -> aide::axum::ApiRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lyra_db::DbAccessMut;
 
     /// An explicit `null` must reach the service as `Some(None)` (a clear) and
     /// must not trip the "no fields provided" 400 guard.
@@ -917,11 +924,12 @@ mod tests {
 
         let _guard = crate::services::testing::runtime_test_lock().await;
         setup_route_test().await?;
-        let manager = create_user_with_permissions(
-            &mut *STATE.db.write().await,
-            "cover-options",
-            vec![Permission::ManageLibraries],
-        )?;
+        let manager = STATE
+            .db
+            .write(|db| {
+                create_user_with_permissions(db, "cover-options", vec![Permission::ManageLibraries])
+            })
+            .await?;
         let session = crate::services::testing::create_session(manager, Default::default()).await?;
         let headers = bearer_headers(&session.token);
 
@@ -989,7 +997,7 @@ mod tests {
     }
 
     fn create_user_with_permissions(
-        db: &mut agdb::DbAny,
+        db: &mut impl DbAccessMut,
         username: &str,
         permissions: Vec<Permission>,
     ) -> anyhow::Result<agdb::DbId> {
@@ -1052,40 +1060,39 @@ mod tests {
         use axum::response::IntoResponse;
         let _guard = crate::services::testing::runtime_test_lock().await;
         setup_route_test().await?;
-        let (manager, listener, shown, hidden, idle) = {
-            let mut db = STATE.db.write().await;
-            let manager = create_user_with_permissions(
-                &mut db,
-                "manager",
-                vec![Permission::ManageLibraries],
-            )?;
-            let listener = create_user_with_permissions(&mut db, "listener", vec![])?;
-            let shown = lyra_db::test_db::insert_library(&mut db, "Shown", "/runs/shown")?;
-            let hidden = lyra_db::test_db::insert_library(&mut db, "Hidden", "/runs/hidden")?;
-            let idle = lyra_db::test_db::insert_library(&mut db, "Idle", "/runs/idle")?;
-            for user in [manager, listener] {
-                for library in [shown, idle] {
-                    lyra_db::libraries::grant_access(
-                        &mut db,
-                        user,
-                        library,
-                        lyra_db::libraries::AccessKind::ReadWrite,
+        let (manager, listener, shown, hidden, idle) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let manager =
+                    create_user_with_permissions(db, "manager", vec![Permission::ManageLibraries])?;
+                let listener = create_user_with_permissions(db, "listener", vec![])?;
+                let shown = lyra_db::test_db::insert_library(db, "Shown", "/runs/shown")?;
+                let hidden = lyra_db::test_db::insert_library(db, "Hidden", "/runs/hidden")?;
+                let idle = lyra_db::test_db::insert_library(db, "Idle", "/runs/idle")?;
+                for user in [manager, listener] {
+                    for library in [shown, idle] {
+                        lyra_db::libraries::grant_access(
+                            db,
+                            user,
+                            library,
+                            lyra_db::libraries::AccessKind::ReadWrite,
+                        )?;
+                    }
+                }
+                let [shown, hidden, idle] = [shown, hidden, idle].map(|library| {
+                    lyra_db::libraries::get_by_id(db, library)
+                        .expect("library reads")
+                        .expect("library exists")
+                });
+                for sequence in 1..=60 {
+                    lyra_db::sync_runs::create(
+                        db,
+                        &finished_run(&shown.id, &format!("run-{sequence}"), sequence),
                     )?;
                 }
-            }
-            let [shown, hidden, idle] = [shown, hidden, idle].map(|library| {
-                lyra_db::libraries::get_by_id(&db, library)
-                    .expect("library reads")
-                    .expect("library exists")
-            });
-            for sequence in 1..=60 {
-                lyra_db::sync_runs::create(
-                    &mut db,
-                    &finished_run(&shown.id, &format!("run-{sequence}"), sequence),
-                )?;
-            }
-            (manager, listener, shown, hidden, idle)
-        };
+                Ok((manager, listener, shown, hidden, idle))
+            })
+            .await?;
         let manager_headers = bearer_headers(
             &crate::services::testing::create_session(manager, Default::default())
                 .await?
@@ -1173,48 +1180,45 @@ mod tests {
         use axum::response::IntoResponse;
         let _guard = crate::services::testing::runtime_test_lock().await;
         setup_route_test().await?;
-        let (manager, listener, library, run_id) = {
-            let mut db = STATE.db.write().await;
-            let manager = create_user_with_permissions(
-                &mut db,
-                "deleter",
-                vec![Permission::ManageLibraries],
-            )?;
-            let listener = create_user_with_permissions(&mut db, "listener", vec![])?;
-            let library = db.transaction_mut(|t| -> anyhow::Result<_> {
-                Ok(lyra_db::libraries::create_with_creator(
-                    t,
+        let (manager, listener, library, run_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let manager =
+                    create_user_with_permissions(db, "deleter", vec![Permission::ManageLibraries])?;
+                let listener = create_user_with_permissions(db, "listener", vec![])?;
+                let library = lyra_db::libraries::create_with_creator(
+                    db,
                     library_insert("Delete me", "delete-route"),
                     manager,
-                )?)
-            })?;
-            let record = lyra_db::sync_runs::SyncRunRecord {
-                db_id: None,
-                id: nanoid(),
-                library_id: library.id.clone(),
-                kind: "library_sync".into(),
-                status: "running".into(),
-                started_at_ms: 1,
-                updated_at_ms: 1,
-                finished_at_ms: None,
-                error: None,
-                cancellation_requested: false,
-                sequence: 1,
-                progress_mode: "indeterminate".into(),
-                total_state: "discovering".into(),
-                completed_units: 0,
-                failed_units: 0,
-                skipped_units: 0,
-                total_units: 0,
-                current_stage: None,
-                current_subject: None,
-                active_units: 0,
-                failure_count: 0,
-                skipped_file_count: 0,
-            };
-            let run_id = lyra_db::sync_runs::create(&mut db, &record)?;
-            (manager, listener, library, run_id)
-        };
+                )?;
+                let record = lyra_db::sync_runs::SyncRunRecord {
+                    db_id: None,
+                    id: nanoid(),
+                    library_id: library.id.clone(),
+                    kind: "library_sync".into(),
+                    status: "running".into(),
+                    started_at_ms: 1,
+                    updated_at_ms: 1,
+                    finished_at_ms: None,
+                    error: None,
+                    cancellation_requested: false,
+                    sequence: 1,
+                    progress_mode: "indeterminate".into(),
+                    total_state: "discovering".into(),
+                    completed_units: 0,
+                    failed_units: 0,
+                    skipped_units: 0,
+                    total_units: 0,
+                    current_stage: None,
+                    current_subject: None,
+                    active_units: 0,
+                    failure_count: 0,
+                    skipped_file_count: 0,
+                };
+                let run_id = lyra_db::sync_runs::create(db, &record)?;
+                Ok((manager, listener, library, run_id))
+            })
+            .await?;
         let manager_session =
             crate::services::testing::create_session(manager, Default::default()).await?;
         let listener_session =
@@ -1249,13 +1253,14 @@ mod tests {
             .status(),
             StatusCode::CONFLICT
         );
-        {
-            let mut db = STATE.db.write().await;
-            db.exec_mut(agdb::QueryBuilder::remove().ids(run_id).query())?;
-            db.transaction_mut(|t| {
-                lyra_db::libraries::revoke_access(t, manager, library.db_id.unwrap())
-            })?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                db.exec_mut(agdb::QueryBuilder::remove().ids(run_id).query())?;
+                lyra_db::libraries::revoke_access(db, manager, library.db_id.unwrap())?;
+                Ok(())
+            })
+            .await?;
         assert_eq!(
             delete_library(
                 bearer_headers(&manager_session.token),
@@ -1267,17 +1272,18 @@ mod tests {
             .status(),
             StatusCode::NOT_FOUND
         );
-        {
-            let mut db = STATE.db.write().await;
-            db.transaction_mut(|t| {
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
                 lyra_db::libraries::grant_access(
-                    t,
+                    db,
                     manager,
                     library.db_id.unwrap(),
                     lyra_db::libraries::AccessKind::ReadWrite,
-                )
-            })?;
-        }
+                )?;
+                Ok(())
+            })
+            .await?;
         assert_eq!(
             delete_library(
                 bearer_headers(&manager_session.token),
@@ -1320,33 +1326,30 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         setup_route_test().await?;
         reset_hls_state_for_test().await;
-        let (manager, library, track_id, source_id) = {
-            let mut db = STATE.db.write().await;
-            let manager = create_user_with_permissions(
-                &mut db,
-                "deleter",
-                vec![Permission::ManageLibraries],
-            )?;
-            let library = db.transaction_mut(|t| -> anyhow::Result<_> {
-                Ok(lyra_db::libraries::create_with_creator(
-                    t,
+        let (manager, library, track_id, source_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let manager =
+                    create_user_with_permissions(db, "deleter", vec![Permission::ManageLibraries])?;
+                let library = lyra_db::libraries::create_with_creator(
+                    db,
                     library_insert("Delete me", "delete-hls"),
                     manager,
-                )?)
-            })?;
-            let library_db_id = library.db_id.expect("library db id");
-            let release = lyra_db::fixtures::insert_release(&mut db, "Deleted album")?;
-            let track = lyra_db::fixtures::insert_track(&mut db, "Deleted track")?;
-            lyra_db::fixtures::connect(&mut db, library_db_id, release)?;
-            lyra_db::fixtures::link_track(&mut db, release, track)?;
-            let entry = lyra_db::fixtures::insert_file_entry(&mut db, library_db_id, "hls.flac")?;
-            lyra_db::fixtures::insert_track_source(&mut db, track, entry, "hls")?;
-            let track_id = lyra_db::lookup::find_id_by_db_id(&*db, track)?.expect("public id");
-            let source_id = lyra_db::track_sources::get_by_track(&db, track)?[0]
-                .id
-                .clone();
-            (manager, library, track_id, source_id)
-        };
+                )?;
+                let library_db_id = library.db_id.expect("library db id");
+                let release = lyra_db::fixtures::insert_release(db, "Deleted album")?;
+                let track = lyra_db::fixtures::insert_track(db, "Deleted track")?;
+                lyra_db::fixtures::connect(db, library_db_id, release)?;
+                lyra_db::fixtures::link_track(db, release, track)?;
+                let entry = lyra_db::fixtures::insert_file_entry(db, library_db_id, "hls.flac")?;
+                lyra_db::fixtures::insert_track_source(db, track, entry, "hls")?;
+                let track_id = lyra_db::lookup::find_id_by_db_id(db, track)?.expect("public id");
+                let source_id = lyra_db::track_sources::get_by_track(db, track)?[0]
+                    .id
+                    .clone();
+                Ok((manager, library, track_id, source_id))
+            })
+            .await?;
         let (job, session) = register_test_session(&track_id, &source_id).await;
         let manager_session =
             crate::services::testing::create_session(manager, Default::default()).await?;
@@ -1369,19 +1372,19 @@ mod tests {
     async fn follow_links_starts_off_and_changes_through_update() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         setup_route_test().await?;
-        let (manager, library) = {
-            let mut db = STATE.db.write().await;
-            let manager =
-                create_user_with_permissions(&mut db, "follow-links", vec![Permission::Admin])?;
-            let library = db.transaction_mut(|t| -> anyhow::Result<lyra_db::Library> {
-                Ok(lyra_db::libraries::create_with_creator(
-                    t,
+        let (manager, library) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let manager =
+                    create_user_with_permissions(db, "follow-links", vec![Permission::Admin])?;
+                let library = lyra_db::libraries::create_with_creator(
+                    db,
                     library_insert("Links", "follow-links"),
                     manager,
-                )?)
-            })?;
-            (manager, library)
-        };
+                )?;
+                Ok((manager, library))
+            })
+            .await?;
         assert!(!library.follows_links());
         let session = crate::services::testing::create_session(manager, Default::default()).await?;
         let update = |follow_links| {
@@ -1402,11 +1405,15 @@ mod tests {
             .await
             .map_err(|err| anyhow::anyhow!("{err:?}"))?;
         assert!(enabled.follow_links);
-        let stored = lyra_db::libraries::get_by_id(
-            &*STATE.db.read().await,
-            library.db_id.expect("created library has a db_id"),
-        )?
-        .expect("library stored");
+        let stored = STATE
+            .db
+            .read(|db| {
+                lyra_db::libraries::get_by_id(
+                    db,
+                    library.db_id.expect("created library has a db_id"),
+                )
+            })?
+            .expect("library stored");
         assert!(stored.follows_links());
 
         let Json(disabled) = update(false)
@@ -1421,22 +1428,22 @@ mod tests {
         use axum::response::IntoResponse;
         let _guard = crate::services::testing::runtime_test_lock().await;
         setup_route_test().await?;
-        let (manager, library) = {
-            let mut db = STATE.db.write().await;
-            let manager = create_user_with_permissions(
-                &mut db,
-                "link-manager",
-                vec![Permission::ManageLibraries],
-            )?;
-            let library = db.transaction_mut(|t| -> anyhow::Result<lyra_db::Library> {
-                Ok(lyra_db::libraries::create_with_creator(
-                    t,
+        let (manager, library) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let manager = create_user_with_permissions(
+                    db,
+                    "link-manager",
+                    vec![Permission::ManageLibraries],
+                )?;
+                let library = lyra_db::libraries::create_with_creator(
+                    db,
                     library_insert("Managed links", "managed-links"),
                     manager,
-                )?)
-            })?;
-            (manager, library)
-        };
+                )?;
+                Ok((manager, library))
+            })
+            .await?;
         let session = crate::services::testing::create_session(manager, Default::default()).await?;
         let update = |follow_links| {
             update_library(
@@ -1457,11 +1464,15 @@ mod tests {
             .map(|_| ())
             .expect_err("follow_links needs Admin");
         assert_eq!(refused.into_response().status(), StatusCode::FORBIDDEN);
-        let stored = lyra_db::libraries::get_by_id(
-            &*STATE.db.read().await,
-            library.db_id.expect("created library has a db_id"),
-        )?
-        .expect("library stored");
+        let stored = STATE
+            .db
+            .read(|db| {
+                lyra_db::libraries::get_by_id(
+                    db,
+                    library.db_id.expect("created library has a db_id"),
+                )
+            })?
+            .expect("library stored");
         assert!(!stored.follows_links());
         assert_eq!(stored.name, "Managed links");
 
@@ -1481,18 +1492,15 @@ mod tests {
         let root = tempfile::tempdir()?;
         let music = root.path().join("music");
         std::fs::create_dir_all(music.join("rock"))?;
-        let (manager, admin) = {
-            let mut db = STATE.db.write().await;
-            let manager = create_user_with_permissions(
-                &mut db,
-                "creator",
-                vec![Permission::ManageLibraries],
-            )?;
-            let admin = create_user_with_permissions(&mut db, "admin", vec![Permission::Admin])?;
-            let path_key = lyra_db::libraries::path_key_for(&music);
-            db.transaction_mut(|t| -> anyhow::Result<lyra_db::Library> {
-                Ok(lyra_db::libraries::create_system(
-                    t,
+        let (manager, admin) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let manager =
+                    create_user_with_permissions(db, "creator", vec![Permission::ManageLibraries])?;
+                let admin = create_user_with_permissions(db, "admin", vec![Permission::Admin])?;
+                let path_key = lyra_db::libraries::path_key_for(&music);
+                lyra_db::libraries::create_system(
+                    db,
                     lyra_db::libraries::LibraryInsert {
                         id: nanoid(),
                         name: "Music".into(),
@@ -1502,10 +1510,10 @@ mod tests {
                         country: None,
                         follow_links: false,
                     },
-                )?)
-            })?;
-            (manager, admin)
-        };
+                )?;
+                Ok((manager, admin))
+            })
+            .await?;
         let create = |token: String, name: &str, directory: &std::path::Path| {
             create_library(
                 bearer_headers(&token),
@@ -1543,7 +1551,7 @@ mod tests {
                 directory.display()
             );
         }
-        assert_eq!(lyra_db::libraries::get(&*STATE.db.read().await)?.len(), 1);
+        assert_eq!(STATE.db.read(|db| lyra_db::libraries::get(db))?.len(), 1);
         Ok(())
     }
 
@@ -1552,25 +1560,20 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         setup_route_test().await?;
 
-        let (user_db_id, visible_id) = {
-            let mut db = STATE.db.write().await;
-            let user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("listener")?)?;
-            let visible = db.transaction_mut(|t| -> anyhow::Result<lyra_db::Library> {
-                Ok(lyra_db::libraries::create_with_creator(
-                    t,
+        let (user_db_id, visible_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("listener")?)?;
+                let visible = lyra_db::libraries::create_with_creator(
+                    db,
                     library_insert("Visible", "visible"),
                     user_db_id,
-                )?)
-            })?;
-            db.transaction_mut(|t| -> anyhow::Result<lyra_db::Library> {
-                Ok(lyra_db::libraries::create_system(
-                    t,
-                    library_insert("Hidden", "hidden"),
-                )?)
-            })?;
-            (user_db_id, visible.id)
-        };
+                )?;
+                lyra_db::libraries::create_system(db, library_insert("Hidden", "hidden"))?;
+                Ok((user_db_id, visible.id))
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
 
@@ -1589,27 +1592,24 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         setup_route_test().await?;
 
-        let (manager_db_id, target_id, library_id) = {
-            let mut db = STATE.db.write().await;
-            let manager_db_id = create_user_with_permissions(
-                &mut db,
-                "manager",
-                vec![Permission::ManageLibraries],
-            )?;
-            let target_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("target")?)?;
-            let target_id = lyra_db::users::get_by_id(&db, target_db_id)?
-                .expect("target user")
-                .id;
-            let library = db.transaction_mut(|t| -> anyhow::Result<lyra_db::Library> {
-                Ok(lyra_db::libraries::create_with_creator(
-                    t,
+        let (manager_db_id, target_id, library_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let manager_db_id =
+                    create_user_with_permissions(db, "manager", vec![Permission::ManageLibraries])?;
+                let target_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user("target")?)?;
+                let target_id = lyra_db::users::get_by_id(db, target_db_id)?
+                    .expect("target user")
+                    .id;
+                let library = lyra_db::libraries::create_with_creator(
+                    db,
                     library_insert("Managed", "managed"),
                     manager_db_id,
-                )?)
-            })?;
-            (manager_db_id, target_id, library.id)
-        };
+                )?;
+                Ok((manager_db_id, target_id, library.id))
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(manager_db_id, Default::default()).await?;
         let headers = bearer_headers(&session.token);
@@ -1652,26 +1652,23 @@ mod tests {
         setup_route_test().await?;
         crate::services::auth::ensure_default_user(&STATE.config()).await?;
 
-        let (manager_db_id, default_id, library_id) = {
-            let mut db = STATE.db.write().await;
-            let manager_db_id = create_user_with_permissions(
-                &mut db,
-                "manager",
-                vec![Permission::ManageLibraries],
-            )?;
-            let default_id =
-                lyra_db::users::get_by_username(&db, lyra_db::users::DEFAULT_USERNAME)?
-                    .expect("default user")
-                    .id;
-            let library = db.transaction_mut(|t| -> anyhow::Result<lyra_db::Library> {
-                Ok(lyra_db::libraries::create_with_creator(
-                    t,
+        let (manager_db_id, default_id, library_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let manager_db_id =
+                    create_user_with_permissions(db, "manager", vec![Permission::ManageLibraries])?;
+                let default_id =
+                    lyra_db::users::get_by_username(db, lyra_db::users::DEFAULT_USERNAME)?
+                        .expect("default user")
+                        .id;
+                let library = lyra_db::libraries::create_with_creator(
+                    db,
                     library_insert("Managed", "default-access"),
                     manager_db_id,
-                )?)
-            })?;
-            (manager_db_id, default_id, library.id)
-        };
+                )?;
+                Ok((manager_db_id, default_id, library.id))
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(manager_db_id, Default::default()).await?;
         let headers = bearer_headers(&session.token);

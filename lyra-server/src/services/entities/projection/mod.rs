@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 mod credits;
 
 use std::collections::{
@@ -11,7 +13,6 @@ use std::collections::{
 };
 
 use agdb::{
-    DbAny,
     DbElement,
     DbId,
     DbValue,
@@ -124,7 +125,7 @@ pub(super) struct PreFetchedIncludes {
     pub(super) credits_by_owner: Option<HashMap<DbId, Vec<CreditedArtistProjectionInfo>>>,
 }
 
-fn resolve_entity_id(db: &DbAny, query_id: QueryId) -> anyhow::Result<DbId> {
+fn resolve_entity_id(db: &impl DbAccess, query_id: QueryId) -> anyhow::Result<DbId> {
     match query_id {
         QueryId::Id(entity_id) => Ok(entity_id),
         QueryId::Alias(alias) => {
@@ -164,7 +165,7 @@ impl<'a> HintScope<'a> {
 }
 
 fn build_release_tracks(
-    db: &DbAny,
+    db: &impl DbAccess,
     release_id: DbId,
     includes: &[EntityInclude],
     scope: HintScope<'_>,
@@ -233,7 +234,7 @@ fn lookup_or_fetch<T: Clone>(
 }
 
 fn external_id_rows(
-    db: &DbAny,
+    db: &impl DbAccess,
     entity_id: DbId,
     prefetched: &PreFetchedIncludes,
 ) -> anyhow::Result<Vec<ExternalId>> {
@@ -250,7 +251,7 @@ fn includes_id_rows(includes: &[EntityInclude]) -> bool {
 
 /// Rows backing the `external_ids` and `links` includes, fetched once.
 fn included_external_id_rows(
-    db: &DbAny,
+    db: &impl DbAccess,
     entity_id: DbId,
     includes: &[EntityInclude],
     prefetched: &PreFetchedIncludes,
@@ -270,7 +271,10 @@ fn include_not_supported(entity_type: &str, include: EntityInclude) -> anyhow::E
     )
 }
 
-pub(super) fn fetch_entity_element(db: &DbAny, entity_id: DbId) -> anyhow::Result<DbElement> {
+pub(super) fn fetch_entity_element(
+    db: &impl DbAccess,
+    entity_id: DbId,
+) -> anyhow::Result<DbElement> {
     let result = db.exec(QueryBuilder::select().ids(entity_id).query())?;
     result
         .elements
@@ -280,7 +284,7 @@ pub(super) fn fetch_entity_element(db: &DbAny, entity_id: DbId) -> anyhow::Resul
 }
 
 fn fetch_entity_elements(
-    db: &DbAny,
+    db: &impl DbAccess,
     entity_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, DbElement>> {
     if entity_ids.is_empty() {
@@ -312,7 +316,7 @@ pub(super) fn detect_entity_type(element: &DbElement) -> anyhow::Result<Detected
 }
 
 pub(super) fn project_release(
-    db: &DbAny,
+    db: &impl DbAccess,
     release_id: DbId,
     release: Release,
     includes: &[EntityInclude],
@@ -370,7 +374,7 @@ pub(super) fn project_release(
 }
 
 fn project_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     track_id: DbId,
     track: Track,
@@ -441,7 +445,7 @@ fn project_track(
 }
 
 fn project_artist(
-    db: &DbAny,
+    db: &impl DbAccess,
     artist_id: DbId,
     artist: Artist,
     includes: &[EntityInclude],
@@ -494,7 +498,7 @@ fn project_artist(
 /// `ids`, for `apply_id_links` to fill once resolved.
 /// Projects an entity as the system reads it.
 pub(crate) fn project_entity(
-    db: &DbAny,
+    db: &impl DbAccess,
     query_id: QueryId,
     includes: &[EntityInclude],
     library_id: Option<DbId>,
@@ -509,7 +513,7 @@ pub(crate) fn project_entity(
     let no_prefetch = PreFetchedIncludes::default();
     match entity_type {
         DetectedEntityType::Release => {
-            let release = Release::from_db_element(&element)?;
+            let release = Release::from_db_element(element)?;
             let library_root = if let Some(lib_id) = library_id {
                 lyra_db::libraries::get_by_id(db, lib_id)?
                     .map(|library| library.path.to_string_lossy().to_string())
@@ -527,7 +531,7 @@ pub(crate) fn project_entity(
             )?))
         }
         DetectedEntityType::Track => {
-            let track = Track::from_db_element(&element)?;
+            let track = Track::from_db_element(element)?;
             Ok(EntityProjectionInfo::Track(project_track(
                 db,
                 &Viewer::System,
@@ -539,7 +543,7 @@ pub(crate) fn project_entity(
             )?))
         }
         DetectedEntityType::Artist => {
-            let artist = Artist::from_db_element(&element)?;
+            let artist = Artist::from_db_element(element)?;
             Ok(EntityProjectionInfo::Artist(project_artist(
                 db,
                 entity_id,
@@ -556,7 +560,7 @@ pub(crate) fn project_entity(
 /// a release, track or artist, projects to `None`, and includes list only the releases, tracks and
 /// entries it can see.
 pub(crate) fn project_visible_entities(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     query_ids: Vec<QueryId>,
     includes: &[EntityInclude],
@@ -602,7 +606,7 @@ pub(crate) fn project_visible_entities(
 /// they are projected. A visible release's own tracks and artists share its libraries, so only the
 /// lists that can cross libraries are checked.
 fn retain_visible_includes(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     projection: &mut EntityProjectionInfo,
 ) -> anyhow::Result<()> {
@@ -626,7 +630,7 @@ fn retain_visible_includes(
 
 /// Keeps the items of `list`, of catalog `C`, that the viewer sees.
 fn retain_visible<C: Catalog, T>(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     list: &mut Vec<T>,
     db_id: impl Fn(&T) -> Option<DbId>,
@@ -641,7 +645,7 @@ fn retain_visible<C: Catalog, T>(
 /// track's releases are limited to those `viewer` sees, since its artists and credits fall back
 /// to theirs.
 pub(crate) fn project_entities(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     query_ids: Vec<QueryId>,
     includes: &[EntityInclude],
@@ -681,7 +685,7 @@ pub(crate) fn project_entities(
                 }
                 resolved.push(ResolvedEntity::Release(
                     entity_id,
-                    Release::from_db_element(element)?,
+                    Release::from_db_element(element.clone())?,
                 ));
             }
             DetectedEntityType::Track => {
@@ -690,7 +694,7 @@ pub(crate) fn project_entities(
                 }
                 resolved.push(ResolvedEntity::Track(
                     entity_id,
-                    Track::from_db_element(element)?,
+                    Track::from_db_element(element.clone())?,
                 ));
             }
             DetectedEntityType::Artist => {
@@ -699,7 +703,7 @@ pub(crate) fn project_entities(
                 }
                 resolved.push(ResolvedEntity::Artist(
                     entity_id,
-                    Artist::from_db_element(element)?,
+                    Artist::from_db_element(element.clone())?,
                 ));
             }
         }

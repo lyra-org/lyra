@@ -5,16 +5,15 @@
 
 //! What counts as a listen, for live playback and submitted plays alike.
 
+use lyra_db::DbAccess;
+
 use std::collections::{
     HashMap,
     HashSet,
     hash_map::Entry,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::nanoid;
 use lyra_db::{
     Listen,
@@ -161,7 +160,7 @@ fn is_listen(played_ms: u64, duration_ms: Option<u64>) -> bool {
 /// Records the play as the user's listen when it qualifies, inside the caller's transaction. A
 /// listen that already exists keeps the longest playing time reported for its play.
 pub(crate) fn record(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     user_db_id: DbId,
     play: Play<'_>,
     now_ms: u64,
@@ -184,7 +183,7 @@ struct Declared {
 /// [`record`] for a play of `track`, already loaded from `play.track_db_id`. A `declared` listen
 /// skips the playing time a listen needs and keeps its own, ignoring `play.played_ms`.
 fn record_for_track(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     user_db_id: DbId,
     play: Play<'_>,
     declared: Option<Declared>,
@@ -300,66 +299,83 @@ pub(crate) enum SubmissionOutcome {
     TrackNotFound,
 }
 
-/// Judges the submitted plays in one transaction, keyed by play id, and announces the listens it
-/// recorded. A play id repeated in the batch is judged by its first occurrence.
+/// What [`record_submitted`] judged, with the listens it recorded to announce once its write
+/// committed.
+#[must_use = "announce the recorded listens once their write committed"]
+pub(crate) struct Submitted {
+    outcomes: HashMap<String, SubmissionOutcome>,
+    user_public_id: String,
+    recorded: Vec<RecordedListen>,
+}
+
+impl Submitted {
+    /// Announces the recorded listens, giving the outcomes keyed by play id.
+    pub(crate) fn announce(self) -> HashMap<String, SubmissionOutcome> {
+        dispatch_recorded(&self.user_public_id, self.recorded);
+        self.outcomes
+    }
+}
+
+/// Judges the submitted plays, keyed by play id, with the listens it recorded to announce. A play
+/// id repeated in the batch is judged by its first occurrence.
 pub(crate) fn record_submitted(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     principal: &Principal,
     user_db_id: DbId,
     plays: Vec<SubmittedPlay>,
     now_ms: u64,
-) -> anyhow::Result<HashMap<String, SubmissionOutcome>> {
-    let (outcomes, recorded) = db.transaction_mut(|t| {
-        let mut public_ids = HashMap::new();
-        let mut tracks = HashMap::<DbId, Option<lyra_db::Track>>::new();
-        let mut outcomes = HashMap::with_capacity(plays.len());
-        let mut recorded = Vec::new();
-        for submitted in plays {
-            if outcomes.contains_key(&submitted.play_id) {
-                continue;
-            }
-            let track = match submitted_track_db_id(t, &submitted.track, &mut public_ids)? {
-                Some(track_db_id) => {
-                    let track = match tracks.entry(track_db_id) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => {
-                            entry.insert(accessible_track(t, principal, track_db_id)?)
-                        }
-                    };
-                    track.as_ref().map(|track| (track_db_id, track))
-                }
-                None => None,
-            };
-            let outcome = match track {
-                Some((track_db_id, track)) => SubmissionOutcome::Judged(record_for_track(
-                    t,
-                    user_db_id,
-                    Play {
-                        play_id: &submitted.play_id,
-                        track_db_id,
-                        started_at_ms: submitted.started_at_ms,
-                        played_ms: submitted.played_ms.unwrap_or(0),
-                    },
-                    submitted.listened.then(|| Declared {
-                        played_ms: submitted.played_ms,
-                        span_ms: submitted
-                            .played_ms
-                            .unwrap_or(track.duration_ms.unwrap_or(0)),
-                    }),
-                    track,
-                    now_ms,
-                )?),
-                None => SubmissionOutcome::TrackNotFound,
-            };
-            if let SubmissionOutcome::Judged(RecordOutcome::Recorded(listen)) = &outcome {
-                recorded.push(listen.clone());
-            }
-            outcomes.insert(submitted.play_id, outcome);
+) -> anyhow::Result<Submitted> {
+    let mut public_ids = HashMap::new();
+    let mut tracks = HashMap::<DbId, Option<lyra_db::Track>>::new();
+    let mut outcomes = HashMap::with_capacity(plays.len());
+    let mut recorded = Vec::new();
+    for submitted in plays {
+        if outcomes.contains_key(&submitted.play_id) {
+            continue;
         }
-        Ok::<_, anyhow::Error>((outcomes, recorded))
-    })?;
-    dispatch_recorded(&principal.user_public_id, recorded);
-    Ok(outcomes)
+        let track = match submitted_track_db_id(db, &submitted.track, &mut public_ids)? {
+            Some(track_db_id) => {
+                let track = match tracks.entry(track_db_id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        entry.insert(accessible_track(db, principal, track_db_id)?)
+                    }
+                };
+                track.as_ref().map(|track| (track_db_id, track))
+            }
+            None => None,
+        };
+        let outcome = match track {
+            Some((track_db_id, track)) => SubmissionOutcome::Judged(record_for_track(
+                db,
+                user_db_id,
+                Play {
+                    play_id: &submitted.play_id,
+                    track_db_id,
+                    started_at_ms: submitted.started_at_ms,
+                    played_ms: submitted.played_ms.unwrap_or(0),
+                },
+                submitted.listened.then(|| Declared {
+                    played_ms: submitted.played_ms,
+                    span_ms: submitted
+                        .played_ms
+                        .unwrap_or(track.duration_ms.unwrap_or(0)),
+                }),
+                track,
+                now_ms,
+            )?),
+            None => SubmissionOutcome::TrackNotFound,
+        };
+        if let SubmissionOutcome::Judged(RecordOutcome::Recorded(listen)) = &outcome {
+            recorded.push(listen.clone());
+        }
+        outcomes.insert(submitted.play_id, outcome);
+    }
+    Ok(Submitted {
+        outcomes,
+        user_public_id: principal.user_public_id.clone(),
+        recorded,
+    })
 }
 
 fn submitted_track_db_id(
@@ -424,7 +440,7 @@ impl ListenStats {
 /// shares one of those external ids with it. Targets without listens, of another kind, or unseen
 /// are absent.
 pub(crate) fn stats(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     target_db_ids: &[DbId],
     unique_track_id_pairs: Option<&HashSet<(String, String)>>,
@@ -488,11 +504,11 @@ fn merged_track_stats(
     for track in tracks {
         let mut merged = Vec::new();
         for merged_id in super::playback_sessions::resolve_merged_track_ids_for_play_count(
-            db,
+            &db,
             track,
             unique_track_id_pairs,
         )? {
-            if viewer.sees_entity(db, merged_id)? {
+            if viewer.sees_entity(&db, merged_id)? {
                 merged.push(merged_id);
             }
         }
@@ -526,10 +542,11 @@ mod tests {
     use lyra_db::test_db::new_test_db;
 
     use super::*;
+    use lyra_db::DbAccessMut;
 
     const NOW_MS: u64 = 1_800_000_000_000;
 
-    fn insert_track(db: &mut DbAny, duration_ms: Option<u64>) -> anyhow::Result<DbId> {
+    fn insert_track(db: &mut impl DbAccessMut, duration_ms: Option<u64>) -> anyhow::Result<DbId> {
         let track_db_id = lyra_db::fixtures::insert_track(db, "Track")?;
         let mut track = lyra_db::tracks::get_by_id(db, track_db_id)?
             .ok_or_else(|| anyhow::anyhow!("track missing"))?;
@@ -547,12 +564,12 @@ mod tests {
         }
     }
 
-    fn record_in_transaction(
-        db: &mut DbAny,
+    fn record_now(
+        db: &mut impl DbAccessMut,
         user_db_id: DbId,
         play: Play<'_>,
     ) -> anyhow::Result<RecordOutcome> {
-        db.transaction_mut(|t| record(t, user_db_id, play, NOW_MS))
+        record(db, user_db_id, play, NOW_MS)
     }
 
     #[test]
@@ -564,7 +581,7 @@ mod tests {
     }
 
     fn submit_declared(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         user: DbId,
         track: DbId,
         play_id: &str,
@@ -591,7 +608,8 @@ mod tests {
                 listened: true,
             }],
             NOW_MS,
-        )?;
+        )?
+        .announce();
         Ok(outcomes.remove(play_id).expect("outcome"))
     }
 
@@ -730,7 +748,7 @@ mod tests {
             assert_eq!(stored(&db)?, expected, "after {played_ms:?}");
         }
 
-        let live = record_in_transaction(
+        let live = record_now(
             &mut db,
             user,
             Play {
@@ -761,7 +779,7 @@ mod tests {
             ("unknown-below-001", unknown, 29_999, false),
             ("unknown-at-000001", unknown, 30_000, true),
         ] {
-            let outcome = record_in_transaction(&mut db, user, play(play_id, track, played_ms))?;
+            let outcome = record_now(&mut db, user, play(play_id, track, played_ms))?;
             assert_eq!(
                 matches!(outcome, RecordOutcome::Recorded(_)),
                 recorded,
@@ -786,8 +804,7 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("track missing"))?
             .id;
 
-        let outcome =
-            record_in_transaction(&mut db, user, play("play-stored-0001", track, 45_000))?;
+        let outcome = record_now(&mut db, user, play("play-stored-0001", track, 45_000))?;
         assert!(
             matches!(&outcome, RecordOutcome::Recorded(recorded) if recorded.track_id == track_public_id),
             "{outcome:?}"
@@ -820,12 +837,11 @@ mod tests {
         let other_user = lyra_db::test_db::insert_user(&mut db, "other")?;
         let track = insert_track(&mut db, None)?;
 
-        let first = record_in_transaction(&mut db, user, play("play-repeat-0001", track, 30_000))?;
+        let first = record_now(&mut db, user, play("play-repeat-0001", track, 30_000))?;
         assert!(matches!(first, RecordOutcome::Recorded(_)), "{first:?}");
-        let retry = record_in_transaction(&mut db, user, play("play-repeat-0001", track, 90_000))?;
+        let retry = record_now(&mut db, user, play("play-repeat-0001", track, 90_000))?;
         assert!(matches!(retry, RecordOutcome::Duplicate), "{retry:?}");
-        let shorter =
-            record_in_transaction(&mut db, user, play("play-repeat-0001", track, 40_000))?;
+        let shorter = record_now(&mut db, user, play("play-repeat-0001", track, 40_000))?;
         assert!(matches!(shorter, RecordOutcome::Duplicate), "{shorter:?}");
         let listen_db_id = lyra_db::listens::find_by_play_id(&db, user, "play-repeat-0001")?
             .ok_or_else(|| anyhow::anyhow!("listen missing"))?;
@@ -837,8 +853,7 @@ mod tests {
             Some(90_000),
             "a duplicate keeps the longest playing time"
         );
-        let other =
-            record_in_transaction(&mut db, other_user, play("play-repeat-0001", track, 30_000))?;
+        let other = record_now(&mut db, other_user, play("play-repeat-0001", track, 30_000))?;
         assert!(matches!(other, RecordOutcome::Recorded(_)), "{other:?}");
 
         let total = lyra_db::listens::total(&db, user, track)?;
@@ -852,9 +867,9 @@ mod tests {
         let user = lyra_db::test_db::insert_user(&mut db, "listener")?;
         let track = insert_track(&mut db, None)?;
 
-        let early = record_in_transaction(&mut db, user, play("play-growing-0001", track, 10_000))?;
+        let early = record_now(&mut db, user, play("play-growing-0001", track, 10_000))?;
         assert!(matches!(early, RecordOutcome::NotListened), "{early:?}");
-        let later = record_in_transaction(&mut db, user, play("play-growing-0001", track, 30_000))?;
+        let later = record_now(&mut db, user, play("play-growing-0001", track, 30_000))?;
         assert!(matches!(later, RecordOutcome::Recorded(_)), "{later:?}");
         Ok(())
     }
@@ -878,7 +893,7 @@ mod tests {
             ("overflowing-00001", u64::MAX, 30_000, false),
         ];
         for (play_id, started_at_ms, played_ms, valid) in cases {
-            let outcome = record_in_transaction(
+            let outcome = record_now(
                 &mut db,
                 user,
                 Play {
@@ -916,7 +931,7 @@ mod tests {
         Ok(())
     }
     /// The listens the user's and the instance's display-cover statistics count for the genre.
-    fn genre_listens(db: &DbAny, user: DbId, genre: DbId) -> anyhow::Result<(u64, u64)> {
+    fn genre_listens(db: &impl DbAccess, user: DbId, genre: DbId) -> anyhow::Result<(u64, u64)> {
         use lyra_db::covers::display::{
             DisplayCoverScope,
             DisplayCoverTargetKind,
@@ -943,15 +958,15 @@ mod tests {
         lyra_db::genres::sync_release_genres(&mut db, release, &["Rock".to_string()])?;
         let genre = lyra_db::genres::resolve_by_name(&mut db, "Rock")?;
 
-        let too_short = record_in_transaction(&mut db, user, play("play-genre-00001", track, 1))?;
+        let too_short = record_now(&mut db, user, play("play-genre-00001", track, 1))?;
         assert_eq!(too_short, RecordOutcome::NotListened);
         assert_eq!(genre_listens(&db, user, genre)?, (0, 0));
 
-        let live = record_in_transaction(&mut db, user, play("play-genre-00001", track, 30_000))?;
+        let live = record_now(&mut db, user, play("play-genre-00001", track, 30_000))?;
         assert!(matches!(live, RecordOutcome::Recorded(_)));
         assert_eq!(genre_listens(&db, user, genre)?, (1, 1));
 
-        let again = record_in_transaction(&mut db, user, play("play-genre-00001", track, 60_000))?;
+        let again = record_now(&mut db, user, play("play-genre-00001", track, 60_000))?;
         assert_eq!(again, RecordOutcome::Duplicate);
         assert_eq!(genre_listens(&db, user, genre)?, (1, 1));
 
@@ -979,7 +994,7 @@ mod tests {
         Ok(())
     }
 
-    fn stored_listen(db: &DbAny, user: DbId, play_id: &str) -> anyhow::Result<Listen> {
+    fn stored_listen(db: &impl DbAccess, user: DbId, play_id: &str) -> anyhow::Result<Listen> {
         lyra_db::listens::get_by_play_id(db, user, play_id)?
             .ok_or_else(|| anyhow::anyhow!("no listen for {play_id}"))
     }
@@ -990,11 +1005,10 @@ mod tests {
         let user = lyra_db::test_db::insert_user(&mut db, "listener")?;
         let gone = insert_track(&mut db, None)?;
         let other = insert_track(&mut db, None)?;
-        record_in_transaction(&mut db, user, play("play-orphaned-0001", gone, 30_000))?;
+        record_now(&mut db, user, play("play-orphaned-0001", gone, 30_000))?;
         db.exec_mut(agdb::QueryBuilder::remove().ids(gone).query())?;
 
-        let again =
-            record_in_transaction(&mut db, user, play("play-orphaned-0001", other, 90_000))?;
+        let again = record_now(&mut db, user, play("play-orphaned-0001", other, 90_000))?;
 
         assert_eq!(again, RecordOutcome::Duplicate);
         assert_eq!(
@@ -1013,9 +1027,9 @@ mod tests {
         let track = insert_track(&mut db, None)?;
         let other_track = insert_track(&mut db, None)?;
         let started_at_ms = NOW_MS - 600_000;
-        record_in_transaction(&mut db, user, play("play-bounded-0001", track, 30_000))?;
+        record_now(&mut db, user, play("play-bounded-0001", track, 30_000))?;
 
-        let other = record_in_transaction(
+        let other = record_now(
             &mut db,
             user,
             Play {
@@ -1029,7 +1043,7 @@ mod tests {
             Some(30_000)
         );
 
-        let fabricated = record_in_transaction(
+        let fabricated = record_now(
             &mut db,
             user,
             Play {

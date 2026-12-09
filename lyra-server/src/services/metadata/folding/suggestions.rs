@@ -15,10 +15,7 @@ use std::collections::{
     HashMap,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::{
     DbAccess,
     Permission,
@@ -135,17 +132,18 @@ pub(crate) async fn list(
     limit: u64,
 ) -> Result<Page<MergeSuggestion>, SuggestionError> {
     let declarations = ReleaseDedupDeclarations::of(&*provider_registry().read().await);
-    let db = STATE.db.read().await;
-    let principal = principal.current_with(&db, Permission::ManageMetadata)?;
-    let library = access::resolve_library_db_id(&*db, &principal, library_id)?;
-    Ok(suggestions(
-        &db,
-        library,
-        &declarations,
-        include_dismissed,
-        offset,
-        limit,
-    )?)
+    STATE.db.read(|db| {
+        let principal = principal.current_with(db, Permission::ManageMetadata)?;
+        let library = access::resolve_library_db_id(db, &principal, library_id)?;
+        Ok(suggestions(
+            db,
+            library,
+            &declarations,
+            include_dismissed,
+            offset,
+            limit,
+        )?)
+    })
 }
 
 /// A suggestion before its release plans are read, which only its page needs.
@@ -159,7 +157,7 @@ struct Found {
 }
 
 pub(crate) fn suggestions(
-    db: &DbAny,
+    db: &impl DbAccess,
     library: DbId,
     declarations: &ReleaseDedupDeclarations,
     include_dismissed: bool,
@@ -247,7 +245,7 @@ pub(crate) fn suggestions(
 /// The pairs of the linked releases of `component` automatic merging leaves apart, paired as it pairs
 /// them, with the winner's tracks as the merges before would leave them, and why.
 fn declined_pairs(
-    db: &DbAny,
+    db: &impl DbAccess,
     component: &LinkedComponent<'_>,
     linked: &LinkedIds,
     tracklists: &mut Tracklists<'_>,
@@ -259,7 +257,7 @@ fn declined_pairs(
         &mut db,
         component,
         linked,
-        |db, remaining| select_release_merge_winner(db, remaining),
+        select_release_merge_winner,
         |db, group, loser, barcode_only| {
             let winner = group[0];
             let winner_tracks = match merged.remove(&winner) {
@@ -326,7 +324,7 @@ fn without_disc_number(title: &str) -> (String, bool) {
 /// Groups of the library's releases in one set of libraries sharing a title, or a title but for
 /// a disc number, and their album artists.
 fn titled_alike(
-    db: &DbAny,
+    db: &impl DbAccess,
     library: DbId,
 ) -> anyhow::Result<Vec<(BTreeSet<DbId>, SuggestionReason)>> {
     type Key = (BTreeSet<String>, String, BTreeSet<String>);
@@ -364,6 +362,7 @@ fn titled_alike(
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccessMut;
     use lyra_db::{
         IdSource,
         fixtures::{
@@ -383,7 +382,7 @@ mod tests {
 
     /// A release of `library` titled `title`, holding tracks at disc 1 titled as `tracks` says.
     fn release(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         library: DbId,
         title: &str,
         tracks: &[&str],
@@ -402,7 +401,12 @@ mod tests {
         Ok(release)
     }
 
-    fn release_id(db: &mut DbAny, release: DbId, id_type: &str, value: &str) -> anyhow::Result<()> {
+    fn release_id(
+        db: &mut impl DbAccessMut,
+        release: DbId,
+        id_type: &str,
+        value: &str,
+    ) -> anyhow::Result<()> {
         lyra_db::external_ids::upsert(db, release, "provider", id_type, value, IdSource::Resolved)?;
         Ok(())
     }
@@ -418,7 +422,7 @@ mod tests {
     }
 
     fn reasons(
-        db: &DbAny,
+        db: &impl DbAccess,
         library: DbId,
         dismissed: bool,
     ) -> anyhow::Result<Vec<(SuggestionReason, bool)>> {

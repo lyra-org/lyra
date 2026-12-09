@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccessMut;
+
 use std::{
     collections::{
         BTreeMap,
@@ -21,7 +23,6 @@ use std::{
     },
 };
 
-use agdb::DbAny;
 use harmony_core::{
     plugin::{
         PLUGIN_CONFIG_FILENAME,
@@ -164,7 +165,7 @@ static CHECK_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 /// Subscribes the official repository once per database, on its default
 /// branch.
-pub(crate) fn seed_default(db: &mut DbAny) -> anyhow::Result<()> {
+pub(crate) fn seed_default(db: &mut impl DbAccessMut) -> anyhow::Result<()> {
     let manifest = harmony_repository::RepositoryManifest::parse(
         include_str!("../../../../repository.json"),
         None,
@@ -208,6 +209,12 @@ pub(crate) enum PluginRepoError {
     },
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+}
+
+impl From<agdb::DbError> for PluginRepoError {
+    fn from(error: agdb::DbError) -> Self {
+        Self::Internal(error.into())
+    }
 }
 
 fn map_resolve_error(error: ResolveError) -> PluginRepoError {
@@ -487,8 +494,10 @@ fn load_subscriptions(db: &impl lyra_db::DbAccess) -> anyhow::Result<Vec<Subscri
 }
 
 pub(crate) async fn list_subscriptions() -> Result<Vec<Subscription>, PluginRepoError> {
-    let db = STATE.db.read().await;
-    load_subscriptions(&*db).map_err(PluginRepoError::Internal)
+    STATE
+        .db
+        .read(|db| load_subscriptions(db))
+        .map_err(PluginRepoError::Internal)
 }
 
 /// What a listing stores on its subscription.
@@ -594,7 +603,7 @@ fn is_same_origin(left: &str, right: &str) -> bool {
 /// Stores a fresh listing on the matching subscription, so update status
 /// reflects the forge without a separate refresh.
 fn record_listed(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     origin: &str,
     git_ref: Option<&str>,
     listed: &StoredListing,
@@ -611,7 +620,7 @@ fn record_listed(
 /// refreshed now, and returns the subscription as stored; `None`, storing
 /// nothing, when it was removed since it was read.
 fn store_listed(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     mut repository: repo_db::PluginRepository,
     listed: &StoredListing,
 ) -> Result<Option<repo_db::PluginRepository>, PluginRepoError> {
@@ -1772,17 +1781,22 @@ async fn update_plugins_in(
         UpdateSelection::Approved(_, approvable) => approvable,
     };
     if listed.values().any(Result::is_ok) {
-        let mut db = STATE.db.write().await;
-        for ((origin, git_ref), source) in &listed {
-            if let Ok(source) = source {
-                record_listed(
-                    &mut db,
-                    origin,
-                    git_ref.as_deref(),
-                    &StoredListing::of(&source.listing),
-                )?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> Result<(), PluginRepoError> {
+                for ((origin, git_ref), source) in &listed {
+                    if let Ok(source) = source {
+                        record_listed(
+                            db,
+                            origin,
+                            git_ref.as_deref(),
+                            &StoredListing::of(&source.listing),
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .await?;
     }
     let offered: HashMap<&str, (OfferedRelease, &str)> = records
         .iter()
@@ -2021,7 +2035,7 @@ pub(crate) async fn add_repository(
 ) -> Result<RepositoryView, PluginRepoError> {
     let spec =
         RepoSpec::parse(url, git_ref).map_err(|e| PluginRepoError::BadRequest(e.to_string()))?;
-    ensure_not_subscribed(&*STATE.db.read().await, &spec)?;
+    STATE.db.read(|db| ensure_not_subscribed(db, &spec))?;
     let listing = list(url, git_ref, &server_build()).await?;
     let listed = StoredListing::of(&listing);
 
@@ -2037,12 +2051,13 @@ pub(crate) async fn add_repository(
         refreshed_at_ms: Some(now_ms()),
     };
 
-    let mut db = STATE.db.write().await;
-    ensure_not_subscribed(&*db, &listing.spec)?;
-    let db_id = db
-        .transaction_mut(|t| repo_db::create(t, &record, &listed.entries))
-        .map_err(PluginRepoError::Internal)?;
-    drop(db);
+    let db_id = STATE
+        .db
+        .write(|db| -> Result<_, PluginRepoError> {
+            ensure_not_subscribed(db, &listing.spec)?;
+            repo_db::create(db, &record, &listed.entries).map_err(PluginRepoError::Internal)
+        })
+        .await?;
     record.db_id = Some(db_id);
 
     let subscription = Subscription {
@@ -2069,8 +2084,9 @@ pub(crate) async fn list_repositories(
                 .collect()
         }));
     }
-    let db = STATE.db.read().await;
-    Ok(repo_db::list(&*db)?
+    Ok(STATE
+        .db
+        .read(|db| repo_db::list(db))?
         .into_iter()
         .map(|repository| RepositoryView {
             repository,
@@ -2085,22 +2101,24 @@ pub(crate) async fn get_repository(
     repository_id: &str,
     with_plugins: bool,
 ) -> Result<RepositoryView, PluginRepoError> {
-    let (repository, entries) = {
-        let db = STATE.db.read().await;
-        let repository = repo_db::get_by_id(&*db, repository_id)?.ok_or_else(|| {
+    let (repository, entries) = STATE.db.read(|db| -> Result<_, PluginRepoError> {
+        let repository = repo_db::get_by_id(db, repository_id)?.ok_or_else(|| {
             PluginRepoError::NotFound(format!("repository not found: {repository_id}"))
         })?;
         if !with_plugins {
-            return Ok(RepositoryView {
-                repository,
-                plugins: None,
-            });
+            return Ok((repository, None));
         }
         let db_id = repository
             .db_id
             .ok_or_else(|| anyhow::anyhow!("loaded repository has no db_id"))?;
-        let entries = repo_db::entries(&*db, db_id)?;
-        (repository, entries)
+        let entries = repo_db::entries(db, db_id)?;
+        Ok((repository, Some(entries)))
+    })?;
+    let Some(entries) = entries else {
+        return Ok(RepositoryView {
+            repository,
+            plugins: None,
+        });
     };
     let subscription = Subscription {
         repository,
@@ -2114,8 +2132,9 @@ pub(crate) async fn get_repository(
 async fn load_repository(
     repository_id: &str,
 ) -> Result<repo_db::PluginRepository, PluginRepoError> {
-    let db = STATE.db.read().await;
-    repo_db::get_by_id(&*db, repository_id)
+    STATE
+        .db
+        .read(|db| repo_db::get_by_id(db, repository_id))
         .map_err(PluginRepoError::Internal)?
         .ok_or_else(|| PluginRepoError::NotFound(format!("repository not found: {repository_id}")))
 }
@@ -2133,8 +2152,11 @@ pub(crate) async fn refresh_repository(
     )
     .await?;
     let listed = StoredListing::of(&listing);
-    let repository =
-        store_listed(&mut *STATE.db.write().await, repository, &listed)?.ok_or_else(|| {
+    let repository = STATE
+        .db
+        .write(|db| store_listed(db, repository, &listed))
+        .await?
+        .ok_or_else(|| {
             PluginRepoError::NotFound(format!("repository not found: {repository_id}"))
         })?;
     let subscription = Subscription {
@@ -2169,7 +2191,9 @@ pub(crate) struct RefreshReport {
 pub(crate) async fn refresh_repositories() -> Result<RefreshReport, PluginRepoError> {
     let client = http_client(&server_build())?;
     let host = crate::plugins::plugin_host();
-    let ids: Vec<String> = repo_db::list(&*STATE.db.read().await)?
+    let ids: Vec<String> = STATE
+        .db
+        .read(|db| repo_db::list(db))?
         .into_iter()
         .map(|repository| repository.id)
         .collect();
@@ -2179,7 +2203,7 @@ pub(crate) async fn refresh_repositories() -> Result<RefreshReport, PluginRepoEr
     let mut failed = Vec::new();
     for id in ids {
         let _check = CHECK_LOCK.lock().await;
-        let Some(repository) = repo_db::get_by_id(&*STATE.db.read().await, &id)? else {
+        let Some(repository) = STATE.db.read(|db| repo_db::get_by_id(db, &id))? else {
             continue;
         };
         let spec = match RepoSpec::parse(&repository.origin, repository.git_ref.as_deref()) {
@@ -2201,11 +2225,10 @@ pub(crate) async fn refresh_repositories() -> Result<RefreshReport, PluginRepoEr
         }
         match list_plugins(&client, &spec, &host).await {
             Ok(listing) => {
-                store_listed(
-                    &mut *STATE.db.write().await,
-                    repository,
-                    &StoredListing::of(&listing),
-                )?;
+                STATE
+                    .db
+                    .write(|db| store_listed(db, repository, &StoredListing::of(&listing)))
+                    .await?;
             }
             Err(error) => failed.push(FailedRefresh {
                 id,
@@ -2222,15 +2245,19 @@ pub(crate) async fn refresh_repositories() -> Result<RefreshReport, PluginRepoEr
 /// Forgets a subscription. Plugins installed from it stay on disk and
 /// remain individually updatable through their source records.
 pub(crate) async fn remove_repository(repository_id: &str) -> Result<(), PluginRepoError> {
-    let mut db = STATE.db.write().await;
-    let record = repo_db::get_by_id(&*db, repository_id)
-        .map_err(PluginRepoError::Internal)?
-        .ok_or_else(|| {
-            PluginRepoError::NotFound(format!("repository not found: {repository_id}"))
-        })?;
-    let db_id = record.db_id.expect("loaded repository has db_id");
-    repo_db::remove(&mut db, db_id).map_err(PluginRepoError::Internal)?;
-    Ok(())
+    STATE
+        .db
+        .write(|db| -> Result<(), PluginRepoError> {
+            let record = repo_db::get_by_id(db, repository_id)
+                .map_err(PluginRepoError::Internal)?
+                .ok_or_else(|| {
+                    PluginRepoError::NotFound(format!("repository not found: {repository_id}"))
+                })?;
+            let db_id = record.db_id.expect("loaded repository has db_id");
+            repo_db::remove(db, db_id).map_err(PluginRepoError::Internal)?;
+            Ok(())
+        })
+        .await
 }
 
 fn now_ms() -> u64 {
@@ -2535,7 +2562,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let mut scoped: serde_json::Value = serde_json::from_str(&changed_at(HOST_REQUIREMENT))?;
         scoped["scopes"] = serde_json::json!(["lyra.metadata"]);
         let forge = catalog_forge(HOST_REQUIREMENT, HOST_REQUIREMENT, scoped.to_string()).await?;
@@ -2628,7 +2655,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let mut scoped: serde_json::Value =
             serde_json::from_str(&manifest_json("changed", "1.0.0", HOST_REQUIREMENT))?;
         scoped["scopes"] = serde_json::json!(["lyra.metadata"]);
@@ -2682,7 +2709,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let mut exposing: serde_json::Value = serde_json::from_str(&changed_at(HOST_REQUIREMENT))?;
         exposing["scopes"] = serde_json::json!(["lyra.api"]);
         let forge = catalog_forge(HOST_REQUIREMENT, HOST_REQUIREMENT, exposing.to_string()).await?;
@@ -2733,7 +2760,7 @@ mod tests {
     async fn approval_judges_only_the_updates_that_are_not_held() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let mut exposing: serde_json::Value = serde_json::from_str(&changed_at(HOST_REQUIREMENT))?;
         exposing["scopes"] = serde_json::json!(["lyra.api"]);
         let same = manifest_json("same", "1.1.0", HOST_REQUIREMENT);
@@ -2778,7 +2805,7 @@ mod tests {
     {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         // `changed` reaches `lyra.api` through `same`, whose update drops it, so the two
         // together leave `changed` reaching `lyra.tags` alone.
         let mut changed: serde_json::Value = serde_json::from_str(&with_dependencies(
@@ -2853,7 +2880,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let forge = catalog_forge(
             HOST_REQUIREMENT,
             HOST_REQUIREMENT,
@@ -2900,7 +2927,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let forge = catalog_forge(
             HOST_REQUIREMENT,
             HOST_REQUIREMENT,
@@ -2953,7 +2980,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let mut scoped: serde_json::Value = serde_json::from_str(&changed_at(HOST_REQUIREMENT))?;
         scoped["scopes"] = serde_json::json!(["lyra.metadata"]);
         let forge = catalog_forge(HOST_REQUIREMENT, HOST_REQUIREMENT, scoped.to_string()).await?;
@@ -2997,7 +3024,7 @@ mod tests {
     async fn updates_needing_a_plugin_that_is_not_installed_are_held() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let needs = with_dependencies(&changed_at(HOST_REQUIREMENT), &[("missing", "1")])?;
         let forge = catalog_forge(HOST_REQUIREMENT, HOST_REQUIREMENT, needs).await?;
         let plugins_dir = tempfile::TempDir::new()?;
@@ -3034,7 +3061,7 @@ mod tests {
     async fn updates_needing_a_release_that_failed_to_download_are_held() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let needs = with_dependencies(&changed_at(HOST_REQUIREMENT), &[("same", "^2")])?;
         let needing = catalog_forge(HOST_REQUIREMENT, HOST_REQUIREMENT, needs).await?;
         let needed = catalog_forge_with_same(
@@ -3423,27 +3450,34 @@ mod tests {
                 error: None,
             })
             .collect();
-        repo_db::create(
-            &mut *STATE.db.write().await,
-            &repo_db::PluginRepository {
-                db_id: None,
-                id: "catalog".into(),
-                origin: origin.to_string(),
-                name: "Catalog".into(),
-                description: String::new(),
-                git_ref: None,
-                resolved_ref: None,
-                commit: None,
-                refreshed_at_ms: None,
-            },
-            &entries,
-        )
+        STATE
+            .db
+            .write(|db| {
+                repo_db::create(
+                    db,
+                    &repo_db::PluginRepository {
+                        db_id: None,
+                        id: "catalog".into(),
+                        origin: origin.to_string(),
+                        name: "Catalog".into(),
+                        description: String::new(),
+                        git_ref: None,
+                        resolved_ref: None,
+                        commit: None,
+                        refreshed_at_ms: None,
+                    },
+                    &entries,
+                )
+            })
+            .await
     }
 
     async fn stored_versions(
         repository_db_id: agdb::DbId,
     ) -> anyhow::Result<Vec<(String, Option<String>)>> {
-        let mut entries: Vec<_> = repo_db::entries(&*STATE.db.read().await, repository_db_id)?
+        let mut entries: Vec<_> = STATE
+            .db
+            .read(|db| repo_db::entries(db, repository_db_id))?
             .into_iter()
             .map(|entry| (entry.plugin_id, entry.version))
             .collect();
@@ -3456,7 +3490,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let forge = catalog_forge(
             HOST_REQUIREMENT,
             HOST_REQUIREMENT,
@@ -3652,10 +3686,15 @@ mod tests {
 
         let repository_db_id = subscribe(&forge.origin, &[]).await?;
         let stored = StoredListing::of(&listing);
-        let repository =
-            repo_db::get_by_id(&*STATE.db.read().await, "catalog")?.expect("just subscribed");
-        store_listed(&mut *STATE.db.write().await, repository, &stored)?;
-        let entries = repo_db::entries(&*STATE.db.read().await, repository_db_id)?;
+        let repository = STATE
+            .db
+            .read(|db| repo_db::get_by_id(db, "catalog"))?
+            .expect("just subscribed");
+        STATE
+            .db
+            .write(|db| store_listed(db, repository, &stored))
+            .await?;
+        let entries = STATE.db.read(|db| repo_db::entries(db, repository_db_id))?;
         assert_eq!(
             reasons(&catalog_plugins(
                 &entries,
@@ -3675,7 +3714,7 @@ mod tests {
     {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let forge = catalog_forge(
             HOST_REQUIREMENT,
             HOST_REQUIREMENT,
@@ -3781,7 +3820,7 @@ mod tests {
     async fn installs_of_releases_requiring_another_server_fail_alone() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let forge = catalog_forge(HOST_REQUIREMENT, HOST_REQUIREMENT, changed_at("0.1")).await?;
 
         let plugins_dir = tempfile::TempDir::new()?;
@@ -3818,7 +3857,7 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let forge = catalog_forge_with_same(
             manifest_json("same", "1.0.0", HOST_REQUIREMENT),
             manifest_json("update", "2.0.0", HOST_REQUIREMENT),
@@ -3868,7 +3907,7 @@ mod tests {
     async fn release_problems_read_the_same_in_previews_status_and_updates() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        lyra_db::server::ensure(&mut *STATE.db.write().await)?;
+        STATE.db.write(|db| lyra_db::server::ensure(db)).await?;
         let incompatible = |requires: &str| UpdateStatus::Incompatible {
             requires: requires.to_string(),
         };
@@ -3968,7 +4007,10 @@ mod tests {
                 installed_status("changed", &record, &list_subscriptions().await?, &[]).status,
                 expected
             );
-            repo_db::remove(&mut *STATE.db.write().await, repository_db_id)?;
+            STATE
+                .db
+                .write(|db| repo_db::remove(db, repository_db_id))
+                .await?;
         }
         Ok(())
     }
@@ -5324,7 +5366,9 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        let official = repo_db::list(&*STATE.db.read().await)?
+        let official = STATE
+            .db
+            .read(|db| repo_db::list(db))?
             .into_iter()
             .find(|repository| repository.origin == DEFAULT_ORIGIN)
             .expect("the default subscription is seeded");
@@ -5350,11 +5394,12 @@ mod tests {
             entry("here", None),
             entry("elsewhere", Some("https://github.com/o/r")),
         ];
-        assert!(repo_db::update(
-            &mut *STATE.db.write().await,
-            &official,
-            &entries
-        )?);
+        assert!(
+            STATE
+                .db
+                .write(|db| repo_db::update(db, &official, &entries))
+                .await?
+        );
 
         let view = get_repository(&official.id, true).await?;
         assert_eq!(
@@ -5494,9 +5539,12 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        let seeded = repo_db::list(&*STATE.db.read().await)?;
+        let seeded = STATE.db.read(|db| repo_db::list(db))?;
         for repository in seeded {
-            repo_db::remove(&mut *STATE.db.write().await, repository.db_id.unwrap())?;
+            STATE
+                .db
+                .write(|db| repo_db::remove(db, repository.db_id.unwrap()))
+                .await?;
         }
         let forge = catalog_forge(
             HOST_REQUIREMENT,
@@ -5523,21 +5571,26 @@ mod tests {
             ("first", format!("{limited}/o/r")),
             ("second", format!("{limited}/o/s")),
         ] {
-            repo_db::create(
-                &mut *STATE.db.write().await,
-                &repo_db::PluginRepository {
-                    db_id: None,
-                    id: id.into(),
-                    origin,
-                    name: id.into(),
-                    description: String::new(),
-                    git_ref: None,
-                    resolved_ref: None,
-                    commit: None,
-                    refreshed_at_ms: None,
-                },
-                &[],
-            )?;
+            STATE
+                .db
+                .write(|db| {
+                    repo_db::create(
+                        db,
+                        &repo_db::PluginRepository {
+                            db_id: None,
+                            id: id.into(),
+                            origin,
+                            name: id.into(),
+                            description: String::new(),
+                            git_ref: None,
+                            resolved_ref: None,
+                            commit: None,
+                            refreshed_at_ms: None,
+                        },
+                        &[],
+                    )
+                })
+                .await?;
         }
 
         let report = refresh_repositories().await?;
@@ -5588,9 +5641,12 @@ mod tests {
     async fn refreshes_skip_a_repository_removed_while_it_is_listed() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
-        let seeded = repo_db::list(&*STATE.db.read().await)?;
+        let seeded = STATE.db.read(|db| repo_db::list(db))?;
         for repository in seeded {
-            repo_db::remove(&mut *STATE.db.write().await, repository.db_id.unwrap())?;
+            STATE
+                .db
+                .write(|db| repo_db::remove(db, repository.db_id.unwrap()))
+                .await?;
         }
         let forge = catalog_forge(
             HOST_REQUIREMENT,
@@ -5612,38 +5668,43 @@ mod tests {
             let refresh = tokio::spawn(refresh);
             forge.read_releases().await;
             remove_repository("catalog").await?;
-            repo_db::create(
-                &mut *STATE.db.write().await,
-                &repo_db::PluginRepository {
-                    db_id: None,
-                    id: "other".into(),
-                    origin: "http://127.0.0.1:9/o/other".into(),
-                    name: "Other".into(),
-                    description: String::new(),
-                    git_ref: None,
-                    resolved_ref: None,
-                    commit: None,
-                    refreshed_at_ms: None,
-                },
-                &[repo_db::PluginRepositoryEntry {
-                    db_id: None,
-                    plugin_id: "other".into(),
-                    subpath: None,
-                    source_origin: None,
-                    version: None,
-                    name: None,
-                    description: None,
-                    commit: None,
-                    manifest_digest: None,
-                    scopes: None,
-                    requires: None,
-                    error: None,
-                    scope_reasons: None,
-                    scope_grants: None,
-                    dependencies: None,
-                    position: None,
-                }],
-            )?;
+            STATE
+                .db
+                .write(|db| {
+                    repo_db::create(
+                        db,
+                        &repo_db::PluginRepository {
+                            db_id: None,
+                            id: "other".into(),
+                            origin: "http://127.0.0.1:9/o/other".into(),
+                            name: "Other".into(),
+                            description: String::new(),
+                            git_ref: None,
+                            resolved_ref: None,
+                            commit: None,
+                            refreshed_at_ms: None,
+                        },
+                        &[repo_db::PluginRepositoryEntry {
+                            db_id: None,
+                            plugin_id: "other".into(),
+                            subpath: None,
+                            source_origin: None,
+                            version: None,
+                            name: None,
+                            description: None,
+                            commit: None,
+                            manifest_digest: None,
+                            scopes: None,
+                            requires: None,
+                            error: None,
+                            scope_reasons: None,
+                            scope_grants: None,
+                            dependencies: None,
+                            position: None,
+                        }],
+                    )
+                })
+                .await?;
             drop(gate);
             Ok(refresh.await?)
         }
@@ -5661,9 +5722,12 @@ mod tests {
             "the removed repository is neither stored nor reported"
         );
 
-        let seeded = repo_db::list(&*STATE.db.read().await)?;
+        let seeded = STATE.db.read(|db| repo_db::list(db))?;
         for repository in seeded {
-            repo_db::remove(&mut *STATE.db.write().await, repository.db_id.unwrap())?;
+            STATE
+                .db
+                .write(|db| repo_db::remove(db, repository.db_id.unwrap()))
+                .await?;
         }
         forge.requests.lock().unwrap().clear();
         subscribe(&forge.origin, &[]).await?;
@@ -5672,13 +5736,15 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, PluginRepoError::NotFound(_)), "{error:?}");
 
-        let [other] = &repo_db::list(&*STATE.db.read().await)?[..] else {
+        let [other] = &STATE.db.read(|db| repo_db::list(db))?[..] else {
             panic!("only the other subscription remains");
         };
         assert_eq!(other.name, "Other");
         assert_eq!(other.refreshed_at_ms, None, "the other one is left alone");
         assert_eq!(
-            repo_db::entries(&*STATE.db.read().await, other.db_id.unwrap())?
+            STATE
+                .db
+                .read(|db| repo_db::entries(db, other.db_id.unwrap()))?
                 .into_iter()
                 .map(|entry| entry.plugin_id)
                 .collect::<Vec<_>>(),

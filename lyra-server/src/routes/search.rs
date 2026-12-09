@@ -165,13 +165,15 @@ async fn search_responses(
         page_request(),
     );
 
-    // One guard keeps the branches consistent; ranking each catalog in memory is CPU-bound.
-    let db = STATE.db.read().await;
+    // One read keeps the branches consistent; ranking each catalog in memory is CPU-bound.
+    let db = STATE.db.get();
     tokio::task::spawn_blocking(move || {
-        Ok(SearchResponse {
-            tracks: track_page(&db, &principal, tracks)?,
-            artists: artist_page(&db, &principal, artists)?,
-            releases: release_page(&db, &principal, releases)?,
+        db.read(|db| {
+            Ok(SearchResponse {
+                tracks: track_page(db, &principal, tracks)?,
+                artists: artist_page(db, &principal, artists)?,
+                releases: release_page(db, &principal, releases)?,
+            })
         })
     })
     .await
@@ -256,14 +258,24 @@ mod tests {
     }
 
     async fn principal(admin: bool, accessible_library_ids: HashSet<String>) -> Principal {
-        let mut db = STATE.db.write().await;
-        let user_db_id = lyra_db::test_db::insert_user(&mut db, "search").expect("insert user");
         let permissions = if admin {
             vec![lyra_db::Permission::Admin]
         } else {
             Vec::new()
         };
-        Principal::for_user(&*db, user_db_id, permissions, accessible_library_ids)
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = lyra_db::test_db::insert_user(db, "search")?;
+                Ok(Principal::for_user(
+                    db,
+                    user_db_id,
+                    permissions,
+                    accessible_library_ids,
+                ))
+            })
+            .await
+            .expect("insert user")
     }
 
     async fn search_with(principal: &Principal, query: &str) -> Result<SearchResponse, AppError> {
@@ -306,14 +318,17 @@ mod tests {
     {
         let _guard = runtime_test_lock().await;
         setup().await?;
-        {
-            let mut db = STATE.db.write().await;
-            for title in ["A b l u e", "Blue horizon", "B l u e", "Blue"] {
-                insert_track(&mut db, title)?;
-                insert_credited_artist(&mut db, title)?;
-                insert_release(&mut db, title)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                for title in ["A b l u e", "Blue horizon", "B l u e", "Blue"] {
+                    insert_track(db, title)?;
+                    insert_credited_artist(db, title)?;
+                    insert_release(db, title)?;
+                }
+                Ok(())
+            })
+            .await?;
         let principal = principal(true, HashSet::new()).await;
 
         let response = search(&principal, "query=blue&limit=1").await?;
@@ -328,12 +343,15 @@ mod tests {
     async fn search_matches_operator_characters_literally() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup().await?;
-        {
-            let mut db = STATE.db.write().await;
-            for title in ["!!!", "Blue Moon", "$uicideboy$"] {
-                insert_release(&mut db, title)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                for title in ["!!!", "Blue Moon", "$uicideboy$"] {
+                    insert_release(db, title)?;
+                }
+                Ok(())
+            })
+            .await?;
         let principal = principal(true, HashSet::new()).await;
 
         let response = search(&principal, "query=%21%21%21").await?;
@@ -351,12 +369,15 @@ mod tests {
     async fn search_continues_on_the_list_endpoint_by_offset() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup().await?;
-        {
-            let mut db = STATE.db.write().await;
-            for title in ["Blue", "Blue Train", "Kind of Blue"] {
-                insert_release(&mut db, title)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                for title in ["Blue", "Blue Train", "Kind of Blue"] {
+                    insert_release(db, title)?;
+                }
+                Ok(())
+            })
+            .await?;
         let principal = principal(true, HashSet::new()).await;
 
         let first = search(&principal, "query=blue&limit=1").await?;
@@ -395,29 +416,31 @@ mod tests {
     async fn search_finds_what_a_restricted_user_can_browse() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup().await?;
-        let visible_library_id = {
-            let mut db = STATE.db.write().await;
-            let visible = insert_library(&mut db, "Visible", "/search-test/visible")?;
-            let hidden = insert_library(&mut db, "Hidden", "/search-test/hidden")?;
-            let release = insert_release(&mut db, "Blue Release")?;
-            let track = insert_track(&mut db, "Blue Track")?;
-            connect(&mut db, visible, release)?;
-            lyra_db::fixtures::link_track(&mut db, release, track)?;
-            let on_release = insert_artist(&mut db, "Blue Release Artist")?;
-            let on_track = insert_artist(&mut db, "Blue Track Artist")?;
-            connect_artist(&mut db, release, on_release)?;
-            connect_artist(&mut db, track, on_track)?;
+        let visible_library_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let visible = insert_library(db, "Visible", "/search-test/visible")?;
+                let hidden = insert_library(db, "Hidden", "/search-test/hidden")?;
+                let release = insert_release(db, "Blue Release")?;
+                let track = insert_track(db, "Blue Track")?;
+                connect(db, visible, release)?;
+                lyra_db::fixtures::link_track(db, release, track)?;
+                let on_release = insert_artist(db, "Blue Release Artist")?;
+                let on_track = insert_artist(db, "Blue Track Artist")?;
+                connect_artist(db, release, on_release)?;
+                connect_artist(db, track, on_track)?;
 
-            let hidden_release = insert_release(&mut db, "Blue Hidden")?;
-            let hidden_track = insert_track(&mut db, "Blue Hidden")?;
-            let hidden_artist = insert_artist(&mut db, "Blue Hidden")?;
-            connect(&mut db, hidden, hidden_release)?;
-            lyra_db::fixtures::link_track(&mut db, hidden_release, hidden_track)?;
-            connect_artist(&mut db, hidden_release, hidden_artist)?;
-            lyra_db::libraries::get_by_id(&db, visible)?
-                .ok_or_else(|| anyhow::anyhow!("library missing"))?
-                .id
-        };
+                let hidden_release = insert_release(db, "Blue Hidden")?;
+                let hidden_track = insert_track(db, "Blue Hidden")?;
+                let hidden_artist = insert_artist(db, "Blue Hidden")?;
+                connect(db, hidden, hidden_release)?;
+                lyra_db::fixtures::link_track(db, hidden_release, hidden_track)?;
+                connect_artist(db, hidden_release, hidden_artist)?;
+                Ok(lyra_db::libraries::get_by_id(db, visible)?
+                    .ok_or_else(|| anyhow::anyhow!("library missing"))?
+                    .id)
+            })
+            .await?;
         let principal = principal(false, HashSet::from([visible_library_id])).await;
 
         let response = search(&principal, "query=blue").await?;
@@ -434,29 +457,32 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup().await?;
         let principal = principal(true, HashSet::new()).await;
-        {
-            let mut db = STATE.db.write().await;
-            insert_track(&mut db, "Blue")?;
-            let rated_track = insert_track(&mut db, "A Distant Blue Track")?;
-            let rated_artist = insert_credited_artist(&mut db, "Blue Artist")?;
-            let low_release = insert_release(&mut db, "Blue Low Release")?;
-            let high_release = insert_release(&mut db, "Blue High Release")?;
-            let user_db_id: DbId = principal.require(&*db)?;
-            for (target, value) in [
-                (rated_track, 4),
-                (rated_artist, 3),
-                (low_release, 2),
-                (high_release, 5),
-            ] {
-                lyra_db::ratings::upsert(
-                    &mut db,
-                    user_db_id,
-                    target,
-                    lyra_db::ratings::RatingValue::new(value).unwrap(),
-                    100,
-                )?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                insert_track(db, "Blue")?;
+                let rated_track = insert_track(db, "A Distant Blue Track")?;
+                let rated_artist = insert_credited_artist(db, "Blue Artist")?;
+                let low_release = insert_release(db, "Blue Low Release")?;
+                let high_release = insert_release(db, "Blue High Release")?;
+                let user_db_id: DbId = principal.require(db)?;
+                for (target, value) in [
+                    (rated_track, 4),
+                    (rated_artist, 3),
+                    (low_release, 2),
+                    (high_release, 5),
+                ] {
+                    lyra_db::ratings::upsert(
+                        db,
+                        user_db_id,
+                        target,
+                        lyra_db::ratings::RatingValue::new(value).unwrap(),
+                        100,
+                    )?;
+                }
+                Ok(())
+            })
+            .await?;
 
         let response = search(&principal, "query=blue&limit=1&min_rating=3&max_rating=4").await?;
         assert_eq!(
@@ -470,12 +496,15 @@ mod tests {
     async fn search_includes_related_data_per_type() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup().await?;
-        {
-            let mut db = STATE.db.write().await;
-            let release = insert_release(&mut db, "Blue")?;
-            let artist = insert_artist(&mut db, "Artist")?;
-            connect_artist(&mut db, release, artist)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let release = insert_release(db, "Blue")?;
+                let artist = insert_artist(db, "Artist")?;
+                connect_artist(db, release, artist)?;
+                Ok(())
+            })
+            .await?;
         let principal = principal(true, HashSet::new()).await;
 
         let bare = search(&principal, "query=blue").await?;
@@ -493,14 +522,17 @@ mod tests {
     async fn searched_items_carry_totals_that_nested_ones_leave_out() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup().await?;
-        {
-            let mut db = STATE.db.write().await;
-            let release = insert_release(&mut db, "Blue")?;
-            let track = insert_track(&mut db, "Blue Track")?;
-            connect(&mut db, release, track)?;
-            let artist = insert_artist(&mut db, "Blue Artist")?;
-            connect_artist(&mut db, release, artist)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let release = insert_release(db, "Blue")?;
+                let track = insert_track(db, "Blue Track")?;
+                connect(db, release, track)?;
+                let artist = insert_artist(db, "Blue Artist")?;
+                connect_artist(db, release, artist)?;
+                Ok(())
+            })
+            .await?;
         let principal = principal(true, HashSet::new()).await;
 
         let response = search(
@@ -537,22 +569,24 @@ mod tests {
     async fn searched_tracks_carry_visible_entries_when_asked() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup().await?;
-        let shown_public_id = {
-            let mut db = STATE.db.write().await;
-            let shown = insert_library(&mut db, "Shown", "/music/shown")?;
-            let hidden = insert_library(&mut db, "Hidden", "/music/hidden")?;
-            let release = insert_release(&mut db, "Blue Release")?;
-            let track = insert_track(&mut db, "Blue Track")?;
-            connect(&mut db, shown, release)?;
-            lyra_db::fixtures::link_track(&mut db, release, track)?;
-            for (library, name) in [(shown, "shown.flac"), (hidden, "hidden.flac")] {
-                let entry = insert_file_entry(&mut db, library, name)?;
-                connect(&mut db, track, entry)?;
-            }
-            lyra_db::libraries::get_by_id(&*db, shown)?
-                .ok_or_else(|| anyhow::anyhow!("library missing"))?
-                .id
-        };
+        let shown_public_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let shown = insert_library(db, "Shown", "/music/shown")?;
+                let hidden = insert_library(db, "Hidden", "/music/hidden")?;
+                let release = insert_release(db, "Blue Release")?;
+                let track = insert_track(db, "Blue Track")?;
+                connect(db, shown, release)?;
+                lyra_db::fixtures::link_track(db, release, track)?;
+                for (library, name) in [(shown, "shown.flac"), (hidden, "hidden.flac")] {
+                    let entry = insert_file_entry(db, library, name)?;
+                    connect(db, track, entry)?;
+                }
+                Ok(lyra_db::libraries::get_by_id(db, shown)?
+                    .ok_or_else(|| anyhow::anyhow!("library missing"))?
+                    .id)
+            })
+            .await?;
         let principal = principal(false, HashSet::from([shown_public_id])).await;
 
         let found = search(&principal, "query=blue&track_inc=entries").await?;

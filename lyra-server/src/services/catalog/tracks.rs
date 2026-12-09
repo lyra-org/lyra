@@ -3,12 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::HashMap;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use super::{
     ArtistCredit,
@@ -323,7 +322,7 @@ impl Catalog for Tracks {
             let user = cx.viewer.user_db_id("the bookmarked filter")?;
             let members = index
                 .tracks
-                .slots(&lyra_db::bookmarks::target_ids(cx.db, user)?);
+                .slots(&lyra_db::bookmarks::target_ids(&cx.db, user)?);
             if bookmarked {
                 tracks.and(&members);
             } else {
@@ -421,7 +420,7 @@ impl Catalog for Tracks {
                 let bookmarked = if slots.is_empty() {
                     HashMap::new()
                 } else {
-                    lyra_db::bookmarks::updated_at(cx.db, user)?
+                    lyra_db::bookmarks::updated_at(&cx.db, user)?
                         .into_iter()
                         .filter_map(|(id, ms)| Some((tracks.slot(id)?, u64::try_from(ms).ok()?)))
                         .collect()
@@ -446,7 +445,7 @@ impl Catalog for Tracks {
         Some(tracks)
     }
 
-    fn hydrate(db: &DbAny, ids: &[DbId]) -> anyhow::Result<Vec<super::Listed<Track>>> {
+    fn hydrate(db: &impl DbAccess, ids: &[DbId]) -> anyhow::Result<Vec<super::Listed<Track>>> {
         let tracks = lyra_db::tracks::get_by_ids(db, ids)?;
         super::listed(db, ids, tracks, super::index::Snapshot::track_available)
     }
@@ -454,7 +453,7 @@ impl Catalog for Tracks {
     /// A chain on a release the viewer sees shuffles as one, its tracks in chain order.
     fn shuffle_units(cx: &Context<'_>, ids: &[DbId]) -> anyhow::Result<HashMap<DbId, ShuffleUnit>> {
         let links = cx.links();
-        Ok(lyra_db::chains::links_for_tracks(cx.db, ids)?
+        Ok(lyra_db::chains::links_for_tracks(&cx.db, ids)?
             .into_iter()
             .filter(|(_, link)| links.sees_release(link.release_db_id))
             .map(|(track, link)| {
@@ -472,6 +471,7 @@ impl Catalog for Tracks {
 
 #[cfg(test)]
 mod tests {
+    use agdb::DbAny;
     use std::collections::HashSet;
 
     use super::*;

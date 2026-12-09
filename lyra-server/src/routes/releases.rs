@@ -3,10 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 #[cfg(feature = "docgen")]
 use aide::transform::TransformOperation;
 use axum::{
@@ -247,7 +246,7 @@ fn release_cover_targets(
 /// The responses of `details`, with the covers included resolved together and each release's
 /// totals under `filter`.
 pub(crate) fn release_responses(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     viewer: &catalog::Viewer,
     filter: &ReleaseFilter,
@@ -288,7 +287,7 @@ pub(crate) fn release_responses(
 /// `detail`'s response, with its covers taken from `covers`, which holds those of
 /// [`release_cover_targets`], and its track count and total duration from `totals`.
 fn detail_to_release_response(
-    db: &DbAny,
+    db: &impl DbAccess,
     detail: releases::ReleaseDetails,
     covers: &HashMap<DbId, ResolvedCover>,
     totals: &[u64],
@@ -413,11 +412,11 @@ pub(crate) async fn list_release_responses(
     principal: &Principal,
     options: ReleaseListOptions,
 ) -> Result<PageResponse<ReleaseResponse>, AppError> {
-    release_page(&*STATE.db.read().await, principal, options)
+    STATE.db.read(|db| release_page(db, principal, options))
 }
 
 pub(crate) fn release_page(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     options: ReleaseListOptions,
 ) -> Result<PageResponse<ReleaseResponse>, AppError> {
@@ -539,29 +538,30 @@ async fn get_release(
     let include_entry_paths =
         lyra_db::roles::has_permission(&principal.permissions, Permission::ManageLibraries);
 
-    let db = &*STATE.db.read().await;
     let inc = parse_inc(query.inc)?;
-    let release_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
-        .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
-    crate::services::auth::access::require_entity_accessible(
-        db,
-        &principal,
-        release_db_id,
-        || AppError::not_found(format!("Release not found: {id}")),
-    )?;
-    let viewer = catalog::Viewer::user(db, principal.clone())?;
-    let detail = releases::get_details(db, &viewer, release_db_id, inc.service())?
-        .ok_or_else(|| AppError::not_found(format!("Release not found: {}", id)))?;
+    let mut responses = STATE.db.read(|db| -> Result<_, AppError> {
+        let release_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
+            .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
+        crate::services::auth::access::require_entity_accessible(
+            db,
+            &principal,
+            release_db_id,
+            || AppError::not_found(format!("Release not found: {id}")),
+        )?;
+        let viewer = catalog::Viewer::user(db, principal.clone())?;
+        let detail = releases::get_details(db, &viewer, release_db_id, inc.service())?
+            .ok_or_else(|| AppError::not_found(format!("Release not found: {}", id)))?;
 
-    let mut responses = release_responses(
-        db,
-        &principal,
-        &viewer,
-        &ReleaseFilter::default(),
-        vec![detail],
-        inc,
-        include_entry_paths,
-    )?;
+        release_responses(
+            db,
+            &principal,
+            &viewer,
+            &ReleaseFilter::default(),
+            vec![detail],
+            inc,
+            include_entry_paths,
+        )
+    })?;
     Ok(Json(responses.remove(0)))
 }
 
@@ -573,20 +573,20 @@ async fn search_release_covers(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     let provider_filter = query.provider_filter()?;
 
-    {
-        let db = STATE.db.read().await;
-        let release_db_id = lyra_db::lookup::find_node_id_by_id(&*db, &id)?
+    STATE.db.read(|db| -> Result<_, AppError> {
+        let release_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
             .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
         crate::services::auth::access::require_entity_accessible(
-            &*db,
+            db,
             &principal,
             release_db_id,
             || AppError::not_found(format!("Release not found: {id}")),
         )?;
-        if lyra_db::releases::get_by_id(&db, release_db_id)?.is_none() {
+        if lyra_db::releases::get_by_id(db, release_db_id)?.is_none() {
             return Err(AppError::not_found(format!("Release not found: {}", id)));
         }
-    }
+        Ok(())
+    })?;
 
     let found = covers::search_release_cover_candidates(
         &STATE.db.get(),
@@ -689,6 +689,7 @@ mod tests {
         },
         response::IntoResponse,
     };
+    use lyra_db::DbAccessMut;
 
     use lyra_db::fixtures::insert_release as insert_test_release;
     use lyra_db::fixtures::{
@@ -711,7 +712,7 @@ mod tests {
         Ok(TestDb::new()?.into_inner())
     }
 
-    fn insert_release_node(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn insert_release_node(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         let result = db.exec_mut(QueryBuilder::insert().nodes().count(1).query())?;
         result
             .ids()
@@ -720,7 +721,10 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("release insert returned no id"))
     }
 
-    fn insert_cover_for_release(db: &mut DbAny, release_db_id: DbId) -> anyhow::Result<()> {
+    fn insert_cover_for_release(
+        db: &mut impl DbAccessMut,
+        release_db_id: DbId,
+    ) -> anyhow::Result<()> {
         let cover = lyra_db::Cover {
             db_id: None,
             id: nanoid(),
@@ -730,9 +734,12 @@ mod tests {
             blurhash: Some("LKO2?U%2Tw=w]~RBVZRi};RPxuwH".to_string()),
             provider_id: None,
         };
-        db.transaction_mut(|t| {
-            lyra_db::covers::upsert(t, release_db_id, lyra_db::covers::CoverSource::Local, cover)
-        })?;
+        lyra_db::covers::upsert(
+            db,
+            release_db_id,
+            lyra_db::covers::CoverSource::Local,
+            cover,
+        )?;
         Ok(())
     }
 
@@ -741,18 +748,20 @@ mod tests {
     }
 
     async fn create_admin_auth(username: &str) -> anyhow::Result<(HeaderMap, DbId)> {
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            let user_db_id =
-                lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user(username)?)?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                user_db_id,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            user_db_id
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                let user_db_id =
+                    lyra_db::users::create(db, &lyra_db::fixtures::test_user(username)?)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    user_db_id,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                Ok(user_db_id)
+            })
+            .await?;
 
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
@@ -832,7 +841,7 @@ mod tests {
     }
 
     fn set_release_fields(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         release_db_id: DbId,
         sort_title: Option<&str>,
         release_date: Option<&str>,
@@ -881,18 +890,21 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            insert_test_release(&mut db, "Charlie")?;
-            let zulu = insert_test_release(&mut db, "Zulu")?;
-            set_release_fields(&mut db, zulu, Some("Alpha"), None)?;
-            insert_test_release(&mut db, "Beta")?;
-            insert_test_release(&mut db, "beta")?;
-            for title in ["Mike", "Lima"] {
-                let release = insert_test_release(&mut db, title)?;
-                set_release_fields(&mut db, release, Some("Delta"), None)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                insert_test_release(db, "Charlie")?;
+                let zulu = insert_test_release(db, "Zulu")?;
+                set_release_fields(db, zulu, Some("Alpha"), None)?;
+                insert_test_release(db, "Beta")?;
+                insert_test_release(db, "beta")?;
+                for title in ["Mike", "Lima"] {
+                    let release = insert_test_release(db, title)?;
+                    set_release_fields(db, release, Some("Delta"), None)?;
+                }
+                Ok(())
+            })
+            .await?;
         let headers = create_admin_headers("release-default-admin").await?;
 
         assert_eq!(
@@ -912,18 +924,20 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let (charlie, alpha) = {
-            let mut db = STATE.db.write().await;
-            let mut public_id = |title: &str| -> anyhow::Result<String> {
-                let release = insert_test_release(&mut db, title)?;
-                Ok(lyra_db::releases::get_by_id(&db, release)?
-                    .ok_or_else(|| anyhow::anyhow!("release missing"))?
-                    .id)
-            };
-            let ids = (public_id("Charlie")?, public_id("Alpha")?);
-            public_id("Bravo")?;
-            ids
-        };
+        let (charlie, alpha) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let mut public_id = |title: &str| -> anyhow::Result<String> {
+                    let release = insert_test_release(db, title)?;
+                    Ok(lyra_db::releases::get_by_id(db, release)?
+                        .ok_or_else(|| anyhow::anyhow!("release missing"))?
+                        .id)
+                };
+                let ids = (public_id("Charlie")?, public_id("Alpha")?);
+                public_id("Bravo")?;
+                Ok(ids)
+            })
+            .await?;
         let headers = create_admin_headers("release-ids-admin").await?;
         let list = async |query: String| {
             let uri: axum::http::Uri = format!("/?{query}").parse()?;
@@ -963,24 +977,26 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let (user_db_id, library, releases) = {
-            let mut db = STATE.db.write().await;
-            let user_db_id = lyra_db::test_db::insert_user(&mut db, "release-resume")?;
-            let library = insert_library(&mut db, "Release Resume", "/tmp/lyra-release-resume")?;
-            lyra_db::libraries::grant_access(
-                &mut *db,
-                user_db_id,
-                library,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-            let mut releases = Vec::new();
-            for title in ["First", "Second"] {
-                let release = insert_test_release(&mut db, title)?;
-                connect(&mut db, library, release)?;
-                releases.push(release);
-            }
-            (user_db_id, library, releases)
-        };
+        let (user_db_id, library, releases) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = lyra_db::test_db::insert_user(db, "release-resume")?;
+                let library = insert_library(db, "Release Resume", "/tmp/lyra-release-resume")?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    user_db_id,
+                    library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+                let mut releases = Vec::new();
+                for title in ["First", "Second"] {
+                    let release = insert_test_release(db, title)?;
+                    connect(db, library, release)?;
+                    releases.push(release);
+                }
+                Ok((user_db_id, library, releases))
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         let mut headers = HeaderMap::new();
@@ -1017,12 +1033,15 @@ mod tests {
         assert_eq!(first.items.len(), 1);
         assert_eq!(first.total, 2);
 
-        {
-            let mut db = STATE.db.write().await;
-            for release in releases {
-                lyra_db::graph::remove_edges_between(&mut *db, library, release)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                for release in releases {
+                    lyra_db::graph::remove_edges_between(db, library, release)?;
+                }
+                Ok(())
+            })
+            .await?;
 
         let Json(second) = get_releases(headers, page(1))
             .await
@@ -1038,32 +1057,34 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let principal = {
-            let mut db = STATE.db.write().await;
-            let user_db_id = lyra_db::test_db::insert_user(&mut db, "release-entry-manager")?;
-            let shown = insert_library(&mut db, "Shown", "/music/shown")?;
-            let hidden = insert_library(&mut db, "Hidden", "/music/hidden")?;
-            let shown_public_id = lyra_db::libraries::get_by_id(&*db, shown)?
-                .ok_or_else(|| anyhow::anyhow!("library missing"))?
-                .id;
-            let release = insert_test_release(&mut db, "Spanning")?;
-            let track = insert_track(&mut db, "Shared")?;
-            lyra_db::fixtures::link_track(&mut db, release, track)?;
-            for library in [shown, hidden] {
-                connect(&mut db, library, release)?;
-                connect(&mut db, library, track)?;
-            }
-            let shown_file = insert_file_entry(&mut db, shown, "shown.flac")?;
-            let hidden_file = insert_file_entry(&mut db, hidden, "hidden.flac")?;
-            connect(&mut db, track, shown_file)?;
-            connect(&mut db, track, hidden_file)?;
-            Principal::for_user(
-                &*db,
-                user_db_id,
-                vec![Permission::ManageLibraries],
-                std::collections::HashSet::from([shown_public_id]),
-            )
-        };
+        let principal = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = lyra_db::test_db::insert_user(db, "release-entry-manager")?;
+                let shown = insert_library(db, "Shown", "/music/shown")?;
+                let hidden = insert_library(db, "Hidden", "/music/hidden")?;
+                let shown_public_id = lyra_db::libraries::get_by_id(db, shown)?
+                    .ok_or_else(|| anyhow::anyhow!("library missing"))?
+                    .id;
+                let release = insert_test_release(db, "Spanning")?;
+                let track = insert_track(db, "Shared")?;
+                lyra_db::fixtures::link_track(db, release, track)?;
+                for library in [shown, hidden] {
+                    connect(db, library, release)?;
+                    connect(db, library, track)?;
+                }
+                let shown_file = insert_file_entry(db, shown, "shown.flac")?;
+                let hidden_file = insert_file_entry(db, hidden, "hidden.flac")?;
+                connect(db, track, shown_file)?;
+                connect(db, track, hidden_file)?;
+                Ok(Principal::for_user(
+                    db,
+                    user_db_id,
+                    vec![Permission::ManageLibraries],
+                    std::collections::HashSet::from([shown_public_id]),
+                ))
+            })
+            .await?;
 
         let page = list_release_responses(
             &principal,
@@ -1104,45 +1125,47 @@ mod tests {
 
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
-        let (principal, ada, hidden_artist) = {
-            let mut db = STATE.db.write().await;
-            let shown = insert_library(&mut db, "Shown Credits", "/tmp/lyra-shown-credits")?;
-            let hidden = insert_library(&mut db, "Hidden Credits", "/tmp/lyra-hidden-credits")?;
-            let ada = insert_artist(&mut db, "Ada")?;
-            let bea = insert_artist(&mut db, "Bea")?;
-            let hidden_artist = insert_artist(&mut db, "Hidden Artist")?;
-            for (library, title, artist, track_artist) in [
-                (shown, "Ada Album", ada, ada),
-                (shown, "Bea Album", bea, ada),
-                (shown, "Bea Solo", bea, bea),
-                (hidden, "Secret Album", hidden_artist, ada),
-            ] {
-                let release = insert_test_release(&mut db, title)?;
-                connect(&mut db, library, release)?;
-                connect_artist(&mut db, release, artist)?;
-                let track = insert_track(&mut db, &format!("{title} Track"))?;
-                lyra_db::fixtures::link_track(&mut db, release, track)?;
-                connect_artist(&mut db, track, track_artist)?;
-            }
-            let user = lyra_db::test_db::insert_user(&mut db, &nanoid())?;
-            let shown_id = lyra_db::libraries::get_by_id(&*db, shown)?
-                .ok_or_else(|| anyhow::anyhow!("library missing"))?
-                .id;
-            let public_id = |id| -> anyhow::Result<String> {
-                lyra_db::lookup::find_id_by_db_id(&*db, id)?
-                    .ok_or_else(|| anyhow::anyhow!("public id missing"))
-            };
-            (
-                Principal::for_user(
-                    &*db,
-                    user,
-                    Vec::new(),
-                    std::collections::HashSet::from([shown_id]),
-                ),
-                public_id(ada)?,
-                public_id(hidden_artist)?,
-            )
-        };
+        let (principal, ada, hidden_artist) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let shown = insert_library(db, "Shown Credits", "/tmp/lyra-shown-credits")?;
+                let hidden = insert_library(db, "Hidden Credits", "/tmp/lyra-hidden-credits")?;
+                let ada = insert_artist(db, "Ada")?;
+                let bea = insert_artist(db, "Bea")?;
+                let hidden_artist = insert_artist(db, "Hidden Artist")?;
+                for (library, title, artist, track_artist) in [
+                    (shown, "Ada Album", ada, ada),
+                    (shown, "Bea Album", bea, ada),
+                    (shown, "Bea Solo", bea, bea),
+                    (hidden, "Secret Album", hidden_artist, ada),
+                ] {
+                    let release = insert_test_release(db, title)?;
+                    connect(db, library, release)?;
+                    connect_artist(db, release, artist)?;
+                    let track = insert_track(db, &format!("{title} Track"))?;
+                    lyra_db::fixtures::link_track(db, release, track)?;
+                    connect_artist(db, track, track_artist)?;
+                }
+                let user = lyra_db::test_db::insert_user(db, &nanoid())?;
+                let shown_id = lyra_db::libraries::get_by_id(db, shown)?
+                    .ok_or_else(|| anyhow::anyhow!("library missing"))?
+                    .id;
+                let public_id = |id| -> anyhow::Result<String> {
+                    lyra_db::lookup::find_id_by_db_id(db, id)?
+                        .ok_or_else(|| anyhow::anyhow!("public id missing"))
+                };
+                Ok((
+                    Principal::for_user(
+                        db,
+                        user,
+                        Vec::new(),
+                        std::collections::HashSet::from([shown_id]),
+                    ),
+                    public_id(ada)?,
+                    public_id(hidden_artist)?,
+                ))
+            })
+            .await?;
         let list = |artists| {
             list_release_responses(
                 &principal,
@@ -1227,52 +1250,56 @@ mod tests {
 
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
-        let (principal, ada) = {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Typed Credits", "/tmp/lyra-typed-credits")?;
-            let ada = insert_artist(&mut db, "Ada")?;
-            let mut release =
-                |title: &str, own: &[CreditType], tracks: &[CreditType]| -> anyhow::Result<()> {
-                    let release = insert_test_release(&mut db, title)?;
-                    connect(&mut db, library, release)?;
+        let (principal, ada) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = insert_library(db, "Typed Credits", "/tmp/lyra-typed-credits")?;
+                let ada = insert_artist(db, "Ada")?;
+                let mut release = |title: &str,
+                                   own: &[CreditType],
+                                   tracks: &[CreditType]|
+                 -> anyhow::Result<()> {
+                    let release = insert_test_release(db, title)?;
+                    connect(db, library, release)?;
                     for credit_type in own {
-                        connect_credit(&mut db, release, ada, *credit_type, None, 0)?;
+                        connect_credit(db, release, ada, *credit_type, None, 0)?;
                     }
-                    let track = insert_track(&mut db, &format!("{title} Track"))?;
-                    lyra_db::fixtures::link_track(&mut db, release, track)?;
+                    let track = insert_track(db, &format!("{title} Track"))?;
+                    lyra_db::fixtures::link_track(db, release, track)?;
                     for (order, credit_type) in tracks.iter().enumerate() {
-                        connect_credit(&mut db, track, ada, *credit_type, None, order as u64)?;
+                        connect_credit(db, track, ada, *credit_type, None, order as u64)?;
                     }
                     Ok(())
                 };
-            release("Ada Produced", &[CreditType::Producer], &[])?;
-            release(
-                "Guest Production",
-                &[],
-                &[CreditType::Artist, CreditType::Producer],
-            )?;
-            release("Composed For", &[], &[CreditType::Composer])?;
-            release(
-                "Produced Twice",
-                &[CreditType::Producer],
-                &[CreditType::Producer],
-            )?;
-            let user = lyra_db::test_db::insert_user(&mut db, &nanoid())?;
-            let library_id = lyra_db::libraries::get_by_id(&*db, library)?
-                .ok_or_else(|| anyhow::anyhow!("library missing"))?
-                .id;
-            let ada = lyra_db::lookup::find_id_by_db_id(&*db, ada)?
-                .ok_or_else(|| anyhow::anyhow!("public id missing"))?;
-            (
-                Principal::for_user(
-                    &*db,
-                    user,
-                    Vec::new(),
-                    std::collections::HashSet::from([library_id]),
-                ),
-                ada,
-            )
-        };
+                release("Ada Produced", &[CreditType::Producer], &[])?;
+                release(
+                    "Guest Production",
+                    &[],
+                    &[CreditType::Artist, CreditType::Producer],
+                )?;
+                release("Composed For", &[], &[CreditType::Composer])?;
+                release(
+                    "Produced Twice",
+                    &[CreditType::Producer],
+                    &[CreditType::Producer],
+                )?;
+                let user = lyra_db::test_db::insert_user(db, &nanoid())?;
+                let library_id = lyra_db::libraries::get_by_id(db, library)?
+                    .ok_or_else(|| anyhow::anyhow!("library missing"))?
+                    .id;
+                let ada = lyra_db::lookup::find_id_by_db_id(db, ada)?
+                    .ok_or_else(|| anyhow::anyhow!("public id missing"))?;
+                Ok((
+                    Principal::for_user(
+                        db,
+                        user,
+                        Vec::new(),
+                        std::collections::HashSet::from([library_id]),
+                    ),
+                    ada,
+                ))
+            })
+            .await?;
         let list = |artists| {
             list_release_responses(
                 &principal,
@@ -1355,19 +1382,22 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            for (title, date) in [
-                ("Day", "2004-05-06"),
-                ("Next Year", "2005"),
-                ("Year", "2004"),
-                ("Earlier", "1999-12-31"),
-                ("Month", "2004-05"),
-            ] {
-                let release = insert_test_release(&mut db, title)?;
-                set_release_fields(&mut db, release, None, Some(date))?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                for (title, date) in [
+                    ("Day", "2004-05-06"),
+                    ("Next Year", "2005"),
+                    ("Year", "2004"),
+                    ("Earlier", "1999-12-31"),
+                    ("Month", "2004-05"),
+                ] {
+                    let release = insert_test_release(db, title)?;
+                    set_release_fields(db, release, None, Some(date))?;
+                }
+                Ok(())
+            })
+            .await?;
         let headers = create_admin_headers("release-date-admin").await?;
 
         assert_eq!(
@@ -1387,17 +1417,20 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            for (title, date) in [
-                ("Undated", None),
-                ("Old", Some("1990")),
-                ("New", Some("2020")),
-            ] {
-                let release = insert_test_release(&mut db, title)?;
-                set_release_fields(&mut db, release, None, date)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                for (title, date) in [
+                    ("Undated", None),
+                    ("Old", Some("1990")),
+                    ("New", Some("2020")),
+                ] {
+                    let release = insert_test_release(db, title)?;
+                    set_release_fields(db, release, None, date)?;
+                }
+                Ok(())
+            })
+            .await?;
         let headers = create_admin_headers("release-undated-admin").await?;
 
         assert_eq!(
@@ -1416,14 +1449,17 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Relevance", "/tmp/lyra-relevance")?;
-            for title in ["A Blue", "Blue"] {
-                let release = insert_test_release(&mut db, title)?;
-                connect(&mut db, library, release)?;
-            }
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = insert_library(db, "Relevance", "/tmp/lyra-relevance")?;
+                for title in ["A Blue", "Blue"] {
+                    let release = insert_test_release(db, title)?;
+                    connect(db, library, release)?;
+                }
+                Ok(())
+            })
+            .await?;
         let headers = create_admin_headers("release-relevance-admin").await?;
 
         let Json(page) = get_releases(
@@ -1461,21 +1497,23 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let visible_library_id = {
-            let mut db = STATE.db.write().await;
-            let visible_library =
-                insert_library(&mut db, "Visible Releases", "/tmp/lyra-visible-releases")?;
-            let hidden_library =
-                insert_library(&mut db, "Hidden Releases", "/tmp/lyra-hidden-releases")?;
-            let visible_release = insert_test_release(&mut db, "Visible Release")?;
-            let hidden_release = insert_test_release(&mut db, "Hidden Release")?;
-            connect(&mut db, visible_library, visible_release)?;
-            connect(&mut db, hidden_library, hidden_release)?;
+        let visible_library_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let visible_library =
+                    insert_library(db, "Visible Releases", "/tmp/lyra-visible-releases")?;
+                let hidden_library =
+                    insert_library(db, "Hidden Releases", "/tmp/lyra-hidden-releases")?;
+                let visible_release = insert_test_release(db, "Visible Release")?;
+                let hidden_release = insert_test_release(db, "Hidden Release")?;
+                connect(db, visible_library, visible_release)?;
+                connect(db, hidden_library, hidden_release)?;
 
-            lyra_db::libraries::get_by_id(&db, visible_library)?
-                .ok_or_else(|| anyhow::anyhow!("visible library missing"))?
-                .id
-        };
+                Ok(lyra_db::libraries::get_by_id(db, visible_library)?
+                    .ok_or_else(|| anyhow::anyhow!("visible library missing"))?
+                    .id)
+            })
+            .await?;
         let headers = create_admin_headers("release-scope-admin").await?;
 
         let Json(page) = get_releases(
@@ -1508,7 +1546,7 @@ mod tests {
     /// A release in `library` holding a track of 1 s that plays, one of 2 s whose only file is
     /// missing, and one of unknown length; its id and public id.
     fn insert_totalled_release(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         library: DbId,
         title: &str,
     ) -> anyhow::Result<(DbId, String)> {
@@ -1523,7 +1561,7 @@ mod tests {
     /// A release in `library` holding a track of each length, whose only file is missing when
     /// its flag is set; its id and public id.
     fn insert_release_with_tracks(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         library: DbId,
         title: &str,
         tracks: &[(Option<u64>, bool)],
@@ -1559,11 +1597,13 @@ mod tests {
     async fn release_totals_count_the_tracks_available_keeps() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
-        let release_id = {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Totals", "/tmp/lyra-release-totals")?;
-            insert_totalled_release(&mut db, library, "Totalled")?.1
-        };
+        let release_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = insert_library(db, "Totals", "/tmp/lyra-release-totals")?;
+                Ok(insert_totalled_release(db, library, "Totalled")?.1)
+            })
+            .await?;
         let headers = create_admin_headers("release-totals-admin").await?;
 
         for (available, expected, listed_tracks) in [
@@ -1593,22 +1633,25 @@ mod tests {
     async fn release_totals_order_the_sort_on_them_under_availability() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
-        {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Sorted Totals", "/tmp/lyra-sorted-totals")?;
-            insert_release_with_tracks(
-                &mut db,
-                library,
-                "Many",
-                &[(Some(500), false), (Some(500), false), (Some(10_000), true)],
-            )?;
-            insert_release_with_tracks(
-                &mut db,
-                library,
-                "Long",
-                &[(Some(5_000), false), (Some(1), true), (Some(1), true)],
-            )?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = insert_library(db, "Sorted Totals", "/tmp/lyra-sorted-totals")?;
+                insert_release_with_tracks(
+                    db,
+                    library,
+                    "Many",
+                    &[(Some(500), false), (Some(500), false), (Some(10_000), true)],
+                )?;
+                insert_release_with_tracks(
+                    db,
+                    library,
+                    "Long",
+                    &[(Some(5_000), false), (Some(1), true), (Some(1), true)],
+                )?;
+                Ok(())
+            })
+            .await?;
         let headers = create_admin_headers("sorted-totals-admin").await?;
 
         for (query, expected) in [
@@ -1654,15 +1697,17 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let release_id = {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Similar", "/tmp/lyra-similar")?;
-            let release_db_id = insert_test_release(&mut db, "Seed Release")?;
-            connect(&mut db, library, release_db_id)?;
-            lyra_db::releases::get_by_id(&*db, release_db_id)?
-                .ok_or_else(|| anyhow::anyhow!("seed release missing"))?
-                .id
-        };
+        let release_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = insert_library(db, "Similar", "/tmp/lyra-similar")?;
+                let release_db_id = insert_test_release(db, "Seed Release")?;
+                connect(db, library, release_db_id)?;
+                Ok(lyra_db::releases::get_by_id(db, release_db_id)?
+                    .ok_or_else(|| anyhow::anyhow!("seed release missing"))?
+                    .id)
+            })
+            .await?;
         let headers = create_admin_headers("similar-release-admin").await?;
 
         let Json(items) = similarity::get_similar_releases(
@@ -1684,15 +1729,17 @@ mod tests {
     async fn similar_releases_as_deleted_caller(
         gap: Option<usize>,
     ) -> anyhow::Result<(bool, axum::http::StatusCode)> {
-        let release_id = {
-            let mut db = STATE.db.write().await;
-            let library = insert_library(&mut db, "Similar", "/tmp/lyra-similar")?;
-            let release_db_id = insert_test_release(&mut db, "Seed Release")?;
-            connect(&mut db, library, release_db_id)?;
-            lyra_db::releases::get_by_id(&*db, release_db_id)?
-                .ok_or_else(|| anyhow::anyhow!("seed release missing"))?
-                .id
-        };
+        let release_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let library = insert_library(db, "Similar", "/tmp/lyra-similar")?;
+                let release_db_id = insert_test_release(db, "Seed Release")?;
+                connect(db, library, release_db_id)?;
+                Ok(lyra_db::releases::get_by_id(db, release_db_id)?
+                    .ok_or_else(|| anyhow::anyhow!("seed release missing"))?
+                    .id)
+            })
+            .await?;
         let (headers, user_db_id) =
             create_admin_auth(&format!("similar-caller-{}", lyra_db::nanoid())).await?;
         let (reached, result) = crate::services::testing::run_with_recycle_at(
@@ -1705,9 +1752,8 @@ mod tests {
                     inc: None,
                 }),
             ),
-            |db| {
-                db.transaction_mut(|t| lyra_db::users::delete_user(t, user_db_id))
-                    .expect("delete caller");
+            move |db| {
+                lyra_db::users::delete_user(db, user_db_id).expect("delete caller");
             },
         )
         .await;
@@ -1740,37 +1786,40 @@ mod tests {
         setup_route_test().await?;
         let (headers, user_db_id) = create_admin_auth("release-rating-admin").await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            let rated_release = insert_test_release(&mut db, "Rated Release")?;
-            let unrated_release = insert_test_release(&mut db, "Unrated Release")?;
-            let five_star_release = insert_test_release(&mut db, "Five Star Release")?;
-            let unrated_track = insert_track(&mut db, "Unrated Nested Track")?;
-            let rated_track = insert_track(&mut db, "Rated Nested Track")?;
-            lyra_db::fixtures::link_track(&mut db, rated_release, unrated_track)?;
-            lyra_db::fixtures::link_track(&mut db, unrated_release, rated_track)?;
-            lyra_db::ratings::upsert(
-                &mut *db,
-                user_db_id,
-                rated_release,
-                lyra_db::ratings::RatingValue::new(4).unwrap(),
-                1,
-            )?;
-            lyra_db::ratings::upsert(
-                &mut *db,
-                user_db_id,
-                five_star_release,
-                lyra_db::ratings::RatingValue::new(5).unwrap(),
-                1,
-            )?;
-            lyra_db::ratings::upsert(
-                &mut *db,
-                user_db_id,
-                rated_track,
-                lyra_db::ratings::RatingValue::new(4).unwrap(),
-                1,
-            )?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let rated_release = insert_test_release(db, "Rated Release")?;
+                let unrated_release = insert_test_release(db, "Unrated Release")?;
+                let five_star_release = insert_test_release(db, "Five Star Release")?;
+                let unrated_track = insert_track(db, "Unrated Nested Track")?;
+                let rated_track = insert_track(db, "Rated Nested Track")?;
+                lyra_db::fixtures::link_track(db, rated_release, unrated_track)?;
+                lyra_db::fixtures::link_track(db, unrated_release, rated_track)?;
+                lyra_db::ratings::upsert(
+                    db,
+                    user_db_id,
+                    rated_release,
+                    lyra_db::ratings::RatingValue::new(4).unwrap(),
+                    1,
+                )?;
+                lyra_db::ratings::upsert(
+                    db,
+                    user_db_id,
+                    five_star_release,
+                    lyra_db::ratings::RatingValue::new(5).unwrap(),
+                    1,
+                )?;
+                lyra_db::ratings::upsert(
+                    db,
+                    user_db_id,
+                    rated_track,
+                    lyra_db::ratings::RatingValue::new(4).unwrap(),
+                    1,
+                )?;
+                Ok(())
+            })
+            .await?;
 
         let Json(page) = get_releases(
             headers,
@@ -1811,18 +1860,20 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let rock_genre_id = {
-            let mut db = STATE.db.write().await;
-            let rock_release = insert_test_release(&mut db, "Rock Release")?;
-            let jazz_release = insert_test_release(&mut db, "Jazz Release")?;
-            lyra_db::genres::sync_release_genres(&mut *db, rock_release, &["Rock".to_string()])?;
-            lyra_db::genres::sync_release_genres(&mut *db, jazz_release, &["Jazz".to_string()])?;
-            lyra_db::genres::get_for_release(&*db, rock_release)?
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("rock genre missing"))?
-                .id
-        };
+        let rock_genre_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let rock_release = insert_test_release(db, "Rock Release")?;
+                let jazz_release = insert_test_release(db, "Jazz Release")?;
+                lyra_db::genres::sync_release_genres(db, rock_release, &["Rock".to_string()])?;
+                lyra_db::genres::sync_release_genres(db, jazz_release, &["Jazz".to_string()])?;
+                Ok(lyra_db::genres::get_for_release(db, rock_release)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("rock genre missing"))?
+                    .id)
+            })
+            .await?;
         let headers = create_admin_headers("release-genre-filter-admin").await?;
 
         let Json(page) = get_releases(
@@ -1857,28 +1908,30 @@ mod tests {
         let _guard = runtime_test_lock().await;
         setup_route_test().await?;
 
-        let (user_db_id, hidden_genre_id) = {
-            let mut db = STATE.db.write().await;
-            let user_db_id = lyra_db::test_db::insert_user(&mut db, "release-hidden-genre")?;
-            let hidden_library = insert_library(
-                &mut db,
-                "Hidden Genre Releases",
-                "/tmp/lyra-hidden-genre-releases",
-            )?;
-            let hidden_release = insert_test_release(&mut db, "Hidden Genre Release")?;
-            connect(&mut db, hidden_library, hidden_release)?;
-            lyra_db::genres::sync_release_genres(
-                &mut *db,
-                hidden_release,
-                &["Hidden Filter Genre".to_string()],
-            )?;
-            let hidden_genre_id = lyra_db::genres::get_for_release(&*db, hidden_release)?
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("hidden genre missing"))?
-                .id;
-            (user_db_id, hidden_genre_id)
-        };
+        let (user_db_id, hidden_genre_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user_db_id = lyra_db::test_db::insert_user(db, "release-hidden-genre")?;
+                let hidden_library = insert_library(
+                    db,
+                    "Hidden Genre Releases",
+                    "/tmp/lyra-hidden-genre-releases",
+                )?;
+                let hidden_release = insert_test_release(db, "Hidden Genre Release")?;
+                connect(db, hidden_library, hidden_release)?;
+                lyra_db::genres::sync_release_genres(
+                    db,
+                    hidden_release,
+                    &["Hidden Filter Genre".to_string()],
+                )?;
+                let hidden_genre_id = lyra_db::genres::get_for_release(db, hidden_release)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("hidden genre missing"))?
+                    .id;
+                Ok((user_db_id, hidden_genre_id))
+            })
+            .await?;
         let session =
             crate::services::testing::create_session(user_db_id, Default::default()).await?;
         let mut headers = HeaderMap::new();
@@ -1923,7 +1976,7 @@ mod tests {
     }
 
     fn release_cover(
-        db: &DbAny,
+        db: &impl DbAccess,
         release_db_id: DbId,
         include: bool,
     ) -> anyhow::Result<Option<Option<crate::routes::responses::CoverResponse>>> {
@@ -1988,7 +2041,11 @@ mod benches {
         viewer: catalog::Viewer,
     }
 
-    fn update_track_duration(db: &mut DbAny, track_db_id: DbId, duration_ms: u64) {
+    fn update_track_duration(
+        db: &mut impl lyra_db::DbAccessMut,
+        track_db_id: DbId,
+        duration_ms: u64,
+    ) {
         let mut track = lyra_db::tracks::get_by_id(db, track_db_id)
             .unwrap()
             .expect("track exists");

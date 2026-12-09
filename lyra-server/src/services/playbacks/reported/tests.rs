@@ -3,16 +3,17 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use agdb::{
-    DbAny,
     DbId,
     QueryBuilder,
 };
+use lyra_db::PlaybackState;
 use lyra_db::nanoid;
-use lyra_db::{
-    PlaybackState,
-    test_db::new_test_db,
-};
 
 use super::*;
 use crate::services::{
@@ -20,7 +21,10 @@ use crate::services::{
         PlaybackRecord,
         collect_playback_records,
     },
-    playbacks::cleanup_evicted_playbacks,
+    playbacks::{
+        cleanup_evicted_playbacks,
+        tests::SharedTestDb,
+    },
     testing::RuntimeTestGuard,
 };
 use lyra_db::roots::{
@@ -32,11 +36,21 @@ struct Reported {
     playback: Option<PlaybackRecord>,
 }
 
+fn report_and_finish(
+    db: &SharedTestDb,
+    request: ReportedPlaybackRequest<'_>,
+) -> Result<ReportOutcome, PlaybackError> {
+    db.write_then(
+        |db| report_reported_playback(db, request),
+        WrittenReportedPlayback::finish,
+    )
+}
+
 fn report_playback_session_with_cleanup(
-    db: &mut DbAny,
+    db: &mut SharedTestDb,
     request: ReportedPlaybackRequest<'_>,
 ) -> anyhow::Result<Reported> {
-    Ok(match report_reported_playback(db, request)? {
+    Ok(match report_and_finish(db, request)? {
         ReportOutcome::Applied(update) => Reported {
             playback: Some(update.session),
         },
@@ -45,14 +59,14 @@ fn report_playback_session_with_cleanup(
 }
 
 fn report_playback_session(
-    db: &mut DbAny,
+    db: &mut SharedTestDb,
     request: ReportedPlaybackRequest<'_>,
 ) -> anyhow::Result<Option<PlaybackRecord>> {
     Ok(report_playback_session_with_cleanup(db, request)?.playback)
 }
 
 fn report_test_playback_session(
-    db: &mut DbAny,
+    db: &mut SharedTestDb,
     user_db_id: DbId,
     track_db_id: DbId,
     active_event: ActiveEvent,
@@ -76,7 +90,7 @@ fn report_test_playback_session(
 }
 
 fn report_test_playback_session_with_cleanup(
-    db: &mut DbAny,
+    db: &mut SharedTestDb,
     user_db_id: DbId,
     track_db_id: DbId,
     active_event: ActiveEvent,
@@ -102,20 +116,20 @@ fn report_test_playback_session_with_cleanup(
 /// A realistic server time; listens need starts after 2010.
 const T0: u64 = 1_800_000_000_000;
 
-async fn new_scoped_test_db() -> anyhow::Result<(DbAny, RuntimeTestGuard)> {
+async fn new_scoped_test_db() -> anyhow::Result<(SharedTestDb, RuntimeTestGuard)> {
     let guard = crate::services::testing::runtime_test_lock().await;
     crate::services::testing::init_default_test_state()?;
-    Ok((new_test_db()?, guard))
+    Ok((SharedTestDb::new()?, guard))
 }
 
-fn user_public_id(db: &DbAny, user_db_id: DbId) -> String {
+fn user_public_id(db: &impl DbAccess, user_db_id: DbId) -> String {
     lyra_db::users::get_by_id(db, user_db_id)
         .expect("user lookup")
         .expect("user exists")
         .id
 }
 
-fn insert_user(db: &mut DbAny, username: &str) -> anyhow::Result<DbId> {
+fn insert_user(db: &mut SharedTestDb, username: &str) -> anyhow::Result<DbId> {
     let user = lyra_db::User {
         db_id: None,
         id: nanoid(),
@@ -135,7 +149,7 @@ fn insert_user(db: &mut DbAny, username: &str) -> anyhow::Result<DbId> {
     Ok(user_db_id)
 }
 
-fn insert_track(db: &mut DbAny, title: &str, duration_ms: u64) -> anyhow::Result<DbId> {
+fn insert_track(db: &mut SharedTestDb, title: &str, duration_ms: u64) -> anyhow::Result<DbId> {
     let track = lyra_db::Track {
         db_id: None,
         id: nanoid(),
@@ -532,7 +546,7 @@ async fn reported_playback_expires_without_losing_credited_listen() -> anyhow::R
     let root =
         lyra_db::playbacks::get_reported(&db, user, "external", "auth:1", T0 + 111_000)?.unwrap();
     let lapsed = credited.playback.live_until_ms + 1;
-    cleanup_evicted_playbacks(&mut db, lapsed)?;
+    cleanup_evicted_playbacks(&mut db.writer(), lapsed)?;
     assert!(lyra_db::playbacks::get_reported(&db, user, "external", "auth:1", lapsed)?.is_none());
     report_test_playback_session(
         &mut db,
@@ -550,7 +564,7 @@ async fn reported_playback_expires_without_losing_credited_listen() -> anyhow::R
     let fresh =
         lyra_db::playbacks::get_reported(&db, user, "external", "auth:1", lapsed + 1_000)?.unwrap();
     assert_ne!(fresh.id, root.id);
-    cleanup_evicted_playbacks(&mut db, lapsed + 400_000)?;
+    cleanup_evicted_playbacks(&mut db.writer(), lapsed + 400_000)?;
     assert!(
         lyra_db::playback_sessions::get_by_id(&db, credited.playback_session_id)?.is_none(),
         "a counted play's session goes once nothing holds it"
@@ -1145,7 +1159,7 @@ async fn report_playback_session_does_not_split_started_without_credited_listen(
     Ok(())
 }
 fn report_play(
-    db: &mut DbAny,
+    db: &mut SharedTestDb,
     user_db_id: DbId,
     track_db_id: DbId,
     play_id: &str,
@@ -1175,7 +1189,11 @@ fn report_play(
     .ok_or_else(|| anyhow::anyhow!("report should produce a playback"))
 }
 
-fn listen_for_play(db: &DbAny, user_db_id: DbId, play_id: &str) -> anyhow::Result<lyra_db::Listen> {
+fn listen_for_play(
+    db: &impl DbAccess,
+    user_db_id: DbId,
+    play_id: &str,
+) -> anyhow::Result<lyra_db::Listen> {
     let listen_db_id = lyra_db::listens::find_by_play_id(db, user_db_id, play_id)?
         .ok_or_else(|| anyhow::anyhow!("no listen for {play_id}"))?;
     lyra_db::graph::bulk_fetch_typed::<lyra_db::Listen>(db, vec![listen_db_id], "Listen")?
@@ -1264,7 +1282,7 @@ async fn a_play_reported_live_then_offline_counts_once() -> anyhow::Result<()> {
         60_000,
         T0 + 60_000,
     )?;
-    let offline = db.transaction_mut(|t| {
+    let offline = db.writer().write(|t| {
         crate::services::listens::record(
             t,
             user,
@@ -1289,7 +1307,7 @@ async fn a_play_reported_offline_then_live_counts_once() -> anyhow::Result<()> {
     let user = insert_user(&mut db, "alice")?;
     let track = insert_track(&mut db, "A", 200_000)?;
 
-    let offline = db.transaction_mut(|t| {
+    let offline = db.writer().write(|t| {
         crate::services::listens::record(
             t,
             user,
@@ -1440,7 +1458,7 @@ async fn a_named_play_resumes_its_own_stopped_session() -> anyhow::Result<()> {
     let (mut db, _guard) = new_scoped_test_db().await?;
     let user = insert_user(&mut db, "alice")?;
     let track = insert_track(&mut db, "A", 200_000)?;
-    let report = |db: &mut DbAny, position_ms: u64, state: PlaybackState, now_ms: u64| {
+    let report = |db: &mut SharedTestDb, position_ms: u64, state: PlaybackState, now_ms: u64| {
         report_playback_session_with_cleanup(
             db,
             ReportedPlaybackRequest {
@@ -1526,7 +1544,7 @@ async fn a_live_listen_is_announced_once_when_it_counts() -> anyhow::Result<()> 
 }
 
 fn report_for(
-    db: &mut DbAny,
+    db: &mut SharedTestDb,
     plugin_id: &str,
     user_db_id: DbId,
     track_db_id: DbId,
@@ -1556,7 +1574,7 @@ fn report_for(
 }
 
 /// Claims the user's `device:1` session, as the plugin reports it, for a new socket.
-fn claim_device(db: &DbAny, plugin_id: &str, user_db_id: DbId) -> socket_claims::SocketId {
+fn claim_device(db: &impl DbAccess, plugin_id: &str, user_db_id: DbId) -> socket_claims::SocketId {
     let socket = socket_claims::SocketId::next();
     assert!(socket_claims::claim(
         socket,
@@ -1572,11 +1590,15 @@ fn claim_device(db: &DbAny, plugin_id: &str, user_db_id: DbId) -> socket_claims:
 
 /// Closes the socket and pauses what its close leaves playing, returning the paused sessions.
 fn close_socket(
-    db: &mut DbAny,
+    db: &mut SharedTestDb,
     socket: socket_claims::SocketId,
     now_ms: u64,
 ) -> Result<(Vec<PlaybackRecord>, Vec<EvictedPlaybackRecord>), PlaybackError> {
-    pause_released_sessions(db, socket_claims::release_socket(socket, || {}), now_ms)
+    pause_released_sessions(
+        &mut db.writer(),
+        socket_claims::release_socket(socket, || {}),
+        now_ms,
+    )
 }
 
 #[tokio::test]
@@ -1702,7 +1724,7 @@ async fn a_player_reconnecting_soon_after_a_close_resumes_its_play() -> anyhow::
     let user = insert_user(&mut db, "alice")?;
     let track = insert_track(&mut db, "Long", 20 * 60_000)?;
     let socket = claim_device(&db, "demo", user);
-    let report = |db: &mut DbAny, state, event, now_ms| {
+    let report = |db: &mut SharedTestDb, state, event, now_ms| {
         report_playback_session(
             db,
             ReportedPlaybackRequest {
@@ -1784,7 +1806,7 @@ async fn a_close_leaves_a_playback_a_later_report_changed() -> anyhow::Result<()
     // The replacement lands in the same millisecond, so only the report count tells them apart.
     let replacement = report_for(&mut db, "demo", user, b, 0, 1_000)?;
 
-    let (paused, _) = pause_released_sessions(&mut db, released, 1_000)?;
+    let (paused, _) = pause_released_sessions(&mut db.writer(), released, 1_000)?;
 
     assert!(
         paused.is_empty(),
@@ -1803,7 +1825,7 @@ async fn a_close_leaves_a_resume_in_the_same_millisecond_playing() -> anyhow::Re
     let track = insert_track(&mut db, "A", 200_000)?;
     let socket = claim_device(&db, "demo", user);
     let started = report_for(&mut db, "demo", user, track, 0, 1_000)?;
-    let progress = |db: &mut DbAny, state| {
+    let progress = |db: &mut SharedTestDb, state| {
         report_playback_session(
             db,
             ReportedPlaybackRequest {
@@ -1826,7 +1848,7 @@ async fn a_close_leaves_a_resume_in_the_same_millisecond_playing() -> anyhow::Re
     let released = socket_claims::release_socket(socket, || {});
     progress(&mut db, PlaybackState::Playing)?.expect("the resume is accepted");
 
-    let (paused, _) = pause_released_sessions(&mut db, released, 2_000)?;
+    let (paused, _) = pause_released_sessions(&mut db.writer(), released, 2_000)?;
 
     assert!(paused.is_empty(), "the resume came after the socket closed");
     let session = lyra_db::playback_sessions::get_by_id(&db, started.playback_session_id)?.unwrap();
@@ -1835,7 +1857,7 @@ async fn a_close_leaves_a_resume_in_the_same_millisecond_playing() -> anyhow::Re
 }
 
 fn report_at(
-    db: &mut DbAny,
+    db: &mut SharedTestDb,
     user_db_id: DbId,
     track_db_id: DbId,
     active_event: ActiveEvent,
@@ -1858,12 +1880,12 @@ fn report_at(
     )
 }
 
-fn stored(db: &DbAny, record: &PlaybackRecord) -> anyhow::Result<lyra_db::PlaybackSession> {
+fn stored(db: &impl DbAccess, record: &PlaybackRecord) -> anyhow::Result<lyra_db::PlaybackSession> {
     lyra_db::playback_sessions::get_by_id(db, record.playback_session_id)?
         .ok_or_else(|| anyhow::anyhow!("the session is kept"))
 }
 
-fn listen_count(db: &DbAny, user_db_id: DbId, track_db_id: DbId) -> anyhow::Result<u64> {
+fn listen_count(db: &impl DbAccess, user_db_id: DbId, track_db_id: DbId) -> anyhow::Result<u64> {
     Ok(lyra_db::listens::total(db, user_db_id, track_db_id)?.map_or(0, |total| total.count))
 }
 
@@ -1939,8 +1961,8 @@ async fn a_replaced_play_is_credited_since_its_last_report_and_counts() -> anyho
     )?
     .expect("A starts");
 
-    let Some(ReportOutcome::Applied(update)) = Some(report_reported_playback(
-        &mut db,
+    let Some(ReportOutcome::Applied(update)) = Some(report_and_finish(
+        &db,
         ReportedPlaybackRequest {
             plugin_id: "external",
             user_db_id: user,
@@ -2277,17 +2299,17 @@ async fn the_sweep_credits_a_lapsed_play_once() -> anyhow::Result<()> {
     .expect("A starts");
 
     let lapsed = stored(&db, &a)?.live_until_ms + 1;
-    crate::services::playbacks::expire_all_lapsed(&mut db, lapsed - 1)?;
+    crate::services::playbacks::expire_all_lapsed(&mut db.writer(), lapsed - 1)?;
     assert_eq!(
         stored(&db, &a)?.played_ms,
         0,
         "still live, it isn't credited"
     );
-    crate::services::playbacks::expire_all_lapsed(&mut db, lapsed)?;
+    crate::services::playbacks::expire_all_lapsed(&mut db.writer(), lapsed)?;
     assert_eq!(stored(&db, &a)?.played_ms, 60_000);
     assert_eq!(listen_count(&db, user, short)?, 1);
 
-    crate::services::playbacks::expire_all_lapsed(&mut db, lapsed + 1_000)?;
+    crate::services::playbacks::expire_all_lapsed(&mut db.writer(), lapsed + 1_000)?;
     assert_eq!(stored(&db, &a)?.played_ms, 60_000);
     Ok(())
 }
@@ -2319,7 +2341,7 @@ async fn a_long_play_stays_active_unreported_and_lapses_after_its_planned_end() 
         vec![lyra_db::Permission::Admin],
         std::collections::HashSet::new(),
     );
-    let active = |db: &DbAny, now_ms| {
+    let active = |db: &SharedTestDb, now_ms| {
         crate::services::playbacks::list_active(
             db,
             &viewer,
@@ -2330,7 +2352,7 @@ async fn a_long_play_stays_active_unreported_and_lapses_after_its_planned_end() 
     };
 
     let unreported = T0 + 6 * MINUTE_MS;
-    crate::services::playbacks::expire_all_lapsed(&mut db, unreported)?;
+    crate::services::playbacks::expire_all_lapsed(&mut db.writer(), unreported)?;
     let listed = active(&db, unreported)?;
     assert_eq!(listed.len(), 1, "six minutes unreported, it still plays");
     assert_eq!(
@@ -2338,11 +2360,11 @@ async fn a_long_play_stays_active_unreported_and_lapses_after_its_planned_end() 
         8 * MINUTE_MS
     );
     let last_live = planned_end + 5 * MINUTE_MS;
-    crate::services::playbacks::expire_all_lapsed(&mut db, last_live)?;
+    crate::services::playbacks::expire_all_lapsed(&mut db.writer(), last_live)?;
     assert_eq!(active(&db, last_live)?.len(), 1);
     assert_eq!(stored(&db, &a)?.played_ms, 0);
 
-    crate::services::playbacks::expire_all_lapsed(&mut db, last_live + 1)?;
+    crate::services::playbacks::expire_all_lapsed(&mut db.writer(), last_live + 1)?;
     assert!(active(&db, last_live + 1)?.is_empty());
     let credited = stored(&db, &a)?;
     assert_eq!(
@@ -2354,7 +2376,7 @@ async fn a_long_play_stays_active_unreported_and_lapses_after_its_planned_end() 
         !credited.is_live(last_live),
         "an orphaned play is not live again"
     );
-    crate::services::playbacks::expire_all_lapsed(&mut db, last_live + 2)?;
+    crate::services::playbacks::expire_all_lapsed(&mut db.writer(), last_live + 2)?;
     assert_eq!(stored(&db, &a)?.played_ms, 18 * MINUTE_MS, "credited once");
     assert_eq!(
         credited.played_ms,
@@ -2392,14 +2414,14 @@ async fn a_paused_play_keeps_its_context_for_thirty_minutes() -> anyhow::Result<
         MINUTE_MS,
         T0 + MINUTE_MS,
     )?;
-    let reported = |db: &DbAny, now_ms| {
+    let reported = |db: &SharedTestDb, now_ms| {
         lyra_db::playbacks::get_reported(db, user, "external", "auth:1", now_ms)
             .map(|found| found.is_some())
     };
     let last_live = T0 + 31 * MINUTE_MS;
-    crate::services::playbacks::expire_all_lapsed(&mut db, last_live)?;
+    crate::services::playbacks::expire_all_lapsed(&mut db.writer(), last_live)?;
     assert!(reported(&db, last_live)?, "paused for thirty minutes");
-    crate::services::playbacks::expire_all_lapsed(&mut db, last_live + 1)?;
+    crate::services::playbacks::expire_all_lapsed(&mut db.writer(), last_live + 1)?;
     assert!(!reported(&db, last_live + 1)?);
     assert_eq!(
         stored(&db, &a)?.played_ms,
@@ -2410,7 +2432,7 @@ async fn a_paused_play_keeps_its_context_for_thirty_minutes() -> anyhow::Result<
 }
 
 fn report_named(
-    db: &mut DbAny,
+    db: &mut SharedTestDb,
     user_db_id: DbId,
     track_db_id: DbId,
     play_id: &str,
@@ -2734,7 +2756,7 @@ async fn a_report_after_an_early_stop_resumes_the_play_and_counts_once() -> anyh
 const UNCOUNTED_PLAY_ID: &str = "uncounted-play-0001";
 
 fn report_uncounted(
-    db: &mut DbAny,
+    db: &mut SharedTestDb,
     user_db_id: DbId,
     track_db_id: DbId,
     (active_event, state): (ActiveEvent, PlaybackState),
@@ -2742,7 +2764,7 @@ fn report_uncounted(
     counts_as_listen: Option<bool>,
     now_ms: u64,
 ) -> Result<ReportOutcome, PlaybackError> {
-    report_reported_playback(
+    report_and_finish(
         db,
         ReportedPlaybackRequest {
             plugin_id: "external",
@@ -2899,7 +2921,7 @@ async fn a_replaced_or_lapsed_play_declared_not_to_count_records_no_listen() -> 
     assert_eq!(listen_count(&db, user, replaced)?, 0);
 
     let b_lapsed_at = stored(&db, &b)?.live_until_ms + 1;
-    expire_all_lapsed(&mut db, b_lapsed_at)?;
+    expire_all_lapsed(&mut db.writer(), b_lapsed_at)?;
     assert!(
         stored(&db, &b)?.played_ms >= 100_000,
         "the lapsed play is credited"
@@ -2952,7 +2974,8 @@ async fn a_submitted_play_counts_after_its_live_play_was_declared_not_to() -> an
             listened: false,
         }],
         T0 + 200_000,
-    )?;
+    )?
+    .announce();
     assert!(matches!(
         outcomes.get(UNCOUNTED_PLAY_ID),
         Some(crate::services::listens::SubmissionOutcome::Judged(

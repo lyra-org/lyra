@@ -5,10 +5,9 @@
 
 //! Renaming a genre by hand, under a genre merge's access rule.
 
-use agdb::{
-    DbAnyTransactionMut,
-    DbId,
-};
+use lyra_db::DbAccessMut;
+
+use agdb::DbId;
 use lyra_db::DbAccess;
 
 use super::{
@@ -76,7 +75,7 @@ pub(super) fn preview(
 
 /// Renames the genre `id`. Returns the name it now goes by.
 pub(super) fn apply(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     context: &ChangeContext,
     id: &str,
     name: &str,

@@ -1,4 +1,5 @@
 use super::*;
+use lyra_db::DbAccessMut;
 
 #[test]
 fn id_list_arguments_reject_entries_that_are_not_strings() -> Result<()> {
@@ -210,13 +211,18 @@ fn removals_answer_hidden_targets_as_missing_and_still_clear_them() -> Result<()
         vec![luau::Value::Boolean(false); 6],
         "a hidden target answers as a missing one, whether or not the caller marked it"
     );
-    let db = futures::executor::block_on(db.read());
+    let (favorite, rating) = db.read(|db| -> Result<_> {
+        Ok((
+            lyra_db::favorites::has(db, user_db_id, hidden_db_id)?,
+            lyra_db::ratings::get(db, user_db_id, hidden_db_id)?,
+        ))
+    })?;
     assert!(
-        !lyra_db::favorites::has(&*db, user_db_id, hidden_db_id)?,
+        !favorite,
         "the caller's favorite of a hidden target is still removed"
     );
     assert!(
-        lyra_db::ratings::get(&*db, user_db_id, hidden_db_id)?.is_none(),
+        rating.is_none(),
         "the caller's rating of a hidden target is still cleared"
     );
     Ok(())
@@ -648,7 +654,7 @@ fn datastore_refuses_code_outside_any_plugin() -> Result<()> {
     )?;
 
     assert_eq!(values, vec![luau::Value::Boolean(false)]);
-    assert!(lyra_db::datastore::list_ids(&*futures::executor::block_on(db.read()))?.is_empty());
+    assert!(db.read(|db| lyra_db::datastore::list_ids(db))?.is_empty());
     Ok(())
 }
 
@@ -676,7 +682,7 @@ fn datastore_refuses_code_from_an_ended_run() -> Result<()> {
     )?;
 
     assert_eq!(values, vec![luau::Value::Boolean(false)]);
-    assert!(lyra_db::datastore::list_ids(&*futures::executor::block_on(db.read()))?.is_empty());
+    assert!(db.read(|db| lyra_db::datastore::list_ids(db))?.is_empty());
 
     let values = runtime.eval_plugin_source(
         "demo",
@@ -735,27 +741,31 @@ fn plugin_executor_reports_playback_acceptance_rejection_and_internal_failure() 
         context.clone(),
     )?;
     let (root, quota_message) = futures::executor::block_on(async {
-        let mut db = db.write().await;
         let now = crate::services::playback_sessions::now_ms()?;
-        let root = lyra_db::playbacks::get_reported(&*db, user_db_id, "reporter", "player", now)?
-            .context("accepted report creates durable root")?;
-        let session_id = lyra_db::playbacks::get_current_session_id(&*db, root.db_id.unwrap())?
-            .context("accepted root has accounting session")?;
-        let session = lyra_db::playback_sessions::get_by_id(&*db, session_id)?
-            .context("accounting session is stored")?;
+        let (root, session_id, session) = db.read(|db| -> anyhow::Result<_> {
+            let root = lyra_db::playbacks::get_reported(db, user_db_id, "reporter", "player", now)?
+                .context("accepted report creates durable root")?;
+            let session_id = lyra_db::playbacks::get_current_session_id(db, root.db_id.unwrap())?
+                .context("accepted root has accounting session")?;
+            let session = lyra_db::playback_sessions::get_by_id(db, session_id)?
+                .context("accounting session is stored")?;
+            Ok((root, session_id, session))
+        })?;
         assert_eq!(session.client_name.as_deref(), Some("Kitchen"));
         assert_eq!(session.plugin_id.as_deref(), Some("reporter"));
         for index in 0..lyra_db::playbacks::MAX_PLAYBACKS_PER_USER {
-            let result = db.transaction_mut(|db| {
-                lyra_db::playbacks::insert_reported(
-                    db,
-                    user_db_id,
-                    "reporter",
-                    &format!("seed-{index}"),
-                    session_id,
-                    now,
-                )
-            });
+            let result = db
+                .write(|db| {
+                    lyra_db::playbacks::insert_reported(
+                        db,
+                        user_db_id,
+                        "reporter",
+                        &format!("seed-{index}"),
+                        session_id,
+                        now,
+                    )
+                })
+                .await;
             if let Err(error) = result {
                 assert!(error.is::<lyra_db::playbacks::ReportedPlaybackLimitReached>());
                 return Ok::<_, anyhow::Error>((root, error.to_string()));
@@ -780,14 +790,14 @@ fn plugin_executor_reports_playback_acceptance_rejection_and_internal_failure() 
             luau::Value::Boolean(true),
         ]
     );
-    futures::executor::block_on(async {
-        db.write().await.exec_mut(
+    futures::executor::block_on(db.write(|db| {
+        db.exec_mut(
             agdb::QueryBuilder::remove()
                 .values([agdb::DbValue::from("updated_at_ms")])
                 .ids(root.db_id.unwrap())
                 .query(),
         )
-    })?;
+    }))?;
     let error = runtime
         .run_plugin_source_with_call_context(b"report('player', 'playing')".to_vec(), context)
         .expect_err("malformed storage must raise, not become an admission rejection");
@@ -798,7 +808,7 @@ fn plugin_executor_reports_playback_acceptance_rejection_and_internal_failure() 
 /// Deletes a user and creates another that reuses its `DbId`, returning the deleted user's
 /// principal alongside the new user's id.
 fn recycled_user_principal(
-    db: &mut agdb::DbAny,
+    db: &mut impl DbAccessMut,
     accessible_library_ids: std::collections::HashSet<String>,
 ) -> Result<(crate::services::auth::Principal, agdb::DbId)> {
     let stale = lyra_db::fixtures::test_user("deleted-user")?;
@@ -876,13 +886,14 @@ fn stale_principal_cannot_use_favorites_of_a_user_with_its_recycled_db_id() -> R
     )?;
     assert_eq!(values, vec![luau::Value::Boolean(true); 4]);
 
-    let db = futures::executor::block_on(db.read());
-    assert!(lyra_db::favorites::has(&*db, current_db_id, track_db_id)?);
-    assert!(!lyra_db::favorites::has(
-        &*db,
-        current_db_id,
-        other_track_db_id
-    )?);
+    let (current, other) = db.read(|db| -> Result<_> {
+        Ok((
+            lyra_db::favorites::has(db, current_db_id, track_db_id)?,
+            lyra_db::favorites::has(db, current_db_id, other_track_db_id)?,
+        ))
+    })?;
+    assert!(current);
+    assert!(!other);
     Ok(())
 }
 
@@ -1021,8 +1032,7 @@ fn stale_principal_cannot_use_playlists_of_a_user_with_its_recycled_db_id() -> R
     )?;
     assert_eq!(values, vec![luau::Value::Boolean(true); 6]);
 
-    let db = futures::executor::block_on(db.read());
-    let playlists = crate::services::playlists::get_by_user(&db, current_db_id)?;
+    let playlists = db.read(|db| crate::services::playlists::get_by_user(db, current_db_id))?;
     assert_eq!(playlists.len(), 1);
     assert_eq!(playlists[0].name, "Private");
     Ok(())
@@ -1069,10 +1079,9 @@ fn stale_principal_cannot_report_playback_for_a_user_with_its_recycled_db_id() -
         values,
         vec![luau::Value::Boolean(false), luau::Value::Boolean(true)]
     );
-    let reported = futures::executor::block_on(async {
-        let db = db.read().await;
-        let now = crate::services::playback_sessions::now_ms()?;
-        lyra_db::playbacks::get_reported(&*db, current_db_id, "reporter", "player", now)
+    let now = crate::services::playback_sessions::now_ms()?;
+    let reported = db.read(|db| {
+        lyra_db::playbacks::get_reported(db, current_db_id, "reporter", "player", now)
     })?;
     assert!(reported.is_none());
     Ok(())
@@ -1082,42 +1091,42 @@ fn stale_principal_cannot_report_playback_for_a_user_with_its_recycled_db_id() -
 fn entities_links_include_resolves_templates_and_functions() -> Result<()> {
     let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
     crate::plugins::testing::init_default_test_state()?;
-    let release = futures::executor::block_on(async {
-        use lyra_db::external_ids::{
-            self,
-            IdSource,
-        };
-        use lyra_db::test_db;
-        let mut db = crate::services::STATE.db.write().await;
-        let library = test_db::insert_library(&mut db, "Link Library", "/tmp/lyra-link-library")?;
-        db.exec_mut(
-            agdb::QueryBuilder::insert()
-                .values_uniform([("language", "jpn").into(), ("country", "JP").into()])
-                .ids(library)
-                .query(),
-        )?;
-        let release = lyra_db::fixtures::insert_release(&mut db, "Link Release")?;
-        let track = lyra_db::fixtures::insert_track(&mut db, "Link Track")?;
-        lyra_db::fixtures::connect(&mut db, library, release)?;
-        lyra_db::fixtures::link_track(&mut db, release, track)?;
-        for (node, id_type, value) in [
-            (release, "thing_id", "r1"),
-            (release, "localized_id", "l1"),
-            (release, "nil_id", "n1"),
-            (release, "broken_id", "b1"),
-            (track, "thing_id", "t1"),
-        ] {
-            external_ids::upsert(
-                &mut db,
-                node,
-                "link-provider",
-                id_type,
-                value,
-                IdSource::Resolved,
+    let release =
+        futures::executor::block_on(crate::services::STATE.db.write(|db| -> anyhow::Result<_> {
+            use lyra_db::external_ids::{
+                self,
+                IdSource,
+            };
+            use lyra_db::test_db;
+            let library = test_db::insert_library(db, "Link Library", "/tmp/lyra-link-library")?;
+            db.exec_mut(
+                agdb::QueryBuilder::insert()
+                    .values_uniform([("language", "jpn").into(), ("country", "JP").into()])
+                    .ids(library)
+                    .query(),
             )?;
-        }
-        public_id(&*db, release)
-    })?;
+            let release = lyra_db::fixtures::insert_release(db, "Link Release")?;
+            let track = lyra_db::fixtures::insert_track(db, "Link Track")?;
+            lyra_db::fixtures::connect(db, library, release)?;
+            lyra_db::fixtures::link_track(db, release, track)?;
+            for (node, id_type, value) in [
+                (release, "thing_id", "r1"),
+                (release, "localized_id", "l1"),
+                (release, "nil_id", "n1"),
+                (release, "broken_id", "b1"),
+                (track, "thing_id", "t1"),
+            ] {
+                external_ids::upsert(
+                    db,
+                    node,
+                    "link-provider",
+                    id_type,
+                    value,
+                    IdSource::Resolved,
+                )?;
+            }
+            public_id(&*db, release)
+        }))?;
     let runtime = PluginExecutor::with_database(
         Arc::from(vec![manifest("demo", &["lyra.metadata", "lyra.entities"])]),
         default_server_info(),
@@ -1185,26 +1194,18 @@ fn entities_links_include_resolves_templates_and_functions() -> Result<()> {
 }
 
 fn insert_release_with_ids(provider_id: &str, ids: &[(&str, &str)]) -> Result<String> {
-    futures::executor::block_on(async {
+    futures::executor::block_on(crate::services::STATE.db.write(|db| -> anyhow::Result<_> {
         use lyra_db::external_ids::{
             self,
             IdSource,
         };
 
-        let mut db = crate::services::STATE.db.write().await;
-        let release = lyra_db::fixtures::insert_release(&mut db, "Link Release")?;
+        let release = lyra_db::fixtures::insert_release(db, "Link Release")?;
         for (id_type, value) in ids {
-            external_ids::upsert(
-                &mut db,
-                release,
-                provider_id,
-                id_type,
-                value,
-                IdSource::Resolved,
-            )?;
+            external_ids::upsert(db, release, provider_id, id_type, value, IdSource::Resolved)?;
         }
         public_id(&*db, release)
-    })
+    }))
 }
 
 fn link_runtime() -> Result<PluginExecutor> {
@@ -1245,48 +1246,52 @@ fn release_link_urls(runtime: &PluginExecutor, release: &str) -> Result<String> 
 fn entities_links_take_their_locale_only_from_libraries_the_caller_sees() -> Result<()> {
     let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
     crate::plugins::testing::init_default_test_state()?;
-    let (release, hidden, shown, principal) = futures::executor::block_on(async {
-        let mut db = crate::services::STATE.db.write().await;
-        let library = |db: &mut agdb::DbAny, name: &str, language: &str| -> Result<agdb::DbId> {
-            let library = lyra_db::test_db::insert_library(db, name, &format!("/{name}"))?;
-            db.exec_mut(
-                agdb::QueryBuilder::insert()
-                    .values_uniform([("language", language).into()])
-                    .ids(library)
-                    .query(),
+    let (release, hidden, shown, principal) =
+        futures::executor::block_on(crate::services::STATE.db.write(|db| -> anyhow::Result<_> {
+            fn library(
+                db: &mut impl DbAccessMut,
+                name: &str,
+                language: &str,
+            ) -> Result<agdb::DbId> {
+                let library = lyra_db::test_db::insert_library(db, name, &format!("/{name}"))?;
+                db.exec_mut(
+                    agdb::QueryBuilder::insert()
+                        .values_uniform([("language", language).into()])
+                        .ids(library)
+                        .query(),
+                )?;
+                Ok(library)
+            }
+            let hidden = library(db, "hidden", "jpn")?;
+            let shown = library(db, "shown", "eng")?;
+            let release = lyra_db::fixtures::insert_release(db, "Locale Release")?;
+            for library in [hidden, shown] {
+                lyra_db::fixtures::connect(db, library, release)?;
+            }
+            lyra_db::external_ids::upsert(
+                db,
+                release,
+                "locale-links",
+                "localized_id",
+                "x",
+                lyra_db::IdSource::Resolved,
             )?;
-            Ok(library)
-        };
-        let hidden = library(&mut db, "hidden", "jpn")?;
-        let shown = library(&mut db, "shown", "eng")?;
-        let release = lyra_db::fixtures::insert_release(&mut db, "Locale Release")?;
-        for library in [hidden, shown] {
-            lyra_db::fixtures::connect(&mut db, library, release)?;
-        }
-        lyra_db::external_ids::upsert(
-            &mut db,
-            release,
-            "locale-links",
-            "localized_id",
-            "x",
-            lyra_db::IdSource::Resolved,
-        )?;
-        let user = lyra_db::test_db::insert_user(&mut db, "locale-viewer")?;
-        lyra_db::libraries::grant_access(
-            &mut db,
-            user,
-            shown,
-            lyra_db::libraries::AccessKind::ReadWrite,
-        )?;
-        let (hidden, shown) = (public_id(&*db, hidden)?, public_id(&*db, shown)?);
-        let principal = crate::services::auth::Principal::for_user(
-            &db,
-            user,
-            Vec::new(),
-            std::collections::HashSet::from([shown.clone()]),
-        );
-        anyhow::Ok((public_id(&*db, release)?, hidden, shown, principal))
-    })?;
+            let user = lyra_db::test_db::insert_user(db, "locale-viewer")?;
+            lyra_db::libraries::grant_access(
+                db,
+                user,
+                shown,
+                lyra_db::libraries::AccessKind::ReadWrite,
+            )?;
+            let (hidden, shown) = (public_id(&*db, hidden)?, public_id(&*db, shown)?);
+            let principal = crate::services::auth::Principal::for_user(
+                &*db,
+                user,
+                Vec::new(),
+                std::collections::HashSet::from([shown.clone()]),
+            );
+            anyhow::Ok((public_id(&*db, release)?, hidden, shown, principal))
+        }))?;
     let runtime = link_runtime()?;
     runtime.run_plugin_source(
         "demo",
@@ -1681,7 +1686,9 @@ fn shared_catalog_writes_recheck_manage_libraries_under_the_write() -> Result<()
     )?;
     assert_eq!(values, vec![luau::Value::Boolean(true); 3]);
 
-    let db = futures::executor::block_on(db.read());
-    assert!(lyra_db::genres::find_by_name(&db, "Shoegaze")?.is_none());
+    assert!(
+        db.read(|db| lyra_db::genres::find_by_name(db, "Shoegaze"))?
+            .is_none()
+    );
     Ok(())
 }

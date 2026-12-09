@@ -9,6 +9,11 @@
 //! of in the same transaction, so a file stays listed however long the server takes to get to it,
 //! and a write that rolls back lists nothing.
 
+use crate::{
+    ExecOutside,
+    OutsideCatalogMut,
+};
+
 use agdb::{
     DbElement,
     DbId,
@@ -34,19 +39,26 @@ pub struct DiscardedCover {
     pub hash: String,
 }
 
-pub(super) fn enlist(db: &mut impl DbAccess, cover: &Cover) -> anyhow::Result<()> {
+pub(super) fn enlist(db: &mut impl OutsideCatalogMut, cover: &Cover) -> anyhow::Result<()> {
     let discarded = DiscardedCover {
         db_id: None,
         path: cover.path.clone(),
         hash: cover.hash.clone(),
     };
     let id = db
-        .exec_mut(QueryBuilder::insert().element(&discarded).query())?
+        .exec_outside(QueryBuilder::insert().element(&discarded).query())?
         .ids()
         .first()
         .copied()
         .ok_or_else(|| anyhow::anyhow!("discarded cover insert returned no id"))?;
-    roots::link(db, Root::CoverDiscards, id)
+    db.exec_outside(
+        QueryBuilder::insert()
+            .edges()
+            .from(Root::CoverDiscards.alias())
+            .to(id)
+            .query(),
+    )?;
+    Ok(())
 }
 
 /// Every listed file, in no particular order.
@@ -60,7 +72,7 @@ pub fn any(db: &impl DbAccess) -> anyhow::Result<bool> {
 
 /// Takes the `handled` files off the list, as [`listed`] read them. An entry that went since,
 /// whose id may name another one by now, is passed over.
-pub fn forget(db: &mut impl DbAccess, handled: &[DiscardedCover]) -> anyhow::Result<()> {
+pub fn forget(db: &mut impl OutsideCatalogMut, handled: &[DiscardedCover]) -> anyhow::Result<()> {
     let mut ids = Vec::new();
     for handled in handled {
         let Some(id) = handled.db_id else {
@@ -73,16 +85,16 @@ pub fn forget(db: &mut impl DbAccess, handled: &[DiscardedCover]) -> anyhow::Res
         }
     }
     if !ids.is_empty() {
-        db.exec_mut(QueryBuilder::remove().ids(ids).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(ids).query())?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use agdb::DbAny;
 
     use super::*;
+    use crate::DbAccessMut;
     use crate::{
         covers::{
             self,
@@ -104,9 +116,9 @@ mod tests {
         }
     }
 
-    fn release_with_cover(db: &mut DbAny, id: &str, path: &str) -> anyhow::Result<DbId> {
+    fn release_with_cover(db: &mut impl DbAccessMut, id: &str, path: &str) -> anyhow::Result<DbId> {
         let release = insert_release(db, id)?;
-        db.transaction_mut(|t| covers::upsert(t, release, CoverSource::Provider, cover(id, path)))?;
+        covers::upsert(db, release, CoverSource::Provider, cover(id, path))?;
         Ok(release)
     }
 
@@ -140,7 +152,7 @@ mod tests {
         let release = release_with_cover(&mut db, "kept", "/covers/1/provider.jpg")?;
 
         let failed = db.transaction_mut(|t| -> anyhow::Result<()> {
-            crate::metadata::cascade_remove_entities_in_txn(t, &[release])?;
+            crate::metadata::cascade_remove_entities(t, &[release])?;
             anyhow::bail!("the write fails after removing the cover");
         });
 

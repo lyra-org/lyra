@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -102,7 +104,7 @@ pub fn target_kind(db: &impl DbAccess, target_db_id: DbId) -> anyhow::Result<Opt
 /// Insert a favorite edge, or refresh `last_refreshed_at_ms` on an existing one.
 /// `first_favorited_at_ms` is immutable for pagination stability.
 pub fn add(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
     target_db_id: DbId,
     kind: FavoriteKind,
@@ -142,7 +144,7 @@ pub fn add(
 
 /// Idempotent.
 pub fn remove(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<bool> {
@@ -238,7 +240,7 @@ fn list_ids_with_cap(
 }
 
 pub(crate) fn remove_outbound_for_user(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     user_db_id: DbId,
 ) -> anyhow::Result<()> {
     let edge_ids: Vec<DbId> = read_outbound_favorite_edges(db, user_db_id)?
@@ -252,7 +254,7 @@ pub(crate) fn remove_outbound_for_user(
 }
 
 pub(crate) fn remove_inbound_for_target(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     target_db_id: DbId,
 ) -> anyhow::Result<()> {
     let edge_ids: Vec<DbId> = read_inbound_favorite_edges(db, target_db_id)?
@@ -268,7 +270,7 @@ pub(crate) fn remove_inbound_for_target(
 /// Moves the favorites of `from` onto `to`. A user who favorites both keeps one favorite,
 /// first favorited at the earlier time and last refreshed at the later.
 pub fn retarget(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     from: DbId,
     to: DbId,
     lookup: RetargetLookup,
@@ -459,9 +461,8 @@ fn kv_to_i64(value: &DbValue) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::test_db::new_test_db;
-    use agdb::DbAny;
 
-    fn create_test_user(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn create_test_user(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         let user_db_id = db
             .exec_mut(
                 QueryBuilder::insert()
@@ -480,7 +481,7 @@ mod tests {
         Ok(user_db_id)
     }
 
-    fn create_test_track(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn create_test_track(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         crate::fixtures::insert_track(db, "Track")
     }
 
@@ -704,7 +705,7 @@ mod tests {
             revision: 1,
             created_request_id: None,
         };
-        let playlist_db_id = crate::playlists::create(&mut db, &playlist, user)?;
+        let playlist_db_id = crate::playlists::create(&mut db, &playlist, user, &[])?;
 
         add(&mut db, user, playlist_db_id, FavoriteKind::Playlist, 10)?;
         assert!(has(&db, user, playlist_db_id)?);
@@ -736,7 +737,7 @@ mod tests {
         use crate::test_db::new_test_db;
         use agdb::DbAny;
 
-        fn insert_user(db: &mut DbAny) -> DbId {
+        fn insert_user(db: &mut impl DbAccessMut) -> DbId {
             let id = db
                 .exec_mut(
                     QueryBuilder::insert()
@@ -751,7 +752,7 @@ mod tests {
             id
         }
 
-        fn insert_track(db: &mut DbAny) -> DbId {
+        fn insert_track(db: &mut impl DbAccessMut) -> DbId {
             let id = db
                 .exec_mut(QueryBuilder::insert().nodes().count(1).query())
                 .unwrap()
@@ -820,7 +821,7 @@ mod tests {
             b.iter(|| read_inbound_favorite_edges(&db, track).unwrap());
         }
 
-        fn insert_listen(db: &mut DbAny, user: DbId, track: DbId) {
+        fn insert_listen(db: &mut impl DbAccessMut, user: DbId, track: DbId) {
             let listen = db
                 .exec_mut(QueryBuilder::insert().nodes().count(1).query())
                 .unwrap()

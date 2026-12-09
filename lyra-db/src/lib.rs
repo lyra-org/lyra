@@ -68,6 +68,7 @@ use std::{
 
 use agdb::{
     DbAny,
+    DbAnyTransaction,
     DbAnyTransactionMut,
     DbError,
     DbId,
@@ -78,66 +79,275 @@ use agdb::{
     QueryMut,
     QueryResult,
 };
-use tokio::sync::{
-    OwnedRwLockReadGuard,
-    OwnedRwLockWriteGuard,
-    RwLock,
-    RwLockReadGuard,
-    RwLockWriteGuard,
-    TryLockError,
-};
 
-pub trait DbAccess {
-    fn exec<T: Query>(&self, query: T) -> Result<QueryResult, DbError>;
+/// Reads the database through one consistent view of it. Views can be held as `&dyn DbAccess`.
+pub trait DbAccess: Sync {
+    /// Runs a query wrapped by [`DbAccess::exec`].
+    fn exec_wrapped(&self, query: &mut dyn WrappedQuery) -> Result<QueryResult, DbError>;
+
+    /// The catalog state this view reads while it is a commit of a [`DbAsync`], to key what is
+    /// derived from it; `None` once the view holds writes of its own, and outside a [`DbAsync`].
+    fn catalog_stamp(&self) -> Option<CatalogStamp> {
+        None
+    }
+
+    /// The [`DbAsync`] this view is of, as [`DbAsync::holds`] compares it; `None` outside one.
+    fn shared_serial(&self) -> Option<u64> {
+        None
+    }
+
+    fn exec<T: Query>(&self, query: T) -> Result<QueryResult, DbError>
+    where
+        Self: Sized,
+    {
+        self.exec_wrapped(&mut Some(query))
+    }
+}
+
+impl dyn DbAccess + '_ {
+    pub fn exec<T: Query>(&self, query: T) -> Result<QueryResult, DbError> {
+        self.exec_wrapped(&mut Some(query))
+    }
+}
+
+/// A query that runs once in whichever view [`DbAccess::exec_wrapped`] has.
+pub trait WrappedQuery: wrapped::Sealed {
+    fn read(&mut self, t: &DbAnyTransaction<'_>) -> Result<QueryResult, DbError>;
+    fn write(&mut self, t: &DbAnyTransactionMut<'_>) -> Result<QueryResult, DbError>;
+    fn db(&mut self, db: &DbAny) -> Result<QueryResult, DbError>;
+}
+
+mod wrapped {
+    pub trait Sealed {}
+
+    impl<T: agdb::Query> Sealed for Option<T> {}
+}
+
+impl<T: Query> WrappedQuery for Option<T> {
+    fn read(&mut self, t: &DbAnyTransaction<'_>) -> Result<QueryResult, DbError> {
+        t.exec(self.take().expect("a wrapped query runs once"))
+    }
+
+    fn write(&mut self, t: &DbAnyTransactionMut<'_>) -> Result<QueryResult, DbError> {
+        t.exec(self.take().expect("a wrapped query runs once"))
+    }
+
+    fn db(&mut self, db: &DbAny) -> Result<QueryResult, DbError> {
+        db.exec(self.take().expect("a wrapped query runs once"))
+    }
+}
+
+/// Writes the database. Through a [`DbWrite`], every write commits or rolls back together.
+pub trait DbAccessMut: DbAccess {
     fn exec_mut<T: QueryMut>(&mut self, query: T) -> Result<QueryResult, DbError>;
 }
 
-impl DbAccess for DbAny {
-    fn exec<T: Query>(&self, query: T) -> Result<QueryResult, DbError> {
-        DbAny::exec(self, query)
+/// Writes what the [`catalog`] does not read, through the functions of this crate that take it.
+/// An [`OutsideCatalogWrite`] can do no other writes; every [`DbAccessMut`] can do these.
+pub trait OutsideCatalogMut: DbAccess {
+    #[doc(hidden)]
+    fn exec_outside_catalog<T: QueryMut>(
+        &mut self,
+        query: T,
+        _: outside::Token,
+    ) -> Result<QueryResult, DbError>;
+}
+
+impl<A: DbAccessMut + ?Sized> OutsideCatalogMut for A {
+    fn exec_outside_catalog<T: QueryMut>(
+        &mut self,
+        query: T,
+        _: outside::Token,
+    ) -> Result<QueryResult, DbError> {
+        self.exec_mut(query)
+    }
+}
+
+mod outside {
+    use agdb::{
+        DbError,
+        QueryMut,
+        QueryResult,
+    };
+
+    /// Keeps [`super::OutsideCatalogMut`]'s writes to this crate.
+    pub struct Token(());
+
+    pub(crate) trait ExecOutside: super::OutsideCatalogMut {
+        fn exec_outside<T: QueryMut>(&mut self, query: T) -> Result<QueryResult, DbError> {
+            self.exec_outside_catalog(query, Token(()))
+        }
     }
 
+    impl<A: super::OutsideCatalogMut + ?Sized> ExecOutside for A {}
+}
+
+pub(crate) use outside::ExecOutside;
+
+impl<A: DbAccess + ?Sized> DbAccess for &A {
+    fn exec_wrapped(&self, query: &mut dyn WrappedQuery) -> Result<QueryResult, DbError> {
+        (**self).exec_wrapped(query)
+    }
+
+    fn catalog_stamp(&self) -> Option<CatalogStamp> {
+        (**self).catalog_stamp()
+    }
+
+    fn shared_serial(&self) -> Option<u64> {
+        (**self).shared_serial()
+    }
+}
+
+impl<A: DbAccess + ?Sized> DbAccess for &mut A {
+    fn exec_wrapped(&self, query: &mut dyn WrappedQuery) -> Result<QueryResult, DbError> {
+        (**self).exec_wrapped(query)
+    }
+
+    fn catalog_stamp(&self) -> Option<CatalogStamp> {
+        (**self).catalog_stamp()
+    }
+
+    fn shared_serial(&self) -> Option<u64> {
+        (**self).shared_serial()
+    }
+}
+
+impl<A: DbAccessMut> DbAccessMut for &mut A {
+    fn exec_mut<T: QueryMut>(&mut self, query: T) -> Result<QueryResult, DbError> {
+        (**self).exec_mut(query)
+    }
+}
+
+/// A database no [`DbAsync`] shares yet, as tests and setup hold it; each write is its own commit.
+impl DbAccess for DbAny {
+    fn exec_wrapped(&self, query: &mut dyn WrappedQuery) -> Result<QueryResult, DbError> {
+        query.db(self)
+    }
+}
+
+impl DbAccessMut for DbAny {
     fn exec_mut<T: QueryMut>(&mut self, query: T) -> Result<QueryResult, DbError> {
         DbAny::exec_mut(self, query)
     }
 }
 
-impl DbAccess for tokio::sync::RwLockReadGuard<'_, DbAny> {
-    fn exec<T: Query>(&self, query: T) -> Result<QueryResult, DbError> {
-        DbAny::exec(self, query)
-    }
-
-    fn exec_mut<T: QueryMut>(&mut self, query: T) -> Result<QueryResult, DbError> {
-        _ = query;
-        unreachable!("exec_mut called on read guard")
-    }
-}
-
-impl DbAccess for tokio::sync::OwnedRwLockReadGuard<DbAny> {
-    fn exec<T: Query>(&self, query: T) -> Result<QueryResult, DbError> {
-        DbAny::exec(self, query)
-    }
-
-    fn exec_mut<T: QueryMut>(&mut self, query: T) -> Result<QueryResult, DbError> {
-        // read guards are only passed to read-only functions; this is unreachable
-        _ = query;
-        unreachable!("exec_mut called on read guard")
-    }
-}
-
 impl DbAccess for DbAnyTransactionMut<'_> {
-    fn exec<T: Query>(&self, query: T) -> Result<QueryResult, DbError> {
-        DbAnyTransactionMut::exec(self, query)
+    fn exec_wrapped(&self, query: &mut dyn WrappedQuery) -> Result<QueryResult, DbError> {
+        query.write(self)
     }
+}
 
+impl DbAccessMut for DbAnyTransactionMut<'_> {
     fn exec_mut<T: QueryMut>(&mut self, query: T) -> Result<QueryResult, DbError> {
         DbAnyTransactionMut::exec_mut(self, query)
     }
 }
 
+/// Which [`DbAsync`] a view reads, and the catalog stamp of the commit it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogStamp {
+    serial: u64,
+    changes: u64,
+}
+
+impl CatalogStamp {
+    /// Whether this stamps a later catalog than `other`: a later commit of the same database, or
+    /// any commit of another one.
+    pub fn supersedes(&self, other: &CatalogStamp) -> bool {
+        self.serial != other.serial || self.changes > other.changes
+    }
+}
+
+/// A read of a [`DbAsync`]: the snapshot of one commit.
+pub struct DbRead<'t, 'a> {
+    t: &'t DbAnyTransaction<'a>,
+    serial: u64,
+}
+
+impl DbAccess for DbRead<'_, '_> {
+    fn exec_wrapped(&self, query: &mut dyn WrappedQuery) -> Result<QueryResult, DbError> {
+        query.read(self.t)
+    }
+
+    fn catalog_stamp(&self) -> Option<CatalogStamp> {
+        let changes = self.t.stamp().ok()?;
+        Some(CatalogStamp {
+            serial: self.serial,
+            changes,
+        })
+    }
+
+    fn shared_serial(&self) -> Option<u64> {
+        Some(self.serial)
+    }
+}
+
+/// A write of a [`DbAsync`]: one transaction, committed when the write returns `Ok`. Its first
+/// write counts it as a change to the [`catalog`].
+pub struct DbWrite<'t, 'a> {
+    t: &'t mut DbAnyTransactionMut<'a>,
+    /// The commit the transaction started from, until it writes.
+    unwritten: Option<CatalogStamp>,
+    serial: u64,
+}
+
+impl DbAccess for DbWrite<'_, '_> {
+    fn exec_wrapped(&self, query: &mut dyn WrappedQuery) -> Result<QueryResult, DbError> {
+        query.write(self.t)
+    }
+
+    fn catalog_stamp(&self) -> Option<CatalogStamp> {
+        self.unwritten
+    }
+
+    fn shared_serial(&self) -> Option<u64> {
+        Some(self.serial)
+    }
+}
+
+impl DbAccessMut for DbWrite<'_, '_> {
+    fn exec_mut<T: QueryMut>(&mut self, query: T) -> Result<QueryResult, DbError> {
+        if let Some(start) = self.unwritten.take() {
+            self.t.set_stamp(start.changes.wrapping_add(1));
+        }
+        self.t.exec_mut(query)
+    }
+}
+
+/// A write of a [`DbAsync`] that leaves the [`catalog`] as it was: one transaction, committed
+/// when the write returns `Ok`, of the writes [`OutsideCatalogMut`] allows.
+pub struct OutsideCatalogWrite<'t, 'a> {
+    t: &'t mut DbAnyTransactionMut<'a>,
+    stamp: CatalogStamp,
+}
+
+impl DbAccess for OutsideCatalogWrite<'_, '_> {
+    fn exec_wrapped(&self, query: &mut dyn WrappedQuery) -> Result<QueryResult, DbError> {
+        query.write(self.t)
+    }
+
+    fn catalog_stamp(&self) -> Option<CatalogStamp> {
+        Some(self.stamp)
+    }
+
+    fn shared_serial(&self) -> Option<u64> {
+        Some(self.stamp.serial)
+    }
+}
+
+impl OutsideCatalogMut for OutsideCatalogWrite<'_, '_> {
+    fn exec_outside_catalog<T: QueryMut>(
+        &mut self,
+        query: T,
+        _: outside::Token,
+    ) -> Result<QueryResult, DbError> {
+        self.t.exec_mut(query)
+    }
+}
+
 /// Atomically clears absent optional fields before replacing a typed element.
-pub(crate) fn replace_element_in_transaction<'a, T: DbType>(
-    db: &mut DbAnyTransactionMut<'_>,
+pub(crate) fn replace_element<'a, T: DbType>(
+    db: &mut impl OutsideCatalogMut,
     db_id: DbId,
     optional_fields: impl IntoIterator<Item = (&'a str, bool)>,
     element: &T,
@@ -148,14 +358,14 @@ pub(crate) fn replace_element_in_transaction<'a, T: DbType>(
         .map(|(key, _)| DbValue::from(key))
         .collect::<Vec<_>>();
     if !absent_keys.is_empty() {
-        db.exec_mut(
+        db.exec_outside(
             QueryBuilder::remove()
                 .values(absent_keys)
                 .ids(db_id)
                 .query(),
         )?;
     }
-    db.exec_mut(QueryBuilder::insert().element(element).query())?;
+    db.exec_outside(QueryBuilder::insert().element(element).query())?;
     Ok(())
 }
 
@@ -235,23 +445,26 @@ pub use users::{
     User,
 };
 
-/// The shared database, with a stamp that tells readers whether what they derived from the
-/// [`catalog`] is still current. A [`DbAsync::write`] guard makes the change count odd when it
-/// first hands out mutable access and even again when it drops, so the count is even under every
-/// read guard and differs after any write that may have changed the catalog, rolled back or not.
+/// The shared database. Reads run on a snapshot of the last commit and never wait; writes take
+/// turns, each one transaction. A write that may change the [`catalog`] advances agdb's stamp in
+/// the same transaction, so a read can tell whether what it derived from the catalog is current.
 #[derive(Clone)]
 pub struct DbAsync {
-    db: Arc<RwLock<DbAny>>,
-    changes: Arc<AtomicU64>,
-    address: usize,
+    db: Arc<DbAny>,
+    turn: Arc<tokio::sync::Mutex<()>>,
     serial: u64,
+    #[cfg(any(test, feature = "testing"))]
+    gap: Arc<std::sync::Mutex<Option<Gap>>>,
 }
+
+/// A write a test runs at each [`DbAsync`] read and each wait for a turn, when no write holds it.
+#[cfg(any(test, feature = "testing"))]
+pub type Gap = Box<dyn FnMut(&mut DbWrite<'_, '_>) + Send>;
 
 impl std::fmt::Debug for DbAsync {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DbAsync")
             .field("serial", &self.serial)
-            .field("changes", &self.changes())
             .finish_non_exhaustive()
     }
 }
@@ -259,161 +472,158 @@ impl std::fmt::Debug for DbAsync {
 impl DbAsync {
     pub fn new(db: DbAny) -> Self {
         static SERIALS: AtomicU64 = AtomicU64::new(0);
-        let db = Arc::new(RwLock::new(db));
-        let address = db
-            .try_read()
-            .map(|db| std::ptr::from_ref::<DbAny>(&db) as usize)
-            .expect("a new lock is free");
         Self {
-            db,
-            changes: Arc::new(AtomicU64::new(0)),
-            address,
+            db: Arc::new(db),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
             serial: SERIALS.fetch_add(1, AtomicOrdering::Relaxed),
+            #[cfg(any(test, feature = "testing"))]
+            gap: Arc::default(),
         }
     }
 
-    pub async fn read(&self) -> RwLockReadGuard<'_, DbAny> {
-        self.db.read().await
+    /// Sets the [`Gap`] that later reads and turns run, returning the one it replaces.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_gap(&self, gap: Option<Gap>) -> Option<Gap> {
+        std::mem::replace(
+            &mut *self
+                .gap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            gap,
+        )
     }
 
-    pub async fn read_owned(self) -> OwnedRwLockReadGuard<DbAny> {
-        self.db.read_owned().await
+    /// Runs the [`Gap`] unless a write holds the turn, so it only lands where another writer could.
+    #[cfg(any(test, feature = "testing"))]
+    fn run_gap(&self) {
+        // A gap that reads the database skips the gaps of its own reads.
+        let Ok(mut gap) = self.gap.try_lock() else {
+            return;
+        };
+        let Some(between) = gap.as_mut() else {
+            return;
+        };
+        let Some(mut writer) = self.writer_now() else {
+            return;
+        };
+        writer
+            .write(|db| {
+                between(db);
+                Ok::<_, DbError>(())
+            })
+            .expect("the gap's write commits");
     }
 
-    pub fn try_read(&self) -> Result<RwLockReadGuard<'_, DbAny>, TryLockError> {
-        self.db.try_read()
-    }
+    #[cfg(not(any(test, feature = "testing")))]
+    fn run_gap(&self) {}
 
-    pub async fn write(&self) -> DbWriteGuard<'_> {
-        DbWriteGuard {
-            guard: self.db.write().await,
-            changes: Some(&self.changes),
-            touched: false,
-        }
-    }
-
-    /// A write lock for changes that leave the [`catalog`] as it is, such as a user's playback
-    /// progress, listens and session times; they do not count as changes.
-    pub async fn write_outside_catalog(&self) -> DbWriteGuard<'_> {
-        DbWriteGuard {
-            guard: self.db.write().await,
-            changes: None,
-            touched: false,
-        }
-    }
-
-    pub async fn write_owned(self) -> OwnedDbWriteGuard {
-        OwnedDbWriteGuard {
-            guard: self.db.write_owned().await,
-            changes: Some(self.changes),
-            touched: false,
-        }
-    }
-
-    pub async fn write_outside_catalog_owned(self) -> OwnedDbWriteGuard {
-        OwnedDbWriteGuard {
-            guard: self.db.write_owned().await,
-            changes: None,
-            touched: false,
-        }
-    }
-
-    pub fn try_write(&self) -> Result<DbWriteGuard<'_>, TryLockError> {
-        Ok(DbWriteGuard {
-            guard: self.db.try_write()?,
-            changes: Some(&self.changes),
-            touched: false,
+    fn writer_now(&self) -> Option<Writer> {
+        Some(Writer {
+            db: Arc::clone(&self.db),
+            _turn: Arc::clone(&self.turn).try_lock_owned().ok()?,
+            serial: self.serial,
         })
     }
 
-    /// The database's identity and its change count. Under a read lock the count is even and
-    /// covers every change the reader sees; an odd count means a write guard holding mutable
-    /// access is open, and whatever is derived under it must not be kept.
-    pub fn stamp(&self) -> (u64, u64) {
-        (self.serial, self.changes())
+    /// Runs `f` on a snapshot of the last commit, without waiting for writers.
+    pub fn read<R>(&self, f: impl FnOnce(&DbRead<'_, '_>) -> R) -> R {
+        self.run_gap();
+        let serial = self.serial;
+        match self
+            .db
+            .transaction(|t| Ok::<_, DbError>(f(&DbRead { t, serial })))
+        {
+            Ok(result) => result,
+            Err(_) => unreachable!("a read transaction fails only by its closure"),
+        }
     }
 
-    fn changes(&self) -> u64 {
-        self.changes.load(AtomicOrdering::Acquire)
+    /// Runs `f` as one transaction once the writes before it are done.
+    pub async fn write<T, E: From<DbError>>(
+        &self,
+        f: impl FnOnce(&mut DbWrite<'_, '_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.writer().await.write(f)
     }
 
-    /// Whether `db` is the database behind this handle.
-    pub fn holds(&self, db: &DbAny) -> bool {
-        std::ptr::from_ref(db) as usize == self.address
+    /// [`DbAsync::write`] of what the [`catalog`] does not read, such as a user's playback
+    /// progress, listens and session times.
+    pub async fn write_outside_catalog<T, E: From<DbError>>(
+        &self,
+        f: impl FnOnce(&mut OutsideCatalogWrite<'_, '_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.writer().await.write_outside_catalog(f)
     }
 
-    /// The database while no other handle shares it, counted as a change.
-    pub fn unshared_mut(&mut self) -> Option<&mut DbAny> {
-        let db = Arc::get_mut(&mut self.db).map(RwLock::get_mut)?;
-        self.changes.fetch_add(2, AtomicOrdering::AcqRel);
-        Some(db)
+    /// The turn to write, held until it is dropped, for writes that must follow one another or
+    /// run off the async workers.
+    pub async fn writer(&self) -> Writer {
+        self.run_gap();
+        Writer {
+            db: Arc::clone(&self.db),
+            _turn: Arc::clone(&self.turn).lock_owned().await,
+            serial: self.serial,
+        }
+    }
+
+    /// The turn to write, when no write holds or waits for it.
+    pub fn try_writer(&self) -> Option<Writer> {
+        self.run_gap();
+        self.writer_now()
+    }
+
+    /// Whether `db` is a view of this database.
+    pub fn holds(&self, db: &(impl DbAccess + ?Sized)) -> bool {
+        db.shared_serial() == Some(self.serial)
+    }
+
+    /// Whether `stamp` is of a commit of this database.
+    pub fn stamped(&self, stamp: CatalogStamp) -> bool {
+        stamp.serial == self.serial
     }
 }
 
-/// A write lock on a [`DbAsync`]; mutable access through it counts as a change unless the lock
-/// was taken outside the catalog.
-pub struct DbWriteGuard<'a> {
-    guard: RwLockWriteGuard<'a, DbAny>,
-    changes: Option<&'a AtomicU64>,
-    /// Whether the guard has handed out mutable access, leaving the change count odd.
-    touched: bool,
+/// The turn to write a [`DbAsync`]; no other write runs until it is dropped.
+pub struct Writer {
+    db: Arc<DbAny>,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+    serial: u64,
 }
 
-/// An owned write lock on a [`DbAsync`]; mutable access through it counts as a change unless the
-/// lock was taken outside the catalog.
-pub struct OwnedDbWriteGuard {
-    guard: OwnedRwLockWriteGuard<DbAny>,
-    changes: Option<Arc<AtomicU64>>,
-    touched: bool,
+impl Writer {
+    /// [`DbAsync::write`] with this turn.
+    pub fn write<T, E: From<DbError>>(
+        &mut self,
+        f: impl FnOnce(&mut DbWrite<'_, '_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.db.transaction_mut(|t| {
+            let unwritten = Some(self.stamp(t));
+            f(&mut DbWrite {
+                t,
+                unwritten,
+                serial: self.serial,
+            })
+        })
+    }
+
+    /// [`DbAsync::write_outside_catalog`] with this turn.
+    pub fn write_outside_catalog<T, E: From<DbError>>(
+        &mut self,
+        f: impl FnOnce(&mut OutsideCatalogWrite<'_, '_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.db.transaction_mut(|t| {
+            let stamp = self.stamp(t);
+            f(&mut OutsideCatalogWrite { t, stamp })
+        })
+    }
+
+    fn stamp(&self, t: &DbAnyTransactionMut<'_>) -> CatalogStamp {
+        CatalogStamp {
+            serial: self.serial,
+            changes: t.stamp(),
+        }
+    }
 }
-
-macro_rules! counted_write_guard {
-    ($guard:ty) => {
-        impl std::ops::Deref for $guard {
-            type Target = DbAny;
-
-            fn deref(&self) -> &DbAny {
-                &self.guard
-            }
-        }
-
-        impl std::ops::DerefMut for $guard {
-            fn deref_mut(&mut self) -> &mut DbAny {
-                if !self.touched
-                    && let Some(changes) = &self.changes
-                {
-                    changes.fetch_add(1, AtomicOrdering::AcqRel);
-                    self.touched = true;
-                }
-                &mut self.guard
-            }
-        }
-
-        // Runs before the lock is released, so no reader sees the odd count.
-        impl Drop for $guard {
-            fn drop(&mut self) {
-                if self.touched
-                    && let Some(changes) = &self.changes
-                {
-                    changes.fetch_add(1, AtomicOrdering::AcqRel);
-                }
-            }
-        }
-
-        impl DbAccess for $guard {
-            fn exec<T: Query>(&self, query: T) -> Result<QueryResult, DbError> {
-                DbAny::exec(self, query)
-            }
-
-            fn exec_mut<T: QueryMut>(&mut self, query: T) -> Result<QueryResult, DbError> {
-                DbAny::exec_mut(self, query)
-            }
-        }
-    };
-}
-
-counted_write_guard!(DbWriteGuard<'_>);
-counted_write_guard!(OwnedDbWriteGuard);
 
 pub use bootstrap::{
     Created,
@@ -433,50 +643,122 @@ mod tests {
     };
     use anyhow::Context;
 
+    use agdb::QueryBuilder;
+
     use super::{
+        DbAccess,
         DbAsync,
         is_poisoned,
     };
 
-    #[test]
-    fn the_change_count_is_odd_only_while_a_write_guard_holds_mutable_access() -> anyhow::Result<()>
-    {
-        let mut shared = DbAsync::new(super::test_db::new_test_db()?);
-        let (_, start) = shared.stamp();
-        assert_eq!(start % 2, 0);
+    fn titles(db: &impl DbAccess) -> anyhow::Result<usize> {
+        Ok(db
+            .exec(
+                QueryBuilder::search()
+                    .from("tracks")
+                    .where_()
+                    .keys("track_title")
+                    .query(),
+            )?
+            .result as usize)
+    }
 
-        drop(shared.try_write()?);
+    #[tokio::test]
+    async fn catalog_writes_advance_the_stamp_reads_see() -> anyhow::Result<()> {
+        let shared = DbAsync::new(super::test_db::new_test_db()?);
+        let stamp = || shared.read(|db| db.catalog_stamp()).expect("a stamp");
+        let start = stamp();
+        assert!(shared.stamped(start));
+
+        shared
+            .write(|db| super::fixtures::insert_track(db, "One").map(drop))
+            .await?;
+        let written = stamp();
+        assert_ne!(written, start);
+
+        shared
+            .write_outside_catalog(|db| {
+                super::datastore::get_or_create(db, "plugin", "store".to_string()).map(drop)
+            })
+            .await?;
         assert_eq!(
-            shared.stamp().1,
-            start,
-            "an untouched guard changes nothing"
+            stamp(),
+            written,
+            "a write outside the catalog is not counted"
         );
 
-        let mut guard = shared.try_write()?;
-        super::fixtures::insert_track(&mut guard, "One")?;
-        let (_, open) = shared.stamp();
-        assert_eq!(open % 2, 1);
-        super::fixtures::insert_track(&mut guard, "Two")?;
-        assert_eq!(shared.stamp().1, open, "one guard is one change");
-        drop(guard);
-        let (_, written) = shared.stamp();
-        assert_eq!(written % 2, 0);
-        assert!(written > start);
+        shared.write(|_| Ok::<_, DbError>(())).await?;
+        assert_eq!(
+            stamp(),
+            written,
+            "a write that writes nothing is not counted"
+        );
 
-        let mut owned = shared.try_write()?;
-        let _ = owned.transaction_mut(|t| -> anyhow::Result<()> {
-            super::DbAccess::exec_mut(t, agdb::QueryBuilder::insert().nodes().count(1).query())?;
-            anyhow::bail!("rolled back")
+        let rolled_back = shared
+            .write(|db| -> anyhow::Result<()> {
+                super::fixtures::insert_track(db, "Three")?;
+                anyhow::bail!("rolled back")
+            })
+            .await;
+        assert!(rolled_back.is_err());
+        assert_eq!(stamp(), written, "a rolled-back write changes nothing");
+        assert_eq!(shared.read(|db| titles(db))?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_write_reads_its_commit_until_it_writes() -> anyhow::Result<()> {
+        let shared = DbAsync::new(super::test_db::new_test_db()?);
+        let committed = shared.read(|db| db.catalog_stamp());
+        shared
+            .write(|db| -> anyhow::Result<()> {
+                assert_eq!(db.catalog_stamp(), committed);
+                super::fixtures::insert_track(db, "One")?;
+                assert_eq!(db.catalog_stamp(), None);
+                assert_eq!(titles(db)?, 1);
+                assert_eq!(
+                    shared.read(|db| titles(db))?,
+                    0,
+                    "readers see the last commit"
+                );
+                assert_eq!(shared.read(|db| db.catalog_stamp()), committed);
+                Ok(())
+            })
+            .await?;
+        assert_eq!(shared.read(|db| titles(db))?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writers_take_turns() -> anyhow::Result<()> {
+        let shared = DbAsync::new(super::test_db::new_test_db()?);
+        let mut held = shared.writer().await;
+        assert!(shared.try_writer().is_none());
+        let waiting = tokio::spawn({
+            let shared = shared.clone();
+            async move {
+                shared
+                    .write(|db| super::fixtures::insert_track(db, "Second").map(drop))
+                    .await
+            }
         });
-        drop(owned);
-        let (_, rolled_back) = shared.stamp();
-        assert!(rolled_back > written, "a rolled-back write still counts");
-        assert_eq!(rolled_back % 2, 0);
-
-        assert!(shared.unshared_mut().is_some());
-        let (_, unshared) = shared.stamp();
-        assert!(unshared > rolled_back);
-        assert_eq!(unshared % 2, 0);
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        held.write(|db| super::fixtures::insert_track(db, "First").map(drop))?;
+        held.write(|db| {
+            assert_eq!(
+                titles(db)?,
+                1,
+                "a held turn writes again before the next writer"
+            );
+            super::fixtures::insert_track(db, "Also first").map(drop)
+        })?;
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(held);
+        waiting.await??;
+        assert_eq!(shared.read(|db| titles(db))?, 3);
+        assert!(shared.try_writer().is_some());
         Ok(())
     }
 

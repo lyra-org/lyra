@@ -7,6 +7,8 @@
 //! and syncing do, and remove a record once its file is confirmed gone, so the owner shows its
 //! next source on the next read.
 
+use lyra_db::DbAccessMut;
+
 use std::{
     collections::{
         HashMap,
@@ -15,10 +17,7 @@ use std::{
     path::Path,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use anyhow::Context;
 
 use super::ResolvedCover;
@@ -50,8 +49,8 @@ fn cover_gone(cover: &Cover) -> bool {
     confirmed_gone(Path::new(&cover.path))
 }
 
-/// An owner's cover from one source, identified so that it can be acted on after the read's guard
-/// is released: database ids can name another node by then, public ids can't.
+/// An owner's cover from one source, identified so that it can be acted on after the read
+/// is over: database ids can name another node by then, public ids can't.
 #[derive(Clone, Debug)]
 pub(crate) struct StoredCover {
     owner_db_id: DbId,
@@ -167,26 +166,27 @@ pub(crate) async fn keep_present<K: Send + 'static>(
     Ok((covers, stale))
 }
 
-/// Removes the `stale` covers whose files are still confirmed gone, each in a transaction of its
-/// own, and returns how many it removed. A cover whose owner was removed, or which was removed or
+/// Removes the `stale` covers whose files are still confirmed gone, and returns how many it
+/// removed. A cover whose owner was removed, or which was removed or
 /// replaced, since it was read is passed over. A pin on a removed source goes with it.
-pub(crate) fn remove_stale(db: &mut DbAny, stale: &[StoredCover]) -> anyhow::Result<usize> {
+pub(crate) fn remove_stale(
+    db: &mut impl DbAccessMut,
+    stale: &[StoredCover],
+) -> anyhow::Result<usize> {
     let mut seen = HashSet::new();
     let mut removed = 0;
     for stale in stale {
         if !seen.insert((stale.owner_db_id, stale.source, &stale.cover_id)) {
             continue;
         }
-        let removed_one = db.transaction_mut(|t| -> anyhow::Result<bool> {
-            let Some(cover) = stale.current(t)? else {
-                return Ok(false);
-            };
-            // Under the write, since a file back by now keeps its record.
-            if !cover_gone(&cover) {
-                return Ok(false);
-            }
-            Ok(lyra_db::covers::remove(t, stale.owner_db_id, stale.source)?.is_some())
-        })?;
+        let Some(cover) = stale.current(db)? else {
+            continue;
+        };
+        // Under the write, since a file back by now keeps its record.
+        if !cover_gone(&cover) {
+            continue;
+        }
+        let removed_one = lyra_db::covers::remove(db, stale.owner_db_id, stale.source)?.is_some();
         removed += usize::from(removed_one);
     }
     super::discard_listed_cover_files(db);
@@ -195,22 +195,19 @@ pub(crate) fn remove_stale(db: &mut DbAny, stale: &[StoredCover]) -> anyhow::Res
 
 /// Removes the cover with public id `cover_id` from every owner holding it when its file is
 /// still confirmed gone. A cover removed since it was read is passed over.
-pub(crate) fn remove_stale_cover(db: &mut DbAny, cover_id: &str) -> anyhow::Result<()> {
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        let Some(cover) = lyra_db::covers::get_by_public_id(t, cover_id)? else {
-            return Ok(());
-        };
-        let Some(cover_db_id) = cover.db_id else {
-            return Ok(());
-        };
-        if !cover_gone(&cover) {
-            return Ok(());
-        }
-        for (owner_db_id, source) in lyra_db::covers::owners(t, cover_db_id)? {
-            lyra_db::covers::remove(t, owner_db_id, source)?;
-        }
-        Ok(())
-    })?;
+pub(crate) fn remove_stale_cover(db: &mut impl DbAccessMut, cover_id: &str) -> anyhow::Result<()> {
+    let Some(cover) = lyra_db::covers::get_by_public_id(db, cover_id)? else {
+        return Ok(());
+    };
+    let Some(cover_db_id) = cover.db_id else {
+        return Ok(());
+    };
+    if !cover_gone(&cover) {
+        return Ok(());
+    }
+    for (owner_db_id, source) in lyra_db::covers::owners(db, cover_db_id)? {
+        lyra_db::covers::remove(db, owner_db_id, source)?;
+    }
     super::discard_listed_cover_files(db);
     Ok(())
 }
@@ -227,32 +224,29 @@ mod tests {
 
     /// A cover stored for `owner` from `source` at `path`, whose file isn't written.
     fn stored_cover(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         owner: DbId,
         source: CoverSource,
         path: &Path,
     ) -> anyhow::Result<Cover> {
-        Ok(db
-            .transaction_mut(|t| {
-                lyra_db::covers::upsert(
-                    t,
-                    owner,
-                    source,
-                    Cover {
-                        db_id: None,
-                        id: lyra_db::nanoid(),
-                        path: path.to_string_lossy().into_owned(),
-                        mime_type: "image/png".to_string(),
-                        hash: source.as_str().to_string(),
-                        blurhash: None,
-                        provider_id: None,
-                    },
-                )
-            })?
-            .cover)
+        Ok(lyra_db::covers::upsert(
+            db,
+            owner,
+            source,
+            Cover {
+                db_id: None,
+                id: lyra_db::nanoid(),
+                path: path.to_string_lossy().into_owned(),
+                mime_type: "image/png".to_string(),
+                hash: source.as_str().to_string(),
+                blurhash: None,
+                provider_id: None,
+            },
+        )?
+        .cover)
     }
 
-    fn shown_source(db: &DbAny, owner: DbId) -> anyhow::Result<Option<CoverSource>> {
+    fn shown_source(db: &impl DbAccess, owner: DbId) -> anyhow::Result<Option<CoverSource>> {
         let sources = lyra_db::covers::sources(db, owner)?;
         Ok(lyra_db::covers::shown(&sources).map(|sourced| sourced.source))
     }

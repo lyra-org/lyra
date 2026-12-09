@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 #[cfg(feature = "docgen")]
 use aide::transform::TransformOperation;
 use axum::{
@@ -83,13 +85,15 @@ fn parse_label_inc(inc: Option<Vec<String>>) -> Result<LabelInc, AppError> {
 
 async fn list_labels(headers: HeaderMap) -> Result<Json<Vec<LabelResponse>>, AppError> {
     let principal = require_authenticated(bearer_credential(&headers)).await?;
-    let db = &*STATE.db.read().await;
-    let viewer = Viewer::user(db, principal)?;
-    Ok(Json(visible_labels(db, &viewer)?))
+    let labels = STATE.db.read(|db| -> Result<_, AppError> {
+        let viewer = Viewer::user(db, principal)?;
+        visible_labels(db, &viewer)
+    })?;
+    Ok(Json(labels))
 }
 
 /// The labels on a release the viewer sees.
-fn visible_labels(db: &agdb::DbAny, viewer: &Viewer) -> Result<Vec<LabelResponse>, AppError> {
+fn visible_labels(db: &impl DbAccess, viewer: &Viewer) -> Result<Vec<LabelResponse>, AppError> {
     let labels = labels::get_all(db)?;
     let label_ids = labels
         .iter()
@@ -128,39 +132,40 @@ async fn get_label(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     let inc = parse_label_inc(query.inc)?;
 
-    let db = &*STATE.db.read().await;
-    let viewer = Viewer::user(db, principal)?;
-    let label_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
-        .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
-    let label = labels::get_by_id(db, label_db_id)?
-        .ok_or_else(|| AppError::not_found(format!("Label not found: {id}")))?;
-    let accessible_pairs = lookups::visible_label_releases(db, &viewer, label_db_id)?;
-    if accessible_pairs.is_empty() {
-        return Err(AppError::not_found(format!("Label not found: {id}")));
-    }
+    let response = STATE.db.read(|db| -> Result<_, AppError> {
+        let viewer = Viewer::user(db, principal)?;
+        let label_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
+            .ok_or_else(|| AppError::not_found(format!("not found: {id}")))?;
+        let label = labels::get_by_id(db, label_db_id)?
+            .ok_or_else(|| AppError::not_found(format!("Label not found: {id}")))?;
+        let accessible_pairs = lookups::visible_label_releases(db, &viewer, label_db_id)?;
+        if accessible_pairs.is_empty() {
+            return Err(AppError::not_found(format!("Label not found: {id}")));
+        }
 
-    let releases = if inc.releases {
-        let release_db_ids: Vec<_> = accessible_pairs.iter().map(|(id, _)| *id).collect();
-        let release_ids_by_id = lyra_db::lookup::find_ids_by_db_ids(db, &release_db_ids)?;
-        let summaries: Vec<LabelReleaseSummary> = accessible_pairs
-            .into_iter()
-            .filter_map(|(release_db_id, catalog_number)| {
-                release_ids_by_id
-                    .get(&release_db_id)
-                    .cloned()
-                    .map(|id| LabelReleaseSummary { id, catalog_number })
-            })
-            .collect();
-        Some(summaries)
-    } else {
-        None
-    };
-
-    Ok(Json(LabelResponse {
-        id: label.id,
-        name: label.name,
-        releases,
-    }))
+        let releases = if inc.releases {
+            let release_db_ids: Vec<_> = accessible_pairs.iter().map(|(id, _)| *id).collect();
+            let release_ids_by_id = lyra_db::lookup::find_ids_by_db_ids(db, &release_db_ids)?;
+            let summaries: Vec<LabelReleaseSummary> = accessible_pairs
+                .into_iter()
+                .filter_map(|(release_db_id, catalog_number)| {
+                    release_ids_by_id
+                        .get(&release_db_id)
+                        .cloned()
+                        .map(|id| LabelReleaseSummary { id, catalog_number })
+                })
+                .collect();
+            Some(summaries)
+        } else {
+            None
+        };
+        Ok(LabelResponse {
+            id: label.id,
+            name: label.name,
+            releases,
+        })
+    })?;
+    Ok(Json(response))
 }
 
 #[cfg(feature = "docgen")]
@@ -213,42 +218,48 @@ mod tests {
     async fn visible_labels_keep_labels_on_a_release_the_viewer_sees() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         crate::plugins::testing::init_library_test_state(std::path::PathBuf::from(".")).await?;
-        let mut db = STATE.db.write().await;
-        let shown = insert_library(&mut db, "Shown Labels", "/tmp/lyra-shown-labels")?;
-        let hidden = insert_library(&mut db, "Hidden Labels", "/tmp/lyra-hidden-labels")?;
-        for (library, title, label_names) in [
-            (shown, "Shown Release", &["Both Label", "Shown Label"][..]),
-            (
-                hidden,
-                "Hidden Release",
-                &["Both Label", "Hidden Label"][..],
-            ),
-        ] {
-            let release = insert_release(&mut db, title)?;
-            connect(&mut db, library, release)?;
-            let inputs = label_names
-                .iter()
-                .map(|name| labels::LabelInput {
-                    name: (*name).to_string(),
-                    catalog_number: None,
-                    external_id: None,
-                })
-                .collect::<Vec<_>>();
-            labels::sync_release_labels(&mut db, release, &inputs)?;
-        }
-        let user = lyra_db::test_db::insert_user(&mut db, &nanoid())?;
-        let shown_id = lyra_db::libraries::get_by_id(&*db, shown)?
-            .ok_or_else(|| anyhow::anyhow!("library missing"))?
-            .id;
-        let principal = Principal::for_user(&*db, user, Vec::new(), HashSet::from([shown_id]));
-        let viewer = Viewer::user(&*db, principal)?;
+        let names = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let shown = insert_library(db, "Shown Labels", "/tmp/lyra-shown-labels")?;
+                let hidden = insert_library(db, "Hidden Labels", "/tmp/lyra-hidden-labels")?;
+                for (library, title, label_names) in [
+                    (shown, "Shown Release", &["Both Label", "Shown Label"][..]),
+                    (
+                        hidden,
+                        "Hidden Release",
+                        &["Both Label", "Hidden Label"][..],
+                    ),
+                ] {
+                    let release = insert_release(db, title)?;
+                    connect(db, library, release)?;
+                    let inputs = label_names
+                        .iter()
+                        .map(|name| labels::LabelInput {
+                            name: (*name).to_string(),
+                            catalog_number: None,
+                            external_id: None,
+                        })
+                        .collect::<Vec<_>>();
+                    labels::sync_release_labels(db, release, &inputs)?;
+                }
+                let user = lyra_db::test_db::insert_user(db, &nanoid())?;
+                let shown_id = lyra_db::libraries::get_by_id(db, shown)?
+                    .ok_or_else(|| anyhow::anyhow!("library missing"))?
+                    .id;
+                let principal =
+                    Principal::for_user(db, user, Vec::new(), HashSet::from([shown_id]));
+                let viewer = Viewer::user(db, principal)?;
 
-        let mut names = visible_labels(&db, &viewer)
-            .map_err(|err| anyhow::anyhow!("{err:?}"))?
-            .into_iter()
-            .map(|label| label.name)
-            .collect::<Vec<_>>();
-        names.sort();
+                let mut names = visible_labels(db, &viewer)
+                    .map_err(|err| anyhow::anyhow!("{err:?}"))?
+                    .into_iter()
+                    .map(|label| label.name)
+                    .collect::<Vec<_>>();
+                names.sort();
+                Ok(names)
+            })
+            .await?;
         assert_eq!(names, ["Both Label", "Shown Label"]);
         Ok(())
     }

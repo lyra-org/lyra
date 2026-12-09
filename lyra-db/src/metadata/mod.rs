@@ -3,13 +3,14 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 pub mod custom_fields;
 pub(crate) mod fields;
 pub mod layers;
 pub mod mapping_config;
 
 use agdb::{
-    DbAny,
     DbId,
     QueryBuilder,
 };
@@ -48,20 +49,7 @@ pub(crate) fn collect_custom_field_ids(
 /// their covers, then collect what they leave unreferenced: a removed track's emptied release
 /// and its sources, with their cue records. Artists they referenced become candidates, and the
 /// files of the covers no remaining owner shares are listed for discarding.
-/// Callers already inside a `transaction_mut` must use [`cascade_remove_entities_in_txn`]
-/// — agdb transactions are not reentrant.
-pub fn cascade_remove_entities(db: &mut DbAny, node_ids: &[DbId]) -> anyhow::Result<()> {
-    if node_ids.is_empty() {
-        return Ok(());
-    }
-    db.transaction_mut(|t| cascade_remove_entities_in_txn(t, node_ids))
-}
-
-/// [`cascade_remove_entities`] inside the caller's transaction.
-pub fn cascade_remove_entities_in_txn(
-    db: &mut impl DbAccess,
-    node_ids: &[DbId],
-) -> anyhow::Result<()> {
+pub fn cascade_remove_entities(db: &mut impl DbAccessMut, node_ids: &[DbId]) -> anyhow::Result<()> {
     if node_ids.is_empty() {
         return Ok(());
     }
@@ -72,7 +60,7 @@ pub fn cascade_remove_entities_in_txn(
 
 /// Removes the entities with what is attached to them, leaving what they referenced as it is
 /// but for the artists, which become candidates.
-pub(crate) fn remove_entities(db: &mut impl DbAccess, node_ids: &[DbId]) -> anyhow::Result<()> {
+pub(crate) fn remove_entities(db: &mut impl DbAccessMut, node_ids: &[DbId]) -> anyhow::Result<()> {
     if node_ids.is_empty() {
         return Ok(());
     }
@@ -86,7 +74,7 @@ pub(crate) fn remove_entities(db: &mut impl DbAccess, node_ids: &[DbId]) -> anyh
 }
 
 fn cascade_remove_entities_pre_favorites(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     node_ids: &[DbId],
 ) -> anyhow::Result<()> {
     for &id in node_ids {
@@ -103,13 +91,13 @@ fn cascade_remove_entities_pre_favorites(
         super::chains::remove_for_entity(db, id)?;
         // Lyrics + their LyricLine/LyricWord children sit at distance ≥ 2 from
         // the track; agdb's direct-edge cascade misses them. No-op for non-tracks.
-        super::lyrics::delete_for_track_in_txn(db, id)?;
+        super::lyrics::delete_for_track(db, id)?;
     }
     Ok(())
 }
 
 fn cascade_remove_favorites_and_nodes(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     node_ids: &[DbId],
 ) -> anyhow::Result<()> {
     for &id in node_ids {

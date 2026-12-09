@@ -3,12 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccessMut;
+
 use std::collections::HashSet;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use crate::services::metadata::folding::{
     self,
@@ -20,24 +19,22 @@ use crate::services::metadata::folding::{
     select_release_merge_winner,
 };
 use crate::services::metadata::id_links::DeclaredIds;
-use crate::services::metadata::merge_journal::{
-    Merge,
-    MergeJournal,
-};
+use crate::services::metadata::merge_journal::Merge;
 
 /// Merges the releases of the library that shared IDs say are one: a value of an ID type a
 /// provider declares unique to a release, or the same barcode. Different values of any such type,
 /// in scope or not, keep releases apart, and so does a dismissal. Releases pair as [`pair_linked`]
 /// tells, and each pair's tracks combine as [`folding::plan`] tells, which declines a pair whose
 /// tracks contradict the link, as it does a pair only a barcode links whose tracklists differ. A
-/// barcode belongs to no provider, so it links in any run.
+/// barcode belongs to no provider, so it links in any run. The merges made are added to
+/// `merges`, for the caller to record once they are committed.
 pub(super) fn deduplicate_releases_by_external_id(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     library_db_id: DbId,
     declared: &DeclaredIds,
     unique_track_id_pairs: &HashSet<(String, String)>,
     provider_scope: Option<&HashSet<String>>,
-    journal: &MergeJournal,
+    merges: &mut Vec<Merge>,
 ) -> anyhow::Result<u32> {
     let links = release_links(db, library_db_id, declared, provider_scope)?;
     let components = links.values().flat_map(|linked| {
@@ -59,46 +56,38 @@ pub(super) fn deduplicate_releases_by_external_id(
                 if lyra_db::dismissals::dismissed(db, &[winner, loser])? {
                     return Ok(Pairing::Apart);
                 }
-                let merges = db.transaction_mut(|t| -> anyhow::Result<Option<Vec<Merge>>> {
-                    let winner_tracks = Tracklist::read(t, winner, unique_track_id_pairs)?;
-                    let loser_tracks = Tracklist::read(t, loser, unique_track_id_pairs)?;
-                    match folding::plan(
-                        &winner_tracks,
-                        &loser_tracks,
-                        Mode::Automatic { barcode_only },
-                    ) {
-                        Ok(plan) => {
-                            tracing::info!(
-                                library_db_id = library_db_id.0,
-                                winner = winner.0,
-                                loser = loser.0,
-                                unique_ids = ?component.keys,
-                                folded_tracks = plan.folds.len(),
-                                "merging releases by shared ids"
-                            );
-                            folding::apply_plan(t, winner, loser, &plan).map(Some)
-                        }
-                        Err(reason) => {
-                            tracing::debug!(
-                                library_db_id = library_db_id.0,
-                                winner = winner.0,
-                                loser = loser.0,
-                                unique_ids = ?component.keys,
-                                reason = reason.as_str(),
-                                "not merging releases whose tracks contradict their shared ids"
-                            );
-                            Ok(None)
-                        }
-                    }
-                })?;
-                Ok(match merges {
-                    Some(merges) => {
-                        journal.record(merges);
+                let winner_tracks = Tracklist::read(db, winner, unique_track_id_pairs)?;
+                let loser_tracks = Tracklist::read(db, loser, unique_track_id_pairs)?;
+                match folding::plan(
+                    &winner_tracks,
+                    &loser_tracks,
+                    Mode::Automatic { barcode_only },
+                ) {
+                    Ok(plan) => {
+                        tracing::info!(
+                            library_db_id = library_db_id.0,
+                            winner = winner.0,
+                            loser = loser.0,
+                            unique_ids = ?component.keys,
+                            folded_tracks = plan.folds.len(),
+                            "merging releases by shared ids"
+                        );
+                        merges.extend(folding::apply_plan(db, winner, loser, &plan)?);
                         merged_count += 1;
-                        Pairing::Merged
+                        Ok(Pairing::Merged)
                     }
-                    None => Pairing::Apart,
-                })
+                    Err(reason) => {
+                        tracing::debug!(
+                            library_db_id = library_db_id.0,
+                            winner = winner.0,
+                            loser = loser.0,
+                            unique_ids = ?component.keys,
+                            reason = reason.as_str(),
+                            "not merging releases whose tracks contradict their shared ids"
+                        );
+                        Ok(Pairing::Apart)
+                    }
+                }
             },
         )?;
     }
@@ -121,10 +110,12 @@ mod tests {
         entries::EntryKind,
     };
 
-    fn merge_release_into(db: &mut DbAny, winner: DbId, loser: DbId) -> anyhow::Result<()> {
-        db.transaction_mut(|transaction| {
-            folding::merge_release_into_inside_tx(transaction, winner, loser).map(|_| ())
-        })?;
+    fn merge_release_into(
+        db: &mut impl DbAccessMut,
+        winner: DbId,
+        loser: DbId,
+    ) -> anyhow::Result<()> {
+        folding::merge_release_into(db, winner, loser)?;
         lyra_db::orphans::testing::assert_artists_tracked(db)
     }
 
@@ -149,20 +140,23 @@ mod tests {
     }
 
     async fn synced_library(name: &str, path: &Path) -> anyhow::Result<Library> {
-        let library = STATE.db.write().await.transaction_mut(|t| {
-            lyra_db::libraries::create_system(
-                t,
-                lyra_db::libraries::LibraryInsert {
-                    id: lyra_db::nanoid(),
-                    name: name.to_string(),
-                    path: path.to_path_buf(),
-                    path_key: lyra_db::libraries::path_key_for(path),
-                    language: None,
-                    country: None,
-                    follow_links: false,
-                },
-            )
-        })?;
+        let library = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                Ok(lyra_db::libraries::create_system(
+                    db,
+                    lyra_db::libraries::LibraryInsert {
+                        id: lyra_db::nanoid(),
+                        name: name.to_string(),
+                        path: path.to_path_buf(),
+                        path_key: lyra_db::libraries::path_key_for(path),
+                        language: None,
+                        country: None,
+                        follow_links: false,
+                    },
+                )?)
+            })
+            .await?;
         sync(&library).await?;
         Ok(library)
     }
@@ -173,15 +167,18 @@ mod tests {
 
     /// The library's stored file at `path`.
     async fn file_of(library: &Library, path: &Path) -> anyhow::Result<Entry> {
-        lyra_db::entries::load_existing(&*STATE.db.read().await, library.db_id.expect("library"))?
+        STATE
+            .db
+            .read(|db| lyra_db::entries::load_existing(db, library.db_id.expect("library")))?
             .into_iter()
             .find(|entry| entry.full_path == path)
             .ok_or_else(|| anyhow::anyhow!("{} has no entry", path.display()))
     }
 
     async fn track_of(entry: &Entry) -> anyhow::Result<DbId> {
-        let db = STATE.db.read().await;
-        let tracks = lyra_db::tracks::get_by_entry(&db, entry.db_id.expect("entry"))?;
+        let tracks = STATE
+            .db
+            .read(|db| lyra_db::tracks::get_by_entry(db, entry.db_id.expect("entry")))?;
         anyhow::ensure!(tracks.len() == 1, "{} tracks", tracks.len());
         Ok(tracks[0].db_id.clone().expect("track").into())
     }
@@ -189,17 +186,21 @@ mod tests {
     /// Merges the release of `loser`'s track into that of `winner`'s, as a provider's id does.
     async fn merge_releases_of(winner: &Entry, loser: &Entry) -> anyhow::Result<DbId> {
         let (winner, loser) = (track_of(winner).await?, track_of(loser).await?);
-        let mut db = STATE.db.write().await;
-        let release_of = |db: &DbAny, track| -> anyhow::Result<DbId> {
-            Ok(lyra_db::releases::get_by_track(db, track)?[0]
-                .db_id
-                .clone()
-                .expect("release")
-                .into())
-        };
-        let (winner, loser) = (release_of(&db, winner)?, release_of(&db, loser)?);
-        merge_release_into(&mut db, winner, loser)?;
-        Ok(winner)
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let release_of = |db: &lyra_db::DbWrite<'_, '_>, track| -> anyhow::Result<DbId> {
+                    Ok(lyra_db::releases::get_by_track(db, track)?[0]
+                        .db_id
+                        .clone()
+                        .expect("release")
+                        .into())
+                };
+                let (winner, loser) = (release_of(db, winner)?, release_of(db, loser)?);
+                merge_release_into(db, winner, loser)?;
+                Ok(winner)
+            })
+            .await
     }
 
     /// Two libraries with roots apart, each with a file of a release merged between them.
@@ -224,15 +225,19 @@ mod tests {
 
     async fn age_missing_entries() -> anyhow::Result<()> {
         let three_days_ago = lyra_db::users::now_ms().unsigned_abs() - 3 * 86_400_000;
-        let mut db = STATE.db.write().await;
-        let missing = lyra_db::entries::missing_ids(&*db)?;
-        db.exec_mut(
-            agdb::QueryBuilder::insert()
-                .values_uniform([("missing_at_ms", three_days_ago).into()])
-                .ids(&missing)
-                .query(),
-        )?;
-        Ok(())
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let missing = lyra_db::entries::missing_ids(db)?;
+                db.exec_mut(
+                    agdb::QueryBuilder::insert()
+                        .values_uniform([("missing_at_ms", three_days_ago).into()])
+                        .ids(&missing)
+                        .query(),
+                )?;
+                Ok(())
+            })
+            .await
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -304,14 +309,15 @@ mod tests {
         sync(&b).await?;
 
         let scope = lyra_db::entries::PurgeScope::Tracks(vec![track_b]);
-        let db = STATE.db.read().await;
-        assert!(matches!(
-            lyra_db::entries::purge_plan(&db, &a, &scope),
-            Err(lyra_db::entries::PurgePlanError::NotUnavailable(_))
-        ));
-        let plan = lyra_db::entries::purge_plan(&db, &b, &scope)?;
-        assert_eq!(plan.entries, vec![file_b.db_id.expect("entry")]);
-        Ok(())
+        STATE.db.read(|db| {
+            assert!(matches!(
+                lyra_db::entries::purge_plan(db, &a, &scope),
+                Err(lyra_db::entries::PurgePlanError::NotUnavailable(_))
+            ));
+            let plan = lyra_db::entries::purge_plan(db, &b, &scope)?;
+            assert_eq!(plan.entries, vec![file_b.db_id.expect("entry")]);
+            Ok(())
+        })
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -323,34 +329,39 @@ mod tests {
         let track_a = track_of(&file_a).await?;
         let (entry_a, entry_b) = (file_a.db_id.expect("entry"), file_b.db_id.expect("entry"));
 
-        let mut db = STATE.db.write().await;
-        db.transaction_mut(|t| {
-            lyra_db::track_sources::upsert(
-                t,
-                track_a,
-                entry_b,
-                lyra_db::track_sources::TrackSourceUpsert {
-                    source_kind: "embedded_tags".into(),
-                    source_key: "held-by-b".into(),
-                    is_primary: false,
-                    start_ms: None,
-                    end_ms: None,
-                    format: Default::default(),
-                    gain: Default::default(),
-                },
-                None,
-            )
-        })?;
-        lyra_db::entries::set_missing(&mut db, &[entry_a, entry_b], 1)?;
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::track_sources::upsert(
+                    db,
+                    track_a,
+                    entry_b,
+                    lyra_db::track_sources::TrackSourceUpsert {
+                        source_kind: "embedded_tags".into(),
+                        source_key: "held-by-b".into(),
+                        is_primary: false,
+                        start_ms: None,
+                        end_ms: None,
+                        format: Default::default(),
+                        gain: Default::default(),
+                    },
+                    None,
+                )?;
+                lyra_db::entries::set_missing(db, &[entry_a, entry_b], 1)?;
+                Ok(())
+            })
+            .await?;
 
-        assert!(matches!(
-            lyra_db::entries::purge_plan(
-                &db,
-                &a,
-                &lyra_db::entries::PurgeScope::Tracks(vec![track_a]),
-            ),
-            Err(lyra_db::entries::PurgePlanError::NotUnavailable(_))
-        ));
+        STATE.db.read(|db| {
+            assert!(matches!(
+                lyra_db::entries::purge_plan(
+                    db,
+                    &a,
+                    &lyra_db::entries::PurgeScope::Tracks(vec![track_a]),
+                ),
+                Err(lyra_db::entries::PurgePlanError::NotUnavailable(_))
+            ));
+        });
         Ok(())
     }
 
@@ -365,15 +376,17 @@ mod tests {
         tagged_file(&first, "Album", 1)?;
         let outer = synced_library("Outer", root.path()).await?;
         // Libraries overlapping one another are refused now, but databases may still hold them.
-        let inner = {
-            let mut db = STATE.db.write().await;
-            let inner = lyra_db::test_db::insert_library(
-                &mut db,
-                "Inner",
-                &root.path().join("Artist").to_string_lossy(),
-            )?;
-            lyra_db::libraries::get_by_id(&*db, inner)?.expect("inner library")
-        };
+        let inner = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let inner = lyra_db::test_db::insert_library(
+                    db,
+                    "Inner",
+                    &root.path().join("Artist").to_string_lossy(),
+                )?;
+                Ok(lyra_db::libraries::get_by_id(db, inner)?.expect("inner library"))
+            })
+            .await?;
         sync(&inner).await?;
         let release = merge_releases_of(
             &file_of(&outer, &first).await?,
@@ -382,37 +395,38 @@ mod tests {
         .await?;
 
         tagged_file(&second, "Album", 2)?;
-        let state = || async {
-            let db = STATE.db.read().await;
-            let releases = lyra_db::releases::get(&db, inner.db_id.expect("library"))?;
-            assert_eq!(releases.len(), 1, "the merge came undone");
-            assert_eq!(DbId::from(releases[0].db_id.clone().expect("id")), release);
-            let mut tracks = Vec::new();
-            let entries = lyra_db::entries::load_existing(&*db, inner.db_id.expect("library"))?;
-            for entry in entries.iter().filter(|entry| entry.kind == EntryKind::File) {
-                assert!(!entry.is_missing());
-                let held = lyra_db::tracks::get_by_entry(&db, entry.db_id.expect("entry"))?;
-                assert_eq!(held.len(), 1, "{} tracks", held.len());
-                let track = held[0].db_id.clone().expect("track").into();
-                assert!(lyra_db::track_sources::track_available(&*db, track)?);
-                tracks.push(track);
-            }
-            let outer_entries =
-                lyra_db::entries::load_existing(&*db, outer.db_id.expect("library"))?;
-            assert!(
-                outer_entries
-                    .iter()
-                    .filter(|entry| entry.full_path.starts_with(root.path().join("Artist")))
-                    .all(Entry::is_missing),
-                "the outer library leaves the inner one's files to it"
-            );
-            tracks.sort_unstable();
-            anyhow::Ok(tracks)
+        let state = || {
+            STATE.db.read(|db| {
+                let releases = lyra_db::releases::get(db, inner.db_id.expect("library"))?;
+                assert_eq!(releases.len(), 1, "the merge came undone");
+                assert_eq!(DbId::from(releases[0].db_id.clone().expect("id")), release);
+                let mut tracks = Vec::new();
+                let entries = lyra_db::entries::load_existing(db, inner.db_id.expect("library"))?;
+                for entry in entries.iter().filter(|entry| entry.kind == EntryKind::File) {
+                    assert!(!entry.is_missing());
+                    let held = lyra_db::tracks::get_by_entry(db, entry.db_id.expect("entry"))?;
+                    assert_eq!(held.len(), 1, "{} tracks", held.len());
+                    let track = held[0].db_id.clone().expect("track").into();
+                    assert!(lyra_db::track_sources::track_available(db, track)?);
+                    tracks.push(track);
+                }
+                let outer_entries =
+                    lyra_db::entries::load_existing(db, outer.db_id.expect("library"))?;
+                assert!(
+                    outer_entries
+                        .iter()
+                        .filter(|entry| entry.full_path.starts_with(root.path().join("Artist")))
+                        .all(Entry::is_missing),
+                    "the outer library leaves the inner one's files to it"
+                );
+                tracks.sort_unstable();
+                anyhow::Ok(tracks)
+            })
         };
 
         sync(&inner).await?;
         sync(&outer).await?;
-        let settled = state().await?;
+        let settled = state()?;
         assert_eq!(
             settled.len(),
             2,
@@ -421,7 +435,7 @@ mod tests {
 
         sync(&inner).await?;
         sync(&outer).await?;
-        assert_eq!(state().await?, settled, "a second sync changed nothing");
+        assert_eq!(state()?, settled, "a second sync changed nothing");
         Ok(())
     }
 }

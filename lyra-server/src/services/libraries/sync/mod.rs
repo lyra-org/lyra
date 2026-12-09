@@ -91,8 +91,8 @@ use lyra_db::{
 
 pub(crate) const MAX_CONCURRENT_ALBUM_PIPELINE: usize = 4;
 
-/// How many directories one write applies, so a first scan of a large library doesn't hold the
-/// write lock for all of them at once.
+/// How many directories one write applies, so a first scan of a large library doesn't hold its write turn
+/// for all of them at once.
 const DIR_BATCH: usize = 1024;
 
 /// Which releases a library sync asks the providers about.
@@ -131,13 +131,12 @@ pub(crate) async fn sync_entries_incremental(
         .db_id
         .ok_or_else(|| anyhow::anyhow!("library missing db_id"))?;
 
-    let (existing, scope) = {
-        let db_read = db.read().await;
-        (
-            lyra_db::entries::load_existing(&*db_read, library_db_id)?,
-            ScanScope::new(MediaRoots::for_principal(&*db_read, None)?, library),
-        )
-    };
+    let (existing, scope) = db.read(|db| -> anyhow::Result<_> {
+        Ok((
+            lyra_db::entries::load_existing(db, library_db_id)?,
+            ScanScope::new(MediaRoots::for_principal(db, None)?, library),
+        ))
+    })?;
     let scan = prepare_entry_scan_plan(library, existing, scope);
     // A cancelled run leaves a walk under way to finish on its own; it only reads.
     let scan_plan = tokio::select! {
@@ -185,13 +184,16 @@ pub(crate) async fn sync_entries_incremental(
     if !moved_from.is_empty() {
         #[cfg(test)]
         tests::before_unsync_left_by_moves()?;
-        lyra_db::entries::unsync_left_by_moves(
-            &mut *db.write().await,
-            library,
-            &observed_paths,
-            &moved_from,
-            |moved, present| albums_left_by(&library.path, moved, present),
-        )?;
+        db.write(|db| {
+            lyra_db::entries::unsync_left_by_moves(
+                db,
+                library,
+                &observed_paths,
+                &moved_from,
+                |moved, present| albums_left_by(&library.path, moved, present),
+            )
+        })
+        .await?;
     }
     sync_entry_dirs(db, &mut stored, dirs).await?;
 
@@ -288,9 +290,9 @@ pub(crate) async fn sync_entries_incremental(
     })
 }
 
-/// Hashes the group's files and applies what changed, in one write. A group with no changes takes
-/// no write lock, and so counts as no catalog change. The group applies only if the run is not
-/// cancelled once it holds the write lock; a cancelled run starts hashing none of its other files.
+/// Hashes the group's files and applies what changed, in one write. A group with no changes makes
+/// no write, and so counts as no catalog change. The group applies only if the run is not
+/// cancelled once it holds its write turn; a cancelled run starts hashing none of its other files.
 async fn apply_entry_group(
     db: &DbAsync,
     stored: &StoredEntries,
@@ -308,9 +310,11 @@ async fn apply_entry_group(
     if changes.is_empty() {
         return Ok(EntrySyncResult::default());
     }
-    let mut db_write = db.write().await;
-    progress.check_cancelled()?;
-    stored.apply_entry_changes(&mut db_write, changes)
+    db.write(|db| {
+        progress.check_cancelled()?;
+        stored.apply_entry_changes(db, changes)
+    })
+    .await
 }
 
 /// Applies the scanned directories, the ones holding others first, a batch per write, recording
@@ -327,10 +331,9 @@ pub(super) async fn sync_entry_dirs(
         if changes.is_empty() {
             continue;
         }
-        let result = {
-            let mut db_write = db.write().await;
-            stored.apply_entry_changes(&mut db_write, changes)?
-        };
+        let result = db
+            .write(|db| stored.apply_entry_changes(db, changes))
+            .await?;
         stored.record(result.added);
     }
     Ok(())
@@ -401,16 +404,17 @@ pub(super) async fn mark_missing_entries_for_scan(
     let work_id = progress
         .start_work(SyncStageKey::Cleanup, details.clone())
         .await;
-    let result = {
-        let mut db_write = db.write().await;
-        mark_missing(
-            &mut db_write,
-            library,
-            &observation.observed_paths,
-            &observation.protected_paths,
-            |missing, present| albums_left_by(&library.path, missing, present),
-        )
-    };
+    let result = db
+        .write(|db| {
+            mark_missing(
+                db,
+                library,
+                &observation.observed_paths,
+                &observation.protected_paths,
+                |missing, present| albums_left_by(&library.path, missing, present),
+            )
+        })
+        .await;
     let result = match result {
         Ok(result) => result,
         Err(err) => {
@@ -473,7 +477,7 @@ async fn collect_unreferenced_artists(
     }
     progress.complete_work(work_id, SyncStageKey::Cleanup).await;
     #[cfg(test)]
-    lyra_db::orphans::testing::assert_drained(&*db.read().await)?;
+    db.read(|db| lyra_db::orphans::testing::assert_drained(db))?;
     tracing::info!(
         library_db_id = library_db_id.0,
         run_id = %run_id,
@@ -519,7 +523,7 @@ pub(crate) async fn sync_library_pipeline(
     let audio_folders = if plans.is_empty() {
         AudioFolders::default()
     } else {
-        AudioFolders::of_libraries(&*db.read().await, std::slice::from_ref(library))?
+        db.read(|db| AudioFolders::of_libraries(db, std::slice::from_ref(library)))?
     };
     let audio_folders = Arc::new(audio_folders);
     let artifact_scope = ArtifactScope {
@@ -655,10 +659,9 @@ async fn purge_expired_missing(
             .saturating_sub(u64::from(days) * 86_400_000),
         protected: observation.protected_paths.clone(),
     };
-    let plan = {
-        let db_read = db.read().await;
-        lyra_db::entries::purge_plan(&db_read, library, &selection).map_err(anyhow::Error::from)?
-    };
+    let plan = db
+        .read(|db| lyra_db::entries::purge_plan(db, library, &selection))
+        .map_err(anyhow::Error::from)?;
     super::purge::apply(db, library, plan, progress).await?;
     Ok(())
 }
@@ -740,11 +743,10 @@ async fn sync_changed_artist_covers(
     options: CoverSyncOptions,
     progress: &SyncRunProgress,
 ) -> Result<(), SyncRunControlError> {
-    let artists = {
-        let db_read = db.read().await;
-        current_release_ids(&*db_read, plans)
-            .and_then(|current| lyra_db::artists::get_by_releases(&db_read, &current))
-    };
+    let artists = db.read(|db| {
+        current_release_ids(db, plans)
+            .and_then(|current| lyra_db::artists::get_by_releases(db, &current))
+    });
     let artists = match artists {
         Ok(artists) => ListedArtist::list(artists),
         Err(err) => {
@@ -801,10 +803,9 @@ async fn refresh_gone_covers(db: &DbAsync, library: &Library, library_db_id: DbI
 }
 
 async fn mark_entries_synced(db: &DbAsync, library_db_id: DbId, entry_ids: &[DbId]) {
-    let result = {
-        let mut db_write = db.write().await;
-        db_write.transaction_mut(|t| lyra_db::entries::mark_synced(t, entry_ids, &[]))
-    };
+    let result = db
+        .write(|db| lyra_db::entries::mark_synced(db, entry_ids, &[]))
+        .await;
     if let Err(err) = result {
         tracing::error!(
             library_db_id = library_db_id.0,
@@ -835,13 +836,11 @@ async fn process_pending_metadata(
         .db_id
         .ok_or_else(|| anyhow::anyhow!("library missing db_id"))?;
 
-    let entries = {
-        let db_read = db.read().await;
-        lyra_db::entries::load_existing(&*db_read, library_db_id)?
-    }
-    .into_iter()
-    .filter(|entry| !entry.is_missing())
-    .collect::<Vec<_>>();
+    let entries = db
+        .read(|db| lyra_db::entries::load_existing(db, library_db_id))?
+        .into_iter()
+        .filter(|entry| !entry.is_missing())
+        .collect::<Vec<_>>();
     if !entries.iter().any(is_unsynced_file) {
         return Ok(Default::default());
     }
@@ -851,11 +850,12 @@ async fn process_pending_metadata(
             .filter(|entry| entry.file_kind.as_deref() == Some("cue"))
             .filter_map(|entry| entry.db_id)
             .collect::<Vec<_>>();
-        let db_read = db.read().await;
-        (
-            lyra_db::cue::audio_links(&*db_read, &cue_entry_ids)?,
-            Arc::new(MediaRoots::for_principal(&*db_read, None)?),
-        )
+        db.read(|db| -> anyhow::Result<_> {
+            Ok((
+                lyra_db::cue::audio_links(db, &cue_entry_ids)?,
+                Arc::new(MediaRoots::for_principal(db, None)?),
+            ))
+        })?
     };
     let groups = tokio::select! {
         groups = metadata_groups(&library.path, entries, &cue_links, &roots) => groups,
@@ -880,14 +880,13 @@ async fn process_pending_metadata(
         .flat_map(|group| group.unread_sheets.iter().copied())
         .collect::<Vec<_>>();
     if !unread_sheets.is_empty() {
-        db.write()
-            .await
-            .transaction_mut(|t| -> anyhow::Result<()> {
-                progress.check_cancelled()?;
-                #[cfg(test)]
-                tests::before_missed_unsync()?;
-                lyra_db::entries::mark_unsynced(t, &unread_sheets)
-            })?;
+        db.write(|db| -> anyhow::Result<()> {
+            progress.check_cancelled()?;
+            #[cfg(test)]
+            tests::before_missed_unsync()?;
+            lyra_db::entries::mark_unsynced(db, &unread_sheets)
+        })
+        .await?;
     }
     progress
         .add_stage_total(
@@ -1005,23 +1004,24 @@ async fn release_artifact_plan(
     release_id: DbId,
     entry_ids: Vec<DbId>,
 ) -> anyhow::Result<Option<ReleaseArtifactPlan>> {
-    let db_read = db.read().await;
-    let Some(release) = lyra_db::releases::get_by_id(&db_read, release_id)? else {
-        return Ok(None);
-    };
-    let release_public_id = lyra_db::lookup::find_id_by_db_id(&db_read, release_id)?;
-    let track_ids = lyra_db::tracks::get_direct(&db_read, release_id)?
-        .into_iter()
-        .filter_map(|track| track.db_id.map(DbId::from))
-        .collect();
-    Ok(Some(ReleaseArtifactPlan {
-        release_id,
-        release_public_id,
-        release_title: Some(release.release_title),
-        track_ids,
-        entry_ids,
-        gone: false,
-    }))
+    db.read(|db| {
+        let Some(release) = lyra_db::releases::get_by_id(db, release_id)? else {
+            return Ok(None);
+        };
+        let release_public_id = lyra_db::lookup::find_id_by_db_id(db, release_id)?;
+        let track_ids = lyra_db::tracks::get_direct(db, release_id)?
+            .into_iter()
+            .filter_map(|track| track.db_id.map(DbId::from))
+            .collect();
+        Ok(Some(ReleaseArtifactPlan {
+            release_id,
+            release_public_id,
+            release_title: Some(release.release_title),
+            track_ids,
+            entry_ids,
+            gone: false,
+        }))
+    })
 }
 
 /// The plan's release as it is now: its own, or the one merges left it in; `None` once it is gone.
@@ -1059,15 +1059,16 @@ fn current_release_ids(
 
 /// Whether a release of `plans` holds a barcode.
 async fn chunk_holds_barcode(db: &DbAsync, plans: &[ReleaseArtifactPlan]) -> anyhow::Result<bool> {
-    let db_read = db.read().await;
-    for plan in plans.iter().filter(|plan| !plan.gone) {
-        if lyra_db::releases::get_by_id(&*db_read, plan.release_id)?
-            .is_some_and(|release| release.barcode.is_some())
-        {
-            return Ok(true);
+    db.read(|db| {
+        for plan in plans.iter().filter(|plan| !plan.gone) {
+            if lyra_db::releases::get_by_id(db, plan.release_id)?
+                .is_some_and(|release| release.barcode.is_some())
+            {
+                return Ok(true);
+            }
         }
-    }
-    Ok(false)
+        Ok(false)
+    })
 }
 
 /// Points the plans at the releases merges left them in, marking those with none as gone.
@@ -1075,18 +1076,19 @@ async fn follow_merged_releases(
     db: &DbAsync,
     plans: &mut [ReleaseArtifactPlan],
 ) -> anyhow::Result<()> {
-    let db_read = db.read().await;
-    for plan in plans.iter_mut().filter(|plan| !plan.gone) {
-        match current_release(&*db_read, plan)? {
-            Some(release) => {
-                plan.release_id = release.db_id.map_or(plan.release_id, Into::into);
-                plan.release_public_id = Some(release.id);
-                plan.release_title = Some(release.release_title);
+    db.read(|db| {
+        for plan in plans.iter_mut().filter(|plan| !plan.gone) {
+            match current_release(db, plan)? {
+                Some(release) => {
+                    plan.release_id = release.db_id.map_or(plan.release_id, Into::into);
+                    plan.release_public_id = Some(release.id);
+                    plan.release_title = Some(release.release_title);
+                }
+                None => plan.gone = true,
             }
-            None => plan.gone = true,
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Settles `units` of `stage` that won't run.
@@ -1383,19 +1385,18 @@ async fn sync_provider_release_cover(
         covers_root: &covers_root,
     };
 
-    let release_bundle = {
-        let db_read = context.db.read().await;
-        match lyra_db::releases::get_by_id(&db_read, context.release_id) {
-            Ok(Some(release)) => {
-                let tracks = lyra_db::tracks::get(&db_read, context.release_id).unwrap_or_default();
-                let artists =
-                    lyra_db::artists::get(&db_read, context.release_id).unwrap_or_default();
-                Ok(Some((release, tracks, artists)))
-            }
-            Ok(None) => Ok(None),
-            Err(err) => Err(err),
-        }
-    };
+    let release_bundle =
+        context.db.read(
+            |db| match lyra_db::releases::get_by_id(db, context.release_id) {
+                Ok(Some(release)) => {
+                    let tracks = lyra_db::tracks::get(db, context.release_id).unwrap_or_default();
+                    let artists = lyra_db::artists::get(db, context.release_id).unwrap_or_default();
+                    Ok(Some((release, tracks, artists)))
+                }
+                Ok(None) => Ok(None),
+                Err(err) => Err(err),
+            },
+        );
     let (release, tracks, artists) = match release_bundle {
         Ok(Some(bundle)) => bundle,
         Ok(None) => {
@@ -1479,9 +1480,13 @@ pub(crate) async fn sync_library(db: &DbAsync, library: &Library) -> anyhow::Res
 
 #[cfg(test)]
 mod tests {
-    use lyra_db::roots::{
-        self,
-        Root,
+    use lyra_db::{
+        DbAccess,
+        DbAccessMut,
+        roots::{
+            self,
+            Root,
+        },
     };
 
     use std::{
@@ -1546,27 +1551,30 @@ FILE "album.flac" WAVE
     async fn snapshot(
         library: &Library,
     ) -> anyhow::Result<BTreeMap<PathBuf, (String, Vec<String>)>> {
-        let db = STATE.db.read().await;
-        let mut out = BTreeMap::new();
-        for entry in lyra_db::entries::load_existing(&*db, library.db_id.expect("library db_id"))? {
-            let Some(entry_db_id) = entry.db_id else {
-                continue;
-            };
-            let mut tracks = lyra_db::tracks::get_by_entry(&db, entry_db_id)?
-                .into_iter()
-                .map(|track| track.id)
-                .collect::<Vec<_>>();
-            tracks.sort();
-            out.insert(entry.full_path, (entry.id, tracks));
-        }
-        Ok(out)
+        STATE.db.read(|db| {
+            let mut out = BTreeMap::new();
+            for entry in lyra_db::entries::load_existing(db, library.db_id.expect("library db_id"))?
+            {
+                let Some(entry_db_id) = entry.db_id else {
+                    continue;
+                };
+                let mut tracks = lyra_db::tracks::get_by_entry(db, entry_db_id)?
+                    .into_iter()
+                    .map(|track| track.id)
+                    .collect::<Vec<_>>();
+                tracks.sort();
+                out.insert(entry.full_path, (entry.id, tracks));
+            }
+            Ok(out)
+        })
     }
 
     async fn cue_track_ids() -> anyhow::Result<Vec<DbId>> {
-        let db = STATE.db.read().await;
-        let mut ids = roots::member_ids(&*db, Root::CueTracks)?;
-        ids.sort();
-        Ok(ids)
+        STATE.db.read(|db| {
+            let mut ids = roots::member_ids(db, Root::CueTracks)?;
+            ids.sort();
+            Ok(ids)
+        })
     }
 
     async fn sync(library: &Library) -> anyhow::Result<()> {
@@ -1683,30 +1691,32 @@ FILE "album.flac" WAVE
     }
 
     async fn entry_for(library: &Library, path: &Path) -> anyhow::Result<lyra_db::Entry> {
-        let db = STATE.db.read().await;
-        lyra_db::entries::load_existing(&*db, library.db_id.expect("library db_id"))?
-            .into_iter()
-            .find(|entry| entry.full_path == path)
-            .ok_or_else(|| anyhow::anyhow!("no entry for {}", path.display()))
+        STATE.db.read(|db| {
+            lyra_db::entries::load_existing(db, library.db_id.expect("library db_id"))?
+                .into_iter()
+                .find(|entry| entry.full_path == path)
+                .ok_or_else(|| anyhow::anyhow!("no entry for {}", path.display()))
+        })
     }
 
     async fn release_of(audio_entry: DbId) -> anyhow::Result<DbId> {
-        let db = STATE.db.read().await;
-        let track = lyra_db::tracks::get_by_entry(&db, audio_entry)?
-            .into_iter()
-            .next()
-            .and_then(|track| track.db_id.map(DbId::from))
-            .ok_or_else(|| anyhow::anyhow!("entry has no track"))?;
-        lyra_db::releases::get_by_track(&db, track)?
-            .into_iter()
-            .next()
-            .and_then(|release| release.db_id.map(DbId::from))
-            .ok_or_else(|| anyhow::anyhow!("track has no release"))
+        STATE.db.read(|db| {
+            let track = lyra_db::tracks::get_by_entry(db, audio_entry)?
+                .into_iter()
+                .next()
+                .and_then(|track| track.db_id.map(DbId::from))
+                .ok_or_else(|| anyhow::anyhow!("entry has no track"))?;
+            lyra_db::releases::get_by_track(db, track)?
+                .into_iter()
+                .next()
+                .and_then(|release| release.db_id.map(DbId::from))
+                .ok_or_else(|| anyhow::anyhow!("track has no release"))
+        })
     }
 
     async fn release_cover(audio_entry: DbId) -> anyhow::Result<Option<lyra_db::Cover>> {
         let release = release_of(audio_entry).await?;
-        lyra_db::covers::get(&*STATE.db.read().await, release)
+        STATE.db.read(|db| lyra_db::covers::get(db, release))
     }
 
     async fn empty_library(name: &str) -> anyhow::Result<(PathBuf, Library)> {
@@ -2140,11 +2150,12 @@ FILE "album.flac" WAVE
     }
 
     async fn artist_names() -> anyhow::Result<Vec<String>> {
-        let db = STATE.db.read().await;
-        Ok(roots::members::<lyra_db::Artist>(&*db, Root::Artists)?
-            .into_iter()
-            .map(|artist| artist.artist_name)
-            .collect())
+        STATE.db.read(|db| {
+            Ok(roots::members::<lyra_db::Artist>(db, Root::Artists)?
+                .into_iter()
+                .map(|artist| artist.artist_name)
+                .collect())
+        })
     }
 
     struct QueuedRefreshScan {
@@ -2243,20 +2254,19 @@ FILE "album.flac" WAVE
             .failed_units;
         super::super::orchestrator::end_test_run(&progress).await;
 
-        let release_artists = {
-            let db = STATE.db.read().await;
+        let release_artists = STATE.db.read(|db| -> anyhow::Result<_> {
             let mut release_artists = Vec::new();
-            for release in lyra_db::releases::get(&db, library.db_id.expect("library db_id"))? {
+            for release in lyra_db::releases::get(db, library.db_id.expect("library db_id"))? {
                 let release_id = release.db_id.map(DbId::from).expect("release db_id");
                 release_artists.push(
-                    lyra_db::artists::get(&db, release_id)?
+                    lyra_db::artists::get(db, release_id)?
                         .into_iter()
                         .map(|artist| artist.artist_name)
                         .collect(),
                 );
             }
-            release_artists
-        };
+            Ok(release_artists)
+        })?;
         let mut variant_files_synced = Vec::new();
         for file in &variant_files {
             variant_files_synced.push(synced(&library, file).await?);
@@ -2326,20 +2336,22 @@ FILE "album.flac" WAVE
 
     async fn track_of_file(library: &Library, file: &Path) -> anyhow::Result<DbId> {
         let entry = entry_for(library, file).await?.db_id.expect("entry db_id");
-        let db = STATE.db.read().await;
-        lyra_db::tracks::get_by_entry(&db, entry)?
-            .into_iter()
-            .next()
-            .and_then(|track| track.db_id.map(DbId::from))
-            .ok_or_else(|| anyhow::anyhow!("no track for {}", file.display()))
+        STATE.db.read(|db| {
+            lyra_db::tracks::get_by_entry(db, entry)?
+                .into_iter()
+                .next()
+                .and_then(|track| track.db_id.map(DbId::from))
+                .ok_or_else(|| anyhow::anyhow!("no track for {}", file.display()))
+        })
     }
 
     async fn lyrics_of_track(track: DbId) -> anyhow::Result<Vec<String>> {
-        let db = STATE.db.read().await;
-        Ok(lyra_db::lyrics::get_visible_for_track(&*db, track, None)?
-            .into_iter()
-            .map(|row| row.plain_text)
-            .collect())
+        STATE.db.read(|db| {
+            Ok(lyra_db::lyrics::get_visible_for_track(db, track, None)?
+                .into_iter()
+                .map(|row| row.plain_text)
+                .collect())
+        })
     }
 
     const LYRICS_SCOPES: &[&str] = &["harmony.http", "lyra.metadata", "lyra.lyrics"];
@@ -2410,10 +2422,9 @@ FILE "album.flac" WAVE
         super::super::orchestrator::end_test_run(&progress).await;
 
         assert_eq!(run.progress.failed_units, 0);
-        let releases = {
-            let db = STATE.db.read().await;
-            lyra_db::releases::get(&db, library.db_id.expect("library db_id"))?
-        };
+        let releases = STATE.db.read(|db| -> anyhow::Result<_> {
+            lyra_db::releases::get(db, library.db_id.expect("library db_id"))
+        })?;
         assert_eq!(releases.len(), 1, "the two releases didn't merge");
         for file in &files {
             assert!(synced(&library, file).await?, "{}", file.display());
@@ -2507,7 +2518,10 @@ FILE "album.flac" WAVE
 
         let dispatch = FakePluginDispatch::install();
         let handler = dispatch.add(FakeResponse::Value(serde_json::Value::Null));
-        lyra_db::providers::register(&mut *STATE.db.write().await, "counting")?;
+        STATE
+            .db
+            .write(|db| lyra_db::providers::register(db, "counting"))
+            .await?;
         {
             let registry = provider_registry();
             let mut registry = registry.write().await;
@@ -2549,16 +2563,15 @@ FILE "album.flac" WAVE
             .expect("run");
         super::super::orchestrator::end_test_run(&progress).await;
 
-        let releases = {
-            let db = STATE.db.read().await;
+        let releases = STATE.db.read(|db| -> anyhow::Result<_> {
             let mut ids: Vec<String> =
-                lyra_db::releases::get(&db, library.db_id.expect("library db_id"))?
+                lyra_db::releases::get(db, library.db_id.expect("library db_id"))?
                     .into_iter()
                     .map(|release| release.id)
                     .collect();
             ids.sort();
-            ids
-        };
+            Ok(ids)
+        })?;
         assert_eq!(releases.len(), 2);
         assert_eq!(
             refreshed_ids(&dispatch, handler),
@@ -2805,11 +2818,11 @@ FILE "album.flac" WAVE
     async fn release_title_of(library: &Library, path: &Path) -> anyhow::Result<String> {
         let entry = entry_for(library, path).await?.db_id.expect("entry db_id");
         let release = release_of(entry).await?;
-        Ok(
-            lyra_db::releases::get_by_id(&*STATE.db.read().await, release)?
-                .expect("release")
-                .release_title,
-        )
+        Ok(STATE
+            .db
+            .read(|db| lyra_db::releases::get_by_id(db, release))?
+            .expect("release")
+            .release_title)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2867,10 +2880,8 @@ FILE "album.flac" WAVE
         };
         STATE
             .db
-            .write()
+            .write(|db| lyra_db::libraries::update(db, &followed).map_err(anyhow::Error::from))
             .await
-            .transaction_mut(|t| lyra_db::libraries::update(t, &followed))
-            .map_err(anyhow::Error::from)
     }
 
     async fn local_cover_of(library: &Library, audio: &Path) -> anyhow::Result<Option<String>> {
@@ -2881,11 +2892,12 @@ FILE "album.flac" WAVE
                 .expect("stored entry has an id"),
         )
         .await?;
-        let db = STATE.db.read().await;
-        Ok(
-            lyra_db::covers::get_source(&*db, release, lyra_db::covers::CoverSource::Local)?
-                .map(|cover| cover.path),
-        )
+        STATE.db.read(|db| {
+            Ok(
+                lyra_db::covers::get_source(db, release, lyra_db::covers::CoverSource::Local)?
+                    .map(|cover| cover.path),
+            )
+        })
     }
 
     fn cover_path(dir: &Path) -> String {
@@ -2902,22 +2914,25 @@ FILE "album.flac" WAVE
         source: lyra_db::covers::CoverSource,
         path: &Path,
     ) -> anyhow::Result<()> {
-        STATE.db.write().await.transaction_mut(|t| {
-            lyra_db::covers::upsert(
-                t,
-                release,
-                source,
-                lyra_db::covers::Cover {
-                    db_id: None,
-                    id: lyra_db::nanoid(),
-                    path: path.to_string_lossy().into_owned(),
-                    mime_type: "image/png".to_string(),
-                    hash: source.as_str().to_string(),
-                    blurhash: None,
-                    provider_id: None,
-                },
-            )
-        })?;
+        STATE
+            .db
+            .write(|db| {
+                lyra_db::covers::upsert(
+                    db,
+                    release,
+                    source,
+                    lyra_db::covers::Cover {
+                        db_id: None,
+                        id: lyra_db::nanoid(),
+                        path: path.to_string_lossy().into_owned(),
+                        mime_type: "image/png".to_string(),
+                        hash: source.as_str().to_string(),
+                        blurhash: None,
+                        provider_id: None,
+                    },
+                )
+            })
+            .await?;
         Ok(())
     }
 
@@ -3058,7 +3073,9 @@ FILE "album.flac" WAVE
         sync(&library).await?;
 
         assert_eq!(local_cover_of(&library, &one).await?, None, "the rescan");
-        let kept = lyra_db::covers::sources(&*STATE.db.read().await, first)?
+        let kept = STATE
+            .db
+            .read(|db| lyra_db::covers::sources(db, first))?
             .into_iter()
             .map(|sourced| sourced.source)
             .collect::<Vec<_>>();
@@ -3087,13 +3104,16 @@ FILE "album.flac" WAVE
         sync(&library).await?;
         let release = sole_release_of(&library, &one).await?;
         store_cover(release, CoverSource::Local, &wrong).await?;
-        {
-            let mut db_write = STATE.db.write().await;
-            let mut locked =
-                lyra_db::releases::get_by_id(&*db_write, release)?.expect("release exists");
-            locked.locked = Some(true);
-            lyra_db::releases::update(&mut db_write, &locked)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<()> {
+                let mut locked =
+                    lyra_db::releases::get_by_id(db, release)?.expect("release exists");
+                locked.locked = Some(true);
+                lyra_db::releases::update(db, &locked)?;
+                Ok(())
+            })
+            .await?;
 
         refresh_release_covers(&library).await?;
 
@@ -3186,15 +3206,20 @@ FILE "album.flac" WAVE
         assert!(local_cover_of(&library, &audio).await?.is_some());
         {
             let entry = entry_for(&library, &audio).await?.db_id.expect("entry");
-            let mut db = STATE.db.write().await;
-            let track = lyra_db::tracks::get_by_entry(&db, entry)?[0]
-                .db_id
-                .clone()
-                .map(DbId::from)
-                .expect("track");
-            let other = lyra_db::fixtures::insert_release(&mut db, "Other")?;
-            lyra_db::fixtures::connect(&mut db, library.db_id.expect("library"), other)?;
-            lyra_db::fixtures::link_track(&mut db, other, track)?;
+            STATE
+                .db
+                .write(|db| -> anyhow::Result<()> {
+                    let track = lyra_db::tracks::get_by_entry(db, entry)?[0]
+                        .db_id
+                        .clone()
+                        .map(DbId::from)
+                        .expect("track");
+                    let other = lyra_db::fixtures::insert_release(db, "Other")?;
+                    lyra_db::fixtures::connect(db, library.db_id.expect("library"), other)?;
+                    lyra_db::fixtures::link_track(db, other, track)?;
+                    Ok(())
+                })
+                .await?;
         }
 
         refresh_release_covers(&library).await?;
@@ -3329,12 +3354,14 @@ FILE "album.flac" WAVE
         crate::services::testing::init_default_test_state()?;
         let (first_root, first) = empty_library("cover-shared-first").await?;
         let second_root = tempfile::tempdir()?.keep();
-        let second = {
-            let mut db = STATE.db.write().await;
-            let path = second_root.to_str().expect("UTF-8 temp path");
-            let id = lyra_db::test_db::insert_library(&mut db, "Second", path)?;
-            lyra_db::libraries::get_by_id(&*db, id)?.expect("library")
-        };
+        let second = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let path = second_root.to_str().expect("UTF-8 temp path");
+                let id = lyra_db::test_db::insert_library(db, "Second", path)?;
+                Ok(lyra_db::libraries::get_by_id(db, id)?.expect("library"))
+            })
+            .await?;
         let kept = album_track(&first_root.join("Album"), "One")?;
         let other = album_track(&second_root.join("Album"), "Two")?;
         std::fs::write(first_root.join("Album/cover.png"), PNG_1X1)?;
@@ -3344,9 +3371,10 @@ FILE "album.flac" WAVE
             sole_release_of(&first, &kept).await?,
             sole_release_of(&second, &other).await?,
         );
-        STATE.db.write().await.transaction_mut(|t| {
-            crate::services::metadata::folding::merge_release_into_inside_tx(t, winner, loser)
-        })?;
+        STATE
+            .db
+            .write(|db| crate::services::metadata::folding::merge_release_into(db, winner, loser))
+            .await?;
         assert_eq!(sole_release_of(&second, &other).await?, winner);
         let expected = Some(cover_path(&first_root.join("Album")));
         assert_eq!(local_cover_of(&first, &kept).await?, expected);
@@ -3460,8 +3488,9 @@ FILE "album.flac" WAVE
             },
         );
         let provider_cover = async |release: DbId| -> anyhow::Result<bool> {
-            let db = STATE.db.read().await;
-            Ok(lyra_db::covers::get_source(&*db, release, CoverSource::Provider)?.is_some())
+            STATE.db.read(|db| {
+                Ok(lyra_db::covers::get_source(db, release, CoverSource::Provider)?.is_some())
+            })
         };
 
         let covers_root = configured_covers_root();
@@ -3469,14 +3498,13 @@ FILE "album.flac" WAVE
             library_root: Some(&library.path),
             covers_root: &covers_root,
         };
-        let (found, tracks, folders) = {
-            let db = STATE.db.read().await;
-            (
-                lyra_db::releases::get_by_id(&db, first)?.expect("release"),
-                lyra_db::tracks::get_direct(&db, first)?,
-                Arc::new(AudioFolders::of_release(&*db, first)?),
-            )
-        };
+        let (found, tracks, folders) = STATE.db.read(|db| -> anyhow::Result<_> {
+            Ok((
+                lyra_db::releases::get_by_id(db, first)?.expect("release"),
+                lyra_db::tracks::get_direct(db, first)?,
+                Arc::new(AudioFolders::of_release(db, first)?),
+            ))
+        })?;
         let synced = sync_release_cover_for_tracks(
             &crate::services::plugin_dispatch::Published::interactive(),
             &STATE.db.get(),
@@ -3701,30 +3729,28 @@ FILE "album.flac" WAVE
         );
         assert_eq!(tracks[&audio_named].1.len(), 3);
         assert!(synced(&library, &audio_named).await?);
-        let available = |db: &agdb::DbAny, id: &str| -> anyhow::Result<bool> {
-            let track_db_id = lyra_db::lookup::find_node_id_by_id(db, id)?.expect("track");
-            Ok(crate::services::catalog::Availability::of(db)?.track(track_db_id))
+        let available = |db: &dyn lyra_db::DbAccess, id: &str| -> anyhow::Result<bool> {
+            let track_db_id = lyra_db::lookup::find_node_id_by_id(&db, id)?.expect("track");
+            Ok(crate::services::catalog::Availability::of(&db)?.track(track_db_id))
         };
-        {
-            let db = STATE.db.read().await;
+        STATE.db.read(|db| -> anyhow::Result<()> {
             for segment in &segments {
-                assert!(
-                    !available(&db, segment)?,
-                    "a segment of a missing cue plays"
-                );
+                assert!(!available(db, segment)?, "a segment of a missing cue plays");
             }
-        }
+            Ok(())
+        })?;
 
         // The cue sheet back, its segments play again and the whole file goes.
         std::fs::write(&cue, CUE_SHEET)?;
         sync(&library).await?;
         let tracks = snapshot(&library).await?;
         assert_eq!(tracks[&audio_named].1, segments);
-        let db = STATE.db.read().await;
-        for segment in &segments {
-            assert!(available(&db, segment)?, "a revived segment can't play");
-        }
-        drop(db);
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            for segment in &segments {
+                assert!(available(db, segment)?, "a revived segment can't play");
+            }
+            Ok(())
+        })?;
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -3902,8 +3928,9 @@ FILE "../Two/two.flac" WAVE
     }
 
     async fn track_plays(track: DbId) -> anyhow::Result<bool> {
-        let db = STATE.db.read().await;
-        Ok(crate::services::catalog::Availability::of(&db)?.track(track))
+        STATE
+            .db
+            .read(|db| Ok(crate::services::catalog::Availability::of(db)?.track(track)))
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3919,34 +3946,37 @@ FILE "../Two/two.flac" WAVE
         let tracks = snapshot(&library).await?[&audio].1.clone();
         assert_eq!(tracks.len(), 1);
         let track = track_of_file(&library, &audio).await?;
-        let (user, playlist) = {
-            let mut db = STATE.db.write().await;
-            let user = lyra_db::test_db::insert_user(&mut db, "listener")?;
-            lyra_db::favorites::add(
-                &mut db,
-                user,
-                track,
-                lyra_db::favorites::FavoriteKind::Track,
-                1,
-            )?;
-            let playlist = lyra_db::playlists::create(
-                &mut db,
-                &lyra_db::Playlist {
-                    db_id: None,
-                    id: lyra_db::nanoid(),
-                    name: "Mix".to_string(),
-                    description: None,
-                    is_public: Some(false),
-                    created_at_ms: None,
-                    updated_at_ms: None,
-                    revision: 1,
-                    created_request_id: None,
-                },
-                user,
-            )?;
-            db.transaction_mut(|t| lyra_db::playlists::add_track(t, playlist, track))?;
-            (user, playlist)
-        };
+        let (user, playlist) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user = lyra_db::test_db::insert_user(db, "listener")?;
+                lyra_db::favorites::add(
+                    db,
+                    user,
+                    track,
+                    lyra_db::favorites::FavoriteKind::Track,
+                    1,
+                )?;
+                let playlist = lyra_db::playlists::create(
+                    db,
+                    &lyra_db::Playlist {
+                        db_id: None,
+                        id: lyra_db::nanoid(),
+                        name: "Mix".to_string(),
+                        description: None,
+                        is_public: Some(false),
+                        created_at_ms: None,
+                        updated_at_ms: None,
+                        revision: 1,
+                        created_request_id: None,
+                    },
+                    user,
+                    &[],
+                )?;
+                lyra_db::playlists::add_track(db, playlist, track)?;
+                Ok((user, playlist))
+            })
+            .await?;
 
         retag(&audio, drop_album)?;
         sync(&library).await?;
@@ -3971,17 +4001,18 @@ FILE "../Two/two.flac" WAVE
         assert!(entry.synced_at_ms.is_some());
         assert_eq!(entry.rejected_at_ms, None, "the fixed entry is still held");
         assert!(track_plays(track).await?);
-        let db = STATE.db.read().await;
-        assert!(lyra_db::favorites::has(&*db, user, track)?);
-        let entries = lyra_db::playlists::get_tracks(&*db, playlist)?
-            .into_iter()
-            .map(|entry| entry.edge_id)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            lyra_db::playlists::resolve_edge_targets(&*db, &entries)?,
-            vec![track]
-        );
-        drop(db);
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert!(lyra_db::favorites::has(db, user, track)?);
+            let entries = lyra_db::playlists::get_tracks(db, playlist)?
+                .into_iter()
+                .map(|entry| entry.edge_id)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                lyra_db::playlists::resolve_edge_targets(db, &entries)?,
+                vec![track]
+            );
+            Ok(())
+        })?;
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -4027,16 +4058,17 @@ FILE "../Two/two.flac" WAVE
             entry.rejected_at_ms, None,
             "audio its cue sheet reads is held"
         );
-        let db = STATE.db.read().await;
-        let availability = crate::services::catalog::Availability::of(&db)?;
-        for segment in &segments {
-            let track = lyra_db::lookup::find_node_id_by_id(&*db, segment)?.expect("track");
-            assert!(
-                availability.track(track),
-                "a segment of read audio can't play"
-            );
-        }
-        drop(db);
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            let availability = crate::services::catalog::Availability::of(db)?;
+            for segment in &segments {
+                let track = lyra_db::lookup::find_node_id_by_id(db, segment)?.expect("track");
+                assert!(
+                    availability.track(track),
+                    "a segment of read audio can't play"
+                );
+            }
+            Ok(())
+        })?;
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -4044,20 +4076,21 @@ FILE "../Two/two.flac" WAVE
     /// The cue sheets whose segments the tracks of `audio` play, by their entries' paths.
     async fn segment_owners(library: &Library, audio: &Path) -> anyhow::Result<Vec<PathBuf>> {
         let entry = entry_for(library, audio).await?.db_id.expect("entry");
-        let db = STATE.db.read().await;
-        let mut owners = Vec::new();
-        for source in lyra_db::graph::inbound_neighbor_ids(&*db, entry, "TrackSource")? {
-            if let Some(sheet) = lyra_db::track_sources::cue_entry_id(&*db, source)? {
-                owners.push(
-                    lyra_db::entries::get_by_id(&*db, sheet)?
-                        .expect("sheet")
-                        .full_path,
-                );
+        STATE.db.read(|db| {
+            let mut owners = Vec::new();
+            for source in lyra_db::graph::inbound_neighbor_ids(db, entry, "TrackSource")? {
+                if let Some(sheet) = lyra_db::track_sources::cue_entry_id(db, source)? {
+                    owners.push(
+                        lyra_db::entries::get_by_id(db, sheet)?
+                            .expect("sheet")
+                            .full_path,
+                    );
+                }
             }
-        }
-        owners.sort();
-        owners.dedup();
-        Ok(owners)
+            owners.sort();
+            owners.dedup();
+            Ok(owners)
+        })
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4072,10 +4105,9 @@ FILE "../Two/two.flac" WAVE
         std::fs::write(&first, CUE_SHEET)?;
         sync(&library).await?;
         let first_id = entry_for(&library, &first).await?.db_id.expect("entry");
-        let had_segments = {
-            let db = STATE.db.read().await;
-            !lyra_db::track_sources::depending_on(&*db, first_id)?.is_empty()
-        };
+        let had_segments = STATE.db.read(|db| -> anyhow::Result<_> {
+            Ok(!lyra_db::track_sources::depending_on(db, first_id)?.is_empty())
+        })?;
         assert!(had_segments);
 
         let second = root.join("Album/new.cue");
@@ -4099,16 +4131,17 @@ FILE "../Two/two.flac" WAVE
         assert_eq!(segment_owners(&library, &audio_named).await?, vec![second]);
         let segments = snapshot(&library).await?[&audio_named].1.clone();
         assert_eq!(segments.len(), 2);
-        let db = STATE.db.read().await;
-        let availability = crate::services::catalog::Availability::of(&db)?;
-        for segment in &segments {
-            let track = lyra_db::lookup::find_node_id_by_id(&*db, segment)?.expect("track");
-            assert!(
-                availability.track(track),
-                "a segment of the winning sheet can't play"
-            );
-        }
-        drop(db);
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            let availability = crate::services::catalog::Availability::of(db)?;
+            for segment in &segments {
+                let track = lyra_db::lookup::find_node_id_by_id(db, segment)?.expect("track");
+                assert!(
+                    availability.track(track),
+                    "a segment of the winning sheet can't play"
+                );
+            }
+            Ok(())
+        })?;
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -4116,14 +4149,15 @@ FILE "../Two/two.flac" WAVE
     /// The public ids of the tracks `path`'s file plays, with whether each can play.
     async fn tracks_of(library: &Library, path: &Path) -> anyhow::Result<Vec<(String, bool)>> {
         let ids = snapshot(library).await?[path].1.clone();
-        let db = STATE.db.read().await;
-        let availability = crate::services::catalog::Availability::of(&db)?;
-        let mut tracks = Vec::new();
-        for id in ids {
-            let track = lyra_db::lookup::find_node_id_by_id(&*db, &id)?.expect("track");
-            tracks.push((id, availability.track(track)));
-        }
-        Ok(tracks)
+        STATE.db.read(|db| {
+            let availability = crate::services::catalog::Availability::of(db)?;
+            let mut tracks = Vec::new();
+            for id in ids {
+                let track = lyra_db::lookup::find_node_id_by_id(db, &id)?.expect("track");
+                tracks.push((id, availability.track(track)));
+            }
+            Ok(tracks)
+        })
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4203,11 +4237,11 @@ FILE "two.flac" WAVE
         sync(&library).await?;
         let track = track_of_file(&library, &held).await?;
         let other_entry = entry_for(&library, &other).await?.db_id.expect("entry");
-        {
-            let mut db = STATE.db.write().await;
-            db.transaction_mut(|t| {
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<()> {
                 lyra_db::track_sources::upsert(
-                    t,
+                    db,
                     track,
                     other_entry,
                     lyra_db::track_sources::TrackSourceUpsert {
@@ -4220,9 +4254,10 @@ FILE "two.flac" WAVE
                         gain: Default::default(),
                     },
                     None,
-                )
-            })?;
-        }
+                )?;
+                Ok(())
+            })
+            .await?;
 
         retag(&held, drop_album)?;
         sync(&library).await?;
@@ -4380,7 +4415,10 @@ FILE "album.flac" WAVE
         }
 
         async fn segment_exists(&self, id: &str) -> anyhow::Result<bool> {
-            Ok(lyra_db::lookup::find_node_id_by_id(&*STATE.db.read().await, id)?.is_some())
+            Ok(STATE
+                .db
+                .read(|db| lyra_db::lookup::find_node_id_by_id(db, id))?
+                .is_some())
         }
     }
 
@@ -4517,15 +4555,16 @@ FILE "album.flac" WAVE
             "an unreadable file lost its segment"
         );
         let kept_starts = || async {
-            let db = STATE.db.read().await;
-            let kept =
-                lyra_db::lookup::find_node_id_by_id(&*db, &split.kept_segment)?.expect("kept");
-            anyhow::Ok(
-                lyra_db::track_sources::get_by_track(&db, kept)?
-                    .iter()
-                    .map(|source| source.start_ms)
-                    .collect::<Vec<_>>(),
-            )
+            STATE.db.read(|db| {
+                let kept =
+                    lyra_db::lookup::find_node_id_by_id(db, &split.kept_segment)?.expect("kept");
+                anyhow::Ok(
+                    lyra_db::track_sources::get_by_track(db, kept)?
+                        .iter()
+                        .map(|source| source.start_ms)
+                        .collect::<Vec<_>>(),
+                )
+            })
         };
         // The sheet waits for a full read of its files.
         assert_eq!(kept_starts().await?, vec![None]);
@@ -4895,12 +4934,11 @@ FILE "album.flac" WAVE
         assert!(synced(&library, &rival).await?);
         assert_eq!(segment_owners(&library, &a).await?, vec![rival.clone()]);
         let track = track_of_file(&library, &a).await?;
-        let title = {
-            let db = STATE.db.read().await;
-            lyra_db::tracks::get_by_id(&*db, track)?
+        let title = STATE.db.read(|db| -> anyhow::Result<_> {
+            Ok(lyra_db::tracks::get_by_id(db, track)?
                 .expect("track")
-                .track_title
-        };
+                .track_title)
+        })?;
         assert_eq!(title, "Rival Track One");
         assert!(track_plays(track).await?);
         let _ = std::fs::remove_dir_all(root);
@@ -5778,18 +5816,19 @@ FILE "a.flac" WAVE
         audio: &Path,
     ) -> anyhow::Result<Vec<(Option<u64>, Option<u64>, String)>> {
         let entry = entry_for(library, audio).await?.db_id.expect("entry");
-        let db = STATE.db.read().await;
-        let mut sources = Vec::new();
-        for source in lyra_db::graph::inbound_neighbor_ids(&*db, entry, "TrackSource")? {
-            let source = lyra_db::track_sources::get_by_id(&*db, source)?.expect("source");
-            sources.push((
-                source.start_ms,
-                source.end_ms,
-                format!("{:?}", source.format()),
-            ));
-        }
-        sources.sort();
-        Ok(sources)
+        STATE.db.read(|db| {
+            let mut sources = Vec::new();
+            for source in lyra_db::graph::inbound_neighbor_ids(db, entry, "TrackSource")? {
+                let source = lyra_db::track_sources::get_by_id(db, source)?.expect("source");
+                sources.push((
+                    source.start_ms,
+                    source.end_ms,
+                    format!("{:?}", source.format()),
+                ));
+            }
+            sources.sort();
+            Ok(sources)
+        })
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5831,22 +5870,21 @@ FILE "a.flac" WAVE
         sync(&library).await?;
         assert!(synced(&library, &cue).await?);
         assert_eq!(sources_of(&library, &audio).await?, probed);
-        let db = STATE.db.read().await;
-        let titles = snapshot(&library).await?[&audio]
-            .1
-            .iter()
-            .map(|id| {
-                let track = lyra_db::lookup::find_node_id_by_id(&*db, id)?.expect("track");
-                Ok(lyra_db::tracks::get_by_id(&*db, track)?
-                    .expect("track")
-                    .track_title)
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let ids = snapshot(&library).await?[&audio].1.clone();
+        let titles = STATE.db.read(|db| {
+            ids.iter()
+                .map(|id| {
+                    let track = lyra_db::lookup::find_node_id_by_id(db, id)?.expect("track");
+                    Ok(lyra_db::tracks::get_by_id(db, track)?
+                        .expect("track")
+                        .track_title)
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+        })?;
         assert!(
             titles.iter().any(|title| title == "Cue Track Two"),
             "{titles:?}"
         );
-        drop(db);
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -5857,14 +5895,15 @@ FILE "a.flac" WAVE
         audio: &Path,
     ) -> anyhow::Result<BTreeMap<String, Option<u64>>> {
         let entry = entry_for(library, audio).await?.db_id.expect("entry");
-        let db = STATE.db.read().await;
-        lyra_db::graph::inbound_neighbor_ids(&*db, entry, "TrackSource")?
-            .into_iter()
-            .map(|source| {
-                let source = lyra_db::track_sources::get_by_id(&*db, source)?.expect("source");
-                Ok((source.id, source.file_duration_ms))
-            })
-            .collect()
+        STATE.db.read(|db| {
+            lyra_db::graph::inbound_neighbor_ids(db, entry, "TrackSource")?
+                .into_iter()
+                .map(|source| {
+                    let source = lyra_db::track_sources::get_by_id(db, source)?.expect("source");
+                    Ok((source.id, source.file_duration_ms))
+                })
+                .collect()
+        })
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5898,24 +5937,27 @@ FILE "a.flac" WAVE
             entry_for(&library, &plain).await?.db_id.expect("entry"),
             entry_for(&library, &image).await?.db_id.expect("entry"),
         ];
-        {
-            let mut db = STATE.db.write().await;
-            let mut sources = Vec::new();
-            for file in files {
-                sources.extend(lyra_db::graph::inbound_neighbor_ids(
-                    &*db,
-                    file,
-                    "TrackSource",
-                )?);
-            }
-            db.exec_mut(
-                agdb::QueryBuilder::remove()
-                    .values(["file_duration_ms"])
-                    .ids(sources)
-                    .query(),
-            )?;
-            lyra_db::entries::mark_unsynced(&mut *db, &files)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<()> {
+                let mut sources = Vec::new();
+                for file in files {
+                    sources.extend(lyra_db::graph::inbound_neighbor_ids(
+                        db,
+                        file,
+                        "TrackSource",
+                    )?);
+                }
+                db.exec_mut(
+                    agdb::QueryBuilder::remove()
+                        .values(["file_duration_ms"])
+                        .ids(sources)
+                        .query(),
+                )?;
+                lyra_db::entries::mark_unsynced(db, &files)?;
+                Ok(())
+            })
+            .await?;
         assert!(stored().await?.values().all(Option::is_none));
 
         sync(&library).await?;
@@ -6131,14 +6173,11 @@ FILE "a.flac" WAVE
     #[tokio::test]
     async fn directories_in_later_batches_find_their_parents() -> anyhow::Result<()> {
         let db = DbAsync::new(lyra_db::test_db::new_test_db()?);
-        let library = {
-            let mut db_write = db.write().await;
-            lyra_db::test_db::insert_test_library_node(
-                &mut db_write,
-                "Batches",
-                PathBuf::from("/music"),
-            )?
-        };
+        let library = db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::test_db::insert_test_library_node(db, "Batches", PathBuf::from("/music"))
+            })
+            .await?;
         let dir = |path: PathBuf| Entry {
             db_id: None,
             id: lyra_db::nanoid(),
@@ -6174,15 +6213,16 @@ FILE "a.flac" WAVE
         let mut stored = StoredEntries::new(&library, Vec::new())?;
         sync_entry_dirs(&db, &mut stored, dirs).await?;
 
-        let db_read = db.read().await;
-        let library_db_id = library.db_id.expect("library db_id");
-        let entries = lyra_db::entries::load_existing(&*db_read, library_db_id)?;
-        assert_eq!(entries.len(), 2 * artists.len());
-        assert_eq!(
-            lyra_db::entries::children(&*db_read, library_db_id)?.len(),
-            artists.len()
-        );
-        Ok(())
+        db.read(|db| {
+            let library_db_id = library.db_id.expect("library db_id");
+            let entries = lyra_db::entries::load_existing(db, library_db_id)?;
+            assert_eq!(entries.len(), 2 * artists.len());
+            assert_eq!(
+                lyra_db::entries::children(db, library_db_id)?.len(),
+                artists.len()
+            );
+            Ok(())
+        })
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6194,11 +6234,11 @@ FILE "a.flac" WAVE
         album_track(&root.join("Artist/Two"), "Two")?;
         let db = STATE.db.get();
         sync_entries_incremental(&db, &library, SyncRunProgress::unreported_for_test()).await?;
-        let stamp = db.stamp();
+        let stamp = db.read(|db| db.catalog_stamp());
 
         sync_entries_incremental(&db, &library, SyncRunProgress::unreported_for_test()).await?;
 
-        assert_eq!(db.stamp(), stamp);
+        assert_eq!(db.read(|db| db.catalog_stamp()), stamp);
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -6229,15 +6269,16 @@ FILE "a.flac" WAVE
             !after.contains_key(&root.join("Album")),
             "the emptied folder stayed as a tombstone"
         );
-        let db = STATE.db.read().await;
-        let entry = lyra_db::lookup::find_node_id_by_id(&*db, &after[&moved].0)?.expect("entry");
-        let parent = lyra_db::entries::parent_id(&*db, entry)?.expect("parent");
-        assert_eq!(
-            lyra_db::entries::get_by_id(&*db, parent)?.map(|entry| entry.full_path),
-            Some(root.join("Elsewhere/Deeper")),
-            "the moved entry sits under its new folder"
-        );
-        drop(db);
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            let entry = lyra_db::lookup::find_node_id_by_id(db, &after[&moved].0)?.expect("entry");
+            let parent = lyra_db::entries::parent_id(db, entry)?.expect("parent");
+            assert_eq!(
+                lyra_db::entries::get_by_id(db, parent)?.map(|entry| entry.full_path),
+                Some(root.join("Elsewhere/Deeper")),
+                "the moved entry sits under its new folder"
+            );
+            Ok(())
+        })?;
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -6344,16 +6385,17 @@ FILE "a.flac" WAVE
             segments,
             "the cue sheet's segments didn't follow their audio"
         );
-        let db = STATE.db.read().await;
-        let availability = crate::services::catalog::Availability::of(&db)?;
-        for segment in &segments {
-            let id = lyra_db::lookup::find_node_id_by_id(&*db, segment)?.expect("segment");
-            assert!(
-                availability.track(id),
-                "a segment of the moved audio can't play"
-            );
-        }
-        drop(db);
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            let availability = crate::services::catalog::Availability::of(db)?;
+            for segment in &segments {
+                let id = lyra_db::lookup::find_node_id_by_id(db, segment)?.expect("segment");
+                assert!(
+                    availability.track(id),
+                    "a segment of the moved audio can't play"
+                );
+            }
+            Ok(())
+        })?;
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -6372,21 +6414,26 @@ FILE "a.flac" WAVE
         let mut tracks = Vec::new();
         for path in [gone, kept] {
             let entry = entry_for(&library, &path).await?;
-            let db = STATE.db.read().await;
-            tracks.push(
-                lyra_db::tracks::get_by_entry(&db, entry.db_id.expect("entry db_id"))?
-                    .into_iter()
-                    .next()
-                    .and_then(|track| track.db_id.map(DbId::from))
-                    .ok_or_else(|| anyhow::anyhow!("no track for {}", path.display()))?,
-            );
+            STATE.db.read(|db| -> anyhow::Result<()> {
+                tracks.push(
+                    lyra_db::tracks::get_by_entry(db, entry.db_id.expect("entry db_id"))?
+                        .into_iter()
+                        .next()
+                        .and_then(|track| track.db_id.map(DbId::from))
+                        .ok_or_else(|| anyhow::anyhow!("no track for {}", path.display()))?,
+                );
+                Ok(())
+            })?;
         }
         let (gone_track, kept_track) = (tracks[0], tracks[1]);
         Ok((root, library, gone_track, kept_track))
     }
 
     async fn track_exists(track: DbId) -> anyhow::Result<bool> {
-        Ok(lyra_db::tracks::get_by_id(&*STATE.db.read().await, track)?.is_some())
+        Ok(STATE
+            .db
+            .read(|db| lyra_db::tracks::get_by_id(db, track))?
+            .is_some())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6395,14 +6442,13 @@ FILE "a.flac" WAVE
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
         let (root, library, gone, kept) = library_with_a_missing_album("purge-all").await?;
-        let gone_release = {
-            let db = STATE.db.read().await;
-            lyra_db::releases::get_by_track(&db, gone)?[0]
+        let gone_release = STATE.db.read(|db| -> anyhow::Result<_> {
+            Ok(lyra_db::releases::get_by_track(db, gone)?[0]
                 .db_id
                 .clone()
                 .map(DbId::from)
-                .expect("release")
-        };
+                .expect("release"))
+        })?;
 
         let purged = super::super::purge::purge(
             &STATE.db.get(),
@@ -6414,12 +6460,14 @@ FILE "a.flac" WAVE
         assert_eq!(purged, 1);
         assert!(!track_exists(gone).await?);
         assert!(track_exists(kept).await?);
-        let db = STATE.db.read().await;
-        assert!(lyra_db::releases::get_by_id(&*db, gone_release)?.is_none());
-        let entries = lyra_db::entries::load_existing(&*db, library.db_id.expect("library db_id"))?;
-        assert!(entries.iter().all(|entry| !entry.is_missing()));
-        assert!(lyra_db::entries::missing_ids(&*db)?.is_empty());
-        drop(db);
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert!(lyra_db::releases::get_by_id(db, gone_release)?.is_none());
+            let entries =
+                lyra_db::entries::load_existing(db, library.db_id.expect("library db_id"))?;
+            assert!(entries.iter().all(|entry| !entry.is_missing()));
+            assert!(lyra_db::entries::missing_ids(db)?.is_empty());
+            Ok(())
+        })?;
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -6446,14 +6494,19 @@ FILE "a.flac" WAVE
             release_of(entry_for(&library, &second).await?.db_id.expect("entry")).await?,
             release
         );
-        lyra_db::external_ids::upsert(
-            &mut *STATE.db.write().await,
-            release,
-            "provider",
-            "release_id",
-            "edition",
-            lyra_db::IdSource::Resolved,
-        )?;
+        STATE
+            .db
+            .write(|db| {
+                lyra_db::external_ids::upsert(
+                    db,
+                    release,
+                    "provider",
+                    "release_id",
+                    "edition",
+                    lyra_db::IdSource::Resolved,
+                )
+            })
+            .await?;
         std::fs::remove_file(&second)?;
         sync(&library).await?;
 
@@ -6465,10 +6518,11 @@ FILE "a.flac" WAVE
         )
         .await?;
 
-        let db = STATE.db.read().await;
-        assert_eq!(lyra_db::tracks::get_direct(&*db, release)?.len(), 1);
-        assert!(lyra_db::external_ids::get_for_entity_inside_tx(&*db, release)?.is_empty());
-        drop(db);
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert_eq!(lyra_db::tracks::get_direct(db, release)?.len(), 1);
+            assert!(lyra_db::external_ids::get_for_entity(db, release)?.is_empty());
+            Ok(())
+        })?;
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -6478,10 +6532,9 @@ FILE "a.flac" WAVE
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
         let (root, library, gone, kept) = library_with_a_missing_album("purge-chosen").await?;
-        {
-            let db = STATE.db.read().await;
+        STATE.db.read(|db| -> anyhow::Result<()> {
             let refused = lyra_db::entries::purge_plan(
-                &db,
+                db,
                 &library,
                 &lyra_db::entries::PurgeScope::Tracks(vec![gone, kept]),
             );
@@ -6489,7 +6542,8 @@ FILE "a.flac" WAVE
                 refused,
                 Err(lyra_db::entries::PurgePlanError::NotUnavailable(_))
             ));
-        }
+            Ok(())
+        })?;
         super::super::purge::purge(
             &STATE.db.get(),
             &library,
@@ -6513,11 +6567,11 @@ FILE "a.flac" WAVE
             .await?
             .db_id
             .expect("entry");
-        {
-            let mut db = STATE.db.write().await;
-            db.transaction_mut(|t| {
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<()> {
                 lyra_db::track_sources::upsert(
-                    t,
+                    db,
                     gone,
                     rejected,
                     lyra_db::track_sources::TrackSourceUpsert {
@@ -6530,20 +6584,20 @@ FILE "a.flac" WAVE
                         gain: Default::default(),
                     },
                     None,
-                )
-            })?;
-            lyra_db::entries::reconcile_rejected(&mut db, &[rejected], &[rejected])?;
-        }
+                )?;
+                lyra_db::entries::reconcile_rejected(db, &[rejected], &[rejected])?;
+                Ok(())
+            })
+            .await?;
 
-        let plan = {
-            let db = STATE.db.read().await;
-            assert!(!lyra_db::track_sources::track_available(&*db, gone)?);
-            lyra_db::entries::purge_plan(
-                &db,
+        let plan = STATE.db.read(|db| -> anyhow::Result<_> {
+            assert!(!lyra_db::track_sources::track_available(db, gone)?);
+            Ok(lyra_db::entries::purge_plan(
+                db,
                 &library,
                 &lyra_db::entries::PurgeScope::Tracks(vec![gone]),
-            )?
-        };
+            )?)
+        })?;
         assert_eq!(plan.tracks, vec![gone]);
         assert_eq!(plan.entries.len(), 1, "the missing file only it needs");
         assert!(
@@ -6580,17 +6634,16 @@ FILE "a.flac" WAVE
         sync(&library).await?;
         assert!(entry_for(&library, &audio).await?.is_rejected());
 
-        let expired = {
-            let db = STATE.db.read().await;
-            lyra_db::entries::purge_plan(
-                &db,
+        let expired = STATE.db.read(|db| -> anyhow::Result<_> {
+            Ok(lyra_db::entries::purge_plan(
+                db,
                 &library,
                 &lyra_db::entries::PurgeScope::Expired {
                     missing_before_ms: u64::MAX,
                     protected: Vec::new(),
                 },
-            )?
-        };
+            )?)
+        })?;
         assert!(
             expired.tracks.is_empty() && expired.released.entries.is_empty(),
             "a hold expired"
@@ -6611,7 +6664,12 @@ FILE "a.flac" WAVE
             entry.synced_at_ms, None,
             "the released file isn't read again"
         );
-        assert!(lyra_db::entries::rejected_ids(&*STATE.db.read().await)?.is_empty());
+        assert!(
+            STATE
+                .db
+                .read(|db| lyra_db::entries::rejected_ids(db))?
+                .is_empty()
+        );
 
         sync(&library).await?;
         assert!(snapshot(&library).await?[&audio].1.is_empty());
@@ -6641,23 +6699,26 @@ FILE "a.flac" WAVE
         let held_track = track_of_file(&library, &held).await?;
         let shared_track = track_of_file(&library, &shared).await?;
         let held_entry = entry_for(&library, &held).await?.db_id.expect("entry");
-        STATE.db.write().await.transaction_mut(|t| {
-            lyra_db::track_sources::upsert(
-                t,
-                shared_track,
-                held_entry,
-                lyra_db::track_sources::TrackSourceUpsert {
-                    source_kind: "embedded_tags".into(),
-                    source_key: "held-copy".into(),
-                    is_primary: false,
-                    start_ms: None,
-                    end_ms: None,
-                    format: Default::default(),
-                    gain: Default::default(),
-                },
-                None,
-            )
-        })?;
+        STATE
+            .db
+            .write(|db| {
+                lyra_db::track_sources::upsert(
+                    db,
+                    shared_track,
+                    held_entry,
+                    lyra_db::track_sources::TrackSourceUpsert {
+                        source_kind: "embedded_tags".into(),
+                        source_key: "held-copy".into(),
+                        is_primary: false,
+                        start_ms: None,
+                        end_ms: None,
+                        format: Default::default(),
+                        gain: Default::default(),
+                    },
+                    None,
+                )
+            })
+            .await?;
         retag(&held, drop_album)?;
         sync(&library).await?;
         assert!(entry_for(&library, &held).await?.is_rejected());
@@ -6672,12 +6733,13 @@ FILE "a.flac" WAVE
         assert!(!track_exists(held_track).await?);
         assert!(track_exists(shared_track).await?);
         assert!(track_plays(shared_track).await?);
-        let db = STATE.db.read().await;
-        assert!(
-            lyra_db::track_sources::depending_on(&*db, held_entry)?.is_empty(),
-            "the released file still has a source"
-        );
-        drop(db);
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert!(
+                lyra_db::track_sources::depending_on(db, held_entry)?.is_empty(),
+                "the released file still has a source"
+            );
+            Ok(())
+        })?;
         assert!(!entry_for(&library, &held).await?.is_rejected());
         let _ = std::fs::remove_dir_all(root);
         Ok(())
@@ -6734,8 +6796,10 @@ FILE "two.flac" WAVE
             assert!(tracks_of(&library, file).await?.is_empty());
             assert_eq!(entry_for(&library, file).await?.synced_at_ms, None);
             let id = &held[0].0;
-            let db = STATE.db.read().await;
-            assert!(lyra_db::lookup::find_node_id_by_id(&*db, id)?.is_none());
+            STATE.db.read(|db| -> anyhow::Result<()> {
+                assert!(lyra_db::lookup::find_node_id_by_id(db, id)?.is_none());
+                Ok(())
+            })?;
         }
 
         sync(&library).await?;
@@ -6763,17 +6827,21 @@ FILE "two.flac" WAVE
             "a file missing for less was purged"
         );
 
-        let gone_entry = {
-            let db = STATE.db.read().await;
-            lyra_db::entries::missing_ids(&*db)?
-        };
+        let gone_entry = STATE
+            .db
+            .read(|db| -> anyhow::Result<_> { lyra_db::entries::missing_ids(db) })?;
         let three_days_ago = lyra_db::users::now_ms().unsigned_abs() - 3 * 86_400_000;
-        STATE.db.write().await.exec_mut(
-            agdb::QueryBuilder::insert()
-                .values_uniform([("missing_at_ms", three_days_ago).into()])
-                .ids(&gone_entry)
-                .query(),
-        )?;
+        STATE
+            .db
+            .write(|db| {
+                db.exec_mut(
+                    agdb::QueryBuilder::insert()
+                        .values_uniform([("missing_at_ms", three_days_ago).into()])
+                        .ids(&gone_entry)
+                        .query(),
+                )
+            })
+            .await?;
         sync(&library).await?;
         assert!(!track_exists(gone).await?, "an expired file's track stayed");
         assert!(track_exists(kept).await?);
@@ -6795,54 +6863,58 @@ FILE "two.flac" WAVE
         let retagged = album_track(&root.join("New"), "New")?;
         sync(&library).await?;
         let target_entry = entry_for(&library, &retagged).await?;
-        let (target, missing_id, target_id, admin, other, playlist) = {
-            let mut db = STATE.db.write().await;
-            let target = lyra_db::tracks::get_by_entry(&db, target_entry.db_id.expect("db id"))?[0]
+        let (target, missing_id, target_id, admin, other, playlist) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let target = lyra_db::tracks::get_by_entry(db, target_entry.db_id.expect("db id"))?
+                    [0]
                 .db_id
                 .clone()
                 .map(DbId::from)
                 .expect("target");
-            let id = |db: &agdb::DbAny, track| {
-                lyra_db::lookup::find_id_by_db_id(db, track).map(|id| id.expect("public id"))
-            };
-            let missing_id = id(&db, missing)?;
-            let target_id = id(&db, target)?;
-            let admin = lyra_db::test_db::insert_user(&mut db, "remap-admin")?;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                admin,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            let other = lyra_db::test_db::insert_user(&mut db, "remap-other")?;
-            let kind = lyra_db::favorites::FavoriteKind::Track;
-            lyra_db::favorites::add(&mut *db, admin, missing, kind, 10)?;
-            lyra_db::favorites::add(&mut *db, other, target, kind, 20)?;
-            lyra_db::favorites::add(&mut *db, admin, target, kind, 5)?;
-            let playlist = lyra_db::playlists::create(
-                &mut db,
-                &lyra_db::playlists::Playlist {
-                    db_id: None,
-                    id: lyra_db::nanoid(),
-                    name: "Both".to_string(),
-                    description: None,
-                    is_public: None,
-                    created_at_ms: None,
-                    updated_at_ms: None,
-                    revision: 1,
-                    created_request_id: None,
-                },
-                admin,
-            )?;
-            lyra_db::playlists::add_tracks(&mut *db, playlist, &[missing, target], None)?;
-            let principal = crate::services::auth::Principal::for_user(
-                &*db,
-                admin,
-                vec![lyra_db::Permission::Admin],
-                std::collections::HashSet::new(),
-            );
-            (target, missing_id, target_id, principal, other, playlist)
-        };
+                let id = |db: &dyn lyra_db::DbAccess, track| {
+                    lyra_db::lookup::find_id_by_db_id(&db, track).map(|id| id.expect("public id"))
+                };
+                let missing_id = id(&*db, missing)?;
+                let target_id = id(&*db, target)?;
+                let admin = lyra_db::test_db::insert_user(db, "remap-admin")?;
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    admin,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                let other = lyra_db::test_db::insert_user(db, "remap-other")?;
+                let kind = lyra_db::favorites::FavoriteKind::Track;
+                lyra_db::favorites::add(db, admin, missing, kind, 10)?;
+                lyra_db::favorites::add(db, other, target, kind, 20)?;
+                lyra_db::favorites::add(db, admin, target, kind, 5)?;
+                let playlist = lyra_db::playlists::create(
+                    db,
+                    &lyra_db::playlists::Playlist {
+                        db_id: None,
+                        id: lyra_db::nanoid(),
+                        name: "Both".to_string(),
+                        description: None,
+                        is_public: None,
+                        created_at_ms: None,
+                        updated_at_ms: None,
+                        revision: 1,
+                        created_request_id: None,
+                    },
+                    admin,
+                    &[],
+                )?;
+                lyra_db::playlists::add_tracks(db, playlist, &[missing, target], None)?;
+                let principal = crate::services::auth::Principal::for_user(
+                    db,
+                    admin,
+                    vec![lyra_db::Permission::Admin],
+                    std::collections::HashSet::new(),
+                );
+                Ok((target, missing_id, target_id, principal, other, playlist))
+            })
+            .await?;
 
         assert!(matches!(
             remap(&admin, &target_id, &missing_id).await,
@@ -6854,50 +6926,51 @@ FILE "two.flac" WAVE
         ));
         remap(&admin, &missing_id, &target_id).await?;
 
-        let db = STATE.db.read().await;
-        assert!(
-            lyra_db::tracks::get_by_id(&*db, target)?.is_none(),
-            "the target stayed"
-        );
-        assert_eq!(
-            lyra_db::lookup::find_node_id_by_id(&*db, &missing_id)?,
-            Some(missing),
-            "the missing track lost its id"
-        );
-        assert!(lyra_db::track_sources::track_available(&*db, missing)?);
-        assert_eq!(
-            lyra_db::entries::get_by_track(&db, missing)?
-                .into_iter()
-                .map(|entry| entry.full_path)
-                .collect::<Vec<_>>(),
-            vec![retagged.clone()]
-        );
-        let release = lyra_db::releases::get_by_track(&db, missing)?;
-        assert_eq!(release.len(), 1);
-        assert_eq!(release[0].release_title, "New");
-        assert!(lyra_db::favorites::has(&*db, other, missing)?);
-        assert_eq!(
-            lyra_db::favorites::first_favorited_at(
-                &*db,
-                admin.require(&db)?,
-                lyra_db::favorites::FavoriteKind::Track,
-            )?
-            .get(&missing)
-            .copied(),
-            Some(5),
-            "a user favoriting both keeps the earlier time"
-        );
-        assert_eq!(
-            lyra_db::graph::direct_edge_ids(&*db, playlist, missing)?.len(),
-            2,
-            "a playlist holding both holds the remapped track twice"
-        );
-        assert_eq!(
-            lyra_db::playlists::revision(&*db, playlist)?,
-            3,
-            "the remap is one change of the playlist"
-        );
-        drop(db);
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert!(
+                lyra_db::tracks::get_by_id(db, target)?.is_none(),
+                "the target stayed"
+            );
+            assert_eq!(
+                lyra_db::lookup::find_node_id_by_id(db, &missing_id)?,
+                Some(missing),
+                "the missing track lost its id"
+            );
+            assert!(lyra_db::track_sources::track_available(db, missing)?);
+            assert_eq!(
+                lyra_db::entries::get_by_track(db, missing)?
+                    .into_iter()
+                    .map(|entry| entry.full_path)
+                    .collect::<Vec<_>>(),
+                vec![retagged.clone()]
+            );
+            let release = lyra_db::releases::get_by_track(db, missing)?;
+            assert_eq!(release.len(), 1);
+            assert_eq!(release[0].release_title, "New");
+            assert!(lyra_db::favorites::has(db, other, missing)?);
+            assert_eq!(
+                lyra_db::favorites::first_favorited_at(
+                    db,
+                    admin.require(db)?,
+                    lyra_db::favorites::FavoriteKind::Track,
+                )?
+                .get(&missing)
+                .copied(),
+                Some(5),
+                "a user favoriting both keeps the earlier time"
+            );
+            assert_eq!(
+                lyra_db::graph::direct_edge_ids(db, playlist, missing)?.len(),
+                2,
+                "a playlist holding both holds the remapped track twice"
+            );
+            assert_eq!(
+                lyra_db::playlists::revision(db, playlist)?,
+                3,
+                "the remap is one change of the playlist"
+            );
+            Ok(())
+        })?;
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
@@ -6910,16 +6983,15 @@ FILE "two.flac" WAVE
         tokio::sync::watch::Receiver<crate::services::hls::progress::HlsProgress>,
         String,
     )> {
-        let (track_id, source_id) = {
-            let db = STATE.db.read().await;
-            let track_id = lyra_db::lookup::find_id_by_db_id(&*db, track)?
+        let (track_id, source_id) = STATE.db.read(|db| -> anyhow::Result<_> {
+            let track_id = lyra_db::lookup::find_id_by_db_id(db, track)?
                 .ok_or_else(|| anyhow::anyhow!("track has no public id"))?;
-            let source = lyra_db::track_sources::get_by_track(&db, track)?
+            let source = lyra_db::track_sources::get_by_track(db, track)?
                 .into_iter()
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("track has no source"))?;
-            (track_id, source.id)
-        };
+            Ok((track_id, source.id))
+        })?;
         Ok(
             crate::services::hls::state::test_helpers::register_test_session(&track_id, &source_id)
                 .await,
@@ -6985,31 +7057,33 @@ FILE "two.flac" WAVE
             .db_id
             .expect("entry");
         // The kept track has a copy among the missing files, and no track plays from them alone.
-        let (kept_id, copy_id) = {
-            let mut db = STATE.db.write().await;
-            let copy = db.transaction_mut(|t| {
-                lyra_db::track_sources::upsert(
-                    t,
-                    kept,
-                    missing_entry,
-                    lyra_db::track_sources::TrackSourceUpsert {
-                        source_kind: "embedded_tags".into(),
-                        source_key: "missing-copy".into(),
-                        is_primary: false,
-                        start_ms: None,
-                        end_ms: None,
-                        format: Default::default(),
-                        gain: Default::default(),
-                    },
-                    None,
-                )
-            })?;
-            lyra_db::metadata::cascade_remove_entities(&mut db, &[gone])?;
-            (
-                lyra_db::lookup::find_id_by_db_id(&*db, kept)?.expect("public id"),
-                lyra_db::lookup::find_id_by_db_id(&*db, copy)?.expect("public id"),
-            )
-        };
+        let (kept_id, copy_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let copy = {
+                    lyra_db::track_sources::upsert(
+                        db,
+                        kept,
+                        missing_entry,
+                        lyra_db::track_sources::TrackSourceUpsert {
+                            source_kind: "embedded_tags".into(),
+                            source_key: "missing-copy".into(),
+                            is_primary: false,
+                            start_ms: None,
+                            end_ms: None,
+                            format: Default::default(),
+                            gain: Default::default(),
+                        },
+                        None,
+                    )?
+                };
+                lyra_db::metadata::cascade_remove_entities(db, &[gone])?;
+                Ok((
+                    lyra_db::lookup::find_id_by_db_id(db, kept)?.expect("public id"),
+                    lyra_db::lookup::find_id_by_db_id(db, copy)?.expect("public id"),
+                ))
+            })
+            .await?;
         let (job, session) = register_test_session(&kept_id, &copy_id).await;
 
         let purged = super::super::purge::FAIL_RELEASE
@@ -7026,7 +7100,10 @@ FILE "two.flac" WAVE
 
         assert!(purged.is_err(), "the release didn't fail");
         assert!(
-            lyra_db::lookup::find_node_id_by_id(&*STATE.db.read().await, &copy_id)?.is_none(),
+            STATE
+                .db
+                .read(|db| lyra_db::lookup::find_node_id_by_id(db, &copy_id))?
+                .is_none(),
             "the copy outlived its missing file"
         );
         assert!(track_exists(kept).await?);
@@ -7047,9 +7124,10 @@ FILE "two.flac" WAVE
         crate::services::testing::init_default_test_state()?;
         reset_hls_state_for_test().await;
         let split = SplitSheet::new("cue-drops-hls", |path| retag(path, drop_album)).await?;
-        let dropped =
-            lyra_db::lookup::find_node_id_by_id(&*STATE.db.read().await, &split.dropped_segment)?
-                .expect("dropped segment");
+        let dropped = STATE
+            .db
+            .read(|db| lyra_db::lookup::find_node_id_by_id(db, &split.dropped_segment))?
+            .expect("dropped segment");
         let (job, session) = hls_session_on(dropped).await?;
 
         split.edit(KEPT_SHEET)?;
@@ -7082,30 +7160,34 @@ FILE "two.flac" WAVE
         let retagged = album_track(&root.join("New"), "New")?;
         sync(&library).await?;
         let target_entry = entry_for(&library, &retagged).await?;
-        let (target, missing_id, target_id, admin) = {
-            let mut db = STATE.db.write().await;
-            let target = lyra_db::tracks::get_by_entry(&db, target_entry.db_id.expect("db id"))?[0]
+        let (target, missing_id, target_id, admin) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let target = lyra_db::tracks::get_by_entry(db, target_entry.db_id.expect("db id"))?
+                    [0]
                 .db_id
                 .clone()
                 .map(DbId::from)
                 .expect("target");
-            let missing_id = lyra_db::lookup::find_id_by_db_id(&*db, missing)?.expect("public id");
-            let target_id = lyra_db::lookup::find_id_by_db_id(&*db, target)?.expect("public id");
-            let admin = lyra_db::test_db::insert_user(&mut db, "remap-hls-admin")?;
-            lyra_db::roles::ensure_builtin_roles(&mut db)?;
-            lyra_db::roles::ensure_user_has_role(
-                &mut db,
-                admin,
-                lyra_db::roles::BUILTIN_ADMIN_ROLE,
-            )?;
-            let principal = crate::services::auth::Principal::for_user(
-                &*db,
-                admin,
-                vec![lyra_db::Permission::Admin],
-                std::collections::HashSet::new(),
-            );
-            (target, missing_id, target_id, principal)
-        };
+                let missing_id =
+                    lyra_db::lookup::find_id_by_db_id(db, missing)?.expect("public id");
+                let target_id = lyra_db::lookup::find_id_by_db_id(db, target)?.expect("public id");
+                let admin = lyra_db::test_db::insert_user(db, "remap-hls-admin")?;
+                lyra_db::roles::ensure_builtin_roles(db)?;
+                lyra_db::roles::ensure_user_has_role(
+                    db,
+                    admin,
+                    lyra_db::roles::BUILTIN_ADMIN_ROLE,
+                )?;
+                let principal = crate::services::auth::Principal::for_user(
+                    db,
+                    admin,
+                    vec![lyra_db::Permission::Admin],
+                    std::collections::HashSet::new(),
+                );
+                Ok((target, missing_id, target_id, principal))
+            })
+            .await?;
         let (job, session) = hls_session_on(target).await?;
 
         crate::services::metadata::remap::remap(&admin, &missing_id, &target_id).await?;
@@ -7281,7 +7363,9 @@ FILE "two.flac" WAVE
             .await?
             .db_id
             .expect("entry db_id");
-        let titles = lyra_db::tracks::get_by_entry(&*STATE.db.read().await, entry)?
+        let titles = STATE
+            .db
+            .read(|db| lyra_db::tracks::get_by_entry(db, entry))?
             .into_iter()
             .map(|track| track.track_title)
             .collect::<Vec<_>>();
@@ -7728,7 +7812,7 @@ FILE "two.flac" WAVE
         Ok(())
     }
 
-    /// The title and track count of every release the catalog lists, read under one guard.
+    /// The title and track count of every release the catalog lists, read in one read.
     async fn catalog_releases() -> anyhow::Result<Vec<(String, usize)>> {
         use crate::services::catalog::{
             self,
@@ -7739,24 +7823,25 @@ FILE "two.flac" WAVE
             },
         };
 
-        let db = STATE.db.read().await;
-        let ids = catalog::order(
-            &db,
-            &catalog::Viewer::System,
-            &catalog::Query::<Releases>::new(ReleaseFilter::default()),
-        )?;
-        let mut releases = Vec::with_capacity(ids.len());
-        for release in Releases::hydrate(&db, &ids)? {
-            let release = release.item;
-            let release_id = release
-                .db_id
-                .clone()
-                .map(DbId::from)
-                .expect("release db_id");
-            let tracks = lyra_db::tracks::get_direct(&db, release_id)?.len();
-            releases.push((release.release_title, tracks));
-        }
-        Ok(releases)
+        STATE.db.read(|db| {
+            let ids = catalog::order(
+                db,
+                &catalog::Viewer::System,
+                &catalog::Query::<Releases>::new(ReleaseFilter::default()),
+            )?;
+            let mut releases = Vec::with_capacity(ids.len());
+            for release in Releases::hydrate(db, &ids)? {
+                let release = release.item;
+                let release_id = release
+                    .db_id
+                    .clone()
+                    .map(DbId::from)
+                    .expect("release db_id");
+                let tracks = lyra_db::tracks::get_direct(db, release_id)?.len();
+                releases.push((release.release_title, tracks));
+            }
+            Ok(releases)
+        })
     }
 
     /// Waits until the catalog lists the release titled `title`, alone, and returns the tracks it
@@ -7840,13 +7925,12 @@ FILE "two.flac" WAVE
         let entries = [entry_of(&one).await?, entry_of(&two).await?];
         let (winner, loser) = (release_of(entries[0]).await?, release_of(entries[1]).await?);
         assert_ne!(winner, loser, "the groups must make separate releases");
-        {
-            let mut db = STATE.db.write().await;
-            let merge = db.transaction_mut(|t| {
-                crate::services::metadata::folding::merge_release_into_inside_tx(t, winner, loser)
-            })?;
-            STATE.generation().merge_journal.record(merge);
-        }
+        let mut writer = STATE.db.writer().await;
+        let merge = writer.write(|db| {
+            crate::services::metadata::folding::merge_release_into(db, winner, loser)
+        })?;
+        STATE.generation().merge_journal.record(merge);
+        drop(writer);
         shift_mtime(&one, 5)?;
         shift_mtime(&two, 5)?;
 
@@ -7859,16 +7943,17 @@ FILE "two.flac" WAVE
         .await?;
 
         let tracks = snapshot(&library).await?;
-        let db = STATE.db.read().await;
-        let mut expected_tracks = Vec::new();
-        for entry in entries {
-            expected_tracks.extend(
-                lyra_db::tracks::get_by_entry(&db, entry)?
-                    .into_iter()
-                    .filter_map(|track| track.db_id.map(DbId::from)),
-            );
-        }
-        drop(db);
+        let mut expected_tracks = STATE.db.read(|db| -> anyhow::Result<_> {
+            let mut expected_tracks = Vec::new();
+            for entry in entries {
+                expected_tracks.extend(
+                    lyra_db::tracks::get_by_entry(db, entry)?
+                        .into_iter()
+                        .filter_map(|track| track.db_id.map(DbId::from)),
+                );
+            }
+            Ok(expected_tracks)
+        })?;
         expected_tracks.sort();
         let mut expected_entries = entries.to_vec();
         expected_entries.sort();
@@ -7903,13 +7988,12 @@ FILE "two.flac" WAVE
         let bad_entry = entry_for(&library, &bad).await?.db_id.expect("entry db_id");
         let (winner, loser) = (release_of(good_entry).await?, release_of(bad_entry).await?);
         assert_ne!(winner, loser, "the groups must make separate releases");
-        {
-            let mut db = STATE.db.write().await;
-            let merge = db.transaction_mut(|t| {
-                crate::services::metadata::folding::merge_release_into_inside_tx(t, winner, loser)
-            })?;
-            STATE.generation().merge_journal.record(merge);
-        }
+        let mut writer = STATE.db.writer().await;
+        let merge = writer.write(|db| {
+            crate::services::metadata::folding::merge_release_into(db, winner, loser)
+        })?;
+        STATE.generation().merge_journal.record(merge);
+        drop(writer);
         shift_mtime(&good, 5)?;
         shift_mtime(&bad, 5)?;
 
@@ -8055,19 +8139,22 @@ FILE "two.flac" WAVE
         );
 
         let stray_entry = entry_for(&library, &stray).await?.db_id.expect("id");
-        {
-            let mut db = STATE.db.write().await;
-            let track = lyra_db::tracks::get_by_entry(&db, stray_entry)?
-                .into_iter()
-                .next()
-                .and_then(|track| track.db_id.map(DbId::from))
-                .expect("track");
-            for release in lyra_db::releases::get_by_track(&db, track)? {
-                let release = release.db_id.map(DbId::from).expect("release id");
-                let _ = lyra_db::releases::unlink_track(&mut db, release, track)?;
-            }
-            assert!(lyra_db::entries::release_ids(&*db, stray_entry)?.is_empty());
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<()> {
+                let track = lyra_db::tracks::get_by_entry(db, stray_entry)?
+                    .into_iter()
+                    .next()
+                    .and_then(|track| track.db_id.map(DbId::from))
+                    .expect("track");
+                for release in lyra_db::releases::get_by_track(db, track)? {
+                    let release = release.db_id.map(DbId::from).expect("release id");
+                    let _ = lyra_db::releases::unlink_track(db, release, track)?;
+                }
+                assert!(lyra_db::entries::release_ids(db, stray_entry)?.is_empty());
+                Ok(())
+            })
+            .await?;
         sync(&library).await?;
 
         assert_eq!(

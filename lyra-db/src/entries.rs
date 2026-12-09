@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::{
     collections::{
         HashMap,
@@ -17,7 +22,6 @@ use std::{
 
 use agdb::{
     CountComparison,
-    DbAny,
     DbElement,
     DbError,
     DbId,
@@ -143,7 +147,7 @@ impl Entry {
 /// Marks `entry_ids` missing since `at_ms`, each once: the time on the entry and its membership
 /// of the missing root go together.
 pub fn set_missing(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     entry_ids: &[DbId],
     at_ms: u64,
 ) -> anyhow::Result<()> {
@@ -160,7 +164,7 @@ pub fn set_missing(
 }
 
 /// Ends the missing state of `entry_ids`, missing ones, in one pass over the missing root.
-pub fn clear_missing(db: &mut impl super::DbAccess, entry_ids: &[DbId]) -> anyhow::Result<()> {
+pub fn clear_missing(db: &mut impl super::DbAccessMut, entry_ids: &[DbId]) -> anyhow::Result<()> {
     if entry_ids.is_empty() {
         return Ok(());
     }
@@ -181,7 +185,7 @@ pub fn missing_ids(db: &impl super::DbAccess) -> anyhow::Result<Vec<DbId>> {
 /// Marks `entry_ids` rejected since `at_ms`, each once: the time on the entry and its membership
 /// of the rejected root go together.
 pub(crate) fn set_rejected(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     entry_ids: &[DbId],
     at_ms: u64,
 ) -> anyhow::Result<()> {
@@ -199,7 +203,7 @@ pub(crate) fn set_rejected(
 
 /// Ends the rejection of `entry_ids`, rejected ones, in one pass over the rejected root.
 pub(crate) fn clear_rejected(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     entry_ids: &[DbId],
 ) -> anyhow::Result<()> {
     if entry_ids.is_empty() {
@@ -223,7 +227,7 @@ pub fn rejected_ids(db: &impl super::DbAccess) -> anyhow::Result<Vec<DbId>> {
 /// now on, unless they already are, and the others are no longer. Every change of a rejection goes
 /// through here.
 pub fn reconcile_rejected(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     entry_ids: &[DbId],
     held: &[DbId],
 ) -> anyhow::Result<()> {
@@ -298,7 +302,7 @@ pub fn parent_id(db: &impl super::DbAccess, entry_db_id: DbId) -> anyhow::Result
     Ok(parents.into_iter().next())
 }
 
-pub fn get_by_track(db: &DbAny, track_db_id: DbId) -> anyhow::Result<Vec<Entry>> {
+pub fn get_by_track(db: &impl DbAccess, track_db_id: DbId) -> anyhow::Result<Vec<Entry>> {
     let entries: Vec<Entry> = db
         .exec(
             QueryBuilder::select()
@@ -459,91 +463,89 @@ impl StoredEntries {
     /// missing until the next sync reads the library anew.
     pub fn apply_entry_changes(
         &self,
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         changes: EntryChanges,
     ) -> anyhow::Result<EntrySyncResult> {
-        db.transaction_mut(|t| -> anyhow::Result<EntrySyncResult> {
-            let EntryChanges {
-                to_add,
-                to_update,
-                to_move,
-            } = &changes;
-            let changed = to_update
-                .iter()
-                .chain(to_move)
-                .filter_map(|entry| entry.db_id)
-                .collect::<Vec<_>>();
-            for entries in [to_update, to_move] {
-                if !entries.is_empty() {
-                    t.exec_mut(QueryBuilder::insert().elements(entries).query())?;
-                }
+        let EntryChanges {
+            to_add,
+            to_update,
+            to_move,
+        } = &changes;
+        let changed = to_update
+            .iter()
+            .chain(to_move)
+            .filter_map(|entry| entry.db_id)
+            .collect::<Vec<_>>();
+        for entries in [to_update, to_move] {
+            if !entries.is_empty() {
+                db.exec_mut(QueryBuilder::insert().elements(entries).query())?;
             }
-            if !changed.is_empty() {
-                t.exec_mut(
-                    QueryBuilder::remove()
-                        .values(["synced_at_ms"])
-                        .ids(&changed)
-                        .query(),
-                )?;
-            }
+        }
+        if !changed.is_empty() {
+            db.exec_mut(
+                QueryBuilder::remove()
+                    .values(["synced_at_ms"])
+                    .ids(&changed)
+                    .query(),
+            )?;
+        }
 
-            let mut path_to_id = HashMap::new();
-            let mut added: Vec<Entry> = Vec::new();
-            if !to_add.is_empty() {
-                let qr_ids = t.exec_mut(QueryBuilder::insert().elements(to_add).query())?;
-                added = t
-                    .exec(
-                        QueryBuilder::select()
-                            .elements::<Entry>()
-                            .ids(&qr_ids)
-                            .query(),
-                    )?
-                    .try_into()?;
-                for entry in &added {
-                    let entry_id = entry
-                        .db_id
-                        .ok_or_else(|| anyhow::anyhow!("newly inserted entry missing db_id"))?;
-                    path_to_id.insert(entry.full_path.clone(), entry_id);
-                }
-            }
-            let parent_of = |path: &Path| -> anyhow::Result<DbId> {
-                let parent = path
-                    .parent()
-                    .ok_or_else(|| anyhow::anyhow!("{} has no parent", path.display()))?;
-                if parent == self.library_path {
-                    return Ok(self.library_db_id);
-                }
-                path_to_id
-                    .get(parent)
-                    .copied()
-                    .or_else(|| self.at_path(parent).and_then(|entry| entry.db_id))
-                    .ok_or_else(|| anyhow::anyhow!("no entry holds {}", path.display()))
-            };
+        let mut path_to_id = HashMap::new();
+        let mut added: Vec<Entry> = Vec::new();
+        if !to_add.is_empty() {
+            let qr_ids = db.exec_mut(QueryBuilder::insert().elements(to_add).query())?;
+            added = db
+                .exec(
+                    QueryBuilder::select()
+                        .elements::<Entry>()
+                        .ids(&qr_ids)
+                        .query(),
+                )?
+                .try_into()?;
             for entry in &added {
                 let entry_id = entry
                     .db_id
-                    .ok_or_else(|| anyhow::anyhow!("entry missing db_id during edge insert"))?;
-                insert_owned_edge(t, parent_of(&entry.full_path)?, entry_id)?;
+                    .ok_or_else(|| anyhow::anyhow!("newly inserted entry missing db_id"))?;
+                path_to_id.insert(entry.full_path.clone(), entry_id);
             }
-            for entry in to_move {
-                let entry_id = entry
-                    .db_id
-                    .ok_or_else(|| anyhow::anyhow!("moved entry missing db_id"))?;
-                let new_parent = parent_of(&entry.full_path)?;
-                if let Some(old_parent) = parent_id(t, entry_id)? {
-                    if old_parent == new_parent {
-                        continue;
-                    }
-                    super::graph::remove_edges_between(t, old_parent, entry_id)?;
+        }
+        let parent_of = |path: &Path| -> anyhow::Result<DbId> {
+            let parent = path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("{} has no parent", path.display()))?;
+            if parent == self.library_path {
+                return Ok(self.library_db_id);
+            }
+            path_to_id
+                .get(parent)
+                .copied()
+                .or_else(|| self.at_path(parent).and_then(|entry| entry.db_id))
+                .ok_or_else(|| anyhow::anyhow!("no entry holds {}", path.display()))
+        };
+        for entry in &added {
+            let entry_id = entry
+                .db_id
+                .ok_or_else(|| anyhow::anyhow!("entry missing db_id during edge insert"))?;
+            insert_owned_edge(db, parent_of(&entry.full_path)?, entry_id)?;
+        }
+        for entry in to_move {
+            let entry_id = entry
+                .db_id
+                .ok_or_else(|| anyhow::anyhow!("moved entry missing db_id"))?;
+            let new_parent = parent_of(&entry.full_path)?;
+            if let Some(old_parent) = parent_id(db, entry_id)? {
+                if old_parent == new_parent {
+                    continue;
                 }
-                insert_owned_edge(t, new_parent, entry_id)?;
+                super::graph::remove_edges_between(db, old_parent, entry_id)?;
             }
+            insert_owned_edge(db, new_parent, entry_id)?;
+        }
 
-            Ok(EntrySyncResult {
-                added,
-                updated: to_update.len(),
-                moved: to_move.len(),
-            })
+        Ok(EntrySyncResult {
+            added,
+            updated: to_update.len(),
+            moved: to_move.len(),
         })
     }
 }
@@ -570,7 +572,7 @@ pub struct EntrySyncResult {
 }
 
 fn insert_owned_edge(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     parent: DbId,
     entry: DbId,
 ) -> anyhow::Result<()> {
@@ -648,7 +650,7 @@ pub enum PurgePlanError {
 /// files when every one of its sources depends on one of them. An entry both missing and rejected
 /// counts as missing.
 pub fn purge_plan(
-    db: &DbAny,
+    db: &impl DbAccess,
     library: &Library,
     scope: &PurgeScope,
 ) -> Result<PurgePlan, PurgePlanError> {
@@ -801,7 +803,7 @@ fn tracks_plan(
 /// them, then the library's missing directories left without a file beneath, and collects the
 /// tracks and cue records that leaves unreferenced.
 pub fn remove_missing(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     library: &Library,
     entry_ids: &[DbId],
 ) -> anyhow::Result<usize> {
@@ -837,30 +839,28 @@ pub fn remove_missing(
     let mut order = missing_ids(db)?;
     order.retain(|id| doomed.remove(id));
     order.extend(doomed);
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        let mut left = crate::orphans::Candidates::default();
-        let mut dependents = Vec::new();
-        for &entry_id in &order {
-            for source in crate::track_sources::depending_on(t, entry_id)? {
-                left.tracks
-                    .extend(super::graph::inbound_neighbor_ids(t, source, "Track")?);
-                left.cue_tracks
-                    .extend(super::graph::neighbor_ids(t, source, "CueTrack")?);
-                dependents.push(source);
-            }
-            for sheet in super::graph::inbound_neighbor_ids(t, entry_id, "CueSheet")? {
-                dependents.extend(super::graph::neighbor_ids(t, sheet, "CueTrack")?);
-                dependents.push(sheet);
-            }
+    let mut left = crate::orphans::Candidates::default();
+    let mut dependents = Vec::new();
+    for &entry_id in &order {
+        for source in crate::track_sources::depending_on(db, entry_id)? {
+            left.tracks
+                .extend(super::graph::inbound_neighbor_ids(db, source, "Track")?);
+            left.cue_tracks
+                .extend(super::graph::neighbor_ids(db, source, "CueTrack")?);
+            dependents.push(source);
         }
-        dependents.sort_unstable();
-        dependents.dedup();
-        crate::lyrics::remove_with_local_rows(t, &dependents)?;
-        t.exec_mut(QueryBuilder::remove().ids(&order).query())?;
-        let tracks = left.tracks.clone();
-        crate::orphans::collect(t, left)?;
-        crate::track_sources::primary::repick_and_reread(t, &tracks)
-    })?;
+        for sheet in super::graph::inbound_neighbor_ids(db, entry_id, "CueSheet")? {
+            dependents.extend(super::graph::neighbor_ids(db, sheet, "CueTrack")?);
+            dependents.push(sheet);
+        }
+    }
+    dependents.sort_unstable();
+    dependents.dedup();
+    crate::lyrics::remove_with_local_rows(db, &dependents)?;
+    db.exec_mut(QueryBuilder::remove().ids(&order).query())?;
+    let tracks = left.tracks.clone();
+    crate::orphans::collect(db, left)?;
+    crate::track_sources::primary::repick_and_reread(db, &tracks)?;
     Ok(removed.len())
 }
 
@@ -869,7 +869,7 @@ pub fn remove_missing(
 /// the files it planned to read again lose their sync, so the next sync reads them as a fresh scan
 /// would. Returns how many it released.
 pub fn release_rejected(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     library: &Library,
     released: &Released,
 ) -> anyhow::Result<usize> {
@@ -891,23 +891,21 @@ pub fn release_rejected(
     if entries.is_empty() {
         return Ok(0);
     }
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        unsync(t, released.reread.clone(), &entries, &[])?;
-        let mut left = crate::orphans::Candidates::default();
-        for &entry_id in &entries {
-            for source in crate::track_sources::depending_on(t, entry_id)? {
-                for track in inbound_neighbor_ids(t, source, "Track")? {
-                    remove_edges_between(t, track, source)?;
-                    left.tracks.push(track);
-                }
-                left.track_sources.push(source);
+    unsync(db, released.reread.clone(), &entries, &[])?;
+    let mut left = crate::orphans::Candidates::default();
+    for &entry_id in &entries {
+        for source in crate::track_sources::depending_on(db, entry_id)? {
+            for track in inbound_neighbor_ids(db, source, "Track")? {
+                remove_edges_between(db, track, source)?;
+                left.tracks.push(track);
             }
+            left.track_sources.push(source);
         }
-        let tracks = left.tracks.clone();
-        crate::orphans::collect(t, left)?;
-        crate::track_sources::primary::repick_and_reread(t, &tracks)?;
-        clear_rejected(t, &entries)
-    })?;
+    }
+    let tracks = left.tracks.clone();
+    crate::orphans::collect(db, left)?;
+    crate::track_sources::primary::repick_and_reread(db, &tracks)?;
+    clear_rejected(db, &entries)?;
     Ok(entries.len())
 }
 
@@ -915,7 +913,7 @@ pub fn release_rejected(
 /// entry is read again only once it changes, so callers write both in one transaction, and the
 /// stamp never lands without the rejection its read decided.
 pub fn mark_synced(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     entry_ids: &[DbId],
     held: &[DbId],
 ) -> anyhow::Result<()> {
@@ -962,7 +960,7 @@ pub struct MarkResult {
 /// those a newly missing or revived one shares a cue sheet with. Moves are
 /// [`unsync_left_by_moves`]'s.
 pub fn mark_missing(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     library: &Library,
     observed_paths: &HashSet<PathBuf>,
     protected: &[PathBuf],
@@ -1008,29 +1006,27 @@ pub fn mark_missing(
     let revived_ids = entry_ids(&revived)?;
     let now = super::users::now_ms().unsigned_abs();
 
-    db.transaction_mut(|t| -> anyhow::Result<MarkResult> {
-        let changed = missing_ids
-            .iter()
-            .chain(&revived_ids)
-            .copied()
-            .collect::<Vec<_>>();
-        let kept = missing_ids
-            .iter()
-            .chain(&removed_dirs)
-            .copied()
-            .collect::<Vec<_>>();
-        unsync(t, left, &changed, &kept)?;
-        set_missing(t, &missing_ids, now)?;
-        clear_missing(t, &revived_ids)?;
-        crate::track_sources::primary::repick_depending_on(t, &changed)?;
-        if !removed_dirs.is_empty() {
-            t.exec_mut(QueryBuilder::remove().ids(&removed_dirs).query())?;
-        }
-        Ok(MarkResult {
-            marked: missing_ids.len(),
-            revived: revived_ids.len(),
-            removed_dirs: removed_dirs.len(),
-        })
+    let changed = missing_ids
+        .iter()
+        .chain(&revived_ids)
+        .copied()
+        .collect::<Vec<_>>();
+    let kept = missing_ids
+        .iter()
+        .chain(&removed_dirs)
+        .copied()
+        .collect::<Vec<_>>();
+    unsync(db, left, &changed, &kept)?;
+    set_missing(db, &missing_ids, now)?;
+    clear_missing(db, &revived_ids)?;
+    crate::track_sources::primary::repick_depending_on(db, &changed)?;
+    if !removed_dirs.is_empty() {
+        db.exec_mut(QueryBuilder::remove().ids(&removed_dirs).query())?;
+    }
+    Ok(MarkResult {
+        marked: missing_ids.len(),
+        revived: revived_ids.len(),
+        removed_dirs: removed_dirs.len(),
     })
 }
 
@@ -1040,7 +1036,7 @@ pub fn mark_missing(
 /// before storing some of them leaves those unsynced, which the next one, seeing the moves again,
 /// would do anyway.
 pub fn unsync_left_by_moves(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     library: &Library,
     observed_paths: &HashSet<PathBuf>,
     moved_from: &[Entry],
@@ -1055,7 +1051,7 @@ pub fn unsync_left_by_moves(
         .collect::<Vec<_>>();
     let left = left_behind(moved_from, &present);
     let moved_ids = entry_ids(moved_from)?;
-    db.transaction_mut(|t| unsync(t, left, &moved_ids, &[]))
+    unsync(db, left, &moved_ids, &[])
 }
 
 fn entry_ids(entries: &[Entry]) -> anyhow::Result<Vec<DbId>> {
@@ -1072,7 +1068,7 @@ fn entry_ids(entries: &[Entry]) -> anyhow::Result<Vec<DbId>> {
 /// Removes the sync of the `left` entries and of those sharing a cue sheet with a `changed` one,
 /// except the `kept` ones.
 fn unsync(
-    t: &mut impl super::DbAccess,
+    t: &mut impl super::DbAccessMut,
     left: Vec<DbId>,
     changed: &[DbId],
     kept: &[DbId],
@@ -1089,7 +1085,7 @@ fn unsync(
 
 /// Records the `.lrc` file a sync read beside the audio file `entry_id`, or that it found none.
 pub fn set_lrc_stamp(
-    db: &mut impl super::DbAccess,
+    db: &mut impl super::DbAccessMut,
     entry_id: DbId,
     stamp: Option<FileStamp>,
 ) -> anyhow::Result<()> {
@@ -1114,7 +1110,7 @@ pub fn set_lrc_stamp(
 }
 
 /// Clears the sync stamps of `entry_ids`, so the next sync reads them again.
-pub fn mark_unsynced(db: &mut impl super::DbAccess, entry_ids: &[DbId]) -> anyhow::Result<()> {
+pub fn mark_unsynced(db: &mut impl super::DbAccessMut, entry_ids: &[DbId]) -> anyhow::Result<()> {
     if entry_ids.is_empty() {
         return Ok(());
     }
@@ -1131,6 +1127,7 @@ pub fn mark_unsynced(db: &mut impl super::DbAccess, entry_ids: &[DbId]) -> anyho
 mod tests {
     use super::*;
     use crate::nanoid;
+    use agdb::DbAny;
 
     use crate::test_db::TestDb;
     use agdb::DbValue;
@@ -1171,7 +1168,7 @@ mod tests {
 
     /// Applies `entries` as a scan reading the library just now would.
     fn sync_scanned(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         library: &Library,
         entries: Vec<Entry>,
     ) -> anyhow::Result<EntrySyncResult> {
@@ -1592,7 +1589,7 @@ mod tests {
     }
 
     /// The missing root holds exactly the entries with a missing time.
-    fn assert_missing_root_matches(db: &DbAny, library_db_id: DbId) -> anyhow::Result<()> {
+    fn assert_missing_root_matches(db: &impl DbAccess, library_db_id: DbId) -> anyhow::Result<()> {
         let mut timed = load_existing(db, library_db_id)?
             .into_iter()
             .filter(Entry::is_missing)
@@ -1687,7 +1684,7 @@ mod tests {
         };
         let (lossless, lossy) = (entry(&db, paths[1])?, entry(&db, paths[2])?);
         let track = crate::fixtures::insert_track(&mut db, "Song")?;
-        let mut source = |entry: DbId, key: &str, codec: SourceCodec| {
+        let source = |entry: DbId, key: &str, codec: SourceCodec| {
             db.transaction_mut(|t| {
                 crate::track_sources::upsert(
                     t,

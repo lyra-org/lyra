@@ -14,10 +14,7 @@ use std::{
     },
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use crate::services::{
     EntityType,
@@ -73,8 +70,10 @@ async fn cover_path_buffers_for_library(
     library_db_id: Option<DbId>,
 ) -> Result<(Option<PathBuf>, PathBuf), ProviderServiceError> {
     let library_root = if let Some(library_db_id) = library_db_id {
-        let db = STATE.db.read().await;
-        lyra_db::libraries::get_by_id(&db, library_db_id)?.map(|library| library.path)
+        STATE
+            .db
+            .read(|db| lyra_db::libraries::get_by_id(db, library_db_id))?
+            .map(|library| library.path)
     } else {
         None
     };
@@ -128,8 +127,7 @@ impl UnregisteredProviders {
 }
 
 async fn read_active_providers() -> anyhow::Result<ActiveProviders> {
-    let db = STATE.db.read().await;
-    super::active_providers(&db)
+    STATE.db.read(|db| super::active_providers(db))
 }
 
 /// The providers with a refresh handler for `entity_type`, by id: a pass looks their handlers up
@@ -178,8 +176,7 @@ fn context_with_options(
     context
 }
 
-/// What release deduplication reads of the providers' declarations, taken before the database
-/// write lock.
+/// What release deduplication reads of the providers' declarations, taken before its write.
 pub(crate) struct ReleaseDedupDeclarations {
     pub(crate) release_ids: DeclaredIds,
     pub(crate) unique_track_id_pairs: HashSet<(String, String)>,
@@ -201,33 +198,40 @@ async fn deduplicate_release_scope(
 ) {
     let provider_scope: HashSet<String> = providers_called.iter().cloned().collect();
     let declarations = ReleaseDedupDeclarations::of(&*registry.read().await);
-    let mut db_write = STATE.db.write().await;
-    deduplicate_release_scope_locked(&mut db_write, library_db_id, &provider_scope, &declarations);
+    write_release_dedup(library_db_id, &provider_scope, &declarations).await;
 }
 
-/// Returns whether a release may have been merged away, which a failure partway also leaves open.
-fn deduplicate_release_scope_locked(
-    db_write: &mut DbAny,
+/// Returns whether a release was merged away.
+async fn write_release_dedup(
     library_db_id: DbId,
     provider_scope: &HashSet<String>,
     declarations: &ReleaseDedupDeclarations,
 ) -> bool {
-    match deduplicate_releases_by_external_id(
-        db_write,
-        library_db_id,
-        &declarations.release_ids,
-        &declarations.unique_track_id_pairs,
-        Some(provider_scope),
-        &STATE.generation().merge_journal,
-    ) {
-        Ok(merged) => merged > 0,
+    let mut writer = STATE.db.writer().await;
+    let written = writer.write(|db| {
+        let mut merges = Vec::new();
+        let merged = deduplicate_releases_by_external_id(
+            db,
+            library_db_id,
+            &declarations.release_ids,
+            &declarations.unique_track_id_pairs,
+            Some(provider_scope),
+            &mut merges,
+        )?;
+        anyhow::Ok((merged, merges))
+    });
+    match written {
+        Ok((merged, merges)) => {
+            STATE.generation().merge_journal.record(merges);
+            merged > 0
+        }
         Err(err) => {
             tracing::warn!(
                 library_db_id = library_db_id.0,
                 error = %format_args!("{err:#}"),
                 "release deduplication by external id failed during metadata refresh callback"
             );
-            true
+            false
         }
     }
 }

@@ -9,10 +9,9 @@
 //! Only a start begins a new play of the track playing: any other report after its play stopped
 //! resumes that play, so it counts at most one listen.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::Writer;
+
+use agdb::DbId;
 use lyra_db::nanoid;
 
 use lyra_db::{
@@ -26,6 +25,7 @@ use super::{
     reporting::{
         self,
         Transition,
+        WrittenReport,
     },
     socket_claims::{
         self,
@@ -65,39 +65,80 @@ pub(crate) enum ReportOutcome {
     Ignored(Vec<EvictedPlaybackRecord>),
 }
 
+/// A plugin's report written in its caller's transaction, finished once that commits.
+#[must_use = "a written report is finished once its transaction commits"]
+pub(crate) struct WrittenReportedPlayback {
+    /// The plays the report left, credited and stopped.
+    left: Vec<TransactionPlaybackUpdate>,
+    applied: Option<AppliedReport>,
+    now_ms: u64,
+}
+
+struct AppliedReport {
+    report: WrittenReport,
+    plugin_id: String,
+    session_key: String,
+    user_public_id: anyhow::Result<Option<String>>,
+}
+
+impl WrittenReportedPlayback {
+    /// Finishes the committed report while still holding the turn that wrote it: announces the
+    /// listens of the plays it left, counts it for the sessions sockets claim and finishes it as
+    /// [`WrittenReport::finish`] does, or else only evicts stale sessions with the turn.
+    pub(crate) fn finish(self, writer: &mut Writer) -> ReportOutcome {
+        for update in &self.left {
+            update.announce_recorded_listen();
+        }
+        match self.applied {
+            Some(AppliedReport {
+                report,
+                plugin_id,
+                session_key,
+                user_public_id,
+            }) => {
+                let counted =
+                    socket_claims::count_report(&plugin_id, &session_key, || user_public_id);
+                if let Err(error) = counted {
+                    tracing::warn!(
+                        %error,
+                        "failed to count a report for the sessions sockets claim"
+                    );
+                }
+                ReportOutcome::Applied(Box::new(report.finish(writer)))
+            }
+            None => ReportOutcome::Ignored(reporting::cleanup_after_commit(writer, self.now_ms)),
+        }
+    }
+}
+
 pub(crate) fn report_reported_playback(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     request: ReportedPlaybackRequest<'_>,
-) -> Result<ReportOutcome, PlaybackError> {
+) -> Result<WrittenReportedPlayback, PlaybackError> {
     let now_ms = request.now_ms;
     let (plugin_id, user_db_id, session_key) =
         (request.plugin_id, request.user_db_id, request.session_key);
-    let (left, transition) = db.transaction_mut(|t| {
-        let mut left = expire_lapsed(t, user_db_id, now_ms)?;
-        let transition = transition(t, request, &mut left)?;
-        Ok::<_, PlaybackError>((left, transition))
-    })?;
-    for update in &left {
-        update.announce_recorded_listen();
-    }
-    Ok(match transition {
-        Some(transition) => {
-            let counted = socket_claims::count_report(plugin_id, session_key, || {
-                Ok(lyra_db::users::get_by_id(db, user_db_id)?.map(|user| user.id))
-            });
-            if let Err(error) = counted {
-                tracing::warn!(%error, "failed to count a report for the sessions sockets claim");
-            }
-            ReportOutcome::Applied(Box::new(reporting::finish(db, transition, None, now_ms)))
-        }
-        None => ReportOutcome::Ignored(reporting::cleanup_after_commit(db, now_ms)),
+    let mut left = expire_lapsed(db, user_db_id, now_ms)?;
+    let transition = transition(db, request, &mut left)?;
+    let applied = transition.map(|transition| AppliedReport {
+        report: WrittenReport::new(transition, None, now_ms),
+        plugin_id: plugin_id.to_string(),
+        session_key: session_key.to_string(),
+        user_public_id: lyra_db::users::get_by_id(db, user_db_id)
+            .map(|user| user.map(|user| user.id)),
+    });
+    Ok(WrittenReportedPlayback {
+        left,
+        applied,
+        now_ms,
     })
 }
 
 /// Pauses what the sessions closed sockets claimed left playing, for each session that no open
-/// socket claims and that took no report since its socket closed. Returns the sessions it paused.
+/// socket claims and that took no report since its socket closed, with the turn `writer`. Returns
+/// the sessions it paused.
 fn pause_released_sessions(
-    db: &mut DbAny,
+    writer: &mut Writer,
     releases: Vec<socket_claims::ReleasedClaim>,
     now_ms: u64,
 ) -> Result<(Vec<PlaybackRecord>, Vec<EvictedPlaybackRecord>), PlaybackError> {
@@ -105,26 +146,30 @@ fn pause_released_sessions(
         .into_iter()
         .filter_map(socket_claims::ReleasedClaim::settle)
         .collect::<Vec<_>>();
-    let mut paused = Vec::new();
-    for ClaimedSession {
-        plugin_id,
-        user_public_id,
-        session_key,
-    } in unclaimed
-    {
-        // A user deleted since claims nothing.
-        let Some(user_db_id) = lyra_db::users::find_db_id_by_public_id(db, &user_public_id)? else {
-            continue;
-        };
-        paused.extend(disconnect_reported_session(
-            db,
-            &plugin_id,
-            user_db_id,
-            &session_key,
-            now_ms,
-        )?);
-    }
-    Ok((paused, reporting::cleanup_after_commit(db, now_ms)))
+    let paused = writer.write_outside_catalog(|db| {
+        let mut paused = Vec::new();
+        for ClaimedSession {
+            plugin_id,
+            user_public_id,
+            session_key,
+        } in unclaimed
+        {
+            // A user deleted since claims nothing.
+            let Some(user_db_id) = lyra_db::users::find_db_id_by_public_id(db, &user_public_id)?
+            else {
+                continue;
+            };
+            paused.extend(disconnect_reported_session(
+                db,
+                &plugin_id,
+                user_db_id,
+                &session_key,
+                now_ms,
+            )?);
+        }
+        Ok::<_, PlaybackError>(paused)
+    })?;
+    Ok((paused, reporting::cleanup_after_commit(writer, now_ms)))
 }
 
 /// Pauses what the sessions a closed plugin socket claimed left playing, as
@@ -134,10 +179,11 @@ pub(crate) async fn pause_after_socket_close(releases: Vec<socket_claims::Releas
         return;
     }
     let result = match playback_sessions::now_ms() {
-        Ok(now_ms) => {
-            let mut db = crate::services::STATE.db.write_outside_catalog().await;
-            pause_released_sessions(&mut db, releases, now_ms)
-        }
+        Ok(now_ms) => pause_released_sessions(
+            &mut crate::services::STATE.db.writer().await,
+            releases,
+            now_ms,
+        ),
         Err(error) => Err(error.into()),
     };
     match result {
@@ -166,7 +212,7 @@ pub(crate) async fn pause_after_socket_close(releases: Vec<socket_claims::Releas
 /// it replaced was paused when it was replaced. Returns the sessions it paused; the playback stays
 /// until it expires, so the player can resume it.
 fn disconnect_reported_session(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     plugin_id: &str,
     user_db_id: DbId,
     session_key: &str,
@@ -226,7 +272,7 @@ fn demote(current: Option<DbId>, now_ms: u64) -> Option<PreviousSession> {
 /// credit; a buffering one gets none either, but still leaves in `then`. A paused or ended play is
 /// left as it is. Returns the update when it changed anything; only its listen is announced.
 fn leave_play(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     user_db_id: DbId,
     session: PlaybackSession,
     left_at_ms: u64,
@@ -248,7 +294,7 @@ fn leave_play(
     };
     let position_ms = (credit_ms > 0).then(|| session.last_position_ms + credit_ms);
     let now_ms = left_at_ms.max(session.updated_at_ms);
-    Ok(Some(playback_sessions::report_playback_in_transaction(
+    Ok(Some(playback_sessions::report_playback(
         db,
         ReportPlaybackRequest {
             user_db_id,
@@ -267,7 +313,7 @@ fn leave_play(
 /// Credits the track session a new play replaced for what it played since its last report, and
 /// pauses it there, as a track switch of Lyra's own clients pauses the play it replaces.
 fn leave_replaced(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     user_db_id: DbId,
     replaced: Option<Held>,
     now_ms: u64,
@@ -289,7 +335,7 @@ fn leave_replaced(
 /// capacity against the limits. A current play each left playing or buffering is credited up to
 /// when it stopped being live, and stopped there; returns those updates, to announce after commit.
 pub(super) fn expire_lapsed(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     user_db_id: DbId,
     now_ms: u64,
 ) -> Result<Vec<TransactionPlaybackUpdate>, PlaybackError> {
@@ -298,7 +344,7 @@ pub(super) fn expire_lapsed(
 }
 
 fn credit_lapsed(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     expired: Vec<lyra_db::playbacks::ExpiredReported>,
 ) -> Result<Vec<TransactionPlaybackUpdate>, PlaybackError> {
     let mut credited = Vec::new();
@@ -324,12 +370,12 @@ fn credit_lapsed(
     Ok(credited)
 }
 
-/// Expires every user's lapsed reported playbacks, crediting what each left playing as
-/// [`expire_lapsed`] does, and announces the listens that recorded.
-pub(crate) fn expire_all_lapsed(db: &mut DbAny, now_ms: u64) -> Result<(), PlaybackError> {
-    let credited = db.transaction_mut(|t| {
-        let expired = lyra_db::playbacks::expire_reported(t, now_ms)?;
-        credit_lapsed(t, expired)
+/// Expires every user's lapsed reported playbacks with the turn `writer`, crediting what each
+/// left playing as [`expire_lapsed`] does, and announces the listens that recorded.
+pub(crate) fn expire_all_lapsed(writer: &mut Writer, now_ms: u64) -> Result<(), PlaybackError> {
+    let credited = writer.write_outside_catalog(|db| {
+        let expired = lyra_db::playbacks::expire_reported(db, now_ms)?;
+        credit_lapsed(db, expired)
     })?;
     for update in &credited {
         update.announce_recorded_listen();
@@ -340,7 +386,7 @@ pub(crate) fn expire_all_lapsed(db: &mut DbAny, now_ms: u64) -> Result<(), Playb
 /// Applies the report. Plays it replaced are credited and paused into `left`, for their listens
 /// to be announced after commit.
 fn transition(
-    db: &mut impl lyra_db::DbAccess,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     request: ReportedPlaybackRequest<'_>,
     left: &mut Vec<TransactionPlaybackUpdate>,
 ) -> Result<Option<Transition>, PlaybackError> {
@@ -451,7 +497,7 @@ fn transition(
     }
 
     let report = |db: &mut _, held: Held| {
-        playback_sessions::report_playback_in_transaction(
+        playback_sessions::report_playback(
             db,
             ReportPlaybackRequest {
                 user_db_id,
@@ -496,7 +542,7 @@ fn transition(
         Some(Target::Previous) => {}
         None => {
             if !state.is_terminal() {
-                let started = playback_sessions::start_playback_in_transaction(
+                let started = playback_sessions::start_playback(
                     db,
                     StartPlaybackRequest {
                         play_id: play_id.map_or_else(nanoid, str::to_string),

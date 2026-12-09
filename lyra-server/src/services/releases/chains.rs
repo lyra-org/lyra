@@ -5,12 +5,14 @@
 
 //! Release chains as clients name them: their tracks by public id.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::collections::HashMap;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::chains::{
     ChainError,
     ReleaseChain,
@@ -31,7 +33,7 @@ pub(crate) struct PublicChain {
 
 /// `chains` with their tracks' public ids.
 pub(crate) fn public_chains(
-    db: &DbAny,
+    db: &impl DbAccess,
     chains: Vec<ReleaseChain>,
 ) -> anyhow::Result<Vec<PublicChain>> {
     let track_db_ids = chains
@@ -72,7 +74,7 @@ pub(crate) enum ReplaceChainsError {
 /// and returns the stored chains. A track `principal` cannot see is treated as one that does not
 /// exist, so the error names neither apart.
 pub(crate) fn replace(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     principal: &Principal,
     release_db_id: DbId,
     chains: &[Vec<String>],

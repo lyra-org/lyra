@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::{
+    ExecOutside,
+    OutsideCatalogMut,
+};
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -22,8 +27,7 @@ const TOTALS_KIND: &str = "ListenTotals";
 const COUNT_KEY: &str = "listen_count";
 const LAST_PLAYED_KEY: &str = "last_played_at_ms";
 
-/// One counted play. It goes with its user; a removed track leaves its listens behind, as
-/// removing them costs too much until agnesoft/agdb#2030 is fixed.
+/// One counted play. It goes with its user; a removed track leaves its listens behind.
 #[derive(DbElement, Clone, Debug, PartialEq, Eq)]
 pub struct Listen {
     pub db_id: Option<DbId>,
@@ -47,16 +51,16 @@ pub struct ListenTotal {
 /// Inserts the user's listen of the track and counts it in the user's totals; the caller owns
 /// the transaction, and whatever else a listen updates.
 pub fn insert(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     listen: &Listen,
     track_db_id: DbId,
     user_db_id: DbId,
 ) -> anyhow::Result<DbId> {
     let listen_id = db
-        .exec_mut(QueryBuilder::insert().element(listen).query())?
+        .exec_outside(QueryBuilder::insert().element(listen).query())?
         .ids()[0];
 
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from([listen_id, listen_id])
@@ -97,11 +101,11 @@ pub fn track_of(db: &impl DbAccess, listen_db_id: DbId) -> anyhow::Result<Option
 }
 
 pub fn set_played_ms(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     listen_db_id: DbId,
     played_ms: u64,
 ) -> anyhow::Result<()> {
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .values_uniform([("played_ms", played_ms).into()])
             .ids(listen_db_id)
@@ -169,7 +173,7 @@ pub fn total(
 
 /// Moves every user's total of `from` onto `to`. A user with a total on both keeps their sum
 /// and the later last play.
-pub fn retarget(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<()> {
+pub fn retarget(db: &mut impl OutsideCatalogMut, from: DbId, to: DbId) -> anyhow::Result<()> {
     let moved = inbound_totals(db, from)?;
     if moved.is_empty() {
         return Ok(());
@@ -191,7 +195,7 @@ pub fn retarget(db: &mut impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<
             None => insert_total(db, edge.from, to, *moved)?,
         }
     }
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::remove()
             .ids(moved.iter().map(|(edge, _)| edge.id).collect::<Vec<_>>())
             .query(),
@@ -205,17 +209,17 @@ pub(crate) fn ids_for_user(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Resu
 }
 
 pub(crate) fn remove_totals_for_user(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
 ) -> anyhow::Result<()> {
     if let Some(node) = totals_node(db, user_db_id)? {
-        db.exec_mut(QueryBuilder::remove().ids(node).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(node).query())?;
     }
     Ok(())
 }
 
 fn count(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     track_db_id: DbId,
     started_at_ms: u64,
@@ -226,14 +230,14 @@ fn count(
     };
     let Some(node) = totals_node(db, user_db_id)? else {
         let node = db
-            .exec_mut(
+            .exec_outside(
                 QueryBuilder::insert()
                     .nodes()
                     .values([[("db_element_id", TOTALS_KIND).into()]])
                     .query(),
             )?
             .ids()[0];
-        db.exec_mut(
+        db.exec_outside(
             QueryBuilder::insert()
                 .edges()
                 .from(user_db_id)
@@ -347,12 +351,12 @@ fn total_values(total: ListenTotal) -> [agdb::DbKeyValue; 2] {
 }
 
 fn insert_total(
-    db: &mut impl DbAccess,
+    db: &mut impl OutsideCatalogMut,
     node: DbId,
     track_db_id: DbId,
     total: ListenTotal,
 ) -> anyhow::Result<()> {
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from(node)
@@ -363,8 +367,12 @@ fn insert_total(
     Ok(())
 }
 
-fn write_total(db: &mut impl DbAccess, edge: DbId, total: ListenTotal) -> anyhow::Result<()> {
-    db.exec_mut(
+fn write_total(
+    db: &mut impl OutsideCatalogMut,
+    edge: DbId,
+    total: ListenTotal,
+) -> anyhow::Result<()> {
+    db.exec_outside(
         QueryBuilder::insert()
             .values_uniform(total_values(total))
             .ids(edge)
@@ -376,6 +384,7 @@ fn write_total(db: &mut impl DbAccess, edge: DbId, total: ListenTotal) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DbAccessMut;
     use crate::fixtures::{
         insert_listen,
         insert_track,
@@ -399,14 +408,14 @@ mod tests {
     }
 
     fn insert_play(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         user_db_id: DbId,
         track_db_id: DbId,
         play_id: &str,
         started_at_ms: u64,
     ) -> anyhow::Result<DbId> {
         let listen = listen(play_id, started_at_ms, Some(180_000));
-        db.transaction_mut(|t| insert(t, &listen, track_db_id, user_db_id))
+        insert(db, &listen, track_db_id, user_db_id)
     }
 
     fn of(count: u64, last_played_at_ms: u64) -> ListenTotal {

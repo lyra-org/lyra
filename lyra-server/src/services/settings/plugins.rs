@@ -3,12 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::HashMap;
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use anyhow::{
     Context,
     anyhow,
@@ -160,23 +159,16 @@ fn node_db_id(
         .map(Into::into)
 }
 
-fn load_stored_values_with<A: lyra_db::DbAccess>(
+pub(crate) fn load_stored_values<A: lyra_db::DbAccess>(
     db: &A,
     plugin_id: &str,
 ) -> anyhow::Result<HashMap<String, serde_json::Value>> {
-    let Some(plugin_node) = lyra_db::settings::plugins::find_with(db, plugin_id)? else {
+    let Some(plugin_node) = lyra_db::settings::plugins::find(db, plugin_id)? else {
         return Ok(HashMap::new());
     };
     let plugin_db_id = node_db_id(plugin_node, plugin_id)?;
-    let entries = lyra_db::settings::get_all_settings_with(db, plugin_db_id)?;
+    let entries = lyra_db::settings::get_all_settings(db, plugin_db_id)?;
     parse_entries(plugin_id, entries, InvalidStoredSettings::global)
-}
-
-pub(crate) fn load_stored_values(
-    db: &DbAny,
-    plugin_id: &str,
-) -> anyhow::Result<HashMap<String, serde_json::Value>> {
-    load_stored_values_with(db, plugin_id)
 }
 
 pub(crate) fn validate_stored_values(
@@ -187,30 +179,25 @@ pub(crate) fn validate_stored_values(
     validate_stored_values_inner(plugin_id, schema, values, InvalidStoredSettings::global)
 }
 
-fn load_validated_stored_values_with<A: lyra_db::DbAccess>(
+pub(crate) fn load_validated_stored_values<A: lyra_db::DbAccess>(
     db: &A,
     plugin_id: &str,
     schema: &Schema,
 ) -> anyhow::Result<HashMap<String, serde_json::Value>> {
-    let values = load_stored_values_with(db, plugin_id)?;
+    let values = load_stored_values(db, plugin_id)?;
     validate_stored_values(plugin_id, schema, &values)?;
     Ok(values)
 }
 
-pub(crate) fn load_validated_stored_values(
-    db: &DbAny,
+pub(crate) fn clear_stored_values(
+    db: &mut impl lyra_db::OutsideCatalogMut,
     plugin_id: &str,
-    schema: &Schema,
-) -> anyhow::Result<HashMap<String, serde_json::Value>> {
-    load_validated_stored_values_with(db, plugin_id, schema)
-}
-
-pub(crate) fn clear_stored_values(db: &mut DbAny, plugin_id: &str) -> anyhow::Result<()> {
-    db.transaction_mut(|t| lyra_db::settings::plugins::remove_with(t, plugin_id))
+) -> anyhow::Result<()> {
+    lyra_db::settings::plugins::remove(db, plugin_id)
 }
 
 pub(crate) fn apply_updates(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     plugin_id: &str,
     schema: &Schema,
     changes: &[ValidatedChange],
@@ -219,49 +206,41 @@ pub(crate) fn apply_updates(
         return Ok(());
     }
 
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        load_validated_stored_values_with(t, plugin_id, schema)?;
-        let mut plugin_db_id = lyra_db::settings::plugins::find_with(t, plugin_id)?
-            .map(|node| node_db_id(node, plugin_id))
-            .transpose()?;
+    load_validated_stored_values(db, plugin_id, schema)?;
+    let mut plugin_db_id = lyra_db::settings::plugins::find(db, plugin_id)?
+        .map(|node| node_db_id(node, plugin_id))
+        .transpose()?;
 
-        for change in changes {
-            match change {
-                ValidatedChange::Upsert { key, json } => {
-                    let plugin_db_id = match plugin_db_id {
-                        Some(plugin_db_id) => plugin_db_id,
-                        None => {
-                            let node =
-                                lyra_db::settings::plugins::get_or_create_with(t, plugin_id)?;
-                            let created_plugin_db_id = node_db_id(node, plugin_id)?;
-                            plugin_db_id = Some(created_plugin_db_id);
-                            created_plugin_db_id
-                        }
-                    };
-
-                    lyra_db::settings::upsert_setting_with(
-                        t,
-                        plugin_db_id,
-                        key.clone(),
-                        json.clone(),
-                    )?;
-                }
-                ValidatedChange::Remove { key } => {
-                    if let Some(plugin_db_id) = plugin_db_id {
-                        lyra_db::settings::remove_setting_with(t, plugin_db_id, key)?;
+    for change in changes {
+        match change {
+            ValidatedChange::Upsert { key, json } => {
+                let plugin_db_id = match plugin_db_id {
+                    Some(plugin_db_id) => plugin_db_id,
+                    None => {
+                        let node = lyra_db::settings::plugins::get_or_create(db, plugin_id)?;
+                        let created_plugin_db_id = node_db_id(node, plugin_id)?;
+                        plugin_db_id = Some(created_plugin_db_id);
+                        created_plugin_db_id
                     }
+                };
+
+                lyra_db::settings::upsert_setting(db, plugin_db_id, key.clone(), json.clone())?;
+            }
+            ValidatedChange::Remove { key } => {
+                if let Some(plugin_db_id) = plugin_db_id {
+                    lyra_db::settings::remove_setting(db, plugin_db_id, key)?;
                 }
             }
         }
+    }
 
-        if let Some(plugin_db_id) = plugin_db_id
-            && lyra_db::settings::get_all_settings_with(t, plugin_db_id)?.is_empty()
-        {
-            lyra_db::settings::plugins::remove_with(t, plugin_id)?;
-        }
+    if let Some(plugin_db_id) = plugin_db_id
+        && lyra_db::settings::get_all_settings(db, plugin_db_id)?.is_empty()
+    {
+        lyra_db::settings::plugins::remove(db, plugin_id)?;
+    }
 
-        Ok(())
-    })
+    Ok(())
 }
 
 fn user_node_db_id(
@@ -279,16 +258,16 @@ fn user_node_db_id(
         .map(Into::into)
 }
 
-fn load_user_stored_values_with<A: lyra_db::DbAccess>(
+fn load_user_stored_values<A: lyra_db::DbAccess>(
     db: &A,
     user_db_id: DbId,
     plugin_id: &str,
 ) -> anyhow::Result<HashMap<String, serde_json::Value>> {
-    let Some(node) = lyra_db::settings::plugins::find_user_with(db, user_db_id, plugin_id)? else {
+    let Some(node) = lyra_db::settings::plugins::find_user(db, user_db_id, plugin_id)? else {
         return Ok(HashMap::new());
     };
     let node_id = user_node_db_id(node, user_db_id, plugin_id)?;
-    let entries = lyra_db::settings::get_all_settings_with(db, node_id)?;
+    let entries = lyra_db::settings::get_all_settings(db, node_id)?;
     parse_entries(plugin_id, entries, InvalidStoredSettings::user)
 }
 
@@ -301,18 +280,18 @@ fn validate_user_stored_values(
 }
 
 pub(crate) fn load_validated_user_stored_values(
-    db: &DbAny,
+    db: &impl DbAccess,
     user_db_id: DbId,
     plugin_id: &str,
     schema: &Schema,
 ) -> anyhow::Result<HashMap<String, serde_json::Value>> {
-    let values = load_user_stored_values_with(db, user_db_id, plugin_id)?;
+    let values = load_user_stored_values(db, user_db_id, plugin_id)?;
     validate_user_stored_values(plugin_id, schema, &values)?;
     Ok(values)
 }
 
 pub(crate) fn apply_user_updates(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     user_db_id: DbId,
     plugin_id: &str,
     schema: &Schema,
@@ -322,61 +301,53 @@ pub(crate) fn apply_user_updates(
         return Ok(());
     }
 
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        let values = load_user_stored_values_with(t, user_db_id, plugin_id)?;
-        validate_user_stored_values(plugin_id, schema, &values)?;
+    let values = load_user_stored_values(db, user_db_id, plugin_id)?;
+    validate_user_stored_values(plugin_id, schema, &values)?;
 
-        let mut settings_db_id =
-            lyra_db::settings::plugins::find_user_with(t, user_db_id, plugin_id)?
-                .map(|node| user_node_db_id(node, user_db_id, plugin_id))
-                .transpose()?;
+    let mut settings_db_id = lyra_db::settings::plugins::find_user(db, user_db_id, plugin_id)?
+        .map(|node| user_node_db_id(node, user_db_id, plugin_id))
+        .transpose()?;
 
-        for change in changes {
-            match change {
-                ValidatedChange::Upsert { key, json } => {
-                    let parent_id = match settings_db_id {
-                        Some(id) => id,
-                        None => {
-                            let node = lyra_db::settings::plugins::get_or_create_user_with(
-                                t, user_db_id, plugin_id,
-                            )?;
-                            let created_id = user_node_db_id(node, user_db_id, plugin_id)?;
-                            settings_db_id = Some(created_id);
-                            created_id
-                        }
-                    };
-
-                    lyra_db::settings::upsert_setting_with(
-                        t,
-                        parent_id,
-                        key.clone(),
-                        json.clone(),
-                    )?;
-                }
-                ValidatedChange::Remove { key } => {
-                    if let Some(parent_id) = settings_db_id {
-                        lyra_db::settings::remove_setting_with(t, parent_id, key)?;
+    for change in changes {
+        match change {
+            ValidatedChange::Upsert { key, json } => {
+                let parent_id = match settings_db_id {
+                    Some(id) => id,
+                    None => {
+                        let node = lyra_db::settings::plugins::get_or_create_user(
+                            db, user_db_id, plugin_id,
+                        )?;
+                        let created_id = user_node_db_id(node, user_db_id, plugin_id)?;
+                        settings_db_id = Some(created_id);
+                        created_id
                     }
+                };
+
+                lyra_db::settings::upsert_setting(db, parent_id, key.clone(), json.clone())?;
+            }
+            ValidatedChange::Remove { key } => {
+                if let Some(parent_id) = settings_db_id {
+                    lyra_db::settings::remove_setting(db, parent_id, key)?;
                 }
             }
         }
+    }
 
-        if let Some(parent_id) = settings_db_id
-            && lyra_db::settings::get_all_settings_with(t, parent_id)?.is_empty()
-        {
-            lyra_db::settings::plugins::remove_user_with(t, user_db_id, plugin_id)?;
-        }
+    if let Some(parent_id) = settings_db_id
+        && lyra_db::settings::get_all_settings(db, parent_id)?.is_empty()
+    {
+        lyra_db::settings::plugins::remove_user(db, user_db_id, plugin_id)?;
+    }
 
-        Ok(())
-    })
+    Ok(())
 }
 
 pub(crate) fn clear_user_stored_values(
-    db: &mut DbAny,
+    db: &mut impl lyra_db::OutsideCatalogMut,
     user_db_id: DbId,
     plugin_id: &str,
 ) -> anyhow::Result<()> {
-    db.transaction_mut(|t| lyra_db::settings::plugins::remove_user_with(t, user_db_id, plugin_id))
+    lyra_db::settings::plugins::remove_user(db, user_db_id, plugin_id)
 }
 
 #[cfg(test)]
@@ -387,25 +358,24 @@ mod tests {
         FieldGroupDefinition,
         FieldProps,
     };
+    use lyra_db::DbAccessMut;
 
     use lyra_db::test_db::new_test_db;
 
     fn create_plugin_settings(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         plugin_id: &str,
     ) -> anyhow::Result<lyra_db::settings::plugins::PluginSettings> {
-        db.transaction_mut(|t| lyra_db::settings::plugins::get_or_create_with(t, plugin_id))
+        lyra_db::settings::plugins::get_or_create(db, plugin_id)
     }
 
     fn upsert_setting(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         plugin_settings_id: DbId,
         key: String,
         value: String,
     ) -> anyhow::Result<DbId> {
-        db.transaction_mut(|t| {
-            lyra_db::settings::upsert_setting_with(t, plugin_settings_id, key, value)
-        })
+        lyra_db::settings::upsert_setting(db, plugin_settings_id, key, value)
     }
 
     fn props(required: bool) -> FieldProps {
@@ -438,7 +408,7 @@ mod tests {
         Schema { groups }
     }
 
-    fn test_user(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn test_user(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         let user = lyra_db::fixtures::test_user("testuser")?;
         lyra_db::users::create(db, &user)
     }
@@ -564,7 +534,7 @@ mod tests {
 
         let values = load_stored_values(&db, "demo")?;
         assert!(!values.contains_key("token"));
-        assert!(lyra_db::settings::plugins::find_with(&db, "demo")?.is_none());
+        assert!(lyra_db::settings::plugins::find(&db, "demo")?.is_none());
 
         Ok(())
     }
@@ -597,8 +567,8 @@ mod tests {
         )?;
         apply_user_updates(&mut db, user_b, "demo", &schema, &changes_b)?;
 
-        let values_a = load_user_stored_values_with(&db, user_a, "demo")?;
-        let values_b = load_user_stored_values_with(&db, user_b, "demo")?;
+        let values_a = load_user_stored_values(&db, user_a, "demo")?;
+        let values_b = load_user_stored_values(&db, user_b, "demo")?;
 
         assert_eq!(values_a.get("token"), Some(&serde_json::json!("token-a")));
         assert_eq!(values_b.get("token"), Some(&serde_json::json!("token-b")));
@@ -631,8 +601,8 @@ mod tests {
 
         clear_user_stored_values(&mut db, user_a, "demo")?;
 
-        assert!(load_user_stored_values_with(&db, user_a, "demo")?.is_empty());
-        assert!(!load_user_stored_values_with(&db, user_b, "demo")?.is_empty());
+        assert!(load_user_stored_values(&db, user_a, "demo")?.is_empty());
+        assert!(!load_user_stored_values(&db, user_b, "demo")?.is_empty());
 
         Ok(())
     }
@@ -661,8 +631,8 @@ mod tests {
         )?;
         apply_user_updates(&mut db, user_db_id, "demo", &schema, &changes)?;
 
-        assert!(load_user_stored_values_with(&db, user_db_id, "demo")?.is_empty());
-        assert!(lyra_db::settings::plugins::find_user_with(&db, user_db_id, "demo")?.is_none());
+        assert!(load_user_stored_values(&db, user_db_id, "demo")?.is_empty());
+        assert!(lyra_db::settings::plugins::find_user(&db, user_db_id, "demo")?.is_none());
 
         Ok(())
     }

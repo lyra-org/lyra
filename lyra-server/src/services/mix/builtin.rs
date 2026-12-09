@@ -5,13 +5,14 @@
 
 //! The built-in genre-overlap mixer, which serves the blends no plugin mixer does.
 
+use lyra_db::DbAccess;
+
 use std::collections::{
     HashMap,
     HashSet,
 };
 
 use agdb::{
-    DbAny,
     DbId,
     QueryBuilder,
 };
@@ -50,7 +51,7 @@ pub(super) fn spec() -> MixHandlerSpec {
 /// The built-in blend of a request [`spec`] covers: of its one explicit seed, or of the viewer's
 /// history when it has none.
 pub(super) fn mix(
-    db: &DbAny,
+    db: &impl DbAccess,
     seeds: &ResolvedSeeds,
     viewer: &MixViewer,
     limit: usize,
@@ -69,7 +70,7 @@ pub(super) fn mix(
 }
 
 fn expand_and_weight(
-    db: &DbAny,
+    db: &impl DbAccess,
     seed_genres: &[lyra_db::genres::Genre],
 ) -> anyhow::Result<Vec<(DbId, u32)>> {
     let seed_ids: Vec<DbId> = seed_genres
@@ -80,7 +81,7 @@ fn expand_and_weight(
 }
 
 fn builtin_from_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_db_id: DbId,
     viewer: &MixViewer,
     limit: usize,
@@ -92,7 +93,7 @@ fn builtin_from_track(
 }
 
 fn builtin_from_release(
-    db: &DbAny,
+    db: &impl DbAccess,
     release_db_id: DbId,
     viewer: &MixViewer,
     limit: usize,
@@ -111,7 +112,7 @@ fn builtin_from_release(
 }
 
 fn builtin_from_artist(
-    db: &DbAny,
+    db: &impl DbAccess,
     artist_db_id: DbId,
     viewer: &MixViewer,
     limit: usize,
@@ -144,7 +145,7 @@ const TRACK_CREDIT_SEED_COUNT: usize = 50;
 /// Seeds artists whose only credits are track-level — features, remixers,
 /// compilation and soundtrack contributors — from those tracks' releases.
 fn builtin_from_artist_track_credits(
-    db: &DbAny,
+    db: &impl DbAccess,
     artist_db_id: DbId,
     viewer: &MixViewer,
     limit: usize,
@@ -159,18 +160,18 @@ fn builtin_from_artist_track_credits(
 }
 
 fn builtin_from_genre(
-    db: &DbAny,
+    db: &impl DbAccess,
     genre_db_id: DbId,
     viewer: &MixViewer,
     limit: usize,
 ) -> anyhow::Result<Vec<Track>> {
-    // Existence verified by seed resolution under the same read guard.
+    // Existence verified by seed resolution in the same read.
     let weighted = lyra_db::genres::expand_related(db, &[genre_db_id], 2)?;
     tracks_for_genres(db, &weighted, viewer, limit)
 }
 
 fn builtin_from_playlist(
-    db: &DbAny,
+    db: &impl DbAccess,
     playlist_db_id: DbId,
     viewer: &MixViewer,
     limit: usize,
@@ -187,7 +188,7 @@ fn builtin_from_playlist(
 const RECENT_LISTEN_COUNT: usize = 50;
 
 fn builtin_from_recent_listens(
-    db: &DbAny,
+    db: &impl DbAccess,
     user_db_id: DbId,
     viewer: &MixViewer,
     limit: usize,
@@ -201,7 +202,7 @@ fn builtin_from_recent_listens(
 
 /// The tracks the user played most recently, latest first, each with its public id.
 pub(super) fn recent_listen_tracks(
-    db: &DbAny,
+    db: &impl DbAccess,
     user_db_id: DbId,
     accessible_library_ids: Option<&HashSet<String>>,
 ) -> anyhow::Result<Vec<(DbId, String)>> {
@@ -233,7 +234,7 @@ pub(super) fn recent_listen_tracks(
 }
 
 fn track_accessible_to_library_set(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_db_id: DbId,
     accessible_library_ids: &HashSet<String>,
 ) -> anyhow::Result<bool> {
@@ -245,7 +246,7 @@ fn track_accessible_to_library_set(
 /// Genres of the distinct releases containing `track_ids`. Seed genres come from every release,
 /// visible or not, since the tracks they pick are kept to the viewer's libraries afterwards.
 fn collect_genres_from_track_ids(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_ids: &[DbId],
 ) -> anyhow::Result<Vec<lyra_db::genres::Genre>> {
     let releases_by_track = lyra_db::releases::get_by_tracks(db, track_ids)?;
@@ -262,7 +263,7 @@ fn collect_genres_from_track_ids(
 }
 
 fn collect_genres_from_releases(
-    db: &DbAny,
+    db: &impl DbAccess,
     releases: &[lyra_db::Release],
 ) -> anyhow::Result<Vec<lyra_db::genres::Genre>> {
     let mut seen = HashSet::new();
@@ -284,7 +285,7 @@ fn collect_genres_from_releases(
 }
 
 fn tracks_for_genres(
-    db: &DbAny,
+    db: &impl DbAccess,
     genres: &[(DbId, u32)],
     viewer: &MixViewer,
     limit: usize,
@@ -348,7 +349,7 @@ fn tracks_for_genres(
 /// Mixes from seed track ids: their releases' genres, or the seed tracks themselves
 /// when those releases carry no genres.
 fn builtin_from_seed_track_ids(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_ids: &[DbId],
     viewer: &MixViewer,
     limit: usize,
@@ -371,7 +372,7 @@ fn builtin_from_seed_track_ids(
 }
 
 fn fallback_from_seed_tracks(
-    db: &DbAny,
+    db: &impl DbAccess,
     mut tracks: Vec<Track>,
     viewer: &MixViewer,
     limit: usize,
@@ -390,7 +391,7 @@ fn fallback_from_seed_tracks(
 }
 
 fn release_weighted_scores(
-    db: &DbAny,
+    db: &impl DbAccess,
     genres: &[(DbId, u32)],
 ) -> anyhow::Result<HashMap<DbId, u32>> {
     let mut scores: HashMap<DbId, u32> = HashMap::new();
@@ -417,7 +418,7 @@ fn release_weighted_scores(
 }
 
 fn partition_by_listen_history(
-    db: &DbAny,
+    db: &impl DbAccess,
     tracks: Vec<Track>,
     viewer: Option<&Principal>,
 ) -> anyhow::Result<(Vec<Track>, Vec<Track>)> {
@@ -442,7 +443,11 @@ fn partition_by_listen_history(
     Ok((unheard, heard))
 }
 
-fn cap_per_artist(db: &DbAny, tracks: Vec<Track>, limit: usize) -> anyhow::Result<Vec<Track>> {
+fn cap_per_artist(
+    db: &impl DbAccess,
+    tracks: Vec<Track>,
+    limit: usize,
+) -> anyhow::Result<Vec<Track>> {
     let track_ids: Vec<DbId> = tracks
         .iter()
         .filter_map(|t| t.db_id.clone().map(DbId::from))
@@ -500,6 +505,7 @@ fn cap_per_artist(db: &DbAny, tracks: Vec<Track>, limit: usize) -> anyhow::Resul
 mod tests {
     use super::*;
     use crate::services::mix::DEFAULT_LIMIT;
+    use lyra_db::DbAccessMut;
     use lyra_db::{
         fixtures::{
             connect,
@@ -846,7 +852,7 @@ mod tests {
         Ok(())
     }
 
-    fn insert_user(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn insert_user(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         use agdb::QueryBuilder;
         use lyra_db::users::User;
 
@@ -1173,7 +1179,7 @@ mod tests {
             revision: 1,
             created_request_id: None,
         };
-        let playlist_db_id = playlists::create(&mut db, &playlist, user_id)?;
+        let playlist_db_id = playlists::create(&mut db, &playlist, user_id, &[])?;
         playlists::add_track(&mut db, playlist_db_id, track_p1)?;
         playlists::add_track(&mut db, playlist_db_id, track_p2)?;
 

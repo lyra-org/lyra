@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use agdb::DbId;
 use axum::http::StatusCode;
 use harmony_luau as luau;
@@ -112,10 +114,11 @@ impl PlaybackSourcesModule {
             &principal.permissions,
             lyra_db::Permission::ManageLibraries,
         );
-        let (db, viewer) = db.read().await?;
-        let tracks = Resolved::of(&*db, track_ids.0)?;
-        let sources = sources(&db, &viewer, &tracks, include_entry)?;
-        keyed_sources(&db, tracks, sources, include_entry, include_full_path)
+        db.read(|db, viewer| {
+            let tracks = Resolved::of(db, track_ids.0)?;
+            let sources = sources(db, &viewer, &tracks, include_entry)?;
+            keyed_sources(db, tracks, sources, include_entry, include_full_path)
+        })
     }
 
     #[harmony(
@@ -128,10 +131,11 @@ impl PlaybackSourcesModule {
         #[context] db: SystemDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
         let include_entry = options.unwrap_or_default().include_entry;
-        let (db, viewer) = db.read().await?;
-        let tracks = Resolved::of(&*db, track_ids.0)?;
-        let sources = sources(&db, &viewer, &tracks, include_entry)?;
-        keyed_sources(&db, tracks, sources, include_entry, false)
+        db.read(|db, viewer| {
+            let tracks = Resolved::of(db, track_ids.0)?;
+            let sources = sources(db, &viewer, &tracks, include_entry)?;
+            keyed_sources(db, tracks, sources, include_entry, false)
+        })
     }
 
     #[harmony(
@@ -164,7 +168,7 @@ impl PlaybackSourcesModule {
 /// The source each of `tracks` the viewer sees plays from, as stored: the first whose file the
 /// viewer sees too, as streaming picks among the files in the viewer's libraries.
 fn sources(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     tracks: &Resolved,
     include_entry: bool,
@@ -189,7 +193,7 @@ fn sources(
 }
 
 fn keyed_sources(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     tracks: Resolved,
     sources: Vec<(DbId, playback_source_service::PlaybackSource)>,
     include_entry: bool,

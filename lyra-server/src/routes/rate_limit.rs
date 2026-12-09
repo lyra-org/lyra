@@ -696,10 +696,11 @@ mod tests {
     async fn initialize_user_runtime()
     -> anyhow::Result<(agdb::DbId, crate::services::auth::Principal)> {
         crate::plugins::testing::init_library_test_state(std::path::PathBuf::from(".")).await?;
-        let user_db_id = {
-            let mut db = crate::services::STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("budget")?)?
-        };
+        let user = lyra_db::fixtures::test_user("budget")?;
+        let user_db_id = crate::services::STATE
+            .db
+            .write(|db| lyra_db::users::create(db, &user))
+            .await?;
         Ok((
             user_db_id,
             crate::services::testing::user_principal(user_db_id).await?,
@@ -830,15 +831,14 @@ mod tests {
     async fn unidentified_credentials_count_against_their_address() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         let (user_db_id, _) = initialize_user_runtime().await?;
-        let expired = {
-            let mut db = crate::services::STATE.db.write().await;
-            let mut session = lyra_db::test_db::test_session(&crate::services::auth::hash_secret(
-                "expired-session",
-            ));
-            session.expires_at_ms = lyra_db::users::now_ms() - 1;
-            lyra_db::users::login(&mut db, user_db_id, &session)?;
-            "expired-session"
-        };
+        let mut session =
+            lyra_db::test_db::test_session(&crate::services::auth::hash_secret("expired-session"));
+        session.expires_at_ms = lyra_db::users::now_ms() - 1;
+        crate::services::STATE
+            .db
+            .write(|db| lyra_db::users::login(db, user_db_id, &session))
+            .await?;
+        let expired = "expired-session";
         let app = budget_app(2);
 
         for token in ["made-up-credential", expired] {

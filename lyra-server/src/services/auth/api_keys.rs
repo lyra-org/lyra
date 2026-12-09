@@ -23,7 +23,7 @@ pub(crate) use lyra_db::api_keys::MAX_NAME_LEN as MAX_API_KEY_NAME_LEN;
 const LAST_USED_DEBOUNCE_MS: i64 = 60_000;
 const LAST_USED_SWEEP_THRESHOLD: usize = 1024;
 
-// Debounce last_used_at_ms writes to avoid grabbing the DB write lock on every
+// Debounce last_used_at_ms writes to avoid taking a write turn on every
 // api-key-authed request. Only the in-memory mutex is taken on steady-state auth.
 fn last_used_cache(
     generation: &crate::services::state::GenerationState,
@@ -82,6 +82,12 @@ pub(crate) enum ApiKeyServiceError {
     BadRequest(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+}
+
+impl From<agdb::DbError> for ApiKeyServiceError {
+    fn from(error: agdb::DbError) -> Self {
+        Self::Internal(error.into())
+    }
 }
 
 type ApiKeyResult<T> = std::result::Result<T, ApiKeyServiceError>;
@@ -143,18 +149,23 @@ pub(crate) async fn create_api_key(
     let key_hash = hash_secret(&key);
     let created_at_ms = lyra_db::users::now_ms();
 
-    let mut db_write = STATE.db.write().await;
-    let user_db_id = principal.require(&db_write).map_err(anyhow::Error::from)?;
-    if lyra_db::api_keys::count_for_user(&db_write, user_db_id)? >= MAX_API_KEYS_PER_USER {
-        return Err(ApiKeyServiceError::BadRequest(format!(
-            "api key limit reached ({MAX_API_KEYS_PER_USER} per user); revoke an existing key first"
-        )));
-    }
+    let api_key = STATE
+        .db
+        .write(|db| -> ApiKeyResult<_> {
+            let user_db_id = principal.require(db).map_err(anyhow::Error::from)?;
+            if lyra_db::api_keys::count_for_user(db, user_db_id)? >= MAX_API_KEYS_PER_USER {
+                return Err(ApiKeyServiceError::BadRequest(format!(
+                    "api key limit reached ({MAX_API_KEYS_PER_USER} per user); revoke an \
+                     existing key first"
+                )));
+            }
 
-    let api_key_id =
-        lyra_db::api_keys::create(&mut db_write, user_db_id, name, &key_hash, created_at_ms)?;
-    let api_key = lyra_db::api_keys::get_by_id(&db_write, api_key_id)?
-        .ok_or_else(|| anyhow::anyhow!("created api key could not be read"))?;
+            let api_key_id =
+                lyra_db::api_keys::create(db, user_db_id, name, &key_hash, created_at_ms)?;
+            Ok(lyra_db::api_keys::get_by_id(db, api_key_id)?
+                .ok_or_else(|| anyhow::anyhow!("created api key could not be read"))?)
+        })
+        .await?;
 
     Ok(CreatedApiKey {
         id: api_key.id,
@@ -168,38 +179,42 @@ pub(crate) async fn create_api_key(
 pub(crate) async fn list_api_keys_for_user(
     principal: &Principal,
 ) -> anyhow::Result<Vec<ApiKeyInfo>> {
-    let db_read = STATE.db.read().await;
-    let user_db_id = principal.require(&db_read)?;
-    Ok(lyra_db::api_keys::list_for_user(&db_read, user_db_id)?
-        .into_iter()
-        .map(to_api_key_info)
-        .collect())
+    STATE.db.read(|db| {
+        let user_db_id = principal.require(db)?;
+        Ok(lyra_db::api_keys::list_for_user(db, user_db_id)?
+            .into_iter()
+            .map(to_api_key_info)
+            .collect())
+    })
 }
 
 pub(crate) async fn revoke_api_key_for_user(
     principal: &Principal,
     id: &str,
 ) -> anyhow::Result<bool> {
-    let mut db_write = STATE.db.write().await;
-    let user_db_id = principal.require(&db_write)?;
-    let Some(api_key) = lyra_db::api_keys::get_by_public_id(&db_write, id)? else {
-        return Ok(false);
-    };
-    let Some(api_key_id) = api_key.db_id.map(Into::into) else {
-        return Ok(false);
-    };
-    if lyra_db::api_keys::get_owner_id(&db_write, api_key_id)? != Some(user_db_id) {
-        return Ok(false);
-    }
-
-    let deleted = lyra_db::api_keys::delete_by_id(&mut db_write, api_key_id)?;
-    if deleted {
+    let deleted = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let user_db_id = principal.require(db)?;
+            let Some(api_key) = lyra_db::api_keys::get_by_public_id(db, id)? else {
+                return Ok(None);
+            };
+            let Some(api_key_id) = api_key.db_id.map(Into::into) else {
+                return Ok(None);
+            };
+            if lyra_db::api_keys::get_owner_id(db, api_key_id)? != Some(user_db_id) {
+                return Ok(None);
+            }
+            Ok(lyra_db::api_keys::delete_by_id(db, api_key_id)?.then_some(api_key_id))
+        })
+        .await?;
+    if let Some(api_key_id) = deleted {
         forget_last_used(api_key_id);
     }
-    Ok(deleted)
+    Ok(deleted.is_some())
 }
 
-/// Resolves the key, its owner and the owner's principal under one guard, so a key can never
+/// Resolves the key, its owner and the owner's principal in one read, so a key can never
 /// authenticate as whoever holds its owner's `DbId` after that owner is deleted.
 pub(crate) async fn resolve_api_key(key: &str) -> anyhow::Result<Option<ResolvedApiKey>> {
     let key = key.trim();
@@ -208,50 +223,58 @@ pub(crate) async fn resolve_api_key(key: &str) -> anyhow::Result<Option<Resolved
     }
 
     let key_hash = hash_secret(key);
-    let db_read = STATE.db.read().await;
-    let Some(api_key) = lyra_db::api_keys::find_by_key_hash(&db_read, &key_hash)? else {
+    let found = STATE.db.read(|db| -> anyhow::Result<_> {
+        let Some(api_key) = lyra_db::api_keys::find_by_key_hash(db, &key_hash)? else {
+            return Ok(None);
+        };
+        let Some(api_key_id) = api_key.db_id.map(Into::into) else {
+            return Ok(None);
+        };
+        let Some(user_db_id) = lyra_db::api_keys::get_owner_id(db, api_key_id)? else {
+            return Ok(None);
+        };
+        let Some(user) = lyra_db::users::get_by_id(db, user_db_id)? else {
+            return Ok(None);
+        };
+        let principal = resolve_principal(db, user_db_id, user);
+        Ok(Some((api_key_id, api_key.name, api_key.id, principal)))
+    })?;
+    let Some((api_key_id, name, public_id, principal)) = found else {
         return Ok(None);
     };
-    let Some(api_key_id) = api_key.db_id.map(Into::into) else {
-        return Ok(None);
-    };
-    let Some(user_db_id) = lyra_db::api_keys::get_owner_id(&db_read, api_key_id)? else {
-        return Ok(None);
-    };
-    let Some(user) = lyra_db::users::get_by_id(&db_read, user_db_id)? else {
-        return Ok(None);
-    };
-    let principal = resolve_principal(&db_read, user_db_id, user);
-    let name = api_key.name;
-    let public_id = api_key.id;
-    drop(db_read);
 
     let now = lyra_db::users::now_ms();
     if should_persist_last_used(api_key_id, now) {
-        let mut db_write = STATE.db.write_outside_catalog().await;
-        // Re-verify under write lock: key may have been revoked between read and write.
-        let fresh_id = match lyra_db::api_keys::find_by_key_hash(&db_write, &key_hash)? {
-            Some(fresh) => fresh.db_id.map(Into::into),
-            None => None,
-        };
-        if fresh_id != Some(api_key_id) {
-            drop(db_write);
-            forget_last_used(api_key_id);
-            return Ok(None);
-        }
-        match lyra_db::api_keys::update_last_used_at(&mut db_write, api_key_id, now) {
-            Ok(()) => {
-                drop(db_write);
-                record_persisted_last_used(api_key_id, now);
+        let mut fresh = None;
+        let persisted = STATE
+            .db
+            .write_outside_catalog(|db| -> anyhow::Result<()> {
+                // Re-verify in the write: key may have been revoked between read and write.
+                let fresh_id = match lyra_db::api_keys::find_by_key_hash(db, &key_hash)? {
+                    Some(fresh) => fresh.db_id.map(Into::into),
+                    None => None,
+                };
+                fresh = Some(fresh_id == Some(api_key_id));
+                if fresh == Some(true) {
+                    lyra_db::api_keys::update_last_used_at(db, api_key_id, now)?;
+                }
+                Ok(())
+            })
+            .await;
+        match fresh {
+            None => persisted?,
+            Some(false) => {
+                forget_last_used(api_key_id);
+                return Ok(None);
             }
-            Err(err) => {
-                drop(db_write);
-                tracing::warn!(
+            Some(true) => match persisted {
+                Ok(()) => record_persisted_last_used(api_key_id, now),
+                Err(err) => tracing::warn!(
                     error = %err,
                     api_key_id = ?api_key_id,
                     "failed to persist api key last_used_at_ms; continuing with successful auth",
-                );
-            }
+                ),
+            },
         }
     }
 
@@ -275,15 +298,20 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         initialize_api_key_test_runtime().await?;
 
-        let alice_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("alice")?)?
-        };
+        let alice_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("alice")?)
+            })
+            .await?;
         let stale_alice = crate::services::testing::user_principal(alice_db_id).await?;
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::test_db::recycle_user(&mut db, alice_db_id, "bob")?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::test_db::recycle_user(db, alice_db_id, "bob")?;
+                Ok(())
+            })
+            .await?;
         let bob = crate::services::testing::user_principal(alice_db_id).await?;
         let bob_key = create_api_key(&bob, "bob laptop").await?;
 
@@ -315,10 +343,12 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         initialize_api_key_test_runtime().await?;
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("alice")?)?
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("alice")?)
+            })
+            .await?;
         let principal = crate::services::testing::user_principal(user_db_id).await?;
 
         let long_name: String = "x".repeat(MAX_API_KEY_NAME_LEN + 1);
@@ -343,10 +373,12 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         initialize_api_key_test_runtime().await?;
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("alice")?)?
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("alice")?)
+            })
+            .await?;
         let principal = crate::services::testing::user_principal(user_db_id).await?;
 
         for i in 0..MAX_API_KEYS_PER_USER {
@@ -369,10 +401,12 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         initialize_api_key_test_runtime().await?;
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("alice")?)?
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("alice")?)
+            })
+            .await?;
         let principal = crate::services::testing::user_principal(user_db_id).await?;
         let created = create_api_key(&principal, "laptop").await?;
 
@@ -392,10 +426,12 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         initialize_api_key_test_runtime().await?;
 
-        let user_db_id = {
-            let mut db = STATE.db.write().await;
-            lyra_db::users::create(&mut db, &lyra_db::fixtures::test_user("alice")?)?
-        };
+        let user_db_id = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::users::create(db, &lyra_db::fixtures::test_user("alice")?)
+            })
+            .await?;
         let principal = crate::services::testing::user_principal(user_db_id).await?;
         let created = create_api_key(&principal, "laptop").await?;
 
@@ -406,16 +442,19 @@ mod tests {
             .last_used_at_ms
             .expect("first resolve should persist last_used_at_ms");
 
-        {
-            let mut db = STATE.db.write().await;
-            let api_key = lyra_db::api_keys::get_by_public_id(&db, &created.id)?
-                .ok_or_else(|| anyhow::anyhow!("api key should exist"))?;
-            let api_key_db_id: DbId = api_key
-                .db_id
-                .ok_or_else(|| anyhow::anyhow!("persisted api key has db_id"))?
-                .into();
-            lyra_db::api_keys::update_last_used_at(&mut db, api_key_db_id, first_bump - 1)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let api_key = lyra_db::api_keys::get_by_public_id(db, &created.id)?
+                    .ok_or_else(|| anyhow::anyhow!("api key should exist"))?;
+                let api_key_db_id: DbId = api_key
+                    .db_id
+                    .ok_or_else(|| anyhow::anyhow!("persisted api key has db_id"))?
+                    .into();
+                lyra_db::api_keys::update_last_used_at(db, api_key_db_id, first_bump - 1)?;
+                Ok(())
+            })
+            .await?;
 
         resolve_api_key(&created.key)
             .await?

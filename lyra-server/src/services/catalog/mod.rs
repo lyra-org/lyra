@@ -6,6 +6,8 @@
 //! Catalog queries: every catalog entity is filtered, sorted and paged by [`pipeline`] over the
 //! catalog [`index`].
 
+use lyra_db::DbAccess;
+
 pub(crate) mod artists;
 #[cfg(all(test, feature = "nightly"))]
 pub(crate) mod benches;
@@ -26,10 +28,7 @@ use std::{
     collections::HashMap,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::CreditType;
 
 use crate::services::auth::{
@@ -85,7 +84,7 @@ impl<T> std::ops::Deref for Listed<T> {
 pub(crate) struct Availability(std::sync::Arc<Snapshot>);
 
 impl Availability {
-    pub(crate) fn of(db: &DbAny) -> anyhow::Result<Self> {
+    pub(crate) fn of(db: &impl DbAccess) -> anyhow::Result<Self> {
         Ok(Self(index::snapshot(db)?))
     }
 
@@ -110,7 +109,7 @@ impl Availability {
 /// Each of `ids` found in `found`, in order, with its availability as `available` reads it from
 /// the current snapshot.
 pub(crate) fn listed<T>(
-    db: &DbAny,
+    db: &impl DbAccess,
     ids: &[DbId],
     mut found: HashMap<DbId, T>,
     available: impl Fn(&Snapshot, DbId) -> bool,
@@ -130,7 +129,7 @@ pub(crate) fn listed<T>(
 /// Each group of `groups` with its items' availability, as `available` reads it from the current
 /// snapshot by each item's id.
 pub(crate) fn listed_groups<T>(
-    db: &DbAny,
+    db: &impl DbAccess,
     groups: HashMap<DbId, Vec<T>>,
     id_of: impl Fn(&T) -> Option<DbId>,
     available: impl Fn(&Snapshot, DbId) -> bool,
@@ -164,7 +163,7 @@ pub(crate) enum Viewer {
 }
 
 impl Viewer {
-    /// A viewer for `principal`, verified under the caller's guard.
+    /// A viewer for `principal`, verified in the caller's read or write.
     pub(crate) fn user(
         db: &impl lyra_db::DbAccess,
         principal: Principal,
@@ -268,7 +267,7 @@ impl Viewer {
 
     /// Whether the viewer can see `node_db_id`, by the rule for its type. A missing node is
     /// unseen; a graph search from it would fail.
-    pub(crate) fn sees(&self, db: &DbAny, node_db_id: DbId) -> anyhow::Result<bool> {
+    pub(crate) fn sees(&self, db: &impl DbAccess, node_db_id: DbId) -> anyhow::Result<bool> {
         match lyra_db::graph::element_kind(db, node_db_id)?.as_deref() {
             None => Ok(false),
             Some("Artist") => self.sees_artist(db, node_db_id),
@@ -286,7 +285,7 @@ impl Viewer {
     /// The nodes of `node_db_ids` the viewer can see, in order.
     pub(crate) fn visible(
         &self,
-        db: &DbAny,
+        db: &impl DbAccess,
         node_db_ids: impl IntoIterator<Item = DbId>,
     ) -> anyhow::Result<Vec<DbId>> {
         let mut visible = Vec::new();
@@ -614,7 +613,7 @@ pub(crate) fn ratings_column<'a>(
 ) -> Result<Column<'a>, CatalogError> {
     let user = cx.viewer.user_db_id("rating sort keys")?;
     let ids = slots.iter().map(|slot| table.id(*slot)).collect::<Vec<_>>();
-    let ratings = lyra_db::ratings::values_for_targets(cx.db, user, &ids)?
+    let ratings = lyra_db::ratings::values_for_targets(&cx.db, user, &ids)?
         .into_iter()
         .filter_map(|(id, edge)| {
             let value = if rated_at {
@@ -641,7 +640,7 @@ pub(crate) fn favorited_at_column<'a>(
     let favorited = if slots.is_empty() {
         std::collections::HashMap::new()
     } else {
-        lyra_db::favorites::first_favorited_at(cx.db, user, kind)?
+        lyra_db::favorites::first_favorited_at(&cx.db, user, kind)?
             .into_iter()
             .filter_map(|(id, ms)| Some((table.slot(id)?, u64::try_from(ms).ok()?)))
             .collect()

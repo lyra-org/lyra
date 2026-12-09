@@ -3,10 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 
 use super::{
     catalog::{
@@ -42,9 +41,9 @@ pub(crate) struct TrackDetails {
 }
 
 /// The details of `tracks`, with the includes the viewer sees. They read the catalog index, so the
-/// caller must not hold a catalog write guard.
+/// caller must not call it from a write that already wrote.
 pub(crate) fn list_details_for_tracks(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     includes: TrackIncludes,
     tracks: Vec<Track>,
@@ -100,7 +99,7 @@ pub(crate) fn list_details_for_tracks(
 }
 
 pub(crate) fn get_details(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     track_db_id: DbId,
     includes: TrackIncludes,

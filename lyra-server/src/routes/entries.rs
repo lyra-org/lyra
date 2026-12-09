@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 #[cfg(feature = "docgen")]
 use aide::transform::TransformOperation;
 use axum::{
@@ -76,7 +78,7 @@ fn parse_inc(inc: Option<Vec<String>>) -> Result<EntryIncludes, AppError> {
 }
 
 fn detail_to_entry_response(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     detail: EntryDetails,
     include_full_path: bool,
 ) -> anyhow::Result<EntryResponse> {
@@ -107,13 +109,15 @@ async fn get_entries(
     let include_full_path =
         lyra_db::roles::has_permission(&principal.permissions, Permission::ManageLibraries);
     let include = parse_inc(query.inc)?;
-    let db = &*STATE.db.read().await;
-    let viewer = Viewer::user(db, principal)?;
-    let details = list_details(db, &viewer, include)?;
-    let mut response = Vec::with_capacity(details.len());
-    for detail in details {
-        response.push(detail_to_entry_response(db, detail, include_full_path)?);
-    }
+    let response = STATE.db.read(|db| -> Result<_, AppError> {
+        let viewer = Viewer::user(db, principal)?;
+        let details = list_details(db, &viewer, include)?;
+        let mut response = Vec::with_capacity(details.len());
+        for detail in details {
+            response.push(detail_to_entry_response(db, detail, include_full_path)?);
+        }
+        Ok(response)
+    })?;
     Ok(Json(response))
 }
 
@@ -126,14 +130,12 @@ async fn get_entry(
     let include_full_path =
         lyra_db::roles::has_permission(&principal.permissions, Permission::ManageLibraries);
     let include = parse_inc(query.inc)?;
-    let db = &*STATE.db.read().await;
-    let viewer = Viewer::user(db, principal)?;
-    let detail = get_details(db, &viewer, &id, include)?;
-    Ok(Json(detail_to_entry_response(
-        db,
-        detail,
-        include_full_path,
-    )?))
+    let response = STATE.db.read(|db| -> Result<_, AppError> {
+        let viewer = Viewer::user(db, principal)?;
+        let detail = get_details(db, &viewer, &id, include)?;
+        Ok(detail_to_entry_response(db, detail, include_full_path)?)
+    })?;
+    Ok(Json(response))
 }
 
 #[cfg(feature = "docgen")]

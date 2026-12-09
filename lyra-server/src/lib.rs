@@ -158,16 +158,16 @@ async fn run_server(build: BuildInfo, capture: Option<CaptureArgs>) -> Result<()
         &plugins_dir,
         "plugins directory (LYRA_PLUGINS_DIR)",
     )?;
-    let mut created =
+    let created =
         lyra_db::create(&loaded.boot.db).map_err(config::storage::explain_db_open_error)?;
-    plugins::repositories::seed_default(
-        created
-            .unshared_mut()
-            .ok_or_else(|| anyhow::anyhow!("database was shared before it was seeded"))?,
-    )?;
+    created
+        .db
+        .try_writer()
+        .ok_or_else(|| anyhow::anyhow!("database was shared before it was seeded"))?
+        .write(|db| plugins::repositories::seed_default(db))?;
     let default_server_name = server_settings::default_server_name(&config::host_name());
     let resolved = services::state::resolve_settings(
-        &mut created,
+        &created,
         &loaded.boot.data_dir,
         &default_server_name,
         library,
@@ -241,12 +241,14 @@ async fn serve(
         Some(services::maintenance::spawn(db.clone()))
     };
     services::auth::ensure_default_user(&config).await?;
-    {
-        let mut db_write = services::STATE.db.write().await;
-        lyra_db::server::ensure(&mut db_write)?;
-        // What a previous run, or a migration, listed and didn't get to.
-        services::covers::discard_listed_cover_files(&*db_write);
-    }
+    services::STATE
+        .db
+        .write(|db| lyra_db::server::ensure(db))
+        .await?;
+    // What a previous run, or a migration, listed and didn't get to.
+    services::STATE
+        .db
+        .read(|db| services::covers::discard_listed_cover_files(db));
 
     let plugin_runtime = plugin_bootstrap::initialize_harmony().await?;
 
@@ -519,7 +521,7 @@ fn open_cli_db_at(
 async fn run_db_optimize() -> Result<()> {
     let _tracing_guard = init_tracing();
     let CliDb {
-        mut db,
+        db,
         path: db_path,
         _lock,
     } = open_cli_db("db optimize", "optimize")?;
@@ -631,7 +633,7 @@ mod tests {
     fn cli_refuses_a_database_that_is_not_current() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let config = cli_config(dir.path());
-        let mut db =
+        let db =
             lyra_db::bootstrap::open_locked(&config, lyra_db::process_lock::LockMode::Blocking)?.db;
         db.exec_mut(
             agdb::QueryBuilder::insert()

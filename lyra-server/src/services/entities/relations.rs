@@ -3,15 +3,14 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::collections::{
     HashMap,
     HashSet,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use lyra_metadata::LookupHints;
 
 use lyra_db::{
@@ -73,7 +72,7 @@ pub(crate) fn sort_album_tracks(tracks: &mut [Track]) {
 }
 
 pub(crate) fn release_tracks_by_release(
-    db: &DbAny,
+    db: &impl DbAccess,
     release_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<Track>>> {
     let mut tracks_by_release = lyra_db::tracks::get_direct_many(db, release_ids)?;
@@ -83,14 +82,14 @@ pub(crate) fn release_tracks_by_release(
     Ok(tracks_by_release)
 }
 
-pub(crate) fn release_tracks(db: &DbAny, release_id: DbId) -> anyhow::Result<Vec<Track>> {
+pub(crate) fn release_tracks(db: &impl DbAccess, release_id: DbId) -> anyhow::Result<Vec<Track>> {
     Ok(release_tracks_by_release(db, &[release_id])?
         .remove(&release_id)
         .unwrap_or_default())
 }
 
 pub(crate) fn track_releases_by_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<Release>>> {
     lyra_db::releases::get_by_tracks(db, track_ids)
@@ -98,9 +97,9 @@ pub(crate) fn track_releases_by_track(
 
 /// The releases holding each of `track_ids` that the viewer sees, in name order, keyed by every
 /// id given: a track the viewer doesn't see, or that is on no release it sees, maps to none. It
-/// reads the catalog index, so the caller must not hold a catalog write guard.
+/// reads the catalog index, so the caller must not call it from a write that already wrote.
 pub(crate) fn visible_releases_by_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &crate::services::catalog::Viewer,
     track_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<Release>>> {
@@ -120,21 +119,21 @@ pub(crate) fn visible_releases_by_track(
 }
 
 pub(crate) fn release_credited_artists_by_release(
-    db: &DbAny,
+    db: &impl DbAccess,
     release_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<ResolvedCreditedArtist>>> {
     resolve_release_credited_artists_map(db, release_ids)
 }
 
 pub(crate) fn raw_artists_by_owner(
-    db: &DbAny,
+    db: &impl DbAccess,
     owner_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<Artist>>> {
     lyra_db::artists::get_many_by_owner(db, owner_ids)
 }
 
 pub(crate) fn track_artists_by_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_ids: &[DbId],
     releases_by_track: Option<&HashMap<DbId, Vec<Release>>>,
     artists_by_release: Option<&HashMap<DbId, Vec<Artist>>>,
@@ -148,7 +147,7 @@ pub(crate) fn track_artists_by_track(
 }
 
 pub(crate) fn track_artists_for_release(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_ids: &[DbId],
     release_id: DbId,
     artists_by_release: Option<&HashMap<DbId, Vec<Artist>>>,
@@ -162,7 +161,7 @@ pub(crate) fn track_artists_for_release(
 }
 
 pub(crate) fn track_credited_artists_by_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_ids: &[DbId],
     releases_by_track: Option<&HashMap<DbId, Vec<Release>>>,
     credited_artists_by_release: Option<&HashMap<DbId, Vec<ResolvedCreditedArtist>>>,
@@ -179,9 +178,9 @@ pub(crate) fn track_credited_artists_by_track(
 
 /// The credited artists of each track; a track without credits of its own inherits those of the
 /// releases holding it that the viewer sees, from `releases_by_track` when given, else read from
-/// the catalog index, so the caller must not hold a catalog write guard.
+/// the catalog index, so the caller must not call it from a write that already wrote.
 pub(crate) fn visible_track_credited_artists_by_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &crate::services::catalog::Viewer,
     track_ids: &[DbId],
     releases_by_track: Option<&HashMap<DbId, Vec<Release>>>,
@@ -195,12 +194,12 @@ pub(crate) fn visible_track_credited_artists_by_track(
     resolve_track_credited_artists_with_context(db, track_ids, &ctx)
 }
 
-pub(crate) fn track_entries(db: &DbAny, track_id: DbId) -> anyhow::Result<Vec<Entry>> {
+pub(crate) fn track_entries(db: &impl DbAccess, track_id: DbId) -> anyhow::Result<Vec<Entry>> {
     lyra_db::entries::get_by_track(db, track_id)
 }
 
 pub(crate) fn entries_by_track(
-    db: &DbAny,
+    db: &impl DbAccess,
     track_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<Entry>>> {
     let unique_track_ids = dedupe_db_ids(track_ids);
@@ -218,7 +217,7 @@ pub(crate) fn entries_by_track(
 }
 
 pub(crate) fn unique_entries_for_tracks(
-    db: &DbAny,
+    db: &impl DbAccess,
     tracks: &[Track],
 ) -> anyhow::Result<Vec<Entry>> {
     let track_ids = db_ids_from_tracks(tracks);
@@ -264,7 +263,7 @@ pub(crate) fn lookup_hints_for_entries(
 }
 
 pub(crate) fn external_id_rows_by_entity(
-    db: &DbAny,
+    db: &impl DbAccess,
     entity_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<ExternalId>>> {
     let mut external_ids = HashMap::new();
@@ -278,7 +277,7 @@ pub(crate) fn external_id_rows_by_entity(
 }
 
 fn crediting_owner_ids_by_artist(
-    db: &DbAny,
+    db: &impl DbAccess,
     artist_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<DbId>>> {
     dedupe_db_ids(artist_ids)
@@ -293,7 +292,7 @@ fn crediting_owner_ids_by_artist(
 }
 
 pub(crate) fn artist_owned_entities_by_artist(
-    db: &DbAny,
+    db: &impl DbAccess,
     artist_ids: &[DbId],
     include_releases: bool,
     include_tracks: bool,
@@ -361,14 +360,14 @@ pub(crate) fn artist_owned_entities_by_artist(
 }
 
 pub(crate) fn artist_releases_by_artist(
-    db: &DbAny,
+    db: &impl DbAccess,
     artist_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<Release>>> {
     Ok(artist_owned_entities_by_artist(db, artist_ids, true, false)?.releases_by_artist)
 }
 
 pub(crate) fn artist_tracks_by_artist(
-    db: &DbAny,
+    db: &impl DbAccess,
     artist_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<Track>>> {
     Ok(artist_owned_entities_by_artist(db, artist_ids, false, true)?.tracks_by_artist)

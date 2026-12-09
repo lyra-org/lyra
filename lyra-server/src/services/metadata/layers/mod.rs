@@ -3,6 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 pub(crate) mod json;
 
 use std::collections::{
@@ -14,11 +19,7 @@ use std::time::{
     UNIX_EPOCH,
 };
 
-use agdb::{
-    DbAny,
-    DbAnyTransactionMut,
-    DbId,
-};
+use agdb::DbId;
 
 use crate::services::EntityType;
 use lyra_db::{
@@ -115,22 +116,18 @@ impl LocalLayer {
         }
     }
 
-    pub(crate) fn save(
-        self,
-        db: &mut DbAnyTransactionMut<'_>,
-        node_id: DbId,
-    ) -> anyhow::Result<()> {
+    pub(crate) fn save(self, db: &mut impl DbAccessMut, node_id: DbId) -> anyhow::Result<()> {
         let fields = resolve_inputs(db, self.fields)?;
         let layer = MetadataLayer::new(LOCAL_SOURCE_ID, fields, now_ms())
             .with_relations(self.relations)
             .with_credits(self.credits);
-        lyra_db::metadata::layers::upsert_inside_tx(db, node_id, &layer)?;
-        super::merging::apply_merged_metadata_to_entity_inside_tx(db, node_id)
+        lyra_db::metadata::layers::upsert(db, node_id, &layer)?;
+        super::merging::apply_merged_metadata_to_entity(db, node_id)
     }
 }
 
 /// Checks that the entity holds every field a provider supplies.
-fn ensure_supported(db: &DbAny, node_id: DbId, fields: &FieldInputs) -> anyhow::Result<()> {
+fn ensure_supported(db: &impl DbAccess, node_id: DbId, fields: &FieldInputs) -> anyhow::Result<()> {
     let entity_type = lyra_db::entities::metadata_entity_type(db, node_id)?
         .ok_or_else(|| anyhow::anyhow!("Entity not found: {}", node_id.0))?;
     for &field in fields.keys() {
@@ -153,7 +150,7 @@ pub(super) fn now_ms() -> u64 {
 /// The type the scanned files give an artist: its identity evidence, which
 /// providers must agree with.
 pub(crate) fn scanned_artist_type(
-    db: &DbAny,
+    db: &impl DbAccess,
     artist_id: DbId,
 ) -> anyhow::Result<Option<ArtistType>> {
     let Some(local_layer) = lyra_db::metadata::layers::get_for_entity(db, artist_id)?
@@ -168,7 +165,7 @@ pub(crate) fn scanned_artist_type(
 /// Whether a provider names a different type than the scanned files; its own
 /// earlier type and manual edits do not conflict.
 fn artist_type_conflicts_with_layer(
-    db: &DbAny,
+    db: &impl DbAccess,
     node_id: DbId,
     fields: &FieldInputs,
     provider_id: &str,
@@ -211,7 +208,7 @@ pub(crate) struct CustomFieldChanges {
 }
 
 fn save_provider_custom_fields(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     provider_id: &str,
     changes: &CustomFieldChanges,
@@ -249,7 +246,7 @@ fn save_provider_custom_fields(
 }
 
 pub(crate) fn save_provider_layer(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     provider_id: &str,
     values: &ProviderValues,
@@ -271,7 +268,7 @@ pub(crate) fn save_provider_layer(
 /// what they leave out falls through to the other layers, and values that
 /// supply nothing remove the layer.
 pub(crate) fn replace_provider_layer(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     provider_id: &str,
     values: &ProviderValues,
@@ -298,7 +295,7 @@ enum LayerWrite {
 }
 
 fn write_provider_layer(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     provider_id: &str,
     values: &ProviderValues,
@@ -315,38 +312,31 @@ fn write_provider_layer(
         || !values.credits.is_empty()
         || (!artist_type_conflict && !values.fields.is_empty());
     if has_content {
-        // One transaction, so a failed apply also undoes the save that an
-        // identical later save would skip as unchanged.
-        db.transaction_mut(|t| -> anyhow::Result<()> {
-            // A conflicting artist type keeps the source's stored fields, but
-            // its relations still save. Layers save while locked; only
-            // application is suppressed.
-            let fields = if artist_type_conflict {
-                lyra_db::metadata::layers::get_for_entity(t, node_id)?
-                    .into_iter()
-                    .find(|stored| stored.source_id == provider_id)
-                    .map(|stored| stored.fields)
-                    .unwrap_or_default()
-            } else {
-                resolve_inputs(t, values.fields.clone())?
-            };
-            let layer = MetadataLayer::new(provider_id, fields, now_ms())
-                .with_relations(values.relations.clone())
-                .with_credits(values.credits.clone());
-            let changed = match write {
-                LayerWrite::Update => {
-                    lyra_db::metadata::layers::upsert_inside_tx(t, node_id, &layer)?
-                }
-                LayerWrite::Replace => {
-                    lyra_db::metadata::layers::replace_inside_tx(t, node_id, &layer)?;
-                    true
-                }
-            };
-            if changed {
-                super::merging::apply_merged_metadata_to_entity_inside_tx(t, node_id)?;
+        // A conflicting artist type keeps the source's stored fields, but
+        // its relations still save. Layers save while locked; only
+        // application is suppressed.
+        let fields = if artist_type_conflict {
+            lyra_db::metadata::layers::get_for_entity(db, node_id)?
+                .into_iter()
+                .find(|stored| stored.source_id == provider_id)
+                .map(|stored| stored.fields)
+                .unwrap_or_default()
+        } else {
+            resolve_inputs(db, values.fields.clone())?
+        };
+        let layer = MetadataLayer::new(provider_id, fields, now_ms())
+            .with_relations(values.relations.clone())
+            .with_credits(values.credits.clone());
+        let changed = match write {
+            LayerWrite::Update => lyra_db::metadata::layers::upsert(db, node_id, &layer)?,
+            LayerWrite::Replace => {
+                lyra_db::metadata::layers::replace(db, node_id, &layer)?;
+                true
             }
-            Ok(())
-        })?;
+        };
+        if changed {
+            super::merging::apply_merged_metadata_to_entity(db, node_id)?;
+        }
     }
 
     save_provider_custom_fields(db, node_id, provider_id, custom_fields)?;
@@ -410,7 +400,7 @@ pub(crate) enum EnsureArtistError {
 /// name, creating one when neither matches, and saves the provider's layer on
 /// it.
 pub(crate) fn ensure_provider_artist(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     provider_id: &str,
     artist: ProviderArtist,
 ) -> Result<DbId, EnsureArtistError> {
@@ -424,21 +414,22 @@ pub(crate) fn ensure_provider_artist(
     } = artist;
     // Scanned names are NFC, so a provider's spelling matches them only as NFC.
     let artist_name = artist_name.map(|name| lyra_metadata::normalize_unicode_nfc(&name));
-    let scanned_type_conflicts = |db: &DbAny, artist_id: DbId| -> anyhow::Result<_> {
-        Ok(match (scanned_artist_type(db, artist_id)?, artist_type) {
-            (Some(scanned_type), Some(incoming_type)) if scanned_type != incoming_type => {
-                Some((scanned_type, incoming_type))
-            }
-            _ => None,
-        })
-    };
+    let scanned_type_conflicts =
+        |db: &dyn lyra_db::DbAccess, artist_id: DbId| -> anyhow::Result<_> {
+            Ok(match (scanned_artist_type(&db, artist_id)?, artist_type) {
+                (Some(scanned_type), Some(incoming_type)) if scanned_type != incoming_type => {
+                    Some((scanned_type, incoming_type))
+                }
+                _ => None,
+            })
+        };
 
     let mut resolved_artist_id = None;
     if let Some(owner_id) =
         lyra_db::external_ids::get_owner(db, provider_id, &id_type, &id_value, Some("Artist"))?
         && lyra_db::artists::get_by_id(db, owner_id)?.is_some()
     {
-        if let Some((scanned_type, incoming_type)) = scanned_type_conflicts(db, owner_id)? {
+        if let Some((scanned_type, incoming_type)) = scanned_type_conflicts(&*db, owner_id)? {
             return Err(EnsureArtistError::ScannedTypeConflict {
                 id_type,
                 id_value,
@@ -459,7 +450,7 @@ pub(crate) fn ensure_provider_artist(
         candidates.sort_by_key(|id| id.0);
 
         for candidate_id in candidates {
-            if scanned_type_conflicts(db, candidate_id)?.is_some() {
+            if scanned_type_conflicts(&*db, candidate_id)?.is_some() {
                 continue;
             }
 
@@ -531,7 +522,7 @@ pub(crate) fn ensure_provider_artist(
 /// release failing to match says nothing about them: an artist keeps its layer
 /// and any ID the provider already set.
 pub(crate) fn mark_unmatched(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     provider_id: &str,
     entity_type: EntityType,
@@ -566,24 +557,22 @@ pub(crate) fn mark_unmatched(
 /// layer and custom fields, and re-applies what the other layers resolve to.
 /// External IDs are left to the caller.
 pub(crate) fn clear_provider_layer(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     provider_id: &str,
 ) -> anyhow::Result<()> {
-    db.transaction_mut(|t| -> anyhow::Result<()> {
-        let removed_layer = lyra_db::metadata::layers::remove_inside_tx(t, node_id, provider_id)?;
-        let mut removed_custom_fields = false;
-        for row in lyra_db::metadata::custom_fields::get_for_entity(t, node_id)? {
-            if row.provider_id == provider_id {
-                removed_custom_fields |=
-                    lyra_db::metadata::custom_fields::remove(t, node_id, provider_id, row.version)?;
-            }
+    let removed_layer = lyra_db::metadata::layers::remove(db, node_id, provider_id)?;
+    let mut removed_custom_fields = false;
+    for row in lyra_db::metadata::custom_fields::get_for_entity(db, node_id)? {
+        if row.provider_id == provider_id {
+            removed_custom_fields |=
+                lyra_db::metadata::custom_fields::remove(db, node_id, provider_id, row.version)?;
         }
-        if removed_layer || removed_custom_fields {
-            super::merging::apply_merged_metadata_to_entity_inside_tx(t, node_id)?;
-        }
-        Ok(())
-    })
+    }
+    if removed_layer || removed_custom_fields {
+        super::merging::apply_merged_metadata_to_entity(db, node_id)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -591,6 +580,7 @@ mod replace_tests;
 
 #[cfg(test)]
 mod tests {
+    use agdb::DbAny;
     use std::collections::HashMap;
 
     use serde_json::json;
@@ -603,7 +593,7 @@ mod tests {
     };
     use lyra_db::test_db::new_test_db;
 
-    fn ensured(db: &mut DbAny, id_value: &str, name: &str) -> anyhow::Result<DbId> {
+    fn ensured(db: &mut impl DbAccessMut, id_value: &str, name: &str) -> anyhow::Result<DbId> {
         Ok(ensure_provider_artist(
             db,
             "provider",
@@ -869,17 +859,19 @@ mod tests {
                 .query(),
         )?;
         let save = |db: &mut DbAny| {
-            save_provider_layer(
-                db,
-                release_id,
-                "provider",
-                &ProviderValues {
-                    fields: inputs_from_json(json!({"release_title": "Title"})),
-                    ..Default::default()
-                },
-                &HashMap::new(),
-                &CustomFieldChanges::default(),
-            )
+            db.transaction_mut(|t| {
+                save_provider_layer(
+                    t,
+                    release_id,
+                    "provider",
+                    &ProviderValues {
+                        fields: inputs_from_json(json!({"release_title": "Title"})),
+                        ..Default::default()
+                    },
+                    &HashMap::new(),
+                    &CustomFieldChanges::default(),
+                )
+            })
         };
 
         assert!(save(&mut db).is_err());
@@ -953,7 +945,7 @@ mod tests {
     }
 
     fn save_typed_provider_layer(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         artist_id: DbId,
         artist_type: &str,
         provider_artist_id: &str,
@@ -971,14 +963,14 @@ mod tests {
         )
     }
 
-    fn provider_artist_id(db: &DbAny, artist_id: DbId) -> anyhow::Result<Option<String>> {
+    fn provider_artist_id(db: &impl DbAccess, artist_id: DbId) -> anyhow::Result<Option<String>> {
         Ok(
             lyra_db::external_ids::get(db, artist_id, "provider", "artist_id")?
                 .map(|id| id.id_value),
         )
     }
 
-    fn insert_provider(db: &mut DbAny) -> anyhow::Result<()> {
+    fn insert_provider(db: &mut impl DbAccessMut) -> anyhow::Result<()> {
         lyra_db::providers::upsert(
             db,
             &lyra_db::ProviderConfig {
@@ -1069,7 +1061,11 @@ mod tests {
         Ok(())
     }
 
-    fn musicbrainz_id(db: &DbAny, node_id: DbId, id_type: &str) -> anyhow::Result<Option<String>> {
+    fn musicbrainz_id(
+        db: &impl DbAccess,
+        node_id: DbId,
+        id_type: &str,
+    ) -> anyhow::Result<Option<String>> {
         Ok(lyra_db::external_ids::get(db, node_id, "musicbrainz", id_type)?.map(|id| id.id_value))
     }
 

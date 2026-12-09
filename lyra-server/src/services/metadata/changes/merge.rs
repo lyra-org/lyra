@@ -5,16 +5,15 @@
 
 //! Merging duplicate artists, releases, tracks, genres and labels by hand.
 
+use lyra_db::DbAccessMut;
+
 use std::collections::{
     BTreeMap,
     BTreeSet,
     HashSet,
 };
 
-use agdb::{
-    DbAnyTransactionMut,
-    DbId,
-};
+use agdb::DbId;
 use anyhow::Context;
 use lyra_db::{
     DbAccess,
@@ -58,7 +57,7 @@ use crate::services::metadata::{
     merge_journal::Merge,
     merging::{
         LayerKeys,
-        apply_merged_metadata_to_entity_inside_tx,
+        apply_merged_metadata_to_entity,
     },
 };
 
@@ -284,7 +283,7 @@ pub(super) fn preview(
 /// Merges each of `loser_ids` into `winner_id`: what is attached to them moves to the winner,
 /// their names and differing external IDs keep finding it, and they are gone.
 pub(super) fn apply(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     context: &ChangeContext,
     winner_id: &str,
     loser_ids: &[String],
@@ -418,7 +417,7 @@ fn manual_fills(db: &impl DbAccess, targets: &Targets) -> anyhow::Result<Vec<Man
 /// Merges `loser` into `winner`, a release's tracks combining as a user's merge plans them
 /// without unique track IDs.
 pub(crate) fn merge_into(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     kind: MergeKind,
     winner: DbId,
     loser: DbId,
@@ -426,7 +425,7 @@ pub(crate) fn merge_into(
     match kind {
         MergeKind::Artist => {
             migrate_metadata(t, winner, loser)?;
-            lyra_db::external_ids::absorb_inside_tx(t, winner, loser)?;
+            lyra_db::external_ids::absorb(t, winner, loser)?;
             merge_artist_into(t, winner, loser).map(|merge| vec![merge])
         }
         MergeKind::Release => merge_release(t, winner, loser, &HashSet::new()),
@@ -444,7 +443,7 @@ pub(crate) fn merge_into(
 
 /// Merges the release `loser` into `winner`, its tracks combining as a user's merge plans them.
 fn merge_release(
-    t: &mut DbAnyTransactionMut<'_>,
+    t: &mut impl DbAccessMut,
     winner: DbId,
     loser: DbId,
     unique_track_ids: &HashSet<(String, String)>,
@@ -462,7 +461,7 @@ fn merge_release(
 }
 
 /// The entities whose stored values name `loser`, by a layer or as `linked`.
-fn owners(t: &DbAnyTransactionMut<'_>, loser: DbId, linked: &[DbId]) -> anyhow::Result<Vec<DbId>> {
+fn owners(t: &impl DbAccess, loser: DbId, linked: &[DbId]) -> anyhow::Result<Vec<DbId>> {
     let mut owners = edges::referencing_owners(t, loser)?;
     for &release in linked {
         if !owners.contains(&release) {
@@ -472,16 +471,12 @@ fn owners(t: &DbAnyTransactionMut<'_>, loser: DbId, linked: &[DbId]) -> anyhow::
     Ok(owners)
 }
 
-fn release_locked(t: &DbAnyTransactionMut<'_>, release: DbId) -> anyhow::Result<bool> {
+fn release_locked(t: &impl DbAccess, release: DbId) -> anyhow::Result<bool> {
     Ok(lyra_db::releases::get_by_id(t, release)?
         .is_some_and(|release| release.locked.unwrap_or(false)))
 }
 
-fn merge_genre_into(
-    t: &mut DbAnyTransactionMut<'_>,
-    winner: DbId,
-    loser: DbId,
-) -> anyhow::Result<()> {
+fn merge_genre_into(t: &mut impl DbAccessMut, winner: DbId, loser: DbId) -> anyhow::Result<()> {
     let linked = lyra_db::genres::get_releases(t, loser)?;
     let owners = owners(t, loser, &linked)?;
     edges::retarget_genre(t, winner, loser)?;
@@ -493,24 +488,20 @@ fn merge_genre_into(
         }
     }
     for owner in owners {
-        apply_merged_metadata_to_entity_inside_tx(t, owner)?;
+        apply_merged_metadata_to_entity(t, owner)?;
     }
     lyra_db::genres::absorb_relatives(t, winner, loser)?;
-    lyra_db::external_ids::absorb_inside_tx(t, winner, loser)?;
+    lyra_db::external_ids::absorb(t, winner, loser)?;
     lyra_db::genres::absorb_aliases(t, winner, loser)?;
-    lyra_db::genres::remove_inside_tx(t, loser)
+    lyra_db::genres::remove(t, loser)
 }
 
-fn merge_label_into(
-    t: &mut DbAnyTransactionMut<'_>,
-    winner: DbId,
-    loser: DbId,
-) -> anyhow::Result<()> {
+fn merge_label_into(t: &mut impl DbAccessMut, winner: DbId, loser: DbId) -> anyhow::Result<()> {
     let linked = lyra_db::labels::get_releases(t, loser)?;
     let owners = owners(t, loser, &linked)?;
     edges::retarget_label(t, winner, loser)?;
     // The apply below can collect the loser with its last link, so what it holds moves first.
-    lyra_db::external_ids::absorb_inside_tx(t, winner, loser)?;
+    lyra_db::external_ids::absorb(t, winner, loser)?;
     lyra_db::labels::absorb_aliases(t, winner, loser)?;
     lyra_db::playbacks::retarget_sources(t, loser, winner)?;
     for &release in &linked {
@@ -519,7 +510,7 @@ fn merge_label_into(
         }
     }
     for owner in owners {
-        apply_merged_metadata_to_entity_inside_tx(t, owner)?;
+        apply_merged_metadata_to_entity(t, owner)?;
     }
     lyra_db::labels::collect_unreferenced(t, &[loser])?;
     anyhow::ensure!(

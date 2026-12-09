@@ -35,7 +35,10 @@ pub(crate) fn required() -> bool {
 
 /// Draws the code for a server with no admin and logs it, once per start.
 pub(crate) async fn issue() -> anyhow::Result<()> {
-    if lyra_db::roles::has_non_default_admin(&*STATE.db.read().await)? {
+    if STATE
+        .db
+        .read(|db| lyra_db::roles::has_non_default_admin(db))?
+    {
         return Ok(());
     }
     if !required() {

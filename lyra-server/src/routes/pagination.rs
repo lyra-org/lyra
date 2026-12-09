@@ -3,7 +3,7 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::DbAny;
+use lyra_db::DbAccess;
 
 use super::{
     AppError,
@@ -93,7 +93,7 @@ impl PageRequest {
     /// or one picked here, when the query sorts at random.
     pub(crate) fn catalog<C: Catalog>(
         &self,
-        db: &DbAny,
+        db: &impl DbAccess,
         viewer: &catalog::Viewer,
         mut query: catalog::Query<C>,
     ) -> Result<PageResponse<C::Item>, AppError> {

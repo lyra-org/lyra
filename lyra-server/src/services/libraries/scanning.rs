@@ -692,15 +692,12 @@ mod tests {
     }
 
     async fn new_library(db: &DbAsync, root: &Path) -> anyhow::Result<Library> {
-        lyra_db::test_db::insert_test_library_node(
-            &mut *db.write().await,
-            "Test",
-            root.to_path_buf(),
-        )
+        db.write(|db| lyra_db::test_db::insert_test_library_node(db, "Test", root.to_path_buf()))
+            .await
     }
 
     async fn load_existing(db: &DbAsync, library: &Library) -> anyhow::Result<Vec<Entry>> {
-        lyra_db::entries::load_existing(&*db.read().await, library.db_id.unwrap())
+        db.read(|db| lyra_db::entries::load_existing(db, library.db_id.unwrap()))
     }
 
     async fn full_sync(db: &DbAsync, library: &Library) -> anyhow::Result<()> {
@@ -920,19 +917,22 @@ mod tests {
             "group sync should not delete entries missing from other groups"
         );
 
-        mark_missing(
-            &mut *db.write().await,
-            &library,
-            &observation.observed_paths,
-            &[],
-            |removed, surviving| {
-                crate::services::metadata::ingestion::albums_left_by(
-                    &library.path,
-                    removed,
-                    surviving,
-                )
-            },
-        )?;
+        db.write(|db| {
+            mark_missing(
+                db,
+                &library,
+                &observation.observed_paths,
+                &[],
+                |removed, surviving| {
+                    crate::services::metadata::ingestion::albums_left_by(
+                        &library.path,
+                        removed,
+                        surviving,
+                    )
+                },
+            )
+        })
+        .await?;
         let after_prune = load_existing(&db, &library).await?;
         assert!(
             after_prune
@@ -981,17 +981,18 @@ mod tests {
             found[0].db_id.expect("entry db_id")
         };
         assert_eq!(entries.len(), 5);
-        let db_read = db.read().await;
-        let parent_of = |entry| lyra_db::entries::parent_id(&*db_read, entry);
-        assert_eq!(parent_of(id_of(&artist))?, library.db_id);
-        for album in &albums {
-            assert_eq!(parent_of(id_of(album))?, Some(id_of(&artist)));
-            assert_eq!(
-                parent_of(id_of(&album.join("track.mp3")))?,
-                Some(id_of(album))
-            );
-        }
-        drop(db_read);
+        db.read(|db| -> anyhow::Result<()> {
+            let parent_of = |entry| lyra_db::entries::parent_id(db, entry);
+            assert_eq!(parent_of(id_of(&artist))?, library.db_id);
+            for album in &albums {
+                assert_eq!(parent_of(id_of(album))?, Some(id_of(&artist)));
+                assert_eq!(
+                    parent_of(id_of(&album.join("track.mp3")))?,
+                    Some(id_of(album))
+                );
+            }
+            Ok(())
+        })?;
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
@@ -1082,11 +1083,9 @@ mod tests {
         fs::write(fresh.join("old/a.mp3"), b"a")?;
         fs::write(fresh.join("open/b.mp3"), b"b")?;
         age_past_the_epoch(&fresh.join("old"))?;
-        let library = lyra_db::test_db::insert_test_library_node(
-            &mut *db.write().await,
-            "Fresh",
-            fresh.clone(),
-        )?;
+        let library = db
+            .write(|db| lyra_db::test_db::insert_test_library_node(db, "Fresh", fresh.clone()))
+            .await?;
         full_sync(&db, &library).await?;
         let paths = load_existing(&db, &library)
             .await?
@@ -1538,11 +1537,8 @@ mod tests {
                 .any(|entry| entry.full_path == nested.join("b.mp3") && !entry.is_missing())
         );
 
-        lyra_db::test_db::insert_library(
-            &mut *db.write().await,
-            "Nested",
-            &nested.to_string_lossy(),
-        )?;
+        db.write(|db| lyra_db::test_db::insert_library(db, "Nested", &nested.to_string_lossy()))
+            .await?;
         full_sync(&db, &library).await?;
 
         let missing = load_existing(&db, &library)
@@ -1567,11 +1563,8 @@ mod tests {
         fs::write(nested.join("inner.mp3"), b"inner")?;
         let db = new_db()?;
         let library = new_library(&db, &root).await?;
-        lyra_db::test_db::insert_library(
-            &mut *db.write().await,
-            "Nested",
-            &nested.to_string_lossy(),
-        )?;
+        db.write(|db| lyra_db::test_db::insert_library(db, "Nested", &nested.to_string_lossy()))
+            .await?;
         full_sync(&db, &library).await?;
 
         fs::remove_file(root.join("own.mp3"))?;

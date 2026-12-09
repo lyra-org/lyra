@@ -3,10 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use lyra_db::DbAccess;
+
+use agdb::DbId;
 
 use super::{
     CatalogError,
@@ -312,7 +311,7 @@ impl Catalog for Artists {
         })
     }
 
-    fn hydrate(db: &DbAny, ids: &[DbId]) -> anyhow::Result<Vec<super::Listed<Artist>>> {
+    fn hydrate(db: &impl DbAccess, ids: &[DbId]) -> anyhow::Result<Vec<super::Listed<Artist>>> {
         let artists = lyra_db::graph::bulk_fetch_typed(db, ids.to_vec(), "Artist")?;
         super::listed(db, ids, artists, super::index::Snapshot::artist_available)
     }
@@ -444,6 +443,8 @@ fn credited_artists(cx: &Context<'_>, filter: &ArtistFilter) -> Bits {
 
 #[cfg(test)]
 mod tests {
+    use agdb::DbAny;
+    use lyra_db::DbAccessMut;
     use std::collections::{
         HashMap,
         HashSet,
@@ -597,7 +598,7 @@ mod tests {
         })
     }
 
-    fn set_credited(db: &mut DbAny, artist: DbId, credited: bool) -> anyhow::Result<()> {
+    fn set_credited(db: &mut impl DbAccessMut, artist: DbId, credited: bool) -> anyhow::Result<()> {
         db.exec_mut(
             QueryBuilder::insert()
                 .values_uniform([("credited", credited).into()])

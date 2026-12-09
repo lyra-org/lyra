@@ -7,10 +7,14 @@
 //! write that forgets to collect what it left, or to mark an artist it left, fails the test that
 //! asserts one of these after it. Nothing checks them outside the tests that call them.
 
+use crate::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::collections::HashSet;
 
 use agdb::{
-    DbAny,
     DbId,
     QueryBuilder,
 };
@@ -29,7 +33,7 @@ use crate::{
 };
 
 /// The artists any path of outgoing edges reaches from a release or track.
-fn artists_reached_from_catalog(db: &DbAny) -> anyhow::Result<HashSet<DbId>> {
+fn artists_reached_from_catalog(db: &impl DbAccess) -> anyhow::Result<HashSet<DbId>> {
     let mut reached = HashSet::new();
     for root in [Root::Releases, Root::Tracks] {
         reached.extend(
@@ -49,7 +53,10 @@ fn artists_reached_from_catalog(db: &DbAny) -> anyhow::Result<HashSet<DbId>> {
 
 /// The artists among `unreached` that stay all the same: a layer of an entity that stays
 /// references them, or a walk from an artist that stays reaches them.
-fn artists_kept_by_layers(db: &DbAny, unreached: &HashSet<DbId>) -> anyhow::Result<HashSet<DbId>> {
+fn artists_kept_by_layers(
+    db: &impl DbAccess,
+    unreached: &HashSet<DbId>,
+) -> anyhow::Result<HashSet<DbId>> {
     let mut kept = HashSet::new();
     loop {
         let mut newly_kept = Vec::new();
@@ -93,7 +100,7 @@ fn artists_kept_by_layers(db: &DbAny, unreached: &HashSet<DbId>) -> anyhow::Resu
 }
 
 /// The artists nothing references.
-pub fn unreferenced_artists(db: &DbAny) -> anyhow::Result<HashSet<DbId>> {
+pub fn unreferenced_artists(db: &impl DbAccess) -> anyhow::Result<HashSet<DbId>> {
     let reached = artists_reached_from_catalog(db)?;
     let unreached: HashSet<DbId> = roots::member_ids(db, Root::Artists)?
         .into_iter()
@@ -115,7 +122,7 @@ fn sorted(ids: impl IntoIterator<Item = DbId>) -> Vec<i64> {
 /// The artists among `unreferenced` that collecting the candidates removes: the candidates,
 /// the artists referencing them, and the artists those reference in turn.
 fn artists_a_collection_reaches(
-    db: &DbAny,
+    db: &impl DbAccess,
     unreferenced: &HashSet<DbId>,
 ) -> anyhow::Result<HashSet<DbId>> {
     let mut reached = HashSet::new();
@@ -140,7 +147,7 @@ fn artists_a_collection_reaches(
 /// Fails unless collecting the candidates would remove every unreferenced artist: each is a
 /// candidate, or one of the artists a candidate goes with or leaves behind. Every write is meant
 /// to leave this so.
-pub fn assert_artists_tracked(db: &DbAny) -> anyhow::Result<()> {
+pub fn assert_artists_tracked(db: &impl DbAccess) -> anyhow::Result<()> {
     let unreferenced = unreferenced_artists(db)?;
     let reached = artists_a_collection_reaches(db, &unreferenced)?;
     let untracked = sorted(
@@ -157,7 +164,7 @@ pub fn assert_artists_tracked(db: &DbAny) -> anyhow::Result<()> {
 
 /// Fails unless nothing but artists is unreferenced and the candidates lead to every
 /// unreferenced artist, as every write is meant to leave it.
-pub fn assert_collected(db: &DbAny) -> anyhow::Result<()> {
+pub fn assert_collected(db: &impl DbAccess) -> anyhow::Result<()> {
     let mut tracks = Vec::new();
     for track in roots::member_ids(db, Root::Tracks)? {
         if crate::entries::get_by_track(db, track)?.is_empty() {
@@ -228,7 +235,7 @@ pub fn assert_collected(db: &DbAny) -> anyhow::Result<()> {
 }
 
 /// Every `kind` node, by a scan of every element.
-fn all_of(db: &DbAny, kind: &str) -> anyhow::Result<Vec<DbId>> {
+fn all_of(db: &impl DbAccess, kind: &str) -> anyhow::Result<Vec<DbId>> {
     Ok(db
         .exec(
             QueryBuilder::search()
@@ -243,7 +250,7 @@ fn all_of(db: &DbAny, kind: &str) -> anyhow::Result<Vec<DbId>> {
 
 /// Fails unless nothing at all is unreferenced, as a collection of the artist candidates that
 /// nothing held back leaves it.
-pub fn assert_drained(db: &DbAny) -> anyhow::Result<()> {
+pub fn assert_drained(db: &impl DbAccess) -> anyhow::Result<()> {
     assert_collected(db)?;
     let artists = sorted(unreferenced_artists(db)?);
     anyhow::ensure!(artists.is_empty(), "unreferenced artists: {artists:?}");
@@ -255,7 +262,7 @@ pub fn assert_drained(db: &DbAny) -> anyhow::Result<()> {
 }
 
 /// Collects the artist candidates until none is left, as a scan's end does.
-pub fn drain_artists(db: &mut DbAny) -> anyhow::Result<usize> {
+pub fn drain_artists(db: &mut impl DbAccessMut) -> anyhow::Result<usize> {
     let mut removed = 0;
     loop {
         let pass = super::collect_artist_candidates(db, 64)?;

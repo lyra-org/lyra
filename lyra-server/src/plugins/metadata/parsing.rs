@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::time::Duration;
 
 use agdb::DbId;
@@ -28,7 +30,7 @@ use crate::services::{
 };
 
 pub(super) fn entity_type_for_node(
-    db: &agdb::DbAny,
+    db: &impl DbAccess,
     node_id: DbId,
 ) -> anyhow::Result<Option<EntityType>> {
     if lyra_db::releases::get_by_id(db, node_id)?.is_some() {

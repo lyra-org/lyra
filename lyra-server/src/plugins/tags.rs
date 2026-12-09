@@ -62,19 +62,22 @@ impl TagsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<Option<String>> {
-        let mut db = db.write().await;
-        let user_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let tag =
-            tag_service::NewTag::parse(&tag, &color).map_err(crate::plugins::runtime_error)?;
-        let viewer = ids::viewer_of(&*db, &principal)?;
-        let Some(target) = ids::visible_db_id(&db, &viewer, &target_id)? else {
-            return Ok(None);
-        };
-        match tag_service::create(&mut db, user_id, target, &tag) {
-            Ok(_) => Ok(Some(tag.into_name())),
-            Err(tag_service::TagServiceError::NotTargetable) => Ok(None),
-            Err(error) => Err(crate::plugins::runtime_error(error)),
-        }
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let user_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+                let tag = tag_service::NewTag::parse(&tag, &color)
+                    .map_err(crate::plugins::runtime_error)?;
+                let viewer = ids::viewer_of(db, &principal)?;
+                let Some(target) = ids::visible_db_id(db, &viewer, &target_id)? else {
+                    return Ok(None);
+                };
+                match tag_service::create(db, user_id, target, &tag) {
+                    Ok(_) => Ok(Some(tag.into_name())),
+                    Err(tag_service::TagServiceError::NotTargetable) => Ok(None),
+                    Err(error) => Err(crate::plugins::runtime_error(error).into()),
+                }
+            })
+            .await?)
     }
 
     #[harmony(description = "Removes a tag from a target.")]
@@ -84,13 +87,16 @@ impl TagsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<()> {
-        let mut db = db.write().await;
-        let user_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let Some(target) = ids::db_id(&*db, &target_id)? else {
-            return Ok(());
-        };
-        tag_service::remove_target(&mut db, user_id, target, &tag)
-            .map_err(crate::plugins::runtime_error)
+        Ok(db
+            .write(|db| -> anyhow::Result<_> {
+                let user_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+                let Some(target) = ids::db_id(db, &target_id)? else {
+                    return Ok(());
+                };
+                Ok(tag_service::remove_target(db, user_id, target, &tag)
+                    .map_err(crate::plugins::runtime_error)?)
+            })
+            .await?)
     }
 
     #[harmony(
@@ -102,19 +108,20 @@ impl TagsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let user_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let targets = Resolved::of(&*db, target_ids.0)?;
-        let result = tag_service::get_for_targets_many(&db, user_id, targets.db_ids())
-            .map_err(crate::plugins::runtime_error)?;
-        let viewer = ids::viewer_of(&*db, &principal)?;
-        let result = ids::seen_by(&db, &viewer, result)?;
-        Ok(targets.keyed(result.into_iter().map(|(id, tags)| {
-            (
-                id,
-                tag_info_array(tags.into_iter().map(tag_to_info).collect()),
-            )
-        })))
+        db.read(|db| {
+            let user_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+            let targets = Resolved::of(db, target_ids.0)?;
+            let result = tag_service::get_for_targets_many(db, user_id, targets.db_ids())
+                .map_err(crate::plugins::runtime_error)?;
+            let viewer = ids::viewer_of(db, &principal)?;
+            let result = ids::seen_by(db, &viewer, result)?;
+            Ok(targets.keyed(result.into_iter().map(|(id, tags)| {
+                (
+                    id,
+                    tag_info_array(tags.into_iter().map(tag_to_info).collect()),
+                )
+            })))
+        })
     }
 
     #[harmony(
@@ -126,15 +133,16 @@ impl TagsModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let user_id = crate::plugins::auth::require_user_db_id(&principal, &db)?;
-        let (tagged, _canonical) =
-            tag_service::get_tagged(&db, user_id, &tag).map_err(crate::plugins::runtime_error)?;
-        let viewer = ids::viewer_of(&*db, &principal)?;
-        let tagged = viewer
-            .visible(&db, tagged)
-            .map_err(crate::plugins::runtime_error)?;
-        ids::public_id_list(&*db, &tagged)
+        db.read(|db| {
+            let user_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+            let (tagged, _canonical) = tag_service::get_tagged(db, user_id, &tag)
+                .map_err(crate::plugins::runtime_error)?;
+            let viewer = ids::viewer_of(db, &principal)?;
+            let tagged = viewer
+                .visible(db, tagged)
+                .map_err(crate::plugins::runtime_error)?;
+            ids::public_id_list(db, &tagged)
+        })
     }
 }
 

@@ -90,8 +90,10 @@ async fn artist_refresher_ids(provider_filter: Option<&str>) -> Vec<String> {
 
 /// The listed artist as it is now, or none once it is gone or its id went to another node.
 async fn current_artist(listed: &ListedArtist) -> anyhow::Result<Option<lyra_db::Artist>> {
-    let db = STATE.db.read().await;
-    Ok(lyra_db::artists::get_by_id(&db, listed.db_id)?.filter(|artist| artist.id == listed.id))
+    Ok(STATE
+        .db
+        .read(|db| lyra_db::artists::get_by_id(db, listed.db_id))?
+        .filter(|artist| artist.id == listed.id))
 }
 
 struct ArtistRefreshers {
@@ -127,12 +129,17 @@ async fn refresh_and_sync_artist_cover(
     if !artist_cover_wanted(&STATE.db.get(), listed.db_id, &listed.id, options).await? {
         return Ok(ArtistCoverOutcome::Settled { got_cover: false });
     }
-    let context = {
-        let db = STATE.db.read().await;
-        if !crate::services::providers::node_is_entity(&db, listed.db_id, &listed.id)? {
-            return Ok(ArtistCoverOutcome::Gone);
+    let Some(context) = STATE.db.read(|db| -> anyhow::Result<_> {
+        if !crate::services::providers::node_is_entity(db, listed.db_id, &listed.id)? {
+            return Ok(None);
         }
-        build_entity_provider_context(&db, listed.db_id, None, schemes).map(|(_, context)| context)
+        Ok(Some(
+            build_entity_provider_context(db, listed.db_id, None, schemes)
+                .map(|(_, context)| context),
+        ))
+    })?
+    else {
+        return Ok(ArtistCoverOutcome::Gone);
     };
     let mut provider_missing = false;
     match context {

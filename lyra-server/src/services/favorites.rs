@@ -3,16 +3,18 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::{
+    DbAccess,
+    DbAccessMut,
+};
+
 use std::collections::HashMap;
 use std::time::{
     SystemTime,
     UNIX_EPOCH,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use serde::Serialize;
 
@@ -66,26 +68,35 @@ fn update(
     )
 }
 
-/// Announces the change a committed write made, if it made one, to plugins, and to the user's
-/// sockets when the caller may see the target.
-fn announce(written: (MutationOutcome, Option<FavoriteUpdatePayload>)) -> MutationOutcome {
-    let (outcome, update) = written;
-    if let Some(update) = update {
-        if outcome == MutationOutcome::Applied {
-            channels::publish_event(
-                &update.user_id,
-                EventMessage::FavoriteChanged(FavoriteChanged {
-                    target_id: update.target_id.clone(),
-                    target_type: update.target_type,
-                    favorited: update.event == FavoriteEvent::Added,
-                }),
-            );
+/// What a write did, to announce once it committed.
+#[must_use = "announce the change once its write committed"]
+pub(crate) struct Written {
+    outcome: MutationOutcome,
+    update: Option<FavoriteUpdatePayload>,
+}
+
+impl Written {
+    /// Announces the change the committed write made, if it made one, to plugins, and to the
+    /// user's sockets when the caller may see the target.
+    pub(crate) fn announce(self) -> MutationOutcome {
+        let Self { outcome, update } = self;
+        if let Some(update) = update {
+            if outcome == MutationOutcome::Applied {
+                channels::publish_event(
+                    &update.user_id,
+                    EventMessage::FavoriteChanged(FavoriteChanged {
+                        target_id: update.target_id.clone(),
+                        target_type: update.target_type,
+                        favorited: update.event == FavoriteEvent::Added,
+                    }),
+                );
+            }
+            send_update("favorite", |dispatch| {
+                dispatch.dispatch_favorite_update(update)
+            });
         }
-        send_update("favorite", |dispatch| {
-            dispatch.dispatch_favorite_update(update)
-        });
+        outcome
     }
-    outcome
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,55 +106,58 @@ pub(crate) enum MutationOutcome {
     NotTargetable,
 }
 
-/// Add or refresh a favorite, announcing either to plugins. Atomic over whitelist + visibility +
+/// Add or refresh a favorite, to announce either to plugins. Atomic over whitelist + visibility +
 /// write.
 pub(crate) fn add_for_principal(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     principal: &Principal,
     target_db_id: DbId,
-) -> anyhow::Result<MutationOutcome> {
+) -> anyhow::Result<Written> {
     let now_ms = now_ms()?;
-    db.transaction_mut(|t| -> anyhow::Result<_> {
-        let user_db_id = principal.require(t)?;
-        let Some(kind) = targetable_kind(t, principal, user_db_id, target_db_id)? else {
-            return Ok((MutationOutcome::NotTargetable, None));
-        };
-        lyra_db::favorites::add(t, user_db_id, target_db_id, kind, now_ms)?;
-        let update = update(t, FavoriteEvent::Added, principal, target_db_id, kind)?;
-        Ok((MutationOutcome::Applied, update))
+    let user_db_id = principal.require(db)?;
+    let Some(kind) = targetable_kind(db, principal, user_db_id, target_db_id)? else {
+        return Ok(Written {
+            outcome: MutationOutcome::NotTargetable,
+            update: None,
+        });
+    };
+    lyra_db::favorites::add(db, user_db_id, target_db_id, kind, now_ms)?;
+    let update = update(db, FavoriteEvent::Added, principal, target_db_id, kind)?;
+    Ok(Written {
+        outcome: MutationOutcome::Applied,
+        update,
     })
-    .map(announce)
 }
 
 /// Remove a favorite, even of a target the caller can no longer see, else a "ghost favorite"
 /// reappears if it becomes visible again. A hidden target still answers `NotTargetable`, so
-/// removal does not reveal that it exists. A favorite that was removed is announced to plugins.
+/// removal does not reveal that it exists. A favorite that was removed is to announce to plugins.
 pub(crate) fn remove_for_principal(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     principal: &Principal,
     target_db_id: DbId,
-) -> anyhow::Result<MutationOutcome> {
-    db.transaction_mut(|t| -> anyhow::Result<_> {
-        let Some(kind) = lyra_db::favorites::target_kind(t, target_db_id)? else {
-            return Ok((MutationOutcome::NotTargetable, None));
-        };
-        let user_db_id = principal.require(t)?;
-        let update = if lyra_db::favorites::remove(t, user_db_id, target_db_id)? {
-            update(t, FavoriteEvent::Removed, principal, target_db_id, kind)?
-        } else {
-            None
-        };
-        let outcome = match targetable_kind(t, principal, user_db_id, target_db_id)? {
-            Some(_) => MutationOutcome::Applied,
-            None => MutationOutcome::NotTargetable,
-        };
-        Ok((outcome, update))
-    })
-    .map(announce)
+) -> anyhow::Result<Written> {
+    let Some(kind) = lyra_db::favorites::target_kind(db, target_db_id)? else {
+        return Ok(Written {
+            outcome: MutationOutcome::NotTargetable,
+            update: None,
+        });
+    };
+    let user_db_id = principal.require(db)?;
+    let update = if lyra_db::favorites::remove(db, user_db_id, target_db_id)? {
+        update(db, FavoriteEvent::Removed, principal, target_db_id, kind)?
+    } else {
+        None
+    };
+    let outcome = match targetable_kind(db, principal, user_db_id, target_db_id)? {
+        Some(_) => MutationOutcome::Applied,
+        None => MutationOutcome::NotTargetable,
+    };
+    Ok(Written { outcome, update })
 }
 
 pub(crate) fn has_for_principal(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     target_db_id: DbId,
 ) -> anyhow::Result<bool> {
@@ -157,7 +171,7 @@ pub(crate) fn has_for_principal(
 /// When the caller first favorited each target it can see, in Unix milliseconds; unfavorited
 /// targets are absent.
 pub(crate) fn favorited_at_for_principal(
-    db: &DbAny,
+    db: &impl DbAccess,
     principal: &Principal,
     target_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, i64>> {
@@ -169,7 +183,7 @@ pub(crate) fn favorited_at_for_principal(
 
 /// [`favorited_at_for_principal`] for the targets `viewer` sees.
 pub(crate) fn favorited_at_seen_by(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     target_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, i64>> {
@@ -189,7 +203,7 @@ pub(crate) fn favorited_at_seen_by(
 /// Reads the user's favorites of the targets first, so only favorited targets pay for a
 /// visibility check.
 fn favorited_at(
-    db: &DbAny,
+    db: &impl DbAccess,
     user_db_id: DbId,
     target_db_ids: &[DbId],
     mut visible: impl FnMut(DbId, FavoriteKind) -> anyhow::Result<bool>,
@@ -208,7 +222,7 @@ fn favorited_at(
 
 /// Flat target DbIds for user+kind, with playlist visibility applied. Errs above the DB cap.
 pub(crate) fn list_ids(
-    db: &DbAny,
+    db: &impl DbAccess,
     user_db_id: DbId,
     kind: FavoriteKind,
 ) -> anyhow::Result<Vec<DbId>> {
@@ -226,7 +240,7 @@ pub(crate) fn list_ids(
     }
 }
 
-/// `user_db_id` comes from [`Principal::require`] under the same guard as `db`.
+/// `user_db_id` comes from [`Principal::require`] in the same read or write as `db`.
 fn targetable_kind(
     db: &impl lyra_db::DbAccess,
     principal: &Principal,
@@ -242,7 +256,7 @@ fn targetable_kind(
     Ok(Some(kind))
 }
 
-/// `user_db_id` comes from [`Principal::require`] under the same guard as `db`.
+/// `user_db_id` comes from [`Principal::require`] in the same read or write as `db`.
 fn target_visible_to_principal(
     db: &impl lyra_db::DbAccess,
     principal: &Principal,
@@ -273,10 +287,7 @@ mod tests {
     };
     use std::collections::HashSet;
 
-    use agdb::{
-        DbAny,
-        QueryBuilder,
-    };
+    use agdb::QueryBuilder;
     use lyra_db::fixtures::{
         connect,
         test_user,
@@ -288,11 +299,11 @@ mod tests {
         users,
     };
 
-    fn create_user(db: &mut DbAny, username: &str) -> anyhow::Result<DbId> {
+    fn create_user(db: &mut impl DbAccessMut, username: &str) -> anyhow::Result<DbId> {
         users::create(db, &test_user(username)?)
     }
 
-    fn create_track(db: &mut DbAny, public_id: &str) -> anyhow::Result<DbId> {
+    fn create_track(db: &mut impl DbAccessMut, public_id: &str) -> anyhow::Result<DbId> {
         let track_db_id = db
             .exec_mut(
                 QueryBuilder::insert()
@@ -310,7 +321,7 @@ mod tests {
     }
 
     fn create_playlist(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         owner_db_id: DbId,
         public_id: &str,
         is_public: bool,
@@ -326,11 +337,11 @@ mod tests {
             revision: 1,
             created_request_id: None,
         };
-        lyra_db::playlists::create(db, &playlist, owner_db_id)
+        lyra_db::playlists::create(db, &playlist, owner_db_id, &[])
     }
 
     fn principal_for(
-        db: &DbAny,
+        db: &impl DbAccess,
         user_db_id: DbId,
         accessible_library_ids: HashSet<String>,
     ) -> Principal {
@@ -338,7 +349,7 @@ mod tests {
     }
 
     fn set_playlist_public(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         playlist_db_id: DbId,
         public_id: &str,
         is_public: bool,
@@ -389,17 +400,17 @@ mod tests {
         };
 
         // Nothing changes: a target that can't be favorited, and no favorite to remove.
-        add_for_principal(&mut db, &principal, hidden)?;
-        remove_for_principal(&mut db, &principal, track)?;
+        add_for_principal(&mut db, &principal, hidden)?.announce();
+        remove_for_principal(&mut db, &principal, track)?.announce();
         assert_eq!(announced(), vec![]);
 
-        add_for_principal(&mut db, &principal, track)?;
-        add_for_principal(&mut db, &principal, track)?;
-        remove_for_principal(&mut db, &principal, track)?;
+        add_for_principal(&mut db, &principal, track)?.announce();
+        add_for_principal(&mut db, &principal, track)?.announce();
+        remove_for_principal(&mut db, &principal, track)?.announce();
         // A favorite of a track the user no longer sees is still removed, and announced.
         lyra_db::favorites::add(&mut db, user, hidden, FavoriteKind::Track, 1)?;
         assert_eq!(
-            remove_for_principal(&mut db, &principal, hidden)?,
+            remove_for_principal(&mut db, &principal, hidden)?.announce(),
             MutationOutcome::NotTargetable
         );
 
@@ -443,7 +454,7 @@ mod tests {
         let bob_db_id = create_user(&mut db, "bob")?;
 
         let principal = principal_for(&db, caller, HashSet::new());
-        let outcome = add_for_principal(&mut db, &principal, bob_db_id)?;
+        let outcome = add_for_principal(&mut db, &principal, bob_db_id)?.announce();
         assert_eq!(
             outcome,
             MutationOutcome::NotTargetable,
@@ -461,7 +472,7 @@ mod tests {
         let playlist = create_playlist(&mut db, owner, &nanoid(), /* is_public= */ false)?;
 
         let principal = principal_for(&db, intruder, HashSet::new());
-        let outcome = add_for_principal(&mut db, &principal, playlist)?;
+        let outcome = add_for_principal(&mut db, &principal, playlist)?.announce();
         assert_eq!(
             outcome,
             MutationOutcome::NotTargetable,
@@ -483,7 +494,7 @@ mod tests {
         let playlist = create_playlist(&mut db, owner, &nanoid(), false)?;
 
         let principal = principal_for(&db, owner, HashSet::new());
-        let outcome = add_for_principal(&mut db, &principal, playlist)?;
+        let outcome = add_for_principal(&mut db, &principal, playlist)?.announce();
         assert_eq!(outcome, MutationOutcome::Applied);
         assert!(has_for_principal(&db, &principal, playlist)?);
 
@@ -506,7 +517,7 @@ mod tests {
         connect(&mut db, visible_library, favorited)?;
         connect(&mut db, visible_library, unfavorited)?;
         connect(&mut db, hidden_library, hidden)?;
-        add_for_principal(&mut db, &principal, favorited)?;
+        add_for_principal(&mut db, &principal, favorited)?.announce();
         lyra_db::favorites::add(&mut db, user, hidden, FavoriteKind::Track, now_ms()?)?;
 
         let result = favorited_at_for_principal(
@@ -606,13 +617,13 @@ mod tests {
         let playlist_db_id = create_playlist(&mut db, owner, &pub_id, /* is_public= */ true)?;
 
         let principal = principal_for(&db, other, HashSet::new());
-        let added = add_for_principal(&mut db, &principal, playlist_db_id)?;
+        let added = add_for_principal(&mut db, &principal, playlist_db_id)?.announce();
         assert_eq!(added, MutationOutcome::Applied);
 
         set_playlist_public(&mut db, playlist_db_id, &pub_id, false)?;
         assert!(!has_for_principal(&db, &principal, playlist_db_id)?);
 
-        let removed = remove_for_principal(&mut db, &principal, playlist_db_id)?;
+        let removed = remove_for_principal(&mut db, &principal, playlist_db_id)?.announce();
         assert_eq!(
             removed,
             MutationOutcome::NotTargetable,
@@ -635,7 +646,7 @@ mod tests {
         let victim_db_id = create_user(&mut db, "victim")?;
 
         let principal = principal_for(&db, caller, HashSet::new());
-        let outcome = remove_for_principal(&mut db, &principal, victim_db_id)?;
+        let outcome = remove_for_principal(&mut db, &principal, victim_db_id)?.announce();
         assert_eq!(
             outcome,
             MutationOutcome::NotTargetable,
@@ -656,7 +667,7 @@ mod tests {
         connect(&mut db, library_db_id, track)?;
 
         let principal = principal_for(&db, user, HashSet::from([library_public_id]));
-        let outcome = remove_for_principal(&mut db, &principal, track)?;
+        let outcome = remove_for_principal(&mut db, &principal, track)?.announce();
         assert_eq!(
             outcome,
             MutationOutcome::Applied,

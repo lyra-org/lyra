@@ -228,7 +228,7 @@ fn add_owner_libraries(
 }
 
 /// The entity `public_id` names and the libraries a change to it reaches, when `principal`, as
-/// the caller's guard has it, reaches it through at least one. Hidden entities read as missing.
+/// the caller's read or write has it, reaches it through at least one. Hidden entities read as missing.
 pub(crate) fn reachable_entity(
     db: &impl lyra_db::DbAccess,
     principal: &Principal,
@@ -295,7 +295,7 @@ pub(crate) fn playlist_accessible(
 }
 
 /// [`playlist_accessible`] for callers checking many playlists, with `user_db_id` taken from
-/// [`Principal::require`] under the same guard as `db`.
+/// [`Principal::require`] in the same read or write as `db`.
 pub(crate) fn playlist_accessible_as(
     db: &impl lyra_db::DbAccess,
     principal: &Principal,
@@ -364,7 +364,7 @@ impl PlaylistView {
     }
 }
 
-/// Whether the principal owns the playlist, verified under the guard of `db`. Anything but an
+/// Whether the principal owns the playlist, verified in `db`'s read or write. Anything but an
 /// existing playlist is unowned; a graph search from a missing id would fail.
 pub(crate) fn playlist_owned(
     db: &impl lyra_db::DbAccess,
@@ -442,6 +442,8 @@ pub(crate) fn resolve_optional_library_filter(
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccess;
+    use lyra_db::DbAccessMut;
     use std::path::PathBuf;
 
     use agdb::DbAny;
@@ -510,16 +512,20 @@ mod tests {
         Ok(())
     }
 
-    fn principal(db: &DbAny, user_db_id: DbId, permissions: Vec<lyra_db::Permission>) -> Principal {
+    fn principal(
+        db: &impl DbAccess,
+        user_db_id: DbId,
+        permissions: Vec<lyra_db::Permission>,
+    ) -> Principal {
         Principal::for_user(db, user_db_id, permissions, HashSet::new())
     }
 
-    fn create_user(db: &mut DbAny, username: &str) -> anyhow::Result<DbId> {
+    fn create_user(db: &mut impl DbAccessMut, username: &str) -> anyhow::Result<DbId> {
         lyra_db::users::create(db, &test_user(username)?)
     }
 
     fn create_library(
-        db: &mut DbAny,
+        db: &mut impl DbAccessMut,
         name: &str,
         creator_user_db_id: Option<DbId>,
     ) -> anyhow::Result<Library> {
@@ -533,17 +539,13 @@ mod tests {
             country: None,
             follow_links: false,
         };
-        db.transaction_mut(|transaction| -> anyhow::Result<Library> {
-            if let Some(user_db_id) = creator_user_db_id {
-                Ok(lyra_db::libraries::create_with_creator(
-                    transaction,
-                    request,
-                    user_db_id,
-                )?)
-            } else {
-                Ok(lyra_db::libraries::create_system(transaction, request)?)
-            }
-        })
+        if let Some(user_db_id) = creator_user_db_id {
+            Ok(lyra_db::libraries::create_with_creator(
+                db, request, user_db_id,
+            )?)
+        } else {
+            Ok(lyra_db::libraries::create_system(db, request)?)
+        }
     }
 
     #[test]
@@ -711,6 +713,7 @@ mod tests {
                 created_request_id: None,
             },
             owner_db_id,
+            &[],
         )?;
         let public_id = lyra_db::playlists::create(
             &mut db,
@@ -726,6 +729,7 @@ mod tests {
                 created_request_id: None,
             },
             owner_db_id,
+            &[],
         )?;
 
         let owner = principal(&db, owner_db_id, vec![]);
@@ -758,6 +762,7 @@ mod tests {
                 created_request_id: None,
             },
             owner_db_id,
+            &[],
         )?;
 
         let owner = principal(&db, owner_db_id, vec![]);

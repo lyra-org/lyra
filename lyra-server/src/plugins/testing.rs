@@ -53,12 +53,12 @@ pub(crate) fn initialize_state(
     library: Option<LibraryConfig>,
     settings: FileSettings,
 ) -> anyhow::Result<()> {
-    let (boot, mut created, resolved) = services::testing::open_memory_state(library, settings)?;
-    plugins::repositories::seed_default(
-        created
-            .unshared_mut()
-            .ok_or_else(|| anyhow::anyhow!("database was shared before it was seeded"))?,
-    )?;
+    let (boot, created, resolved) = services::testing::open_memory_state(library, settings)?;
+    created
+        .db
+        .try_writer()
+        .ok_or_else(|| anyhow::anyhow!("database was shared before it was seeded"))?
+        .write(|db| plugins::repositories::seed_default(db))?;
     services::STATE.initialize(boot, created, resolved)?;
     #[cfg(test)]
     plugins::STATE.publish_idle(Default::default());

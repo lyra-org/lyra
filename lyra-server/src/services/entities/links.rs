@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::{
     collections::{
         HashMap,
@@ -13,10 +15,7 @@ use std::{
     time::Duration,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 
 use super::EntityProjectionInfo;
 use crate::services::{
@@ -116,7 +115,7 @@ impl<'a, S: CallSource> IdLinkResolver<'a, S> {
     /// [`id_link_targets`] for these generators.
     pub(crate) fn targets(
         &self,
-        db: &DbAny,
+        db: &impl DbAccess,
         viewer: &Viewer,
         rows: IdLinkRows,
         library_id: Option<DbId>,
@@ -190,27 +189,26 @@ pub(crate) async fn entities_links<S: CallSource>(
         .filter(|entity_id| submitted.insert(*entity_id))
         .collect();
     let resolver = IdLinkResolver::new(source).await;
-    let (entities, targets) = {
-        let db = STATE.db.read().await;
-        let principal = principal.current(&db)?;
-        let library_id = access::resolve_optional_library_filter(&*db, &principal, library_id)?;
-        let viewer = Viewer::user(&*db, principal)?;
+    let (entities, targets) = STATE.db.read(|db| -> Result<_, EntityLinksError> {
+        let principal = principal.current(db)?;
+        let library_id = access::resolve_optional_library_filter(db, &principal, library_id)?;
+        let viewer = Viewer::user(db, principal)?;
         let mut entities = HashMap::with_capacity(entity_ids.len());
         let mut seen = HashMap::new();
         let mut rows = IdLinkRows::default();
         for &entity_id in &entity_ids {
-            let Some(entity_db_id) = lyra_db::lookup::find_node_id_by_id(&*db, entity_id)? else {
+            let Some(entity_db_id) = lyra_db::lookup::find_node_id_by_id(db, entity_id)? else {
                 continue;
             };
             let visible = match seen.entry(entity_db_id) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
-                    let visible = match linked_kind(&db, entity_db_id)? {
-                        Some(entity) if viewer.sees(&db, entity_db_id)? => {
+                    let visible = match linked_kind(db, entity_db_id)? {
+                        Some(entity) if viewer.sees(db, entity_db_id)? => {
                             rows.insert(
                                 entity_db_id,
                                 entity,
-                                lyra_db::external_ids::get_for_entity(&db, entity_db_id)?,
+                                lyra_db::external_ids::get_for_entity(db, entity_db_id)?,
                             );
                             true
                         }
@@ -223,9 +221,9 @@ pub(crate) async fn entities_links<S: CallSource>(
                 entities.insert(entity_id, entity_db_id);
             }
         }
-        let targets = resolver.targets(&db, &viewer, rows, library_id)?;
-        (entities, targets)
-    };
+        let targets = resolver.targets(db, &viewer, rows, library_id)?;
+        Ok((entities, targets))
+    })?;
     let links = resolver.resolve(targets).await;
     Ok(entity_ids
         .into_iter()
@@ -241,7 +239,7 @@ pub(crate) async fn entities_links<S: CallSource>(
 }
 
 /// The kind of a node that has links: a release, track or artist.
-fn linked_kind(db: &DbAny, db_id: DbId) -> anyhow::Result<Option<EntityType>> {
+fn linked_kind(db: &impl DbAccess, db_id: DbId) -> anyhow::Result<Option<EntityType>> {
     Ok(match lyra_db::graph::element_kind(db, db_id)?.as_deref() {
         Some("Release") => Some(EntityType::Release),
         Some("Track") => Some(EntityType::Track),
@@ -254,7 +252,7 @@ fn linked_kind(db: &DbAny, db_id: DbId) -> anyhow::Result<Option<EntityType>> {
 /// given, otherwise the entity's library with the lowest db id that `viewer`
 /// sees, as provider refresh picks among all of them.
 fn id_link_targets(
-    db: &DbAny,
+    db: &impl DbAccess,
     viewer: &Viewer,
     rows: IdLinkRows,
     library_id: Option<DbId>,
@@ -325,6 +323,7 @@ pub(crate) fn apply_id_links(
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccessMut;
     use std::collections::HashSet;
 
     use agdb::QueryBuilder;
@@ -338,7 +337,7 @@ mod tests {
         ProviderIdUrlGenerator,
     };
 
-    fn library(db: &mut DbAny, name: &str, language: &str) -> anyhow::Result<DbId> {
+    fn library(db: &mut impl DbAccessMut, name: &str, language: &str) -> anyhow::Result<DbId> {
         let library = lyra_db::test_db::insert_library(db, name, &format!("/{name}"))?;
         db.exec_mut(
             QueryBuilder::insert()

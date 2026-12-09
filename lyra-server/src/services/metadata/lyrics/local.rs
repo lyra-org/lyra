@@ -7,17 +7,16 @@
 //! made into rows of their track sources. What a file holds is repaired into what a row may store
 //! rather than refused, and what can't be read leaves the rows already stored as they are.
 
+use lyra_db::DbAccessMut;
+
 use std::collections::HashMap;
 
 use agdb::DbId;
-use lyra_db::{
-    DbAccess,
-    lyrics::{
-        LineInput,
-        LocalOrigin,
-        LyricsInput,
-        WordInput,
-    },
+use lyra_db::lyrics::{
+    LineInput,
+    LocalOrigin,
+    LyricsInput,
+    WordInput,
 };
 
 use super::{
@@ -58,7 +57,7 @@ pub(crate) enum EmbeddedLyrics {
 /// Makes `lyrics` the embedded rows of the track source `source_id`, whose track lasts
 /// `duration_ms`, inside the caller's transaction.
 pub(crate) fn apply_embedded(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     source_id: DbId,
     lyrics: &EmbeddedLyrics,
     duration_ms: Option<u64>,
@@ -82,7 +81,7 @@ pub(crate) fn apply_embedded(
 /// Makes the `.lrc` file's `text` the sidecar row of the track source `source_id`, whose track
 /// lasts `duration_ms`, or, without a file, removes it, inside the caller's transaction.
 pub(crate) fn apply_sidecar(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     source_id: DbId,
     text: Option<&str>,
     duration_ms: Option<u64>,
@@ -112,7 +111,7 @@ pub(crate) fn apply_sidecar(
 }
 
 fn store(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     source_id: DbId,
     origin: LocalOrigin,
     rows: Vec<LyricsInput>,

@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
@@ -18,11 +20,7 @@ use crate::services::{
         active_providers,
     },
 };
-use agdb::{
-    DbAny,
-    DbAnyTransactionMut,
-    DbId,
-};
+use agdb::DbId;
 use lyra_db::{
     Artist,
     ArtistRelationType,
@@ -197,25 +195,19 @@ pub(crate) fn resolve_without(
     Ok(merge_layers(layers, &active_providers(db)?))
 }
 
-pub(crate) fn apply_merged_metadata_to_entity(db: &mut DbAny, node_id: DbId) -> anyhow::Result<()> {
-    db.transaction_mut(|transaction| {
-        apply_merged_metadata_to_entity_inside_tx(transaction, node_id)
-    })
-}
-
 /// Applies the complete resolved snapshot. A lock keeps every stored value
 /// the manual layer does not supply.
-pub(crate) fn apply_merged_metadata_to_entity_inside_tx(
-    db: &mut DbAnyTransactionMut<'_>,
+pub(crate) fn apply_merged_metadata_to_entity(
+    db: &mut impl DbAccessMut,
     node_id: DbId,
 ) -> anyhow::Result<()> {
     apply_through_lock(db, node_id, &LayerKeys::default())
 }
 
-/// Like [`apply_merged_metadata_to_entity_inside_tx`], but a lock also lets
+/// Like [`apply_merged_metadata_to_entity`], but a lock also lets
 /// `released` through.
 pub(crate) fn apply_through_lock(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     node_id: DbId,
     released: &LayerKeys,
 ) -> anyhow::Result<()> {
@@ -232,7 +224,7 @@ pub(crate) fn apply_through_lock(
     if let Some(mut release) = lyra_db::releases::get_by_id(db, node_id)? {
         let scope = Scope::new(release.locked, unlocked);
         if apply_to_release(&mut release, &merged, &scope)? {
-            lyra_db::releases::update_in_transaction(db, &release)?;
+            lyra_db::releases::update(db, &release)?;
         }
         if scope.field(MetadataField::Genres) {
             let genre_ids: Vec<DbId> =
@@ -242,19 +234,19 @@ pub(crate) fn apply_through_lock(
         if scope.field(MetadataField::Labels) {
             let label_links: Vec<LabelLinkInput> =
                 field_value(&merged.fields, MetadataField::Labels)?.unwrap_or_default();
-            lyra_db::labels::sync_release_label_links_inside_tx(db, node_id, &label_links)?;
+            lyra_db::labels::sync_release_label_links(db, node_id, &label_links)?;
         }
         sync_credits(db, node_id, &merged, &scope)?;
     } else if let Some(mut track) = lyra_db::tracks::get_by_id(db, node_id)? {
         let scope = Scope::new(track.locked, unlocked);
         if apply_to_track(&mut track, &merged, &scope)? {
-            lyra_db::tracks::update_in_transaction(db, &track)?;
+            lyra_db::tracks::update(db, &track)?;
         }
         sync_credits(db, node_id, &merged, &scope)?;
     } else if let Some(mut artist) = lyra_db::artists::get_by_id(db, node_id)? {
         let scope = Scope::new(artist.locked, unlocked);
         if apply_to_artist(&mut artist, &merged, &scope)? {
-            lyra_db::artists::update_in_transaction(db, &artist)?;
+            lyra_db::artists::update(db, &artist)?;
         }
         sync_incoming_relations(db, node_id, &merged, &scope)?;
     }
@@ -265,7 +257,7 @@ pub(crate) fn apply_through_lock(
 /// Rewrites a release's or track's credits from its resolved layers, each role
 /// in its winning layer's order. Roles out of scope keep their stored credits.
 fn sync_credits(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     owner_id: DbId,
     merged: &MergedMetadata,
     scope: &Scope,
@@ -327,7 +319,7 @@ fn sync_credits(
 /// Rewrites the relations into an artist from its resolved layers, one whole
 /// set per type. Types out of scope keep their stored relations.
 fn sync_incoming_relations(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     artist_id: DbId,
     merged: &MergedMetadata,
     scope: &Scope,
@@ -624,13 +616,17 @@ mod tests {
             stored_keys,
         };
 
-        fn enable_provider(db: &mut DbAny, provider_id: &str, position: u32) -> anyhow::Result<()> {
+        fn enable_provider(
+            db: &mut impl DbAccessMut,
+            provider_id: &str,
+            position: u32,
+        ) -> anyhow::Result<()> {
             lyra_db::providers::upsert(db, &make_provider(provider_id, position, true))?;
             Ok(())
         }
 
         fn save_layer(
-            db: &mut DbAny,
+            db: &mut impl DbAccessMut,
             node_id: DbId,
             source_id: &str,
             fields: serde_json::Value,
@@ -647,7 +643,7 @@ mod tests {
         }
 
         fn provider_save(
-            db: &mut DbAny,
+            db: &mut impl DbAccessMut,
             node_id: DbId,
             provider_id: &str,
             fields: serde_json::Value,
@@ -665,21 +661,21 @@ mod tests {
             )
         }
 
-        fn genre_names(db: &DbAny, release_id: DbId) -> anyhow::Result<Vec<String>> {
+        fn genre_names(db: &impl DbAccess, release_id: DbId) -> anyhow::Result<Vec<String>> {
             Ok(lyra_db::genres::get_for_release(db, release_id)?
                 .into_iter()
                 .map(|genre| genre.name)
                 .collect())
         }
 
-        fn label_names(db: &DbAny, release_id: DbId) -> anyhow::Result<Vec<String>> {
+        fn label_names(db: &impl DbAccess, release_id: DbId) -> anyhow::Result<Vec<String>> {
             Ok(lyra_db::labels::get_for_release(db, release_id)?
                 .into_iter()
                 .map(|label| label.label.name)
                 .collect())
         }
 
-        fn listed_genres(db: &DbAny) -> anyhow::Result<Vec<String>> {
+        fn listed_genres(db: &impl DbAccess) -> anyhow::Result<Vec<String>> {
             use crate::services::catalog::{
                 self,
                 Viewer,
@@ -701,7 +697,7 @@ mod tests {
         }
 
         fn save_relations(
-            db: &mut DbAny,
+            db: &mut impl DbAccessMut,
             artist_id: DbId,
             provider_id: &str,
             relations: &[(ArtistRelationType, &[DbId])],
@@ -734,7 +730,7 @@ mod tests {
         }
 
         fn related_into(
-            db: &DbAny,
+            db: &impl DbAccess,
             artist_id: DbId,
             relation_type: ArtistRelationType,
         ) -> anyhow::Result<Vec<DbId>> {
@@ -896,7 +892,10 @@ mod tests {
             Ok(())
         }
 
-        fn credits_of(db: &DbAny, owner: DbId) -> anyhow::Result<Vec<(lyra_db::CreditType, DbId)>> {
+        fn credits_of(
+            db: &impl DbAccess,
+            owner: DbId,
+        ) -> anyhow::Result<Vec<(lyra_db::CreditType, DbId)>> {
             let mut links = lyra_db::credits::links_for_owner(db, owner)?;
             links.sort_by_key(|link| link.credit.artist_order);
             Ok(links
@@ -916,7 +915,7 @@ mod tests {
         }
 
         fn save_credits(
-            db: &mut DbAny,
+            db: &mut impl DbAccessMut,
             owner: DbId,
             provider_id: &str,
             credits: &[(lyra_db::CreditType, &[DbId])],
@@ -1494,7 +1493,7 @@ mod tests {
             assert_eq!(genre_names(&db, release_id)?, vec!["Manual Genre"]);
 
             db.transaction_mut(|t| {
-                lyra_db::metadata::layers::remove_inside_tx(t, release_id, MANUAL_SOURCE_ID)
+                lyra_db::metadata::layers::remove(t, release_id, MANUAL_SOURCE_ID)
             })?;
             apply_merged_metadata_to_entity(&mut db, release_id)?;
 

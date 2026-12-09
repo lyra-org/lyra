@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use crate::DbAccessMut;
+
 use std::{
     fs::File,
     io::Read,
@@ -20,7 +22,6 @@ use agdb::{
 use serde::Deserialize;
 
 use super::{
-    DbAccess,
     DbAsync,
     indexes,
     migration::{
@@ -75,14 +76,6 @@ impl Default for DbConfig {
 pub struct Created {
     pub db: DbAsync,
     pub lock: Option<DbProcessLock>,
-}
-
-impl Created {
-    /// The database while nothing else shares it yet, for setup that must
-    /// finish before it is published.
-    pub fn unshared_mut(&mut self) -> Option<&mut DbAny> {
-        self.db.unshared_mut()
-    }
 }
 
 pub const ROOT_COLLECTION_ALIASES: &[&str] = &[
@@ -143,7 +136,7 @@ pub(crate) fn open(kind: DbKind, db_path: &str) -> anyhow::Result<DbAny> {
 }
 
 pub(crate) fn initialize_root_aliases(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     aliases: &[&str],
 ) -> anyhow::Result<()> {
     let mut root_aliases = vec!["root"];
@@ -224,7 +217,7 @@ pub(crate) fn create_with(config: &DbConfig, migration: &Migration) -> anyhow::R
         db = open(config.kind, db_path.as_ref())?;
     }
     set_up(&mut db, migration, &plan)?;
-    optimize_storage(&mut db, config);
+    optimize_storage(&mut db, config)?;
     Ok(Created {
         db: DbAsync::new(db),
         lock,
@@ -256,6 +249,16 @@ fn open_locked_as(config: &DbConfig, mode: LockMode, version: &str) -> anyhow::R
         back_up_other_format(config, version)?;
     }
     let db = open(config.kind, config.path.to_string_lossy().as_ref())?;
+    if let Some(migration) = db.migration() {
+        tracing::info!(
+            from = migration.from,
+            to = migration.to,
+            "converted db to the current agdb format"
+        );
+        for fixed in &migration.fixed {
+            tracing::warn!(fixed = %fixed, "agdb fixed the db while converting it");
+        }
+    }
     Ok(Opened { db, lock })
 }
 
@@ -316,9 +319,11 @@ fn back_up_other_format(config: &DbConfig, version: &str) -> anyhow::Result<()> 
     migration::back_up(config, &format!("before-{version}"))
 }
 
-fn optimize_storage(db: &mut DbAny, config: &DbConfig) {
+/// Rebuilds the file without its free space. A failed rebuild can leave the open database on
+/// agdb's rebuild file, where writes would not survive a restart, so it fails the open.
+fn optimize_storage(db: &mut DbAny, config: &DbConfig) -> anyhow::Result<()> {
     if matches!(config.kind, DbKind::Memory) {
-        return;
+        return Ok(());
     }
 
     tracing::info!(
@@ -326,13 +331,12 @@ fn optimize_storage(db: &mut DbAny, config: &DbConfig) {
         kind = config.kind.as_str(),
         "optimizing db storage"
     );
-    if let Err(err) = db.optimize_storage() {
-        tracing::warn!(
-            error = %err,
-            path = %config.path.display(),
-            "failed to optimize db storage"
-        );
-    }
+    db.optimize_storage().map_err(|err| {
+        anyhow::anyhow!(
+            "failed to optimize the db at '{}': {err}",
+            config.path.display()
+        )
+    })
 }
 
 #[cfg(test)]

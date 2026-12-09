@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccessMut;
+
 use std::collections::{
     BTreeMap,
     HashSet,
@@ -10,10 +12,8 @@ use std::collections::{
 
 use agdb::DbId;
 
-use lyra_db::DbAccess;
-
 pub(crate) fn resolve_artist_ids(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     names: &[String],
     cache: &mut BTreeMap<String, DbId>,
 ) -> anyhow::Result<Vec<DbId>> {

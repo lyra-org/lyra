@@ -3,15 +3,14 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccessMut;
+
 use std::time::{
     SystemTime,
     UNIX_EPOCH,
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use serde::Deserialize;
 
 use crate::services::auth::Principal;
@@ -130,7 +129,7 @@ pub(crate) fn input_from_upload(
 }
 
 pub(crate) fn upsert_plugin_lyrics(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     track_db_id: DbId,
     input: LyricsInput,
     lyrics_id: String,
@@ -151,7 +150,7 @@ pub(crate) fn upsert_plugin_lyrics(
 }
 
 pub(crate) fn delete_personal_lyrics_for_track_by_db_id(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     track_db_id: DbId,
     owner: &Principal,
 ) -> Result<bool, LyricsUploadError> {
@@ -164,14 +163,14 @@ pub(crate) fn delete_personal_lyrics_for_track_by_db_id(
 
 /// Returns whether the track had any lyrics.
 pub(crate) fn delete_all_lyrics_for_track(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     track_db_id: DbId,
 ) -> Result<bool, LyricsUploadError> {
     Ok(lyra_db::lyrics::delete_for_track(db, track_db_id)?)
 }
 
 pub(crate) fn upsert_personal_lyrics_by_db_id(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     track_db_id: DbId,
     expected_track_public_id: &str,
     owner: &Principal,
@@ -195,7 +194,7 @@ pub(crate) fn upsert_personal_lyrics_by_db_id(
 }
 
 pub(crate) fn upsert_shared_lyrics_by_db_id(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     track_db_id: DbId,
     input: LyricsInput,
 ) -> Result<LyricsDetail, LyricsUploadError> {
@@ -209,7 +208,7 @@ pub(crate) fn upsert_shared_lyrics_by_db_id(
 }
 
 pub(crate) fn delete_shared_lyrics_for_track_by_db_id(
-    db: &mut DbAny,
+    db: &mut impl DbAccessMut,
     track_db_id: DbId,
 ) -> Result<bool, LyricsUploadError> {
     lyra_db::tracks::get_by_id(db, track_db_id)?.ok_or_else(|| {
@@ -246,7 +245,7 @@ pub(crate) fn lrc_to_input(
 mod tests {
     use super::*;
 
-    fn create_principal(db: &mut DbAny, username: &str) -> anyhow::Result<Principal> {
+    fn create_principal(db: &mut impl DbAccessMut, username: &str) -> anyhow::Result<Principal> {
         let user_db_id = lyra_db::test_db::insert_user(db, username)?;
         Ok(Principal::for_user(
             db,

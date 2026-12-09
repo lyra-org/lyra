@@ -73,14 +73,18 @@ impl TestCatalog {
     /// Deletes the entity `id` with nothing surviving it.
     fn remove(&self, id: String) -> luau::runtime::Result<luau::ScheduledFuture> {
         Ok(luau::ScheduledFuture::new(async move {
-            let mut db = crate::services::STATE.db.write().await;
-            let node = lyra_db::lookup::find_node_id_by_id(&*db, &id)
-                .map_err(crate::plugins::runtime_error)?
-                .ok_or_else(|| crate::plugins::runtime_error(format!("{id} is missing")))?;
-            lyra_db::metadata::cascade_remove_entities(&mut db, &[node])
-                .map_err(crate::plugins::runtime_error)?;
-            crate::services::covers::discard_listed_cover_files(&*db);
-            crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(&db);
+            let db = &crate::services::STATE.db;
+            db.write(|db| -> anyhow::Result<()> {
+                let node = lyra_db::lookup::find_node_id_by_id(&*db, &id)?
+                    .ok_or_else(|| anyhow::anyhow!("{id} is missing"))?;
+                lyra_db::metadata::cascade_remove_entities(db, &[node])
+            })
+            .await
+            .map_err(crate::plugins::runtime_error)?;
+            db.read(|db| {
+                crate::services::covers::discard_listed_cover_files(db);
+                crate::services::hls::state::teardown_hls_jobs_of_removed_tracks(db);
+            });
             Ok(())
         }))
     }

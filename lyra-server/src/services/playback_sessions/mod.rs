@@ -24,12 +24,12 @@ pub(crate) use self::workflow::{
     current_position_ms,
     evicted_records,
     insert_session,
-    pause_left_playback_in_transaction,
-    pause_playback_in_transaction,
-    pause_trackless_playback_in_transaction,
-    report_playback_in_transaction,
+    pause_left_playback,
+    pause_playback,
+    pause_trackless_playback,
+    report_playback,
     resolve_merged_track_ids_for_play_count,
-    start_playback_in_transaction,
+    start_playback,
     update_session,
 };
 #[cfg(test)]
@@ -299,8 +299,8 @@ mod tests {
         collect_unique_track_external_id_keys,
     };
     use super::*;
-    use agdb::DbAny;
     use agdb::QueryBuilder;
+    use lyra_db::DbAccessMut;
     use lyra_db::IdSource;
     use lyra_db::NodeId;
     use lyra_db::nanoid;
@@ -312,7 +312,11 @@ mod tests {
     use std::collections::HashSet;
     use std::iter::FromIterator;
 
-    fn insert_track(db: &mut DbAny, title: &str, duration_ms: u64) -> anyhow::Result<DbId> {
+    fn insert_track(
+        db: &mut impl DbAccessMut,
+        title: &str,
+        duration_ms: u64,
+    ) -> anyhow::Result<DbId> {
         let track = lyra_db::Track {
             db_id: None,
             id: nanoid(),

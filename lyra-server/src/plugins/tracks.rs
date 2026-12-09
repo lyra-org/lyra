@@ -143,18 +143,20 @@ impl TracksModule {
         #[context] db: crate::plugins::db::Db,
         #[context] principal: crate::services::auth::Principal,
     ) -> luau::runtime::Result<luau::Value> {
-        let db = db.read().await;
-        let (_, users) = crate::plugins::auth::owned_users(
-            &db,
-            &principal,
-            crate::services::auth::owners::Owners::User(&user_id),
-        )?;
-        let visible = match users.first().and_then(|user| user.db_id) {
-            Some(user_db_id) => services::playbacks::accessible_track_ids(&*db, user_db_id, &ids.0)
-                .map_err(crate::plugins::runtime_error)?,
-            None => Vec::new(),
-        };
-        drop(db);
+        let visible = db.read(|db| {
+            let (_, users) = crate::plugins::auth::owned_users(
+                db,
+                &principal,
+                crate::services::auth::owners::Owners::User(&user_id),
+            )?;
+            Ok::<_, luau::Error>(match users.first().and_then(|user| user.db_id) {
+                Some(user_db_id) => {
+                    services::playbacks::accessible_track_ids(db, user_db_id, &ids.0)
+                        .map_err(crate::plugins::runtime_error)?
+                }
+                None => Vec::new(),
+            })
+        })?;
         harmony_luau::serializable_to_luau_owned(
             visible
                 .into_iter()
@@ -171,7 +173,10 @@ impl TracksModule {
         ids: UniqueIds,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        catalog::keyed_table(&db, ids.0, lookups::get::<Tracks>).await
+        catalog::keyed_table(&db, ids.0, |db, viewer, ids| {
+            lookups::get::<Tracks>(db, viewer, ids)
+        })
+        .await
     }
 
     #[harmony(
@@ -182,7 +187,10 @@ impl TracksModule {
         ids: UniqueIds,
         #[context] db: SystemDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        catalog::keyed_table(&db.0, ids.0, lookups::get::<Tracks>).await
+        catalog::keyed_table(&db.0, ids.0, |db, viewer, ids| {
+            lookups::get::<Tracks>(db, viewer, ids)
+        })
+        .await
     }
 
     #[harmony(
@@ -196,12 +204,13 @@ impl TracksModule {
     ) -> luau::runtime::Result<luau::ReturnValues> {
         let mut request = query.0;
         scopes.check(&request.query)?;
-        let (db, viewer) = db.read().await?;
-        request.resolve_ids(&db)?;
-        let page =
-            services::catalog::page(&db, &viewer, &request.query, request.offset, request.limit)
-                .map_err(catalog::error)?;
-        catalog::page_table(page)?.into_luau_return()
+        db.read(|db, viewer| {
+            request.resolve_ids(db)?;
+            let page =
+                services::catalog::page(db, &viewer, &request.query, request.offset, request.limit)
+                    .map_err(catalog::error)?;
+            catalog::page_table(page)?.into_luau_return()
+        })
     }
 
     #[harmony(
@@ -236,7 +245,10 @@ impl TracksModule {
         release_ids: UniqueIds,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        catalog::keyed_table(&db, release_ids.0, lookups::tracks_by_release).await
+        catalog::keyed_table(&db, release_ids.0, |db, viewer, ids| {
+            lookups::tracks_by_release(db, viewer, ids)
+        })
+        .await
     }
 
     #[harmony(
@@ -247,7 +259,10 @@ impl TracksModule {
         entry_ids: UniqueIds,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        catalog::keyed_table(&db, entry_ids.0, lookups::tracks_by_entry).await
+        catalog::keyed_table(&db, entry_ids.0, |db, viewer, ids| {
+            lookups::tracks_by_entry(db, viewer, ids)
+        })
+        .await
     }
 
     #[harmony(
@@ -258,7 +273,10 @@ impl TracksModule {
         track_ids: UniqueIds,
         #[context] db: ViewerDb,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        catalog::keyed_table(&db, track_ids.0, lookups::chain_places).await
+        catalog::keyed_table(&db, track_ids.0, |db, viewer, ids| {
+            lookups::chain_places(db, viewer, ids)
+        })
+        .await
     }
 }
 

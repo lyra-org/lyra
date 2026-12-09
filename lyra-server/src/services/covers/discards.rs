@@ -77,28 +77,33 @@ pub(crate) fn discard_listed_cover_files(db: &impl DbAccess) {
 /// files it handled off the list: those deleted, gone already, still held, or not under
 /// `covers_root`. One that fails to resolve, inspect or delete stays listed for the next pass.
 pub(crate) async fn discard_listed(db: &DbAsync, covers_root: &Path) -> Result<()> {
-    let listed = lyra_db::covers::discards::listed(&*db.read().await)?;
+    // Once the write that listed them, which may still be under way, is done.
+    let listed = {
+        let _turn = db.writer().await;
+        db.read(|db| lyra_db::covers::discards::listed(db))?
+    };
     for batch in listed.chunks(BATCH) {
-        let db_read = db.clone().read_owned().await;
+        let mut writer = db.writer().await;
         let batch = batch.to_vec();
         let covers_root = covers_root.to_path_buf();
-        // Under the read, so no write records a cover at a file while it is deleted.
-        let handled = tokio::task::spawn_blocking(move || -> Result<Vec<DiscardedCover>> {
-            let mut handled = Vec::new();
-            for file in batch {
-                if !lyra_db::covers::holds_file(&*db_read, &file.path)? {
-                    if !discard_cover_file(&covers_root, &file.path) {
-                        continue;
+        // Holding the turn, so no write records a cover at a file while it is deleted.
+        tokio::task::spawn_blocking(move || {
+            writer.write_outside_catalog(|db| -> Result<()> {
+                let mut handled: Vec<DiscardedCover> = Vec::new();
+                for file in batch {
+                    if !lyra_db::covers::holds_file(db, &file.path)? {
+                        if !discard_cover_file(&covers_root, &file.path) {
+                            continue;
+                        }
+                        super::forget_cover_transforms(&file.hash);
                     }
-                    super::forget_cover_transforms(&file.hash);
+                    handled.push(file);
                 }
-                handled.push(file);
-            }
-            Ok(handled)
+                lyra_db::covers::discards::forget(db, &handled)
+            })
         })
         .await
         .context("cover discard task panicked")??;
-        lyra_db::covers::discards::forget(&mut *db.write_outside_catalog().await, &handled)?;
     }
     Ok(())
 }
@@ -178,12 +183,10 @@ mod tests {
         path::PathBuf,
     };
 
-    use agdb::{
-        DbAny,
-        DbId,
-    };
+    use agdb::DbId;
     use lyra_db::{
         Cover,
+        DbAccessMut,
         covers::CoverSource,
         fixtures::insert_release,
         test_db::new_test_db,
@@ -191,23 +194,26 @@ mod tests {
 
     use super::*;
 
-    fn record(db: &mut DbAny, owner: DbId, source: CoverSource, path: &Path) -> anyhow::Result<()> {
-        db.transaction_mut(|t| {
-            lyra_db::covers::upsert(
-                t,
-                owner,
-                source,
-                Cover {
-                    db_id: None,
-                    id: lyra_db::nanoid(),
-                    path: path.to_string_lossy().into_owned(),
-                    mime_type: "image/png".to_string(),
-                    hash: lyra_db::nanoid(),
-                    blurhash: None,
-                    provider_id: None,
-                },
-            )
-        })?;
+    fn record(
+        db: &mut impl DbAccessMut,
+        owner: DbId,
+        source: CoverSource,
+        path: &Path,
+    ) -> anyhow::Result<()> {
+        lyra_db::covers::upsert(
+            db,
+            owner,
+            source,
+            Cover {
+                db_id: None,
+                id: lyra_db::nanoid(),
+                path: path.to_string_lossy().into_owned(),
+                mime_type: "image/png".to_string(),
+                hash: lyra_db::nanoid(),
+                blurhash: None,
+                provider_id: None,
+            },
+        )?;
         Ok(())
     }
 
@@ -249,7 +255,10 @@ mod tests {
         assert!(!discarded.exists());
         assert!(shared.is_file(), "another record still holds it");
         assert!(library_cover.is_file(), "a library file is never deleted");
-        assert!(lyra_db::covers::discards::listed(&*db.read().await)?.is_empty());
+        assert!(
+            db.read(|db| lyra_db::covers::discards::listed(db))?
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -270,7 +279,7 @@ mod tests {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o555))?;
         let deletable = fs::File::create(dir.join("probe")).is_ok();
         let first = discard_listed(&db, &covers_root).await;
-        let still_listed = lyra_db::covers::discards::any(&*db.read().await)?;
+        let still_listed = db.read(|db| lyra_db::covers::discards::any(db))?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
         first?;
         if deletable {
@@ -282,7 +291,7 @@ mod tests {
 
         discard_listed(&db, &covers_root).await?;
         assert!(!locked.exists());
-        assert!(!lyra_db::covers::discards::any(&*db.read().await)?);
+        assert!(!db.read(|db| lyra_db::covers::discards::any(db))?);
         Ok(())
     }
 
@@ -303,7 +312,7 @@ mod tests {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o644))?;
         let searchable = hidden.symlink_metadata().is_ok();
         let first = discard_listed(&db, &covers_root).await;
-        let still_listed = lyra_db::covers::discards::any(&*db.read().await)?;
+        let still_listed = db.read(|db| lyra_db::covers::discards::any(db))?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
         first?;
         if searchable {
@@ -315,7 +324,7 @@ mod tests {
 
         discard_listed(&db, &covers_root).await?;
         assert!(!hidden.exists());
-        assert!(!lyra_db::covers::discards::any(&*db.read().await)?);
+        assert!(!db.read(|db| lyra_db::covers::discards::any(db))?);
         Ok(())
     }
 
@@ -331,12 +340,12 @@ mod tests {
         let db = DbAsync::new(db);
 
         discard_listed(&db, &covers_root).await?;
-        assert!(lyra_db::covers::discards::any(&*db.read().await)?);
+        assert!(db.read(|db| lyra_db::covers::discards::any(db))?);
 
         let returned = written(away)?;
         discard_listed(&db, &covers_root).await?;
         assert!(!returned.exists());
-        assert!(!lyra_db::covers::discards::any(&*db.read().await)?);
+        assert!(!db.read(|db| lyra_db::covers::discards::any(db))?);
         Ok(())
     }
 
@@ -346,26 +355,31 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
         let cover = written(super::super::configured_covers_root().join("1/provider-a.png"))?;
-        let release = {
-            let mut db = STATE.db.write().await;
-            let release = insert_release(&mut db, "Removed")?;
-            record(&mut db, release, CoverSource::Provider, &cover)?;
-            release
-        };
+        let release = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let release = insert_release(db, "Removed")?;
+                record(db, release, CoverSource::Provider, &cover)?;
+                Ok(release)
+            })
+            .await?;
 
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::metadata::cascade_remove_entities(&mut db, &[release])?;
-            discard_listed_cover_files(&*db);
-            assert!(
-                cover.is_file(),
-                "nothing is deleted while the write holds the database"
-            );
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<()> {
+                lyra_db::metadata::cascade_remove_entities(db, &[release])?;
+                discard_listed_cover_files(db);
+                assert!(
+                    cover.is_file(),
+                    "nothing is deleted while the write holds the database"
+                );
+                Ok(())
+            })
+            .await?;
         settled().await;
 
         assert!(!cover.exists());
-        assert!(!lyra_db::covers::discards::any(&*STATE.db.read().await)?);
+        assert!(!STATE.db.read(|db| lyra_db::covers::discards::any(db))?);
         Ok(())
     }
 

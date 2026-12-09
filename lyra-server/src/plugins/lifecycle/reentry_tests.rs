@@ -57,16 +57,18 @@ pub(super) async fn start_plugin(
 }
 
 pub(super) async fn admin_principal() -> anyhow::Result<Principal> {
-    let user_db_id = {
-        let mut db = STATE.db.write().await;
-        let user_db_id = lyra_db::test_db::insert_user(&mut db, "reentry-admin")?;
-        lyra_db::roles::ensure_builtin_roles(&mut db)?;
-        let role = lyra_db::roles::get_by_name(&db, lyra_db::roles::BUILTIN_ADMIN_ROLE)?
-            .and_then(|role| role.db_id)
-            .context("built-in admin role")?;
-        lyra_db::roles::assign_role_to_user(&mut db, user_db_id, role)?;
-        user_db_id
-    };
+    let user_db_id = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let user_db_id = lyra_db::test_db::insert_user(db, "reentry-admin")?;
+            lyra_db::roles::ensure_builtin_roles(db)?;
+            let role = lyra_db::roles::get_by_name(db, lyra_db::roles::BUILTIN_ADMIN_ROLE)?
+                .and_then(|role| role.db_id)
+                .context("built-in admin role")?;
+            lyra_db::roles::assign_role_to_user(db, user_db_id, role)?;
+            Ok(user_db_id)
+        })
+        .await?;
     crate::services::testing::user_principal(user_db_id).await
 }
 
@@ -121,11 +123,13 @@ async fn a_running_handler_that_calls_a_mixer_during_a_drain_finishes() -> anyho
         ECHO_MIXER,
     )
     .await?;
-    let track = {
-        let mut db = STATE.db.write().await;
-        let track = lyra_db::fixtures::insert_track(&mut db, "Track")?;
-        lyra_db::tracks::get_by_id(&db, track)?.context("track")?.id
-    };
+    let track = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let track = lyra_db::fixtures::insert_track(db, "Track")?;
+            Ok(lyra_db::tracks::get_by_id(db, track)?.context("track")?.id)
+        })
+        .await?;
 
     // Long enough for the reload below to have started draining.
     let call = run_chunk(
@@ -174,21 +178,23 @@ async fn a_nested_refresh_deduplicates_by_what_the_calling_vm_declares() -> anyh
         "#,
     )
     .await?;
-    let (library, releases) = {
-        let mut db = STATE.db.write().await;
-        let library = lyra_db::test_db::insert_library(&mut db, "Declared", "/declared")?;
-        let mut releases = Vec::new();
-        for title in ["One", "Two"] {
-            let release = lyra_db::fixtures::insert_release(&mut db, title)?;
-            lyra_db::fixtures::connect(&mut db, library, release)?;
-            releases.push(
-                lyra_db::releases::get_by_id(&db, release)?
-                    .context("release")?
-                    .id,
-            );
-        }
-        (library, releases)
-    };
+    let (library, releases) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = lyra_db::test_db::insert_library(db, "Declared", "/declared")?;
+            let mut releases = Vec::new();
+            for title in ["One", "Two"] {
+                let release = lyra_db::fixtures::insert_release(db, title)?;
+                lyra_db::fixtures::connect(db, library, release)?;
+                releases.push(
+                    lyra_db::releases::get_by_id(db, release)?
+                        .context("release")?
+                        .id,
+                );
+            }
+            Ok((library, releases))
+        })
+        .await?;
     let principal = admin_principal().await?;
 
     // The calling VM's registries are then the only ones holding the provider's declarations.
@@ -207,8 +213,13 @@ async fn a_nested_refresh_deduplicates_by_what_the_calling_vm_declares() -> anyh
         tokio::time::timeout(Duration::from_secs(10), nested).await???;
     }
 
-    let db = STATE.db.read().await;
-    assert_eq!(lyra_db::releases::get(&db, library)?.len(), 1);
+    assert_eq!(
+        STATE
+            .db
+            .read(|db| lyra_db::releases::get(db, library))?
+            .len(),
+        1
+    );
     Ok(())
 }
 
@@ -228,13 +239,15 @@ async fn a_nested_refresh_waits_for_the_providers_running_call() -> anyhow::Resu
         "#,
     )
     .await?;
-    let release = {
-        let mut db = STATE.db.write().await;
-        let release = lyra_db::fixtures::insert_release(&mut db, "Release")?;
-        lyra_db::releases::get_by_id(&db, release)?
-            .context("release")?
-            .id
-    };
+    let release = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let release = lyra_db::fixtures::insert_release(db, "Release")?;
+            Ok(lyra_db::releases::get_by_id(db, release)?
+                .context("release")?
+                .id)
+        })
+        .await?;
 
     let entered = Arc::new(tokio::sync::Notify::new());
     let release_pass = Arc::new(tokio::sync::Semaphore::new(0));

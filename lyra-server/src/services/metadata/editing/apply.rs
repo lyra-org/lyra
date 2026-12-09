@@ -3,10 +3,9 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use agdb::{
-    DbAnyTransactionMut,
-    DbId,
-};
+use lyra_db::DbAccessMut;
+
+use agdb::DbId;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -60,7 +59,7 @@ fn require_node_id(db: &impl DbAccess, public_id: &str) -> anyhow::Result<DbId> 
 /// supplies it empty, and an inherit stops supplying it. Credits and relations
 /// supply every role or type, so ones the value leaves out clear.
 fn edit_layer(
-    db: &mut impl DbAccess,
+    db: &mut impl DbAccessMut,
     layer: &mut MetadataLayer,
     entry: &MetadataFieldDiff,
 ) -> anyhow::Result<()> {
@@ -146,8 +145,8 @@ fn released_keys(diff: &[MetadataFieldDiff]) -> LayerKeys {
     keys
 }
 
-pub(super) fn apply_inside_tx(
-    db: &mut DbAnyTransactionMut<'_>,
+pub(super) fn apply_diff(
+    db: &mut impl DbAccessMut,
     state: &EntityState,
     diff: &[MetadataFieldDiff],
 ) -> anyhow::Result<()> {
@@ -157,7 +156,7 @@ pub(super) fn apply_inside_tx(
     for entry in diff {
         edit_layer(db, &mut layer, entry)?;
     }
-    lyra_db::metadata::layers::replace_inside_tx(db, state.db_id, &layer)?;
+    lyra_db::metadata::layers::replace(db, state.db_id, &layer)?;
     // An edit applies even to a locked entity.
     merging::apply_through_lock(db, state.db_id, &released_keys(diff))
 }

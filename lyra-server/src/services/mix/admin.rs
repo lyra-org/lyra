@@ -48,10 +48,7 @@ pub(crate) struct MixersListing {
 }
 
 pub(crate) async fn list_mixers() -> Result<MixersListing, MixerAdminError> {
-    let configs = {
-        let db = STATE.db.read().await;
-        lyra_db::mixers::get(&db)?
-    };
+    let configs = STATE.db.read(|db| lyra_db::mixers::get(db))?;
     let registry = mix_registry().read_owned().await;
     let mixers = configs
         .into_iter()
@@ -81,20 +78,24 @@ pub(crate) async fn update_mixer(
     mixer_id: &str,
     update: MixerUpdate,
 ) -> Result<MixersListing, MixerAdminError> {
-    let mut db = STATE.db.write().await;
-    if lyra_db::mixers::get_by_mixer_id(&db, mixer_id)?.is_none() {
+    let found = STATE
+        .db
+        .write(|db| -> anyhow::Result<bool> {
+            if lyra_db::mixers::get_by_mixer_id(db, mixer_id)?.is_none() {
+                return Ok(false);
+            }
+            if let Some(position) = update.position {
+                lyra_db::mixers::move_to(db, mixer_id, position)?;
+            }
+            if let Some(enabled) = update.enabled {
+                lyra_db::mixers::set_enabled(db, mixer_id, enabled)?;
+            }
+            Ok(true)
+        })
+        .await?;
+    if !found {
         return Err(MixerAdminError::MixerNotFound(mixer_id.to_string()));
     }
-    db.transaction_mut(|transaction| -> anyhow::Result<()> {
-        if let Some(position) = update.position {
-            lyra_db::mixers::move_to(transaction, mixer_id, position)?;
-        }
-        if let Some(enabled) = update.enabled {
-            lyra_db::mixers::set_enabled(transaction, mixer_id, enabled)?;
-        }
-        Ok(())
-    })?;
-    drop(db);
     list_mixers().await
 }
 
@@ -106,11 +107,14 @@ mod tests {
     async fn updating_a_mixer_returns_the_new_order() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
-        {
-            let mut db = STATE.db.write().await;
-            lyra_db::mixers::register(&mut db, "first", None)?;
-            lyra_db::mixers::register(&mut db, "second", None)?;
-        }
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::mixers::register(db, "first", None)?;
+                lyra_db::mixers::register(db, "second", None)?;
+                Ok(())
+            })
+            .await?;
 
         let mixers = update_mixer(
             "second",

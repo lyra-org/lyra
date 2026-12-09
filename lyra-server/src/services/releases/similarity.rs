@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 use std::{
     collections::{
         HashMap,
@@ -15,10 +17,7 @@ use std::{
     },
 };
 
-use agdb::{
-    DbAny,
-    DbId,
-};
+use agdb::DbId;
 use anyhow::Result;
 use serde_json::Value;
 
@@ -64,7 +63,7 @@ pub(crate) struct SimilarReleaseOptions {
     pub(crate) limit: usize,
     /// `None` means all libraries are visible (server-internal/admin use).
     pub(crate) accessible_library_ids: Option<HashSet<String>>,
-    /// Verified under every guard the lookup takes, so a deleted viewer gets no releases.
+    /// Verified in every read the lookup takes, so a deleted viewer gets no releases.
     pub(crate) viewer: Option<Principal>,
 }
 
@@ -79,7 +78,7 @@ impl SimilarReleaseOptions {
         }
     }
 
-    fn verify_viewer(&self, db: &DbAny) -> Result<()> {
+    fn verify_viewer(&self, db: &impl DbAccess) -> Result<()> {
         if let Some(viewer) = &self.viewer {
             viewer.require(db)?;
         }
@@ -244,17 +243,15 @@ pub(crate) async fn similar_on<S: CallSource>(
 
         let candidates =
             validate_external_candidates(dispatch.candidates, &id_rules.pairs, &provider_id);
-        let resolved = {
-            let db = STATE.db.read().await;
-            options.verify_viewer(&db)?;
-            if !release_identity_is_current(&db, seed_db_id, &seed.public_id)? {
+        let resolved = STATE.db.read(|db| -> Result<_> {
+            options.verify_viewer(db)?;
+            if !release_identity_is_current(db, seed_db_id, &seed.public_id)?
+                || !release_is_accessible(db, seed_db_id, options.accessible_library_ids.as_ref())?
+            {
                 return Ok(None);
             }
-            if !release_is_accessible(&db, seed_db_id, options.accessible_library_ids.as_ref())? {
-                return Ok(None);
-            }
-            resolve_candidates(
-                &db,
+            Ok(Some(resolve_candidates(
+                db,
                 candidates,
                 CandidateResolution {
                     seed_library_ids: &seed.library_ids,
@@ -264,7 +261,10 @@ pub(crate) async fn similar_on<S: CallSource>(
                 },
                 &selected_ids,
                 limit - selected.len(),
-            )?
+            )?))
+        })?;
+        let Some(resolved) = resolved else {
+            return Ok(None);
         };
         for identity in resolved {
             if selected_ids.insert(identity.db_id) {
@@ -276,34 +276,33 @@ pub(crate) async fn similar_on<S: CallSource>(
         }
     }
 
-    let db = STATE.db.read().await;
-    options.verify_viewer(&db)?;
-    if !release_identity_is_current(&db, seed_db_id, &seed.public_id)? {
-        return Ok(None);
-    }
-    if !release_is_accessible(&db, seed_db_id, options.accessible_library_ids.as_ref())? {
-        return Ok(None);
-    }
-    let mut releases = Vec::with_capacity(selected.len());
-    for identity in selected {
-        if !release_identity_is_current(&db, identity.db_id, &identity.public_id)? {
-            continue;
+    STATE.db.read(|db| {
+        options.verify_viewer(db)?;
+        if !release_identity_is_current(db, seed_db_id, &seed.public_id)? {
+            return Ok(None);
         }
-        if !release_is_accessible(&db, identity.db_id, options.accessible_library_ids.as_ref())? {
-            continue;
+        if !release_is_accessible(db, seed_db_id, options.accessible_library_ids.as_ref())? {
+            return Ok(None);
         }
-        if let Some(release) = lyra_db::releases::get_by_id(&db, identity.db_id)? {
-            releases.push(release);
+        let mut releases = Vec::with_capacity(selected.len());
+        for identity in selected {
+            if !release_identity_is_current(db, identity.db_id, &identity.public_id)? {
+                continue;
+            }
+            if !release_is_accessible(db, identity.db_id, options.accessible_library_ids.as_ref())?
+            {
+                continue;
+            }
+            if let Some(release) = lyra_db::releases::get_by_id(db, identity.db_id)? {
+                releases.push(release);
+            }
         }
-    }
-    Ok(Some(releases))
+        Ok(Some(releases))
+    })
 }
 
 async fn similar_provider_ids(registry: &RwLock<ProviderRegistry>) -> Result<Vec<String>> {
-    let configs = {
-        let db = STATE.db.read().await;
-        active_providers(&db)?
-    };
+    let configs = STATE.db.read(|db| active_providers(db))?;
     let registry = registry.read().await;
     Ok(configs
         .iter()
@@ -336,19 +335,20 @@ async fn read_seed(
     schemes: &IdSchemes,
     options: &SimilarReleaseOptions,
 ) -> Result<Option<SeedContext>> {
-    let db = STATE.db.read().await;
-    options.verify_viewer(&db)?;
-    build_seed_context(
-        &db,
-        seed_db_id,
-        limit,
-        schemes,
-        options.accessible_library_ids.as_ref(),
-    )
+    STATE.db.read(|db| {
+        options.verify_viewer(db)?;
+        build_seed_context(
+            db,
+            seed_db_id,
+            limit,
+            schemes,
+            options.accessible_library_ids.as_ref(),
+        )
+    })
 }
 
 fn build_seed_context(
-    db: &DbAny,
+    db: &impl DbAccess,
     seed_db_id: DbId,
     limit: usize,
     schemes: &IdSchemes,
@@ -421,7 +421,7 @@ struct CandidateResolution<'a> {
 }
 
 fn resolve_candidates(
-    db: &DbAny,
+    db: &impl DbAccess,
     candidates: Vec<SimilarReleaseCandidate>,
     context: CandidateResolution<'_>,
     already_selected_ids: &HashSet<DbId>,
@@ -482,7 +482,7 @@ fn resolve_candidates(
 }
 
 fn diagnose_unique_id_collisions(
-    db: &DbAny,
+    db: &impl DbAccess,
     external: &SimilarReleaseExternalRef,
     owners: &[DbId],
 ) -> Result<()> {
@@ -508,7 +508,7 @@ fn diagnose_unique_id_collisions(
 }
 
 fn representative_release(
-    db: &DbAny,
+    db: &impl DbAccess,
     owners: Vec<DbId>,
     seed_library_ids: &HashSet<String>,
     accessible_library_ids: Option<&HashSet<String>>,
@@ -548,7 +548,7 @@ fn representative_release(
 }
 
 fn release_is_accessible(
-    db: &DbAny,
+    db: &impl DbAccess,
     release_db_id: DbId,
     accessible_library_ids: Option<&HashSet<String>>,
 ) -> Result<bool> {
@@ -565,14 +565,14 @@ fn libraries_are_accessible(
     accessible_library_ids.is_none_or(|accessible| !release_library_ids.is_disjoint(accessible))
 }
 
-fn release_library_ids(db: &DbAny, release_db_id: DbId) -> Result<HashSet<String>> {
+fn release_library_ids(db: &impl DbAccess, release_db_id: DbId) -> Result<HashSet<String>> {
     Ok(lyra_db::libraries::get_by_release(db, release_db_id)?
         .into_iter()
         .map(|library| library.id)
         .collect())
 }
 
-fn release_identity_is_current(db: &DbAny, db_id: DbId, public_id: &str) -> Result<bool> {
+fn release_identity_is_current(db: &impl DbAccess, db_id: DbId, public_id: &str) -> Result<bool> {
     Ok(
         lyra_db::lookup::find_node_id_by_id(db, public_id)? == Some(db_id)
             && lyra_db::releases::get_by_id(db, db_id)?.is_some(),
@@ -580,7 +580,7 @@ fn release_identity_is_current(db: &DbAny, db_id: DbId, public_id: &str) -> Resu
 }
 
 /// The release `release_id` names, if it names one.
-fn local_release(db: &DbAny, release_id: &str) -> Result<Option<DbId>> {
+fn local_release(db: &impl DbAccess, release_id: &str) -> Result<Option<DbId>> {
     let Some(db_id) = lyra_db::lookup::find_node_id_by_id(db, release_id)? else {
         return Ok(None);
     };
@@ -621,24 +621,26 @@ mod tests {
                 handler_id,
             },
         };
-        let (seed, candidate) = {
-            let mut db = STATE.db.write().await;
-            lyra_db::providers::register(&mut db, "first")?;
-            lyra_db::providers::register(&mut db, "second")?;
-            let seed = insert_release(&mut db, "Seed")?;
-            let candidate = insert_release(&mut db, "Candidate")?;
-            for release in [seed, candidate] {
-                lyra_db::external_ids::upsert(
-                    &mut db,
-                    release,
-                    "second",
-                    "new_id",
-                    if release == seed { "seed" } else { "similar" },
-                    lyra_db::IdSource::Manual,
-                )?;
-            }
-            (seed, candidate)
-        };
+        let (seed, candidate) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                lyra_db::providers::register(db, "first")?;
+                lyra_db::providers::register(db, "second")?;
+                let seed = insert_release(db, "Seed")?;
+                let candidate = insert_release(db, "Candidate")?;
+                for release in [seed, candidate] {
+                    lyra_db::external_ids::upsert(
+                        db,
+                        release,
+                        "second",
+                        "new_id",
+                        if release == seed { "seed" } else { "similar" },
+                        lyra_db::IdSource::Manual,
+                    )?;
+                }
+                Ok((seed, candidate))
+            })
+            .await?;
         {
             let registry = provider_registry();
             let mut registry = registry.write().await;

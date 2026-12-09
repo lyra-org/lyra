@@ -3,15 +3,14 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccessMut;
+
 use std::collections::{
     HashMap,
     HashSet,
 };
 
-use agdb::{
-    DbAnyTransactionMut,
-    DbId,
-};
+use agdb::DbId;
 
 use super::super::TrackMetadata;
 use lyra_db::graph::remove_edges_between;
@@ -41,7 +40,7 @@ impl SourceYields {
 /// track it shares with another file keeps the other's. A source the read yields for another file,
 /// as a cue track pointed at other audio, stays for that file's batch to move, with its track.
 fn prune_stale_track_sources(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     metadata: &[TrackMetadata],
     yields: &SourceYields,
 ) -> anyhow::Result<()> {
@@ -71,7 +70,7 @@ fn prune_stale_track_sources(
 /// [`prune_stale_track_sources`] does, and a release whose tracks that changes forgets what
 /// providers resolved it to. Keys no source holds are skipped.
 pub(crate) fn prune_sources(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     source_keys: &[String],
 ) -> anyhow::Result<()> {
     let mut stale = Vec::new();
@@ -96,10 +95,7 @@ pub(crate) fn prune_sources(
 /// Detaches each `(track, source)` pair, then collects the sources, their cue records, and the
 /// tracks left with no file, with their emptied releases. A track keeping other sources picks its
 /// primary among them again.
-fn detach_stale_sources(
-    db: &mut DbAnyTransactionMut<'_>,
-    stale: Vec<(DbId, DbId)>,
-) -> anyhow::Result<()> {
+fn detach_stale_sources(db: &mut impl DbAccessMut, stale: Vec<(DbId, DbId)>) -> anyhow::Result<()> {
     let mut left = lyra_db::orphans::Candidates::default();
     for &(track_db_id, source_db_id) in &stale {
         remove_edges_between(db, track_db_id, source_db_id)?;
@@ -122,7 +118,7 @@ fn cue_sheet_missing(db: &impl lyra_db::DbAccess, source_id: DbId) -> anyhow::Re
 }
 
 pub(crate) fn build_existing_track_map(
-    db: &mut DbAnyTransactionMut<'_>,
+    db: &mut impl DbAccessMut,
     metadata: &[TrackMetadata],
     yields: &SourceYields,
 ) -> anyhow::Result<HashMap<String, DbId>> {

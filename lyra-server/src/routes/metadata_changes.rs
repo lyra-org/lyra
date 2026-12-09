@@ -266,12 +266,11 @@ pub(crate) fn metadata_change_openapi_routes() -> aide::axum::ApiRouter {
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccess;
+    use lyra_db::DbAccessMut;
     use std::collections::BTreeMap;
 
-    use agdb::{
-        DbAny,
-        DbId,
-    };
+    use agdb::DbId;
     use axum::{
         body::{
             Body,
@@ -434,13 +433,16 @@ mod tests {
         apply_one(authorization, merge(winner, losers)).await
     }
 
-    fn public_id(db: &DbAny, id: DbId) -> String {
+    fn public_id(db: &impl DbAccess, id: DbId) -> String {
         lyra_db::lookup::find_id_by_db_id(db, id)
             .expect("lookup")
             .expect("public id")
     }
 
-    fn user_with(db: &mut DbAny, permissions: Vec<lyra_db::Permission>) -> anyhow::Result<DbId> {
+    fn user_with(
+        db: &mut impl DbAccessMut,
+        permissions: Vec<lyra_db::Permission>,
+    ) -> anyhow::Result<DbId> {
         lyra_db::roles::ensure_builtin_roles(db)?;
         let user = lyra_db::users::create(
             db,
@@ -460,7 +462,7 @@ mod tests {
         Ok(user)
     }
 
-    fn admin_user(db: &mut DbAny) -> anyhow::Result<DbId> {
+    fn admin_user(db: &mut impl DbAccessMut) -> anyhow::Result<DbId> {
         let user = user_with(db, Vec::new())?;
         lyra_db::roles::ensure_user_has_role(db, user, lyra_db::roles::BUILTIN_ADMIN_ROLE)?;
         Ok(user)
@@ -471,14 +473,19 @@ mod tests {
         Ok(format!("Bearer {}", session.token))
     }
 
-    fn release_in(db: &mut DbAny, library: DbId, fields: Value) -> anyhow::Result<DbId> {
+    fn release_in(db: &mut impl DbAccessMut, library: DbId, fields: Value) -> anyhow::Result<DbId> {
         let release = insert_release(db, "Release")?;
         lyra_db::graph::ensure_owned_edge(db, library, release)?;
         layer(db, release, "local", fields)?;
         Ok(release)
     }
 
-    fn layer(db: &mut DbAny, entity: DbId, source_id: &str, fields: Value) -> anyhow::Result<()> {
+    fn layer(
+        db: &mut impl DbAccessMut,
+        entity: DbId,
+        source_id: &str,
+        fields: Value,
+    ) -> anyhow::Result<()> {
         let fields = resolved_fields_from_json(db, fields);
         lyra_db::metadata::layers::upsert(
             db,
@@ -488,14 +495,14 @@ mod tests {
         apply_merged_metadata_to_entity(db, entity)
     }
 
-    fn genre(db: &DbAny, name: &str) -> String {
+    fn genre(db: &impl DbAccess, name: &str) -> String {
         let id = lyra_db::genres::find_by_name(db, name)
             .expect("lookup")
             .expect("genre");
         public_id(db, id)
     }
 
-    fn label(db: &DbAny, name: &str) -> String {
+    fn label(db: &impl DbAccess, name: &str) -> String {
         let id = lyra_db::labels::find_by_name(db, name)
             .expect("lookup")
             .expect("label");
@@ -518,60 +525,62 @@ mod tests {
     }
 
     async fn scene() -> anyhow::Result<Scene> {
-        let (manager, admin, ids) = {
-            let mut db = STATE.db.write().await;
-            let manager = user_with(&mut db, vec![lyra_db::Permission::ManageMetadata])?;
-            let admin = admin_user(&mut db)?;
-            let visible_library = insert_library(&mut db, "Visible", "/merge-visible")?;
-            let hidden_library = insert_library(&mut db, "Hidden Secret", "/merge-hidden")?;
-            lyra_db::libraries::grant_access(
-                &mut db,
-                manager,
-                visible_library,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-            lyra_db::providers::upsert(
-                &mut db,
-                &lyra_db::ProviderConfig {
-                    db_id: None,
-                    provider_id: "provider".to_string(),
-                    position: 0,
-                    enabled: true,
-                },
-            )?;
-            release_in(
-                &mut db,
-                visible_library,
-                json!({
-                    "genres": ["Visible", "Both", "Layer Only"],
-                    "labels": [{"name": "Visible Label"}, {"name": "Both Label"}],
-                }),
-            )?;
-            release_in(
-                &mut db,
-                hidden_library,
-                json!({
-                    "genres": ["Both", "Hidden"],
-                    "labels": [{"name": "Both Label"}, {"name": "Hidden Label"}],
-                }),
-            )?;
-            // Only a layer that loses to the provider's names this genre there.
-            let shadowed = release_in(&mut db, hidden_library, json!({"genres": ["Layer Only"]}))?;
-            layer(&mut db, shadowed, "provider", json!({"genres": ["Hidden"]}))?;
-            let no_release = lyra_db::genres::resolve_by_name(&mut *db, "No Release")?;
-            let ids = (
-                public_id(&db, hidden_library),
-                genre(&db, "Visible"),
-                genre(&db, "Both"),
-                genre(&db, "Hidden"),
-                genre(&db, "Layer Only"),
-                public_id(&db, no_release),
-                label(&db, "Visible Label"),
-                label(&db, "Both Label"),
-                label(&db, "Hidden Label"),
-            );
-            (manager, admin, ids)
-        };
+        let (manager, admin, ids) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let manager = user_with(db, vec![lyra_db::Permission::ManageMetadata])?;
+                let admin = admin_user(db)?;
+                let visible_library = insert_library(db, "Visible", "/merge-visible")?;
+                let hidden_library = insert_library(db, "Hidden Secret", "/merge-hidden")?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    manager,
+                    visible_library,
+                    lyra_db::libraries::AccessKind::ReadWrite,
+                )?;
+                lyra_db::providers::upsert(
+                    db,
+                    &lyra_db::ProviderConfig {
+                        db_id: None,
+                        provider_id: "provider".to_string(),
+                        position: 0,
+                        enabled: true,
+                    },
+                )?;
+                release_in(
+                    db,
+                    visible_library,
+                    json!({
+                        "genres": ["Visible", "Both", "Layer Only"],
+                        "labels": [{"name": "Visible Label"}, {"name": "Both Label"}],
+                    }),
+                )?;
+                release_in(
+                    db,
+                    hidden_library,
+                    json!({
+                        "genres": ["Both", "Hidden"],
+                        "labels": [{"name": "Both Label"}, {"name": "Hidden Label"}],
+                    }),
+                )?;
+                // Only a layer that loses to the provider's names this genre there.
+                let shadowed = release_in(db, hidden_library, json!({"genres": ["Layer Only"]}))?;
+                layer(db, shadowed, "provider", json!({"genres": ["Hidden"]}))?;
+                let no_release = lyra_db::genres::resolve_by_name(db, "No Release")?;
+                let ids = (
+                    public_id(db, hidden_library),
+                    genre(db, "Visible"),
+                    genre(db, "Both"),
+                    genre(db, "Hidden"),
+                    genre(db, "Layer Only"),
+                    public_id(db, no_release),
+                    label(db, "Visible Label"),
+                    label(db, "Both Label"),
+                    label(db, "Hidden Label"),
+                );
+                Ok((manager, admin, ids))
+            })
+            .await?;
         Ok(Scene {
             manager: bearer(manager).await?,
             admin: bearer(admin).await?,
@@ -630,56 +639,59 @@ mod tests {
     -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
-        let (manager, artist, duplicate) = {
-            let mut db = STATE.db.write().await;
-            let manager = user_with(&mut db, vec![lyra_db::Permission::ManageMetadata])?;
-            let visible = insert_library(&mut db, "Visible", "/merge-artist-visible")?;
-            let hidden = insert_library(&mut db, "Hidden", "/merge-artist-hidden")?;
-            lyra_db::libraries::grant_access(
-                &mut db,
-                manager,
-                visible,
-                lyra_db::libraries::AccessKind::ReadWrite,
-            )?;
-            let credit = |artist_id| {
-                BTreeMap::from([(
-                    lyra_db::CreditType::Artist,
-                    vec![lyra_db::metadata::layers::edges::LayerCreditInput {
-                        artist_id,
-                        detail: None,
-                    }],
-                )])
-            };
-            let artist = insert_artist(&mut db, "Artist")?;
-            let duplicate = insert_artist(&mut db, "Duplicate")?;
-            let band = insert_artist(&mut db, "Band")?;
-            for (library, credited) in [(visible, artist), (visible, duplicate), (hidden, band)] {
-                let release = insert_release(&mut db, "Release")?;
-                lyra_db::graph::ensure_owned_edge(&mut *db, library, release)?;
-                lyra_db::metadata::layers::upsert(
-                    &mut db,
-                    release,
-                    &lyra_db::MetadataLayer::new("local", Default::default(), 1)
-                        .with_credits(credit(credited)),
+        let (manager, artist, duplicate) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let manager = user_with(db, vec![lyra_db::Permission::ManageMetadata])?;
+                let visible = insert_library(db, "Visible", "/merge-artist-visible")?;
+                let hidden = insert_library(db, "Hidden", "/merge-artist-hidden")?;
+                lyra_db::libraries::grant_access(
+                    db,
+                    manager,
+                    visible,
+                    lyra_db::libraries::AccessKind::ReadWrite,
                 )?;
-                apply_merged_metadata_to_entity(&mut db, release)?;
-            }
-            // Only the band's own layer relates this artist to the hidden library.
-            lyra_db::metadata::layers::upsert(
-                &mut db,
-                band,
-                &lyra_db::MetadataLayer::new("local", Default::default(), 1).with_relations(
+                let credit = |artist_id| {
                     BTreeMap::from([(
-                        lyra_db::ArtistRelationType::MemberOf,
-                        vec![lyra_db::metadata::layers::edges::LayerRelationInput {
-                            artist_id: duplicate,
-                            attributes: None,
+                        lyra_db::CreditType::Artist,
+                        vec![lyra_db::metadata::layers::edges::LayerCreditInput {
+                            artist_id,
+                            detail: None,
                         }],
-                    )]),
-                ),
-            )?;
-            (manager, public_id(&db, artist), public_id(&db, duplicate))
-        };
+                    )])
+                };
+                let artist = insert_artist(db, "Artist")?;
+                let duplicate = insert_artist(db, "Duplicate")?;
+                let band = insert_artist(db, "Band")?;
+                for (library, credited) in [(visible, artist), (visible, duplicate), (hidden, band)]
+                {
+                    let release = insert_release(db, "Release")?;
+                    lyra_db::graph::ensure_owned_edge(db, library, release)?;
+                    lyra_db::metadata::layers::upsert(
+                        db,
+                        release,
+                        &lyra_db::MetadataLayer::new("local", Default::default(), 1)
+                            .with_credits(credit(credited)),
+                    )?;
+                    apply_merged_metadata_to_entity(db, release)?;
+                }
+                // Only the band's own layer relates this artist to the hidden library.
+                lyra_db::metadata::layers::upsert(
+                    db,
+                    band,
+                    &lyra_db::MetadataLayer::new("local", Default::default(), 1).with_relations(
+                        BTreeMap::from([(
+                            lyra_db::ArtistRelationType::MemberOf,
+                            vec![lyra_db::metadata::layers::edges::LayerRelationInput {
+                                artist_id: duplicate,
+                                attributes: None,
+                            }],
+                        )]),
+                    ),
+                )?;
+                Ok((manager, public_id(db, artist), public_id(db, duplicate)))
+            })
+            .await?;
         let manager = bearer(manager).await?;
 
         let (status, body) = merge_status(&manager, &artist, &[&duplicate]).await?;
@@ -693,10 +705,10 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
         let scene = scene().await?;
-        let listener = {
-            let mut db = STATE.db.write().await;
-            user_with(&mut db, Vec::new())?
-        };
+        let listener = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> { user_with(db, Vec::new()) })
+            .await?;
         let listener = bearer(listener).await?;
 
         for path in ["/metadata/changes/preview", "/metadata/changes"] {
@@ -711,7 +723,7 @@ mod tests {
         Ok(())
     }
 
-    fn insert_running_run(db: &mut DbAny, library_id: &str) -> anyhow::Result<()> {
+    fn insert_running_run(db: &mut impl DbAccessMut, library_id: &str) -> anyhow::Result<()> {
         lyra_db::sync_runs::create(
             db,
             &lyra_db::sync_runs::SyncRunRecord {
@@ -747,7 +759,10 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
         let scene = scene().await?;
-        insert_running_run(&mut *STATE.db.write().await, &scene.hidden_library)?;
+        STATE
+            .db
+            .write(|db| insert_running_run(db, &scene.hidden_library))
+            .await?;
 
         let (status, body) = merge_status(&scene.admin, &scene.visible, &[&scene.both]).await?;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -780,17 +795,19 @@ mod tests {
     async fn merge_suggestions_list_until_dismissed() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
-        let (admin, library, releases) = {
-            let mut db = STATE.db.write().await;
-            let admin = admin_user(&mut db)?;
-            let library = insert_library(&mut db, "Suggested", "/merge-suggested")?;
-            let mut releases = Vec::new();
-            for _ in 0..2 {
-                let release = release_in(&mut db, library, json!({"release_title": "Album"}))?;
-                releases.push(public_id(&db, release));
-            }
-            (admin, public_id(&db, library), releases)
-        };
+        let (admin, library, releases) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let admin = admin_user(db)?;
+                let library = insert_library(db, "Suggested", "/merge-suggested")?;
+                let mut releases = Vec::new();
+                for _ in 0..2 {
+                    let release = release_in(db, library, json!({"release_title": "Album"}))?;
+                    releases.push(public_id(db, release));
+                }
+                Ok((admin, public_id(db, library), releases))
+            })
+            .await?;
         let admin = bearer(admin).await?;
         let list = |include_dismissed: bool| {
             let uri = format!(
@@ -853,23 +870,25 @@ mod tests {
     async fn a_merged_id_shows_as_an_alias_until_it_is_deleted() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
-        let (admin, winner, loser, winner_db_id) = {
-            let mut db = STATE.db.write().await;
-            let admin = admin_user(&mut db)?;
-            let winner = insert_artist(&mut db, "Winner")?;
-            let loser = insert_artist(&mut db, "Loser")?;
-            for (artist, value) in [(winner, "a"), (loser, "b/c")] {
-                lyra_db::external_ids::upsert(
-                    &mut db,
-                    artist,
-                    "provider",
-                    "artist_id",
-                    value,
-                    lyra_db::IdSource::Resolved,
-                )?;
-            }
-            (admin, public_id(&db, winner), public_id(&db, loser), winner)
-        };
+        let (admin, winner, loser, winner_db_id) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let admin = admin_user(db)?;
+                let winner = insert_artist(db, "Winner")?;
+                let loser = insert_artist(db, "Loser")?;
+                for (artist, value) in [(winner, "a"), (loser, "b/c")] {
+                    lyra_db::external_ids::upsert(
+                        db,
+                        artist,
+                        "provider",
+                        "artist_id",
+                        value,
+                        lyra_db::IdSource::Resolved,
+                    )?;
+                }
+                Ok((admin, public_id(db, winner), public_id(db, loser), winner))
+            })
+            .await?;
         let admin = bearer(admin).await?;
         let (status, body) = merge_status(&admin, &winner, &[&loser]).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -896,15 +915,20 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let (status, _) = apply_one(&admin, removal).await?;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let db = STATE.db.read().await;
-        assert_eq!(
-            lyra_db::external_ids::get_owner(&*db, "provider", "artist_id", "b/c", Some("Artist"))?,
-            None
-        );
-        assert_eq!(
-            lyra_db::external_ids::get_owner(&*db, "provider", "artist_id", "a", Some("Artist"))?,
-            Some(winner_db_id)
-        );
+        let (removed_owner, kept_owner) = STATE.db.read(|db| -> anyhow::Result<_> {
+            Ok((
+                lyra_db::external_ids::get_owner(
+                    db,
+                    "provider",
+                    "artist_id",
+                    "b/c",
+                    Some("Artist"),
+                )?,
+                lyra_db::external_ids::get_owner(db, "provider", "artist_id", "a", Some("Artist"))?,
+            ))
+        })?;
+        assert_eq!(removed_owner, None);
+        assert_eq!(kept_owner, Some(winner_db_id));
         Ok(())
     }
 
@@ -927,23 +951,27 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
         let scene = scene().await?;
-        let (shared, hidden) = {
-            let mut db = STATE.db.write().await;
-            let release_of = |db: &DbAny, genre: &str| -> anyhow::Result<DbId> {
-                let genre = lyra_db::lookup::find_node_id_by_id(db, genre)?
-                    .ok_or_else(|| anyhow::anyhow!("genre missing"))?;
-                lyra_db::genres::get_releases(db, genre)?
-                    .first()
-                    .copied()
-                    .ok_or_else(|| anyhow::anyhow!("release missing"))
-            };
-            let shared = release_of(&db, &scene.visible)?;
-            let hidden = release_of(&db, &scene.hidden)?;
-            let hidden_library = lyra_db::lookup::find_node_id_by_id(&*db, &scene.hidden_library)?
-                .ok_or_else(|| anyhow::anyhow!("library missing"))?;
-            lyra_db::graph::ensure_owned_edge(&mut *db, hidden_library, shared)?;
-            (public_id(&db, shared), public_id(&db, hidden))
-        };
+        let (shared, hidden) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let release_of =
+                    |db: &lyra_db::DbWrite<'_, '_>, genre: &str| -> anyhow::Result<DbId> {
+                        let genre = lyra_db::lookup::find_node_id_by_id(db, genre)?
+                            .ok_or_else(|| anyhow::anyhow!("genre missing"))?;
+                        lyra_db::genres::get_releases(db, genre)?
+                            .first()
+                            .copied()
+                            .ok_or_else(|| anyhow::anyhow!("release missing"))
+                    };
+                let shared = release_of(db, &scene.visible)?;
+                let hidden = release_of(db, &scene.hidden)?;
+                let hidden_library =
+                    lyra_db::lookup::find_node_id_by_id(db, &scene.hidden_library)?
+                        .ok_or_else(|| anyhow::anyhow!("library missing"))?;
+                lyra_db::graph::ensure_owned_edge(db, hidden_library, shared)?;
+                Ok((public_id(db, shared), public_id(db, hidden)))
+            })
+            .await?;
         let ids = |id: &str| format!("/entities/{id}/external-ids");
         let lock = |id: &str| format!("/entities/{id}/lock");
 
@@ -1078,7 +1106,9 @@ mod tests {
                 "{body}"
             );
         }
-        let genre = lyra_db::genres::find_by_name(&*STATE.db.read().await, "Visible")?;
+        let genre = STATE
+            .db
+            .read(|db| lyra_db::genres::find_by_name(db, "Visible"))?;
         assert!(genre.is_some(), "the first rename rolled back");
 
         let (status, body) = post_changes(
@@ -1101,18 +1131,21 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
         let scene = scene().await?;
-        let (shared, duplicate) = {
-            let mut db = STATE.db.write().await;
-            let genre = lyra_db::lookup::find_node_id_by_id(&*db, &scene.visible)?
-                .ok_or_else(|| anyhow::anyhow!("genre missing"))?;
-            let shared = lyra_db::genres::get_releases(&*db, genre)?[0];
-            let hidden_library = lyra_db::lookup::find_node_id_by_id(&*db, &scene.hidden_library)?
-                .ok_or_else(|| anyhow::anyhow!("library missing"))?;
-            lyra_db::graph::ensure_owned_edge(&mut *db, hidden_library, shared)?;
-            let duplicate = insert_release(&mut db, "Duplicate")?;
-            lyra_db::graph::ensure_owned_edge(&mut *db, hidden_library, duplicate)?;
-            (public_id(&db, shared), public_id(&db, duplicate))
-        };
+        let (shared, duplicate) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let genre = lyra_db::lookup::find_node_id_by_id(db, &scene.visible)?
+                    .ok_or_else(|| anyhow::anyhow!("genre missing"))?;
+                let shared = lyra_db::genres::get_releases(db, genre)?[0];
+                let hidden_library =
+                    lyra_db::lookup::find_node_id_by_id(db, &scene.hidden_library)?
+                        .ok_or_else(|| anyhow::anyhow!("library missing"))?;
+                lyra_db::graph::ensure_owned_edge(db, hidden_library, shared)?;
+                let duplicate = insert_release(db, "Duplicate")?;
+                lyra_db::graph::ensure_owned_edge(db, hidden_library, duplicate)?;
+                Ok((public_id(db, shared), public_id(db, duplicate)))
+            })
+            .await?;
         let title = |id: &str| {
             json!({
                 "action": "edit_metadata",
@@ -1140,29 +1173,31 @@ mod tests {
         let _guard = runtime_test_lock().await;
         init_library_test_state(std::path::PathBuf::from(".")).await?;
         let scene = scene().await?;
-        let (referenced, unreferenced) = {
-            let mut db = STATE.db.write().await;
-            let genre = lyra_db::lookup::find_node_id_by_id(&*db, &scene.visible)?
-                .ok_or_else(|| anyhow::anyhow!("genre missing"))?;
-            let release = lyra_db::genres::get_releases(&*db, genre)?[0];
-            let referenced = insert_artist(&mut db, "Referenced")?;
-            let unreferenced = insert_artist(&mut db, "Unreferenced")?;
-            // Left unapplied, so the layer is all that ties the artist to the release.
-            lyra_db::metadata::layers::upsert(
-                &mut db,
-                release,
-                &lyra_db::MetadataLayer::new("provider", Default::default(), 1).with_credits(
-                    BTreeMap::from([(
-                        lyra_db::CreditType::Artist,
-                        vec![lyra_db::metadata::layers::edges::LayerCreditInput {
-                            artist_id: referenced,
-                            detail: None,
-                        }],
-                    )]),
-                ),
-            )?;
-            (public_id(&db, referenced), public_id(&db, unreferenced))
-        };
+        let (referenced, unreferenced) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let genre = lyra_db::lookup::find_node_id_by_id(db, &scene.visible)?
+                    .ok_or_else(|| anyhow::anyhow!("genre missing"))?;
+                let release = lyra_db::genres::get_releases(db, genre)?[0];
+                let referenced = insert_artist(db, "Referenced")?;
+                let unreferenced = insert_artist(db, "Unreferenced")?;
+                // Left unapplied, so the layer is all that ties the artist to the release.
+                lyra_db::metadata::layers::upsert(
+                    db,
+                    release,
+                    &lyra_db::MetadataLayer::new("provider", Default::default(), 1).with_credits(
+                        BTreeMap::from([(
+                            lyra_db::CreditType::Artist,
+                            vec![lyra_db::metadata::layers::edges::LayerCreditInput {
+                                artist_id: referenced,
+                                detail: None,
+                            }],
+                        )]),
+                    ),
+                )?;
+                Ok((public_id(db, referenced), public_id(db, unreferenced)))
+            })
+            .await?;
         let metadata = |id: &str| format!("/entities/{id}/metadata");
         let edit = |id: &str| {
             json!({

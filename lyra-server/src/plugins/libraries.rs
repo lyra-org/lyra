@@ -3,6 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use lyra_db::DbAccess;
+
 #[cfg(feature = "docgen")]
 use std::collections::HashMap;
 
@@ -70,7 +72,7 @@ pub(crate) struct LibrariesModule;
 struct Reader(Option<Principal>);
 
 impl Reader {
-    fn of(db: &agdb::DbAny, caller: DispatchPrincipal) -> luau::runtime::Result<Self> {
+    fn of(db: &impl DbAccess, caller: DispatchPrincipal) -> luau::runtime::Result<Self> {
         let current = caller
             .0
             .map(|principal| principal.current(db))
@@ -125,13 +127,14 @@ impl LibrariesModule {
         #[context] db: Db,
         #[context] caller: DispatchPrincipal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let reader = Reader::of(&db, caller)?;
-        let mut list = luau::OwnedTable::new();
-        for library in reader.libraries(&*db)? {
-            list.push_array(reader.record(library)?);
-        }
-        Ok(list)
+        db.read(|db| {
+            let reader = Reader::of(db, caller)?;
+            let mut list = luau::OwnedTable::new();
+            for library in reader.libraries(db)? {
+                list.push_array(reader.record(library)?);
+            }
+            Ok(list)
+        })
     }
 
     #[harmony(
@@ -143,16 +146,17 @@ impl LibrariesModule {
         #[context] db: Db,
         #[context] caller: DispatchPrincipal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let reader = Reader::of(&db, caller)?;
-        let mut libraries = luau::OwnedTable::new();
-        for library in reader.libraries(&*db)? {
-            if library_ids.0.contains(&library.id) {
-                let id = library.id.clone();
-                libraries.set_field(id, reader.record(library)?);
+        db.read(|db| {
+            let reader = Reader::of(db, caller)?;
+            let mut libraries = luau::OwnedTable::new();
+            for library in reader.libraries(db)? {
+                if library_ids.0.contains(&library.id) {
+                    let id = library.id.clone();
+                    libraries.set_field(id, reader.record(library)?);
+                }
             }
-        }
-        Ok(libraries)
+            Ok(libraries)
+        })
     }
 
     #[harmony(
@@ -164,22 +168,23 @@ impl LibrariesModule {
         #[context] db: Db,
         #[context] caller: DispatchPrincipal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let reader = Reader::of(&db, caller)?;
-        let entities = Resolved::of(&*db, entity_ids.0)?;
-        let mut values = Vec::with_capacity(entities.db_ids().len());
-        for &entity_db_id in entities.db_ids() {
-            let libraries = reader.libraries_for_entity(&*db, entity_db_id)?;
-            if libraries.is_empty() {
-                continue;
+        db.read(|db| {
+            let reader = Reader::of(db, caller)?;
+            let entities = Resolved::of(db, entity_ids.0)?;
+            let mut values = Vec::with_capacity(entities.db_ids().len());
+            for &entity_db_id in entities.db_ids() {
+                let libraries = reader.libraries_for_entity(db, entity_db_id)?;
+                if libraries.is_empty() {
+                    continue;
+                }
+                let mut list = luau::OwnedTable::with_capacity(libraries.len(), 0);
+                for library in libraries {
+                    list.push_array(reader.record(library)?);
+                }
+                values.push((entity_db_id, list));
             }
-            let mut list = luau::OwnedTable::with_capacity(libraries.len(), 0);
-            for library in libraries {
-                list.push_array(reader.record(library)?);
-            }
-            values.push((entity_db_id, list));
-        }
-        Ok(entities.keyed(values))
+            Ok(entities.keyed(values))
+        })
     }
 
     #[harmony(
@@ -191,33 +196,34 @@ impl LibrariesModule {
         #[context] db: Db,
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::OwnedTable> {
-        let db = db.read().await;
-        let libraries = lyra_db::libraries::get(&*db)?;
-        let reader = Reader(Some(
-            principal
-                .current(&db)
-                .map_err(crate::plugins::errors::auth_error)?,
-        ));
-        let mut by_user = luau::OwnedTable::with_capacity(0, user_ids.0.len());
-        for user_id in user_ids.0 {
-            let (_, users) =
-                crate::plugins::auth::owned_users(&db, &principal, Owners::User(&user_id))?;
-            let Some(user) = users.into_iter().next() else {
-                continue;
-            };
-            let Some(user_db_id) = user.db_id else {
-                continue;
-            };
-            let user = resolve_principal(&db, user_db_id, user);
-            let mut list = luau::OwnedTable::new();
-            for library in &libraries {
-                if user.accessible_library_ids.contains(&library.id) {
-                    list.push_array(reader.record(library.clone())?);
+        db.read(|db| {
+            let libraries = lyra_db::libraries::get(db)?;
+            let reader = Reader(Some(
+                principal
+                    .current(db)
+                    .map_err(crate::plugins::errors::auth_error)?,
+            ));
+            let mut by_user = luau::OwnedTable::with_capacity(0, user_ids.0.len());
+            for user_id in user_ids.0 {
+                let (_, users) =
+                    crate::plugins::auth::owned_users(db, &principal, Owners::User(&user_id))?;
+                let Some(user) = users.into_iter().next() else {
+                    continue;
+                };
+                let Some(user_db_id) = user.db_id else {
+                    continue;
+                };
+                let user = resolve_principal(db, user_db_id, user);
+                let mut list = luau::OwnedTable::new();
+                for library in &libraries {
+                    if user.accessible_library_ids.contains(&library.id) {
+                        list.push_array(reader.record(library.clone())?);
+                    }
                 }
+                by_user.set_field(user_id, list);
             }
-            by_user.set_field(user_id, list);
-        }
-        Ok(by_user)
+            Ok(by_user)
+        })
     }
 
     #[harmony(

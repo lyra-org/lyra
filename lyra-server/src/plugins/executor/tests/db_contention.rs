@@ -68,18 +68,7 @@ fn fixture() -> Result<(PluginExecutor, lyra_db::DbAsync)> {
 fn database_waits_yield_to_other_plugin_tasks() -> Result<()> {
     bounded(|| {
         let (runtime, db) = fixture()?;
-        let held_writer = futures::executor::block_on(db.write());
-        runtime.run_plugin_source(
-            "demo",
-            "reader.luau",
-            &br#"
-            task.spawn(function()
-                tracks.query({})
-                reader_done = true
-            end)
-        "#[..],
-        )?;
-        runtime.poll_background_tasks();
+        let held_writer = futures::executor::block_on(db.writer());
         runtime.run_plugin_source(
             "demo",
             "writer.luau",
@@ -93,11 +82,15 @@ fn database_waits_yield_to_other_plugin_tasks() -> Result<()> {
         runtime.poll_background_tasks();
         runtime.run_plugin_source(
             "demo",
-            "following-readers.luau",
+            "readers.luau",
             &br#"
             task.spawn(function()
+                tracks.query({})
+                reader_done = true
+            end)
+            task.spawn(function()
                 local values = store:get_many({"first", "missing", "second"})
-                assert(values[1] == 1 and values[2] == nil and values[3].value == 2)
+                assert(values[1] == nil and values[2] == nil and values[3] == nil)
                 datastore_reader_done = true
             end)
             task.spawn(function()
@@ -109,24 +102,28 @@ fn database_waits_yield_to_other_plugin_tasks() -> Result<()> {
         runtime.poll_background_tasks();
         assert_eq!(runtime.eval_plugin_source("demo", "progress.luau",
             &b"return 42, reader_done, writer_done, datastore_reader_done, genre_reader_done"[..])?,
-            vec![luau::Value::Number(42.0), luau::Value::Nil, luau::Value::Nil, luau::Value::Nil, luau::Value::Nil]);
+            vec![luau::Value::Number(42.0), luau::Value::Boolean(true), luau::Value::Nil, luau::Value::Boolean(true), luau::Value::Boolean(true)]);
 
-        let mut api_reader = Box::pin(db.read());
+        let mut api_writer = Box::pin(db.write(|_| Ok::<_, agdb::DbError>(())));
         let waker = futures::task::noop_waker();
         let mut context = TaskContext::from_waker(&waker);
-        assert!(api_reader.as_mut().poll(&mut context).is_pending());
+        assert!(api_writer.as_mut().poll(&mut context).is_pending());
         drop(held_writer);
         for _ in 0..8 {
             runtime.poll_background_tasks();
         }
-        assert!(api_reader.as_mut().poll(&mut context).is_ready());
+        assert!(api_writer.as_mut().poll(&mut context).is_ready());
         assert_eq!(
             runtime.eval_plugin_source(
                 "demo",
                 "done.luau",
-                &b"return reader_done, writer_done, datastore_reader_done, genre_reader_done"[..]
+                &br#"
+                local values = store:get_many({"first", "missing", "second"})
+                return reader_done, writer_done, datastore_reader_done, genre_reader_done,
+                    values[1] == 1 and values[2] == nil and values[3].value == 2
+            "#[..]
             )?,
-            vec![luau::Value::Boolean(true); 4]
+            vec![luau::Value::Boolean(true); 5]
         );
         Ok(())
     })
@@ -135,47 +132,61 @@ fn database_waits_yield_to_other_plugin_tasks() -> Result<()> {
 #[test]
 fn cancelling_database_waits_releases_reserved_permits() -> Result<()> {
     bounded(|| {
-        for source in [
-            "return task.spawn(function() store:set_many({cancelled = {value = true}}); resumed = true end)",
-            "return task.spawn(function() store:get('cancelled'); resumed = true end)",
-        ] {
-            let (runtime, db) = fixture()?;
-            let held_writer = futures::executor::block_on(db.write());
-            let values = runtime.eval_plugin_source("demo", "cancelled.luau", source.as_bytes())?;
-            let luau::Value::Thread(thread) = &values[0] else {
-                anyhow::bail!("task.spawn did not return a thread");
-            };
-            runtime.poll_background_tasks();
-            drop(held_writer);
-            assert!(
-                db.try_write().is_err(),
-                "pending coroutine must have reserved permits"
-            );
-            assert!(
-                runtime
-                    .vm
-                    .data()
-                    .get::<Scheduler>()?
-                    .cancel_luau_thread(thread)
-            );
-            let guard = db
-                .try_write()
-                .context("cancelled future must return its reserved permits")?;
-            drop(guard);
-            runtime.poll_background_tasks();
-            assert_eq!(
-                runtime.eval_plugin_source(
-                    "demo",
-                    "check.luau",
-                    &b"return resumed, store:get('cancelled'), 42"[..]
-                )?,
-                vec![
-                    luau::Value::Nil,
-                    luau::Value::Nil,
-                    luau::Value::Number(42.0)
-                ]
-            );
-        }
+        let (runtime, db) = fixture()?;
+        let held_writer = futures::executor::block_on(db.writer());
+        let values = runtime.eval_plugin_source(
+            "demo",
+            "cancelled.luau",
+            &b"return task.spawn(function() store:set_many({cancelled = {value = true}}); resumed = true end)"[..],
+        )?;
+        let luau::Value::Thread(thread) = &values[0] else {
+            anyhow::bail!("task.spawn did not return a thread");
+        };
+        runtime.poll_background_tasks();
+        drop(held_writer);
+        assert!(
+            db.try_writer().is_none(),
+            "pending coroutine must have reserved the write turn"
+        );
+        assert!(
+            runtime
+                .vm
+                .data()
+                .get::<Scheduler>()?
+                .cancel_luau_thread(thread)
+        );
+        let writer = db
+            .try_writer()
+            .context("cancelled future must return its reserved write turn")?;
+        drop(writer);
+        runtime.poll_background_tasks();
+        assert_eq!(
+            runtime.eval_plugin_source(
+                "demo",
+                "check.luau",
+                &b"return resumed, store:get('cancelled'), 42"[..]
+            )?,
+            vec![
+                luau::Value::Nil,
+                luau::Value::Nil,
+                luau::Value::Number(42.0)
+            ]
+        );
+
+        let (runtime, db) = fixture()?;
+        let held_writer = futures::executor::block_on(db.writer());
+        runtime.run_plugin_source(
+            "demo",
+            "reader.luau",
+            &b"task.spawn(function() store:get('cancelled'); resumed = true end)"[..],
+        )?;
+        runtime.poll_background_tasks();
+        assert_eq!(
+            runtime.eval_plugin_source("demo", "check.luau", &b"return resumed"[..])?,
+            vec![luau::Value::Boolean(true)],
+            "a read must not wait for the write turn"
+        );
+        drop(held_writer);
         Ok(())
     })
 }
