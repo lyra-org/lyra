@@ -27,7 +27,7 @@ const TOTALS_KIND: &str = "ListenTotals";
 const COUNT_KEY: &str = "listen_count";
 const LAST_PLAYED_KEY: &str = "last_played_at_ms";
 
-/// One counted play. It goes with its user; a removed track leaves its listens behind.
+/// One counted play. It goes with its user and with its track.
 #[derive(DbElement, Clone, Debug, PartialEq, Eq)]
 pub struct Listen {
     pub db_id: Option<DbId>,
@@ -93,11 +93,12 @@ pub fn get_by_play_id(
     super::graph::fetch_typed_by_id(db, listen_db_id, "Listen")
 }
 
-/// The track the listen is of, or none once that track was removed.
-pub fn track_of(db: &impl DbAccess, listen_db_id: DbId) -> anyhow::Result<Option<DbId>> {
-    Ok(super::graph::neighbor_ids(db, listen_db_id, "Track")?
+/// The track the listen is of.
+pub fn track_of(db: &impl DbAccess, listen_db_id: DbId) -> anyhow::Result<DbId> {
+    super::graph::neighbor_ids(db, listen_db_id, "Track")?
         .into_iter()
-        .next())
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("listen {} has no track", listen_db_id.0))
 }
 
 pub fn set_played_ms(
@@ -200,6 +201,22 @@ pub fn retarget(db: &mut impl OutsideCatalogMut, from: DbId, to: DbId) -> anyhow
             .ids(moved.iter().map(|(edge, _)| edge.id).collect::<Vec<_>>())
             .query(),
     )?;
+    Ok(())
+}
+
+/// Removes the listens of the tracks among `ids`, which go with them; their totals go with the
+/// tracks' edges.
+pub(crate) fn remove_for_tracks(
+    db: &mut impl OutsideCatalogMut,
+    ids: &[DbId],
+) -> anyhow::Result<()> {
+    let mut listens = Vec::new();
+    for &id in ids {
+        listens.extend(super::graph::inbound_neighbor_ids(db, id, "Listen")?);
+    }
+    if !listens.is_empty() {
+        db.exec_outside(QueryBuilder::remove().ids(listens).query())?;
+    }
     Ok(())
 }
 
@@ -475,7 +492,7 @@ mod tests {
         let track = insert_track(&mut db, "Track")?;
         let listen = insert_listen(&mut db, user, track, 1_000)?;
 
-        assert_eq!(track_of(&db, listen)?, Some(track));
+        assert_eq!(track_of(&db, listen)?, track);
         assert_eq!(ids_for_user(&db, user)?, vec![listen]);
         assert_eq!(
             db.exec(QueryBuilder::select().edge_count().ids(listen).query())?
@@ -644,22 +661,23 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_track_takes_its_totals_and_leaves_its_listens() -> anyhow::Result<()> {
+    fn a_removed_track_takes_its_listens_and_totals() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let user = insert_user(&mut db, "listener")?;
+        let other_user = insert_user(&mut db, "other")?;
         let gone = insert_track(&mut db, "Gone")?;
         let kept = insert_track(&mut db, "Kept")?;
-        let listen = insert_play(&mut db, user, gone, "play-of-gone-0001", 1_000)?;
-        insert_listen(&mut db, user, kept, 2_000)?;
+        insert_play(&mut db, user, gone, "play-of-gone-0001", 1_000)?;
+        insert_listen(&mut db, other_user, gone, 1_500)?;
+        let stays = insert_listen(&mut db, user, kept, 2_000)?;
 
-        db.exec_mut(QueryBuilder::remove().ids(gone).query())?;
+        db.transaction_mut(|t| crate::metadata::cascade_remove_entities(t, &[gone]))?;
 
         assert_eq!(totals(&db, user)?, HashMap::from([(kept, of(1, 2_000))]));
-        assert_eq!(
-            find_by_play_id(&db, user, "play-of-gone-0001")?,
-            Some(listen)
-        );
-        assert_eq!(track_of(&db, listen)?, None);
+        assert!(totals(&db, other_user)?.is_empty());
+        assert_eq!(find_by_play_id(&db, user, "play-of-gone-0001")?, None);
+        assert_eq!(ids_for_user(&db, user)?, vec![stays]);
+        assert!(ids_for_user(&db, other_user)?.is_empty());
         Ok(())
     }
 }

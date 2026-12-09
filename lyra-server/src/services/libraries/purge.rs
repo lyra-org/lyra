@@ -28,8 +28,8 @@ tokio::task_local! {
     pub(crate) static FAIL_RELEASE: ();
 }
 
-/// How many tracks one write removes; agdb's edge removal grows with what a hub gained since, so
-/// a purge holds its write turn a batch at a time.
+/// How many tracks one write removes, with their listens, so a purge holds the write turn a batch
+/// at a time.
 const BATCH: usize = 256;
 
 /// Removes what `plan` names: its tracks a batch at a time, each batch under a write of its own,

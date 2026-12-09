@@ -45,10 +45,11 @@ pub(crate) fn collect_custom_field_ids(
         .collect())
 }
 
-/// Cascade-remove entity nodes and their inbound favorite, rating, and tag edges, and detach
-/// their covers, then collect what they leave unreferenced: a removed track's emptied release
-/// and its sources, with their cue records. Artists they referenced become candidates, and the
-/// files of the covers no remaining owner shares are listed for discarding.
+/// Cascade-remove entity nodes and their inbound favorite, rating, and tag edges, a track's
+/// listens with it, and detach their covers, then collect what they leave unreferenced: a removed
+/// track's emptied release and its sources, with their cue records. Artists they referenced
+/// become candidates, and the files of the covers no remaining owner shares are listed for
+/// discarding.
 pub fn cascade_remove_entities(db: &mut impl DbAccessMut, node_ids: &[DbId]) -> anyhow::Result<()> {
     if node_ids.is_empty() {
         return Ok(());
@@ -105,6 +106,7 @@ fn cascade_remove_favorites_and_nodes(
         super::ratings::remove_inbound_for_target(db, id)?;
         super::bookmarks::remove_inbound_for_target(db, id)?;
     }
+    super::listens::remove_for_tracks(db, node_ids)?;
     let credited = super::credits::credited_artist_ids(db, node_ids)?;
     let mut referenced = Vec::new();
     for &id in node_ids {

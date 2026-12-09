@@ -202,7 +202,7 @@ fn record_for_track(
         if let Some(played_ms) = played_ms
             && listen.played_ms.is_none_or(|stored| played_ms > stored)
             && let Some(listen_db_id) = listen.db_id
-            && lyra_db::listens::track_of(db, listen_db_id)? == Some(play.track_db_id)
+            && lyra_db::listens::track_of(db, listen_db_id)? == play.track_db_id
         {
             lyra_db::listens::set_played_ms(db, listen_db_id, played_ms)?;
         }
@@ -815,7 +815,7 @@ mod tests {
             .remove(&listen_db_id)
             .ok_or_else(|| anyhow::anyhow!("listen missing"))?;
         assert_eq!(listen.play_id, "play-stored-0001");
-        assert_eq!(lyra_db::listens::track_of(&db, listen_db_id)?, Some(track));
+        assert_eq!(lyra_db::listens::track_of(&db, listen_db_id)?, track);
         assert_eq!(listen.started_at_ms, NOW_MS - 600_000);
         assert_eq!(listen.played_ms, Some(45_000));
         assert_eq!(listen.created_at_ms, NOW_MS);
@@ -997,26 +997,6 @@ mod tests {
     fn stored_listen(db: &impl DbAccess, user: DbId, play_id: &str) -> anyhow::Result<Listen> {
         lyra_db::listens::get_by_play_id(db, user, play_id)?
             .ok_or_else(|| anyhow::anyhow!("no listen for {play_id}"))
-    }
-
-    #[test]
-    fn a_play_of_a_removed_track_stays_a_duplicate() -> anyhow::Result<()> {
-        let mut db = new_test_db()?;
-        let user = lyra_db::test_db::insert_user(&mut db, "listener")?;
-        let gone = insert_track(&mut db, None)?;
-        let other = insert_track(&mut db, None)?;
-        record_now(&mut db, user, play("play-orphaned-0001", gone, 30_000))?;
-        db.exec_mut(agdb::QueryBuilder::remove().ids(gone).query())?;
-
-        let again = record_now(&mut db, user, play("play-orphaned-0001", other, 90_000))?;
-
-        assert_eq!(again, RecordOutcome::Duplicate);
-        assert_eq!(
-            stored_listen(&db, user, "play-orphaned-0001")?.played_ms,
-            Some(30_000)
-        );
-        assert_eq!(lyra_db::listens::total(&db, user, other)?, None);
-        Ok(())
     }
 
     #[test]

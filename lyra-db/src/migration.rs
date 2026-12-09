@@ -40,6 +40,7 @@ mod playback_alias_owners;
 mod playlist_revisions;
 mod source_file_lengths;
 mod source_gains;
+mod trackless_listens;
 mod uncounted_lengths;
 
 /// The release before this version; its databases run every step in `STEPS`.
@@ -58,6 +59,7 @@ pub(crate) const STEPS: &[Step] = &[
     uncounted_lengths::run,
     opus_in_mp4_sources::run,
     playback_alias_owners::run,
+    trackless_listens::run,
 ];
 
 const STAMP_ALIAS: &str = "server";
