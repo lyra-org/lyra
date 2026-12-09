@@ -3,10 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-//! The root collections that grow with the catalog.
-//!
-//! Every read and write of these collections goes through this module, so their layout can change
-//! here alone. Each root links its members directly.
+//! The root collections that grow with the catalog. Each root links its members directly, and every
+//! read and write of them goes through this module.
 
 use crate::DbAccessMut;
 

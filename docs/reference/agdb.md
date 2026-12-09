@@ -31,6 +31,8 @@ What trips up code using agdb in Lyra. For the API, read the
   Selecting the aliases of explicit ids errors if one has none.
 - Index lookups are exact matches on key and value. `insert().index(key)` errors if the index
   exists.
+- Opening a database creates any index in `bootstrap::CORE_INDEXES` it lacks, filled from the
+  stored values, so adding an index needs no migration step.
 - A Lyra root alias exists only for a collection something enumerates in full. Collections that
   grow with the catalog are reached through `lyra_db::roots`.
 

@@ -111,12 +111,14 @@ const CORE_INDEXES: &[&str] = &[
     "scan_name",
     super::artists::SCAN_ALIAS_HOLDER,
     "label_scan_name",
-    "tag_owner_name", // composite "{owner_public_id}:{normalized_name}" for O(log N) tag lookup
+    "tag_owner_name", // composite "{owner_public_id}:{normalized_name}"
     // Required for library uniqueness lookups: `select().elements::<T>().search()`
     // filters output but doesn't stop traversal, so without these the checks
     // walk the entire libraries subgraph on every create/update.
     "name_key",
     "path_key",
+    // Metadata layers by source, so a provider change reaches the entities it supplied.
+    "source_id",
     "username",
     "key_hash",
     "token_hash",
