@@ -77,6 +77,7 @@ pub(super) fn of_file_type(file_type: FileType) -> SourceFormat {
         FileType::Mpeg => format(SourceContainer::Mp3, None),
         FileType::Mp4 => format(SourceContainer::M4a, None),
         FileType::Mpc => format(SourceContainer::Mpc, None),
+        FileType::OggFlac => format(SourceContainer::Ogg, Some(SourceCodec::Flac)),
         FileType::Opus => format(SourceContainer::Ogg, Some(SourceCodec::Opus)),
         FileType::Vorbis => format(SourceContainer::Ogg, Some(SourceCodec::Vorbis)),
         FileType::Speex => format(SourceContainer::Ogg, Some(SourceCodec::Speex)),

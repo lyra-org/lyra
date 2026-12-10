@@ -35,6 +35,7 @@ use crate::DbAccess;
 
 mod cue_segment_cuts;
 mod he_aac_sources;
+mod ogg_flac_sources;
 mod opus_in_mp4_sources;
 mod playback_alias_owners;
 mod playlist_revisions;
@@ -60,6 +61,7 @@ pub(crate) const STEPS: &[Step] = &[
     opus_in_mp4_sources::run,
     playback_alias_owners::run,
     trackless_listens::run,
+    ogg_flac_sources::run,
 ];
 
 const STAMP_ALIAS: &str = "server";

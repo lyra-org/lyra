@@ -850,6 +850,36 @@ async fn copied_opus_segments_decode_as_the_source() -> anyhow::Result<()> {
     checked
 }
 
+/// Copying Ogg FLAC into segments keeps its packets, which decode to what the source does.
+#[tokio::test(flavor = "multi_thread")]
+async fn copied_ogg_flac_segments_decode_as_the_source() -> anyhow::Result<()> {
+    let track = whole("flac.ogg");
+    let library = Library::of(&[track]).await?;
+    let checked = async {
+        let rendition = library.hls(track, "copy").await?;
+        let init = rendition.init().await?;
+        let joined = rendition.joined(init);
+        let segmented = library.delivered(
+            "copied segments".to_string(),
+            rendition.media_type(),
+            joined.clone(),
+        );
+        segmented.assert_stream(Container::Mp4, Codec::Flac, 44_100, 2);
+        let path = library.scratch("copied-ogg-flac");
+        std::fs::write(&path, &joined)?;
+        let source = track.input().path();
+        assert!(packets(&path) == packets(&source), "the source's packets");
+        assert!(
+            segmented.decoded.samples == decode(&source, None).samples,
+            "the samples differ"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    reset_hls_state_for_test().await;
+    checked
+}
+
 /// Where `segment`, an fMP4 media segment, starts on its track's media timeline: its tfdt.
 fn decode_time(segment: &[u8]) -> u64 {
     let at = segment

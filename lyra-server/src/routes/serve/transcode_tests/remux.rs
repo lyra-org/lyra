@@ -265,6 +265,33 @@ async fn flac_downloads_as_ogg_flac() -> anyhow::Result<()> {
     .await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn ogg_flac_downloads_as_flac() -> anyhow::Result<()> {
+    check(
+        "flac.ogg",
+        format("flac"),
+        Download,
+        "audio/flac",
+        Container::Flac,
+        Codec::Flac,
+        Presents::Same,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ogg_flac_streams_as_it_is_in_ogg() -> anyhow::Result<()> {
+    let track = whole("flac.ogg");
+    let library = Library::of(&[track]).await?;
+    let (status, headers, body) = library
+        .answer(Method::GET, track, format("ogg"), Stream, &HeaderMap::new())
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[CONTENT_TYPE], "audio/ogg");
+    assert!(body == std::fs::read(track.input().path())?, "the file");
+    Ok(())
+}
+
 /// A remux and an encode of the same format and codec are different files, cached apart.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_remux_is_cached_apart_from_an_encode_of_its_format() -> anyhow::Result<()> {

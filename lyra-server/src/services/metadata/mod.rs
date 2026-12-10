@@ -58,6 +58,7 @@ use lofty::{
     mpeg::MpegFile,
     musepack::MpcFile,
     ogg::{
+        OggFlacFile,
         OpusFile,
         VorbisFile,
         tag::VorbisComments,
@@ -289,6 +290,11 @@ fn read_tagged_file(path: &std::path::Path, read_tags: bool) -> anyhow::Result<R
         FileType::Flac => {
             let file = FlacFile::read_from(&mut probe.into_inner(), options)?;
             let fallbacks = VorbisFallbacks::read(file.vorbis_comments());
+            (file.into(), fallbacks, by_type)
+        }
+        FileType::OggFlac => {
+            let file = OggFlacFile::read_from(&mut probe.into_inner(), options)?;
+            let fallbacks = VorbisFallbacks::read(Some(file.vorbis_comments()));
             (file.into(), fallbacks, by_type)
         }
         FileType::Opus => {
@@ -926,7 +932,14 @@ mod tests {
 
     use lofty::{
         config::WriteOptions,
-        tag::TagExt,
+        tag::{
+            Accessor,
+            TagExt,
+        },
+    };
+    use lyra_db::track_sources::{
+        SourceCodec,
+        SourceContainer,
     };
 
     use super::*;
@@ -2290,6 +2303,38 @@ mod tests {
         assert!(raw.duration_ms > 0);
         let track = lyra_metadata::process_raw_tags(vec![raw]).remove(0);
         assert_eq!(track.track_gain_db, Some(3.0));
+        Ok(())
+    }
+
+    /// Ogg FLAC, whose comments are read as FLAC's are, whatever its extension.
+    #[test]
+    fn read_audio_tags_reads_ogg_flac_comments() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("track.oga");
+        std::fs::copy(
+            crate::services::transcoding::testing::assets().join("flac.ogg"),
+            &path,
+        )?;
+        let mut vorbis =
+            OggFlacFile::read_from(&mut std::fs::File::open(&path)?, ParseOptions::new())?
+                .vorbis_comments()
+                .clone();
+        vorbis.push("UPC".to_string(), "0199957588430".to_string());
+        vorbis.save_to_path(&path, WriteOptions::default())?;
+        let (tag, properties, format, _) = read_audio_tags(path.clone())?;
+
+        assert_eq!(tag.title().as_deref(), Some("flac-ogg"));
+        assert_eq!(tag.artist().as_deref(), Some("Artist"));
+        assert_eq!(tag.get_string(ItemKey::Barcode), Some("0199957588430"));
+        assert_eq!(
+            (format.container, format.codec, format.sample_rate_hz),
+            (
+                Some(SourceContainer::Ogg),
+                Some(SourceCodec::Flac),
+                Some(44_100)
+            )
+        );
+        assert_eq!(properties.duration().as_millis(), 1_000);
         Ok(())
     }
 }

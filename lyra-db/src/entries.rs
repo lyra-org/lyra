@@ -1133,6 +1133,15 @@ mod tests {
     use agdb::DbValue;
 
     #[test]
+    fn audio_is_classified_by_its_extension() {
+        for name in ["a.flac", "a.OGA", "a.opus", "a.m4a"] {
+            assert_eq!(classify_file_kind(Path::new(name)), Some("audio"), "{name}");
+        }
+        assert_eq!(classify_file_kind(Path::new("a.cue")), Some("cue"));
+        assert_eq!(classify_file_kind(Path::new("a.txt")), None);
+    }
+
+    #[test]
     fn an_entry_without_an_lrc_stamp_reads_back_and_takes_one() -> anyhow::Result<()> {
         let mut db = crate::test_db::new_test_db()?;
         let library = crate::test_db::insert_library(&mut db, "Music", "/music")?;

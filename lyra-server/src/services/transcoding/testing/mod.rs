@@ -318,6 +318,7 @@ pub(crate) const INPUTS: &[Input] = &[
     input("flac-51.flac", Sweep, 48_000, 6, 12_000),
     input("flac-32.flac", Sweep, 22_050, 1, 4_410),
     input("flac-variable.flac", Sweep, 48_000, 2, 24_000),
+    input("flac.ogg", Sweep, 44_100, 2, 44_100),
     input("noise.flac", Noise, 44_100, 1, 11_025),
     input("sweep-long.flac", Sweep, 22_050, 1, 154_350),
     input("alac-16.m4a", Sweep, 44_100, 2, 22_050),
