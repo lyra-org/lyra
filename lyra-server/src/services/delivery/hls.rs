@@ -156,8 +156,9 @@ pub(crate) fn segmentable(source: &ValidatedTrackSource) -> bool {
 /// Picks the HLS output for a request. When its preferences take the source's audio as it is,
 /// [`choose_source_audio`] decides, as for a stream, whether the source is segmented untouched,
 /// re-encoded in its own codec, or converted with the next codec they name; otherwise the first
-/// codec they name that HLS encodes, or AAC, encodes it. FLAC and ALAC are segmented untouched
-/// only where their file declares packets short enough, which is read only where they would be.
+/// codec they name that HLS encodes, or AAC, encodes it. The source is segmented untouched only
+/// where its packets copy into the segments, which its file is read for only where they would be:
+/// otherwise the copy is ruled out as it is for a trimmed source.
 ///
 /// `POST /api/tracks/{id}/playback-url` calls this at mint time so an `hls_url`
 /// is only handed out when the same question answers the same way at GET time.
@@ -167,20 +168,19 @@ pub(crate) async fn resolve_hls_output(
     knobs: TranscodeKnobs,
 ) -> Result<HlsOutputConfig, DeliveryError> {
     let output = hls_output(source, preferred_codecs, knobs, true)?;
-    let declares_packets = matches!(output.profile.codec, AudioCodec::Flac | AudioCodec::Alac);
-    if !output.profile.is_copy || !declares_packets || hls_copy_fits(source).await? {
+    if !output.profile.is_copy || hls_copy_fits(source, output.profile.segment_type).await? {
         return Ok(output);
     }
     hls_output(source, preferred_codecs, knobs, false)
 }
 
-/// The HLS output [`resolve_hls_output`] picks, where the source's packets are `short_packets`
-/// enough to copy.
+/// The HLS output [`resolve_hls_output`] picks, where the source's packets `copy_fits` into its
+/// segments.
 fn hls_output(
     source: &ValidatedTrackSource,
     preferred_codecs: &[AudioCodec],
     knobs: TranscodeKnobs,
-    short_packets: bool,
+    copy_fits: bool,
 ) -> Result<HlsOutputConfig, DeliveryError> {
     if !segmentable(source) {
         return Err(DeliveryError::bad_request(
@@ -217,7 +217,7 @@ fn hls_output(
         source,
         Some(source_codec),
         fallback.map(|profile| profile.codec),
-        short_packets && HlsCodecProfile::for_copy_source(source_codec).is_ok(),
+        copy_fits && HlsCodecProfile::for_copy_source(source_codec).is_ok(),
     )? {
         // A copy splits only where the source's packets do, which a playlist built from the
         // stored duration and promising independent segments doesn't account for, and some audio,

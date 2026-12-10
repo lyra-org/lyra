@@ -79,76 +79,26 @@ pub(crate) fn copy_hls(
         rate,
     );
     let extra_data = source.extra_data().map(<[u8]>::to_vec);
-    let refused = |what: &str| Error::InvalidOutputSpec(format!("can't copy {what}"));
     let mp3_frame = if rate >= 32_000 { 1_152 } else { 576 };
-    // The frames before the start that a copy from it keeps: AAC's encoder delay, which the
-    // segments' edit leaves out, and Opus's pre-skip, which its header does.
-    let delay = match source.codec {
-        SourceCodec::Aac | SourceCodec::Opus if start == 0 => source.priming(),
-        _ => 0,
-    };
+    let priming = source.priming();
     if start > 0 {
         source.seek_packet(start)?;
     }
-    // The longest packet FLAC and ALAC declare, which no packet of the copy may run past.
-    let longest = match source.codec {
-        codec @ (SourceCodec::Flac | SourceCodec::Alac) => Some(
-            short_packets(codec, extra_data.as_deref(), rate).ok_or_else(|| {
-                refused(&format!(
-                    "{codec:?} that doesn't declare its packets last under a third of a second"
-                ))
-            })?,
-        ),
-        _ => None,
-    };
-    // The first packet, which tells how a FLAC stream numbers its frames, and whether AAC
-    // carries a program_config_element() in each.
     let Some(first) = source.next_packet()? else {
         return Err(no_audio());
     };
-    let (mut segmenter, aac_frame) = match (segment_type, source.codec) {
-        // Copied segments wouldn't each decode on their own: the source's SBR and parametric
-        // stereo headers, and the values it codes in time from the frames before, fall where
-        // its encoder put them, not on segment boundaries, so a player starting at a later
-        // segment plays AAC-LC alone until the next header.
-        (_, SourceCodec::Aac) if source.high_efficiency => return Err(refused("HE-AAC")),
-        (HlsSegmentType::MpegTs, SourceCodec::Mp3) => (
+    let HlsSetup {
+        track,
+        longest,
+        delay,
+    } = hls_setup(&source, segment_type, &first.data, priming, start)
+        .map_err(Error::InvalidOutputSpec)?;
+    let (mut segmenter, aac_frame) = match track {
+        None => (
             Segmenter::Ts(TsSegmenter::new(mp3_stream_type(rate), rate, files)),
             None,
         ),
-        (
-            HlsSegmentType::FragmentedMp4,
-            codec @ (SourceCodec::Aac | SourceCodec::Flac | SourceCodec::Alac | SourceCodec::Opus),
-        ) => {
-            let extra = extra_data
-                .as_deref()
-                .ok_or_else(|| refused("a stream without its codec configuration"))?;
-            let track: Track = match codec {
-                SourceCodec::Aac => {
-                    let delay = (delay > 0).then_some(delay as u32);
-                    chelys::mp4::aac::Config::from_audio_specific_config(extra, delay)
-                        .map(Into::into)
-                        .map_err(|error| refused(&format!("AAC: {error}")))?
-                }
-                SourceCodec::Flac => {
-                    let stream_info = flac_streaminfo(extra);
-                    let variable = silence::variable_blocking(stream_info, Some(&first.data));
-                    chelys::mp4::flac::Config::from_streaminfo(&copied_streaminfo(
-                        stream_info,
-                        variable,
-                    ))
-                    .map(Into::into)
-                    .map_err(|error| refused(&format!("FLAC: {error}")))?
-                }
-                SourceCodec::Alac => {
-                    chelys::mp4::alac::Config::from_magic_cookie(&copied_cookie(extra))
-                        .map(Into::into)
-                        .map_err(|error| refused(&format!("ALAC: {error}")))?
-                }
-                _ => opus_config(extra)
-                    .map(Into::into)
-                    .map_err(|error| refused(&format!("Opus: {error}")))?,
-            };
+        Some(track) => {
             let aac_frame = match &track {
                 Track::Aac(config) => Some(u64::from(config.frame_samples())),
                 _ => None,
@@ -157,11 +107,6 @@ pub(crate) fn copy_hls(
                 Segmenter::Fmp4(Box::new(Fmp4Segmenter::new(track, false, files)?)),
                 aac_frame,
             )
-        }
-        (segment_type, codec) => {
-            return Err(refused(&format!(
-                "{codec:?} into {segment_type:?} segments"
-            )));
         }
     };
     let mut filler = Filler {
@@ -231,8 +176,8 @@ pub(crate) fn copy_hls(
             // Only AAC and Opus keep frames before the start, which their segments leave out:
             // the segments of other codecs would present them, out of step with their listing.
             None if packet_start < from && longest.is_some() => {
-                return Err(refused(&format!(
-                    "{:?} whose first packet starts before the copy does",
+                return Err(Error::InvalidOutputSpec(format!(
+                    "can't copy {:?} whose first packet starts before the copy does",
                     source.codec
                 )));
             }
@@ -281,6 +226,107 @@ pub(crate) fn copy_hls(
         segmenter.push(&last.data, last_frames as u32)?;
     }
     segmenter.finish()
+}
+
+/// How a copy into HLS segments is set up, before the segments take a packet.
+struct HlsSetup {
+    /// The fMP4 segments' track; `None` for MPEG-TS segments.
+    track: Option<Track>,
+    /// The longest packet FLAC and ALAC declare, which no packet of the copy may run past.
+    longest: Option<u32>,
+    /// The frames before the start that the copy keeps, of the priming before its track's start:
+    /// AAC's encoder delay, which the segments' edit leaves out, and Opus's pre-skip, which its
+    /// header does.
+    delay: u64,
+}
+
+/// The setup of a copy of `source`'s packets from `start` into HLS segments of `segment_type`,
+/// from its codec configuration, the `priming` before its track's start, and its first packet,
+/// `first`, which tells how a FLAC stream numbers its frames; or why the segments can't hold
+/// them.
+fn hls_setup(
+    source: &Source,
+    segment_type: HlsSegmentType,
+    first: &[u8],
+    priming: u64,
+    start: u64,
+) -> std::result::Result<HlsSetup, String> {
+    let refused = |what: &str| format!("can't copy {what}");
+    let delay = match source.codec {
+        SourceCodec::Aac | SourceCodec::Opus if start == 0 => priming,
+        _ => 0,
+    };
+    let extra_data = source.extra_data();
+    let longest = match source.codec {
+        codec @ (SourceCodec::Flac | SourceCodec::Alac) => {
+            // Their segments would present the packets before the track's start, which no edit
+            // of a copy's leaves out.
+            if priming > 0 {
+                return Err(refused(&format!(
+                    "{codec:?} whose first packet starts before its track does"
+                )));
+            }
+            Some(
+                short_packets(codec, extra_data, source.sample_rate).ok_or_else(|| {
+                    refused(&format!(
+                        "{codec:?} that doesn't declare its packets last under a third of a second"
+                    ))
+                })?,
+            )
+        }
+        _ => None,
+    };
+    let track = match (segment_type, source.codec) {
+        // Copied segments wouldn't each decode on their own: the source's SBR and parametric
+        // stereo headers, and the values it codes in time from the frames before, fall where
+        // its encoder put them, not on segment boundaries, so a player starting at a later
+        // segment plays AAC-LC alone until the next header.
+        (_, SourceCodec::Aac) if source.high_efficiency => return Err(refused("HE-AAC")),
+        (HlsSegmentType::MpegTs, SourceCodec::Mp3) => None,
+        (
+            HlsSegmentType::FragmentedMp4,
+            codec @ (SourceCodec::Aac | SourceCodec::Flac | SourceCodec::Alac | SourceCodec::Opus),
+        ) => {
+            let extra =
+                extra_data.ok_or_else(|| refused("a stream without its codec configuration"))?;
+            Some(match codec {
+                SourceCodec::Aac => {
+                    let delay = (delay > 0).then_some(delay as u32);
+                    chelys::mp4::aac::Config::from_audio_specific_config(extra, delay)
+                        .map(Into::into)
+                        .map_err(|error| refused(&format!("AAC: {error}")))?
+                }
+                SourceCodec::Flac => {
+                    let stream_info = flac_streaminfo(extra);
+                    let variable = silence::variable_blocking(stream_info, Some(first));
+                    chelys::mp4::flac::Config::from_streaminfo(&copied_streaminfo(
+                        stream_info,
+                        variable,
+                    ))
+                    .map(Into::into)
+                    .map_err(|error| refused(&format!("FLAC: {error}")))?
+                }
+                SourceCodec::Alac => {
+                    chelys::mp4::alac::Config::from_magic_cookie(&copied_cookie(extra))
+                        .map(Into::into)
+                        .map_err(|error| refused(&format!("ALAC: {error}")))?
+                }
+                _ => opus_config(extra)
+                    .map(Into::into)
+                    .map_err(|error| refused(&format!("Opus: {error}")))?,
+            })
+        }
+        (segment_type, codec) => {
+            return Err(refused(&format!(
+                "{codec:?} into {segment_type:?} segments"
+            )));
+        }
+    };
+    Ok(HlsSetup {
+        track,
+        longest,
+        delay,
+    })
 }
 
 /// What a copy needs to fill where its packets are missing, and the silence it made from it
@@ -471,19 +517,16 @@ fn short_packets(codec: SourceCodec, extra: Option<&[u8]>, rate: u32) -> Option<
     declared_packet_frames(codec, extra?).filter(|&frames| u64::from(frames) * 3 < u64::from(rate))
 }
 
-/// Whether HLS may copy the audio at `input` into segments, as far as its packets tell: where
-/// it is FLAC or ALAC, whether it declares that they last under a third of a second, which a
-/// copy listed in segments of their nominal duration takes, and its first starts with the
-/// stream, which no edit of a copy's presents later. Packets of other codecs always do.
-pub fn hls_copy_fits(input: &Path) -> Result<bool> {
-    let source = Source::open(input)?;
-    Ok(match source.codec {
-        codec @ (SourceCodec::Flac | SourceCodec::Alac) => {
-            source.priming() == 0
-                && short_packets(codec, source.extra_data(), source.sample_rate).is_some()
-        }
-        _ => true,
-    })
+/// Whether the packets of the audio at `input` copy into HLS segments of `segment_type`: whether
+/// a copy from its start is set up, from the source's codec configuration and its first packet,
+/// as it is before the segments take a packet.
+pub fn hls_copy_fits(input: &Path, segment_type: HlsSegmentType) -> Result<bool> {
+    let mut source = Source::open(input)?;
+    let priming = source.priming();
+    let Some(first) = source.next_packet()? else {
+        return Err(no_audio());
+    };
+    Ok(hls_setup(&source, segment_type, &first.data, priming, 0).is_ok())
 }
 
 /// The samples a FLAC or ALAC frame, `codec`, holds as its header gives them: a FLAC frame's
@@ -729,6 +772,11 @@ mod tests {
             (asset("he-aac.m4a"), "HE-AAC"),
             (dir.join("main.aac"), "audio object type 1"),
         ] {
+            assert!(
+                !crate::hls_copy_fits(&input, HlsSegmentType::FragmentedMp4).expect("reads"),
+                "{}",
+                input.display()
+            );
             let result = copy(&input, &out);
             assert!(
                 matches!(&result, Err(Error::InvalidOutputSpec(message)) if message.contains(refused)),
@@ -737,6 +785,30 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// MP3 is copied into MPEG-TS segments alone, and the other codecs into fMP4 alone.
+    #[test]
+    fn copies_fit_the_segments_of_their_codec() {
+        use HlsSegmentType::{
+            FragmentedMp4,
+            MpegTs,
+        };
+        for (name, segment_type, fits) in [
+            ("mp3-cbr.mp3", MpegTs, true),
+            ("mp3-cbr.mp3", FragmentedMp4, false),
+            ("aac.m4a", FragmentedMp4, true),
+            ("aac.m4a", MpegTs, false),
+            ("opus-stereo.opus", FragmentedMp4, true),
+            ("alac-16.m4a", FragmentedMp4, true),
+            ("vorbis-stereo.ogg", FragmentedMp4, false),
+        ] {
+            assert_eq!(
+                crate::hls_copy_fits(&asset(name), segment_type).expect("reads"),
+                fits,
+                "{name} into {segment_type:?}"
+            );
+        }
     }
 
     #[test]
@@ -928,7 +1000,11 @@ mod tests {
             (asset("alac-16k.m4a"), true),
         ] {
             let name = input.display();
-            assert_eq!(crate::hls_copy_fits(&input).expect("reads"), fits, "{name}");
+            assert_eq!(
+                crate::hls_copy_fits(&input, HlsSegmentType::FragmentedMp4).expect("reads"),
+                fits,
+                "{name}"
+            );
             let result = copy(&input, &dir.join("hls"));
             if fits {
                 result.unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -939,8 +1015,13 @@ mod tests {
                 );
             }
         }
-        assert!(crate::hls_copy_fits(&asset("flac-variable.flac")).expect("reads"));
-        assert!(crate::hls_copy_fits(&asset("aac.m4a")).expect("reads"));
+        assert!(
+            crate::hls_copy_fits(&asset("flac-variable.flac"), HlsSegmentType::FragmentedMp4)
+                .expect("reads")
+        );
+        assert!(
+            crate::hls_copy_fits(&asset("aac.m4a"), HlsSegmentType::FragmentedMp4).expect("reads")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1007,9 +1088,9 @@ mod tests {
         let dir = scratch("copy-early-packet");
         let input = dir.join("blocks.flac");
         flac_of_blocks(&input, 8_000, 64_000, 2_640);
-        assert!(crate::hls_copy_fits(&input).expect("reads"));
+        assert!(crate::hls_copy_fits(&input, HlsSegmentType::FragmentedMp4).expect("reads"));
         let edited = asset("flac-edited.m4a");
-        assert!(!crate::hls_copy_fits(&edited).expect("reads"));
+        assert!(!crate::hls_copy_fits(&edited, HlsSegmentType::FragmentedMp4).expect("reads"));
 
         let out = dir.join("hls");
         for (input, start_ms) in [(&edited, None), (&input, Some(1_000))] {

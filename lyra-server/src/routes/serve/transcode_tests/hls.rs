@@ -1368,6 +1368,32 @@ async fn flac_of_long_blocks_is_encoded_again_as_listed() -> anyhow::Result<()> 
     checked
 }
 
+/// FLAC whose first packet starts before its track does can't be copied into segments that
+/// present only the track, so a request for a copy encodes it in FLAC again.
+#[tokio::test(flavor = "multi_thread")]
+async fn flac_starting_before_its_track_is_encoded_again() -> anyhow::Result<()> {
+    let assets = crate::services::transcoding::testing::assets();
+    let library = Library::of_file(&assets, "edited", "flac-edited.m4a", 1_671).await?;
+    let checked = async {
+        let rendition = library
+            .rendition_of(library.id_of("edited"), in_codec("copy"))
+            .await?;
+        let init = rendition.init().await?;
+        // The source's blocks hold 2,640 samples; an encode's, others.
+        let at = init
+            .windows(4)
+            .position(|window| window == b"dfLa")
+            .expect("a dfLa box");
+        let max_block = u16::from_be_bytes([init[at + 14], init[at + 15]]);
+        assert_ne!(max_block, 2_640);
+        check_segments(&library, &rendition, &init, "flac-edited.m4a", true, 0);
+        anyhow::Ok(())
+    }
+    .await;
+    reset_hls_state_for_test().await;
+    checked
+}
+
 /// The packets of `path`, a native FLAC file: where each starts and how many bytes it holds.
 fn packet_spans(path: &Path) -> Vec<(usize, usize)> {
     let bytes = std::fs::read(path).expect("the file");

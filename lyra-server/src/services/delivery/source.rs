@@ -7,6 +7,7 @@ use agdb::DbId;
 use lyra_transcode::{
     AudioCodec,
     AudioFormat,
+    HlsSegmentType,
 };
 use std::path::PathBuf;
 
@@ -166,17 +167,31 @@ async fn pick_source(
     .map_err(|err| anyhow::anyhow!("track source task panicked: {err}").into())
 }
 
-/// Whether `source`'s file declares packets short enough for HLS to copy it, as
-/// [`lyra_transcode::hls_copy_fits`] reads it; off the async threads, since that can wait on a
+/// Whether `source`'s packets copy into HLS segments of `segment_type`, as
+/// [`lyra_transcode::hls_copy_fits`] reads them.
+pub(super) async fn hls_copy_fits(
+    source: &ValidatedTrackSource,
+    segment_type: HlsSegmentType,
+) -> Result<bool, DeliveryError> {
+    read_packets(source, move |path| {
+        lyra_transcode::hls_copy_fits(path, segment_type)
+    })
+    .await
+}
+
+/// What `read` tells of `source`'s file; off the async threads, since reading it can wait on a
 /// slow disk. The file is to be the one `source`'s version was read from: one that can't be
 /// read, or that changed before it was, is refused as delivery refuses it at the start.
-pub(super) async fn hls_copy_fits(source: &ValidatedTrackSource) -> Result<bool, DeliveryError> {
+async fn read_packets(
+    source: &ValidatedTrackSource,
+    read: impl FnOnce(&std::path::Path) -> lyra_transcode::Result<bool> + Send + 'static,
+) -> Result<bool, DeliveryError> {
     let (id, path) = (
         source.version.source_public_id.clone(),
         source.full_path.clone(),
     );
     let (fits, version) = tokio::task::spawn_blocking(move || {
-        let fits = lyra_transcode::hls_copy_fits(&path);
+        let fits = read(&path);
         (fits, SourceVersion::read(id, &path))
     })
     .await
@@ -307,22 +322,30 @@ mod tests {
         read.full_path = path.clone();
         read.version =
             SourceVersion::read(read.version.source_public_id.clone(), &path).expect("its version");
-        assert!(hls_copy_fits(&read).await.expect("reads"));
+        assert!(
+            hls_copy_fits(&read, HlsSegmentType::FragmentedMp4)
+                .await
+                .expect("reads")
+        );
 
         let mut rewritten = std::fs::read(&path).expect("the file");
         rewritten.extend([0; 16]);
         std::fs::write(&path, rewritten).expect("rewritten");
-        let changed = hls_copy_fits(&read).await.expect_err("the file changed");
+        let changed = hls_copy_fits(&read, HlsSegmentType::FragmentedMp4)
+            .await
+            .expect_err("the file changed");
         assert!(matches!(&changed, DeliveryError::Gone(message) if message.contains("changed")));
 
         // A file that isn't audio, which a version read before it was put there tells apart
         // from the one read, and one read after it doesn't.
         std::fs::write(&path, b"not audio").expect("rewritten");
-        let changed = hls_copy_fits(&read).await.expect_err("the file changed");
+        let changed = hls_copy_fits(&read, HlsSegmentType::FragmentedMp4)
+            .await
+            .expect_err("the file changed");
         assert!(matches!(&changed, DeliveryError::Gone(message) if message.contains("changed")));
         read.version =
             SourceVersion::read(read.version.source_public_id.clone(), &path).expect("its version");
-        let unreadable = hls_copy_fits(&read)
+        let unreadable = hls_copy_fits(&read, HlsSegmentType::FragmentedMp4)
             .await
             .expect_err("the file isn't audio");
         assert!(
@@ -331,7 +354,9 @@ mod tests {
         );
 
         std::fs::remove_file(&path).expect("removed");
-        let missing = hls_copy_fits(&read).await.expect_err("the file is gone");
+        let missing = hls_copy_fits(&read, HlsSegmentType::FragmentedMp4)
+            .await
+            .expect_err("the file is gone");
         assert!(matches!(&missing, DeliveryError::Gone(message) if message.contains("missing")));
     }
 
