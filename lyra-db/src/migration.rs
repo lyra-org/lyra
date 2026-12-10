@@ -34,6 +34,7 @@ use super::bootstrap::{
 use crate::DbAccess;
 
 mod cue_segment_cuts;
+mod edited_mp4_lengths;
 mod he_aac_sources;
 mod ogg_flac_sources;
 mod opus_in_mp4_sources;
@@ -62,6 +63,7 @@ pub(crate) const STEPS: &[Step] = &[
     playback_alias_owners::run,
     trackless_listens::run,
     ogg_flac_sources::run,
+    edited_mp4_lengths::run,
 ];
 
 const STAMP_ALIAS: &str = "server";

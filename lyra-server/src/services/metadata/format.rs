@@ -473,6 +473,29 @@ mod tests {
         Ok(())
     }
 
+    /// An MP4 file is as long as the media its edit list presents, without the encoder delay and
+    /// padding it leaves out, to the nearest millisecond.
+    #[test]
+    fn an_mp4_file_is_as_long_as_its_edit_list_presents() -> anyhow::Result<()> {
+        let transcoding = crate::services::transcoding::testing::assets();
+        // The length `ffprobe` gives each.
+        for (name, length_ms) in [
+            ("aac.m4a", 1_000),
+            ("he-aac-v2.m4a", 7_000),
+            // Timed in 88.2 kHz ticks in a 22.05 kHz movie.
+            ("he-aac-88k.m4a", 1_000),
+            ("flac-edited.m4a", 1_671),
+        ] {
+            let path = transcoding.join(name);
+            assert_eq!(
+                read_source_format(&path)?.file_duration_ms,
+                Some(length_ms),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
     /// A file whose container doesn't count its frames is as long as its packets, to the nearest
     /// millisecond, not as long as its first frames' bitrate makes it.
     #[test]

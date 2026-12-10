@@ -38,8 +38,9 @@ flac-codec = { version = "1.3.3", default-features = false }
 flate2 = "1"
 harmony-luau-sys = { git = "https://github.com/lyra-org/harmony-luau-sys" }
 harmony-luau = { path = "harmony-luau" }
-# Upstream 0.26 with exact ADTS and VBR MPEG lengths, and Ogg FLAC (branch `lyra`).
-lofty = { git = "https://github.com/StayBlue/lofty-rs", rev = "5e903def9abda343f391ebfc40b7d327a53360bc" }
+# Upstream 0.26 with exact ADTS and VBR MPEG lengths, MP4 lengths of the edit list, and Ogg FLAC
+# (branch `lyra`).
+lofty = { git = "https://github.com/StayBlue/lofty-rs", rev = "7eae8562d5662bb716d2271cc13de873d4e4744f" }
 md5 = "0.8"
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "json", "rustls-no-provider", "system-proxy"] }
