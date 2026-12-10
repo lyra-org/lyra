@@ -2936,7 +2936,7 @@ checksum = "a7973cce6668464ea31f176d85b13c7ab3bba2cb3b77a2ed26abd7801688010a"
 [[package]]
 name = "symphonia"
 version = "0.6.1"
-source = "git+https://github.com/StayBlue/Symphonia?rev=ec49df9b3ed8d8dd312da7659586e1d63258a295#ec49df9b3ed8d8dd312da7659586e1d63258a295"
+source = "git+https://github.com/StayBlue/Symphonia?rev=31805b321efdec01638c578e4d52e3718e7d0b4d#31805b321efdec01638c578e4d52e3718e7d0b4d"
 dependencies = [
  "lazy_static",
  "symphonia-bundle-flac",
@@ -2955,7 +2955,7 @@ dependencies = [
 [[package]]
 name = "symphonia-bundle-flac"
 version = "0.6.1"
-source = "git+https://github.com/StayBlue/Symphonia?rev=ec49df9b3ed8d8dd312da7659586e1d63258a295#ec49df9b3ed8d8dd312da7659586e1d63258a295"
+source = "git+https://github.com/StayBlue/Symphonia?rev=31805b321efdec01638c578e4d52e3718e7d0b4d#31805b321efdec01638c578e4d52e3718e7d0b4d"
 dependencies = [
  "log",
  "symphonia-common",
@@ -2966,7 +2966,7 @@ dependencies = [
 [[package]]
 name = "symphonia-bundle-mp3"
 version = "0.6.1"
-source = "git+https://github.com/StayBlue/Symphonia?rev=ec49df9b3ed8d8dd312da7659586e1d63258a295#ec49df9b3ed8d8dd312da7659586e1d63258a295"
+source = "git+https://github.com/StayBlue/Symphonia?rev=31805b321efdec01638c578e4d52e3718e7d0b4d#31805b321efdec01638c578e4d52e3718e7d0b4d"
 dependencies = [
  "lazy_static",
  "log",
@@ -2976,7 +2976,7 @@ dependencies = [
 [[package]]
 name = "symphonia-codec-aac"
 version = "0.6.1"
-source = "git+https://github.com/StayBlue/Symphonia?rev=ec49df9b3ed8d8dd312da7659586e1d63258a295#ec49df9b3ed8d8dd312da7659586e1d63258a295"
+source = "git+https://github.com/StayBlue/Symphonia?rev=31805b321efdec01638c578e4d52e3718e7d0b4d#31805b321efdec01638c578e4d52e3718e7d0b4d"
 dependencies = [
  "lazy_static",
  "log",
@@ -2987,7 +2987,7 @@ dependencies = [
 [[package]]
 name = "symphonia-codec-alac"
 version = "0.6.1"
-source = "git+https://github.com/StayBlue/Symphonia?rev=ec49df9b3ed8d8dd312da7659586e1d63258a295#ec49df9b3ed8d8dd312da7659586e1d63258a295"
+source = "git+https://github.com/StayBlue/Symphonia?rev=31805b321efdec01638c578e4d52e3718e7d0b4d#31805b321efdec01638c578e4d52e3718e7d0b4d"
 dependencies = [
  "log",
  "symphonia-common",
@@ -2997,7 +2997,7 @@ dependencies = [
 [[package]]
 name = "symphonia-codec-pcm"
 version = "0.6.1"
-source = "git+https://github.com/StayBlue/Symphonia?rev=ec49df9b3ed8d8dd312da7659586e1d63258a295#ec49df9b3ed8d8dd312da7659586e1d63258a295"
+source = "git+https://github.com/StayBlue/Symphonia?rev=31805b321efdec01638c578e4d52e3718e7d0b4d#31805b321efdec01638c578e4d52e3718e7d0b4d"
 dependencies = [
  "log",
  "symphonia-core",
@@ -3006,7 +3006,7 @@ dependencies = [
 [[package]]
 name = "symphonia-codec-vorbis"
 version = "0.6.1"
-source = "git+https://github.com/StayBlue/Symphonia?rev=ec49df9b3ed8d8dd312da7659586e1d63258a295#ec49df9b3ed8d8dd312da7659586e1d63258a295"
+source = "git+https://github.com/StayBlue/Symphonia?rev=31805b321efdec01638c578e4d52e3718e7d0b4d#31805b321efdec01638c578e4d52e3718e7d0b4d"
 dependencies = [
  "log",
  "symphonia-common",
@@ -3016,7 +3016,7 @@ dependencies = [
 [[package]]
 name = "symphonia-common"
 version = "0.6.1"
-source = "git+https://github.com/StayBlue/Symphonia?rev=ec49df9b3ed8d8dd312da7659586e1d63258a295#ec49df9b3ed8d8dd312da7659586e1d63258a295"
+source = "git+https://github.com/StayBlue/Symphonia?rev=31805b321efdec01638c578e4d52e3718e7d0b4d#31805b321efdec01638c578e4d52e3718e7d0b4d"
 dependencies = [
  "log",
  "symphonia-core",
@@ -3025,7 +3025,7 @@ dependencies = [
 [[package]]
 name = "symphonia-core"
 version = "0.6.1"
-source = "git+https://github.com/StayBlue/Symphonia?rev=ec49df9b3ed8d8dd312da7659586e1d63258a295#ec49df9b3ed8d8dd312da7659586e1d63258a295"
+source = "git+https://github.com/StayBlue/Symphonia?rev=31805b321efdec01638c578e4d52e3718e7d0b4d#31805b321efdec01638c578e4d52e3718e7d0b4d"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -3038,7 +3038,7 @@ dependencies = [
 [[package]]
 name = "symphonia-format-isomp4"
 version = "0.6.1"
-source = "git+https://github.com/StayBlue/Symphonia?rev=ec49df9b3ed8d8dd312da7659586e1d63258a295#ec49df9b3ed8d8dd312da7659586e1d63258a295"
+source = "git+https://github.com/StayBlue/Symphonia?rev=31805b321efdec01638c578e4d52e3718e7d0b4d#31805b321efdec01638c578e4d52e3718e7d0b4d"
 dependencies = [
  "log",
  "symphonia-common",
@@ -3049,7 +3049,7 @@ dependencies = [
 [[package]]
 name = "symphonia-format-ogg"
 version = "0.6.1"
-source = "git+https://github.com/StayBlue/Symphonia?rev=ec49df9b3ed8d8dd312da7659586e1d63258a295#ec49df9b3ed8d8dd312da7659586e1d63258a295"
+source = "git+https://github.com/StayBlue/Symphonia?rev=31805b321efdec01638c578e4d52e3718e7d0b4d#31805b321efdec01638c578e4d52e3718e7d0b4d"
 dependencies = [
  "log",
  "symphonia-common",
@@ -3060,7 +3060,7 @@ dependencies = [
 [[package]]
 name = "symphonia-format-riff"
 version = "0.6.1"
-source = "git+https://github.com/StayBlue/Symphonia?rev=ec49df9b3ed8d8dd312da7659586e1d63258a295#ec49df9b3ed8d8dd312da7659586e1d63258a295"
+source = "git+https://github.com/StayBlue/Symphonia?rev=31805b321efdec01638c578e4d52e3718e7d0b4d#31805b321efdec01638c578e4d52e3718e7d0b4d"
 dependencies = [
  "extended",
  "log",
@@ -3071,7 +3071,7 @@ dependencies = [
 [[package]]
 name = "symphonia-metadata"
 version = "0.6.1"
-source = "git+https://github.com/StayBlue/Symphonia?rev=ec49df9b3ed8d8dd312da7659586e1d63258a295#ec49df9b3ed8d8dd312da7659586e1d63258a295"
+source = "git+https://github.com/StayBlue/Symphonia?rev=31805b321efdec01638c578e4d52e3718e7d0b4d#31805b321efdec01638c578e4d52e3718e7d0b4d"
 dependencies = [
  "lazy_static",
  "log",

@@ -67,24 +67,24 @@ xxh3 = { git = "https://github.com/cberner/xxh3", rev = "73c81b90a5d42c6e48c1c26
 
 # Upstream main with the fork's fixes merged (branch `lyra`).
 [patch."https://github.com/pdeljanov/Symphonia"]
-symphonia = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
-symphonia-bundle-flac = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
-symphonia-bundle-mp3 = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
-symphonia-codec-aac = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
-symphonia-codec-alac = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
-symphonia-codec-pcm = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
-symphonia-codec-vorbis = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
-symphonia-common = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
-symphonia-core = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
-symphonia-format-isomp4 = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
-symphonia-format-ogg = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
-symphonia-format-riff = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
-symphonia-metadata = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
+symphonia-bundle-flac = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
+symphonia-bundle-mp3 = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
+symphonia-codec-aac = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
+symphonia-codec-alac = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
+symphonia-codec-pcm = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
+symphonia-codec-vorbis = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
+symphonia-common = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
+symphonia-core = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
+symphonia-format-isomp4 = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
+symphonia-format-ogg = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
+symphonia-format-riff = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
+symphonia-metadata = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
 
 # aac-decoder-symphonia takes symphonia-core from crates.io; it must be the fork's for its decoder
 # to be one Symphonia's registry takes.
 [patch.crates-io]
-symphonia-core = { git = "https://github.com/StayBlue/Symphonia", rev = "ec49df9b3ed8d8dd312da7659586e1d63258a295" }
+symphonia-core = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
 
 [profile.release]
 lto = "thin"

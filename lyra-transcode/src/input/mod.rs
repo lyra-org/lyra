@@ -833,6 +833,74 @@ mod tests {
         }
     }
 
+    /// An AIFF file of stereo samples of `bits` bits, of frames counting up, whose samples are
+    /// little-endian in AIFF-C ("sowt") where `little_endian`, and big-endian in AIFF otherwise.
+    fn aiff(path: &Path, bits: u16, little_endian: bool) {
+        let frames = 64u32;
+        let bytes = usize::from(bits / 8);
+        let mut comm = Vec::new();
+        comm.extend(2u16.to_be_bytes());
+        comm.extend(frames.to_be_bytes());
+        comm.extend(bits.to_be_bytes());
+        // 44100 as an 80-bit IEEE 754 extended float.
+        comm.extend([0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
+        if little_endian {
+            // The compression type and an empty name, padded to an even length.
+            comm.extend(b"sowt\0\0");
+        }
+        let mut data = Vec::new();
+        for frame in 0..frames as i32 {
+            for sample in [frame << 16, -(frame << 16)] {
+                let sample = sample.to_be_bytes();
+                let mut sample = sample[..bytes].to_vec();
+                if little_endian {
+                    sample.reverse();
+                }
+                data.extend(sample);
+            }
+        }
+        let mut body = if little_endian {
+            let mut body = b"AIFC".to_vec();
+            body.extend(b"FVER");
+            body.extend(4u32.to_be_bytes());
+            body.extend(0xA280_5140u32.to_be_bytes());
+            body
+        } else {
+            b"AIFF".to_vec()
+        };
+        body.extend(b"COMM");
+        body.extend((comm.len() as u32).to_be_bytes());
+        body.extend(comm);
+        body.extend(b"SSND");
+        body.extend((data.len() as u32 + 8).to_be_bytes());
+        body.extend([0u8; 8]);
+        body.extend(data);
+        let mut file = b"FORM".to_vec();
+        file.extend((body.len() as u32).to_be_bytes());
+        file.extend(body);
+        std::fs::write(path, file).expect("an AIFF file");
+    }
+
+    #[test]
+    fn little_endian_aiff_decodes_as_big_endian_aiff_does() {
+        let dir = crate::job::tests::scratch("sowt-input");
+        for bits in [8, 16, 24, 32] {
+            let (little, big) = (
+                dir.join(format!("{bits}.aifc")),
+                dir.join(format!("{bits}.aiff")),
+            );
+            aiff(&little, bits, true);
+            aiff(&big, bits, false);
+            let mut source = Source::open(&little).expect("little-endian AIFF opens");
+            assert_eq!(source.bits_per_sample, Some(u32::from(bits)), "{bits} bits");
+            assert_eq!(
+                pcm(&mut source),
+                pcm(&mut Source::open(&big).expect("opens")),
+                "{bits} bits"
+            );
+        }
+    }
+
     /// Ogg FLAC, as the transcoder writes it and as FFmpeg does.
     #[test]
     fn ogg_flac_reads_as_flac() {
