@@ -174,6 +174,7 @@ FIXTURES = {
     "vorbis-mono.ogg": ("sweep", 44100, 1, 44100, "s16", "ffmpeg", ["-c:a", "libvorbis", "-q:a", "4", "-f", "ogg"]),
     "vorbis-stereo.ogg": ("sweep", 44100, 2, 44100, "s16", "ffmpeg", ["-c:a", "libvorbis", "-q:a", "4", "-f", "ogg"]),
     "vorbis-51.ogg": ("sweep", 48000, 6, 24000, "s16", "ffmpeg", ["-c:a", "libvorbis", "-q:a", "2", "-f", "ogg"]),
+    "flac.ogg": ("sweep", 44100, 2, 44100, "s16", "ffmpeg", ["-c:a", "flac", "-metadata", "title=flac-ogg", "-metadata", "artist=Artist", "-metadata", "album=Album", "-f", "ogg"]),
     "opus-stereo.opus": ("sweep", 48000, 2, 48000, "s16", "ffmpeg", ["-c:a", "libopus", "-b:a", "96k", "-f", "ogg"]),
     "opus-51.opus": ("sweep", 48000, 6, 24000, "s16", "ffmpeg", ["-c:a", "libopus", "-b:a", "192k", "-mapping_family", "1", "-apply_phase_inv", "0", "-f", "ogg"]),
     "opus.m4a": ("sweep", 48000, 2, 48000, "s16", "ffmpeg", ["-c:a", "libopus", "-b:a", "96k", "-f", "mp4"]),

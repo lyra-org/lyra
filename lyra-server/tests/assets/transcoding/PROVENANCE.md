@@ -303,6 +303,12 @@ sweep, 48000 Hz, 6 channels, 24000 frames, raw s16
 
     ffmpeg -nostdin -y -v error -f s16le -ar 48000 -ch_layout 5.1 -i vorbis-51.ogg.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a libvorbis -q:a 2 -f ogg vorbis-51.ogg
 
+### flac.ogg
+
+sweep, 44100 Hz, 2 channels, 44100 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 44100 -ch_layout stereo -i flac.ogg.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a flac -metadata title=flac-ogg -metadata artist=Artist -metadata album=Album -f ogg flac.ogg
+
 ### opus-stereo.opus
 
 sweep, 48000 Hz, 2 channels, 48000 frames, raw s16

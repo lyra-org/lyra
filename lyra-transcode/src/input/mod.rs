@@ -190,12 +190,9 @@ impl Source {
         let regular = file.metadata().map_err(Error::ReadInput)?.is_file();
         let (file_type, head, mss) = if regular {
             let file_type = guess_file_type(BufReader::new(&mut file))?;
-            let mut head = [0; 4];
-            file.rewind().map_err(Error::ReadInput)?;
-            let read = file.read(&mut head).map_err(Error::ReadInput)?;
             file.rewind().map_err(Error::ReadInput)?;
             let mss = MediaSourceStream::new(Box::new(file), Default::default());
-            (file_type, head[..read].to_vec(), mss)
+            (file_type, Vec::new(), mss)
         } else {
             let mut head = Vec::new();
             (&mut file)
@@ -209,11 +206,6 @@ impl Source {
                 head,
                 MediaSourceStream::new(Box::new(source), Default::default()),
             )
-        };
-        // lofty takes Ogg FLAC for MPEG audio, whose sync word its frames' resembles.
-        let file_type = match file_type {
-            FileType::Mpeg if head.starts_with(b"OggS") => FileType::Flac,
-            file_type => file_type,
         };
         // An ADTS stream's first frame, read apart from the reader, which keeps neither its
         // profile nor a program_config_element() in place of a channel configuration.
@@ -234,11 +226,11 @@ impl Source {
             FileType::Mpeg => !mpeg::counts_frames(Cursor::new(&head)).map_err(Error::ReadInput)?,
             _ => false,
         };
-        let ogg = head.starts_with(b"OggS");
         let options = FormatOptions::default();
         let reader: Box<dyn FormatReader> = match file_type {
-            FileType::Vorbis | FileType::Opus => Box::new(OggReader::try_new(mss, options)?),
-            FileType::Flac if ogg => Box::new(OggReader::try_new(mss, options)?),
+            FileType::Vorbis | FileType::Opus | FileType::OggFlac => {
+                Box::new(OggReader::try_new(mss, options)?)
+            }
             FileType::Flac => Box::new(FlacReader::try_new(mss, options)?),
             FileType::Aac => Box::new(adts::AdtsReader::try_new(mss)?),
             FileType::Mpeg => Box::new(MpaReader::try_new(mss, options)?),
@@ -841,6 +833,7 @@ mod tests {
         }
     }
 
+    /// Ogg FLAC, as the transcoder writes it and as FFmpeg does.
     #[test]
     fn ogg_flac_reads_as_flac() {
         let dir = crate::job::tests::scratch("ogg-flac-input");
@@ -857,6 +850,15 @@ mod tests {
             .expect("Ogg FLAC encodes");
         let probed = probe_audio(&ogg).expect("reads");
         assert_eq!((probed.codec, probed.channels), (ProbedCodec::Flac, 1));
+
+        let mut ffmpeg = Source::open(&asset("flac.ogg")).expect("FFmpeg's Ogg FLAC reads");
+        assert_eq!(
+            (ffmpeg.codec, ffmpeg.sample_rate, ffmpeg.layout().count()),
+            (SourceCodec::Flac, 44_100, 2)
+        );
+        assert_eq!(ffmpeg.frames, Some(44_100));
+        let decoded: usize = runs(&mut ffmpeg).iter().map(|(_, frames)| frames).sum();
+        assert_eq!(decoded, 44_100);
     }
 
     /// The position of each run of audio the source decodes to, and its frames.
