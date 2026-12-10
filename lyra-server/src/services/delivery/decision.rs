@@ -18,6 +18,7 @@ use lyra_transcode::{
 use super::{
     DeliveryError,
     ValidatedTrackSource,
+    source::file_copy_fits,
 };
 use crate::services::playback_sources::{
     SourceDescription,
@@ -935,6 +936,11 @@ pub(crate) struct DeliveryDecision {
 }
 
 impl DeliveryDecision {
+    /// Whether the source's packets are copied into another container.
+    fn remuxes(&self) -> bool {
+        self.codec == AudioCodec::Copy && !self.direct_passthrough
+    }
+
     pub(crate) fn configure_output(&self, output: Output) -> Output {
         let mut output = output.audio_format(self.output_format).codec(self.codec);
         if let Some(rate_control) = self.encoder.rate_control {
@@ -1213,14 +1219,34 @@ pub(crate) fn choose_source_audio(
 /// whether it is kept, re-encoded in its own codec, or converted with the codec the preferences
 /// name next, resolved only then. Otherwise the preferences' codec encodes it. Kept, the source
 /// file is sent as it is where the format is its own, and its packets are copied into the format
-/// otherwise: a remux, which changes the container alone.
+/// otherwise: a remux, which changes the container alone. A remux is taken only where the
+/// source's packets copy into the format, which its file is read for only where a remux would be
+/// taken; otherwise it is ruled out as it is for a trimmed source.
 ///
 /// A source the transcoder can't decode is sent whole, as it is, whatever the request asks.
-pub(crate) fn resolve_delivery(
+pub(crate) async fn resolve_delivery(
     validated: &ValidatedRequest,
     source: &ValidatedTrackSource,
     knobs: TranscodeKnobs,
     target: DeliveryTarget,
+) -> Result<DeliveryDecision, DeliveryError> {
+    let decision = decide_delivery(validated, source, knobs, target, true)?;
+    if decision.remuxes()
+        && !file_copy_fits(source, decision.output_format, target.is_streaming()).await?
+    {
+        return decide_delivery(validated, source, knobs, target, false);
+    }
+    Ok(decision)
+}
+
+/// The delivery decision [`resolve_delivery`] resolves, where a remux's packets `remux_fits` into
+/// its format.
+fn decide_delivery(
+    validated: &ValidatedRequest,
+    source: &ValidatedTrackSource,
+    knobs: TranscodeKnobs,
+    target: DeliveryTarget,
+    remux_fits: bool,
 ) -> Result<DeliveryDecision, DeliveryError> {
     let as_is;
     let (validated, knobs) = if source.format.decodable() {
@@ -1259,7 +1285,7 @@ pub(crate) fn resolve_delivery(
                 source,
                 own.map(|(_, codec)| codec),
                 fallback.as_ref().ok().map(|(_, codec)| *codec),
-                true,
+                remux_fits || matches!(kept, Kept::AsIs(_)),
             )?;
             match choice {
                 SourceAudioChoice::Copy => (
@@ -1368,9 +1394,9 @@ mod tests {
         TranscodeKnobs,
         TranscodePolicy,
         apply_transcode_policy,
+        decide_delivery,
         default_lossy_bitrate_kbps,
         encoder_bitrate_kbps,
-        resolve_delivery,
         resolve_output,
         source_codec_policy,
         validate_request,
@@ -2102,8 +2128,9 @@ mod tests {
             ("m4a/aac", DeliveryTarget::Download, "audio/mp4"),
         ] {
             let validated = validate_request(None, Some(codec.to_string()), None).expect("parses");
-            let decision = resolve_delivery(&validated, &flac, TranscodeKnobs::default(), target)
-                .expect("resolves");
+            let decision =
+                decide_delivery(&validated, &flac, TranscodeKnobs::default(), target, true)
+                    .expect("resolves");
             assert_eq!(decision.codec, AudioCodec::Aac, "{codec}");
             assert_eq!(decision.content_type, content_type, "{codec} {target:?}");
         }
@@ -2145,11 +2172,12 @@ mod tests {
     fn resolve_delivery_reports_direct_passthrough_for_untouched_source() {
         let source = flac_source(None, None);
         let validated = validate_request(None, None, None).expect("empty request parses");
-        let decision = resolve_delivery(
+        let decision = decide_delivery(
             &validated,
             &source,
             TranscodeKnobs::default(),
             DeliveryTarget::Stream,
+            true,
         )
         .expect("flac source streams as-is");
 
@@ -2164,7 +2192,7 @@ mod tests {
     fn resolve_delivery_drops_passthrough_when_a_knob_forces_transcoding() {
         let source = flac_source(None, None);
         let validated = validate_request(None, None, None).expect("empty request parses");
-        let decision = resolve_delivery(
+        let decision = decide_delivery(
             &validated,
             &source,
             TranscodeKnobs {
@@ -2172,6 +2200,7 @@ mod tests {
                 ..TranscodeKnobs::default()
             },
             DeliveryTarget::Download,
+            true,
         )
         .expect("sample rate knob forces a re-encode");
 
@@ -2191,11 +2220,12 @@ mod tests {
         m4a.source_codec = Some(AudioCodec::Alac);
         let validated = validate_request(None, None, None).expect("empty request parses");
 
-        let decision = resolve_delivery(
+        let decision = decide_delivery(
             &validated,
             &m4a,
             TranscodeKnobs::default(),
             DeliveryTarget::Stream,
+            true,
         )
         .expect("the original m4a file streams");
         assert!(decision.direct_passthrough);
@@ -2222,11 +2252,12 @@ mod tests {
             Some(copy_profiles.to_string()),
         )
         .expect("the request parses");
-        resolve_delivery(
+        decide_delivery(
             &validated,
             source,
             TranscodeKnobs::default(),
             DeliveryTarget::Stream,
+            true,
         )
     }
 
@@ -2328,7 +2359,7 @@ mod tests {
         knobs: TranscodeKnobs,
     ) -> DeliveryDecision {
         let validated = validate_request(None, codec.map(str::to_string), None).expect("parses");
-        resolve_delivery(&validated, source, knobs, DeliveryTarget::Stream)
+        decide_delivery(&validated, source, knobs, DeliveryTarget::Stream, true)
             .expect("the request resolves")
     }
 
@@ -2422,11 +2453,12 @@ mod tests {
         assert_eq!(unknown.codec, AudioCodec::Opus);
 
         let validated = validate_request(None, Some("copy".to_string()), None).expect("parses");
-        let err = resolve_delivery(
+        let err = decide_delivery(
             &validated,
             &vorbis_source(8_000, 1, None),
             TranscodeKnobs::default(),
             DeliveryTarget::Stream,
+            true,
         )
         .expect_err("nothing else to convert to");
         assert_eq!(
@@ -2580,11 +2612,12 @@ mod tests {
             assert_eq!(decision.codec, AudioCodec::Opus, "{start_ms:?}");
 
             let validated = validate_request(None, Some("copy".to_string()), None).expect("parses");
-            let err = resolve_delivery(
+            let err = decide_delivery(
                 &validated,
                 &mp3_source(start_ms, Some(320_000)),
                 resample,
                 DeliveryTarget::Stream,
+                true,
             )
             .expect_err("nothing to convert to");
             assert_eq!(
@@ -2670,8 +2703,9 @@ mod tests {
 
         for target in [DeliveryTarget::Stream, DeliveryTarget::Download] {
             let validated = validate_request(None, Some("copy".to_string()), None).expect("parses");
-            let decision = resolve_delivery(&validated, &adts, TranscodeKnobs::default(), target)
-                .expect("an adts file copies");
+            let decision =
+                decide_delivery(&validated, &adts, TranscodeKnobs::default(), target, true)
+                    .expect("an adts file copies");
             assert!(decision.direct_passthrough);
             assert_eq!(decision.content_type, "audio/aac", "{target:?}");
         }
@@ -2683,11 +2717,12 @@ mod tests {
             validate_request(None, Some("copy".to_string()), Some("mp3/mp3".to_string()))
                 .expect("parses");
         let resolve = |source: &ValidatedTrackSource| {
-            resolve_delivery(
+            decide_delivery(
                 &validated,
                 source,
                 TranscodeKnobs::default(),
                 DeliveryTarget::Stream,
+                true,
             )
             .expect("copy alone resolves")
         };
@@ -2710,7 +2745,7 @@ mod tests {
         );
 
         let flac = validate_request(None, Some("copy".to_string()), None).expect("parses");
-        let flac = resolve_delivery(
+        let flac = decide_delivery(
             &flac,
             &flac_source(None, None),
             TranscodeKnobs {
@@ -2718,6 +2753,7 @@ mod tests {
                 ..TranscodeKnobs::default()
             },
             DeliveryTarget::Stream,
+            true,
         )
         .expect("a lossless source ignores the cap");
         assert!(flac.direct_passthrough);
@@ -2788,7 +2824,7 @@ mod tests {
     fn resolve_delivery_follows_the_preferences_when_a_knob_rules_out_copy() {
         let validated =
             validate_request(None, Some("copy,opus".to_string()), None).expect("parses");
-        let decision = resolve_delivery(
+        let decision = decide_delivery(
             &validated,
             &flac_source(Some(1_000), None),
             TranscodeKnobs {
@@ -2796,6 +2832,7 @@ mod tests {
                 ..TranscodeKnobs::default()
             },
             DeliveryTarget::Stream,
+            true,
         )
         .expect("a downmixed trimmed flac resolves");
         assert_eq!(decision.output_format, AudioFormat::Opus);
@@ -2873,7 +2910,7 @@ mod tests {
             ..TranscodeKnobs::default()
         };
 
-        let decision = resolve_delivery(&validated, &mp3, downmix, DeliveryTarget::Stream)
+        let decision = decide_delivery(&validated, &mp3, downmix, DeliveryTarget::Stream, true)
             .expect("m4a streams as fragmented mp4");
         assert!(!decision.direct_passthrough);
         assert_eq!(decision.output_format, AudioFormat::M4a);
@@ -2888,7 +2925,7 @@ mod tests {
         let validated =
             validate_request(None, Some("opus".to_string()), None).expect("opus parses");
 
-        let decision = resolve_delivery(
+        let decision = decide_delivery(
             &validated,
             &source,
             TranscodeKnobs {
@@ -2897,6 +2934,7 @@ mod tests {
                 ..TranscodeKnobs::default()
             },
             DeliveryTarget::Download,
+            true,
         )
         .expect("the source can be transcoded to Opus");
 
@@ -2930,7 +2968,7 @@ mod tests {
         let validated =
             validate_request(format.map(str::to_string), codec.map(str::to_string), None)
                 .expect("the request parses");
-        resolve_delivery(&validated, source, knobs, DeliveryTarget::Stream)
+        decide_delivery(&validated, source, knobs, DeliveryTarget::Stream, true)
     }
 
     /// A source of `container` and `codec`, whose file is of `entry_format`.
@@ -2963,7 +3001,7 @@ mod tests {
         let validated =
             validate_request(format.map(str::to_string), codec.map(str::to_string), None)
                 .expect("the request parses");
-        resolve_delivery(&validated, source, knobs, target).expect("the request resolves")
+        decide_delivery(&validated, source, knobs, target, true).expect("the request resolves")
     }
 
     /// Checks that `decision` copies the source's audio into a file of `format`, of
@@ -3149,8 +3187,9 @@ mod tests {
             Some("m4a/aac".to_string()),
         )
         .expect("the request parses");
-        let decision = resolve_delivery(&validated, &adts, TranscodeKnobs::default(), Download)
-            .expect("ADTS copies into MP4");
+        let decision =
+            decide_delivery(&validated, &adts, TranscodeKnobs::default(), Download, true)
+                .expect("ADTS copies into MP4");
         assert_remuxed(
             &decision,
             AudioFormat::Aac,
@@ -3355,6 +3394,46 @@ mod tests {
             (AudioFormat::Ogg, AudioCodec::Flac)
         );
         assert_eq!(decision.encoder.bit_depth, Some(16));
+    }
+
+    /// A remux whose packets don't copy into the format is re-encoded in the source's codec into
+    /// it, as a trimmed source is.
+    #[test]
+    fn a_remux_whose_packets_do_not_fit_is_re_encoded_in_the_source_codec() {
+        let decide = |source: &ValidatedTrackSource, format: Option<&str>, codec: Option<&str>| {
+            let validated =
+                validate_request(format.map(str::to_string), codec.map(str::to_string), None)
+                    .expect("the request parses");
+            decide_delivery(
+                &validated,
+                source,
+                TranscodeKnobs::default(),
+                DeliveryTarget::Download,
+                false,
+            )
+            .expect("the request resolves")
+        };
+        let m4a_flac = source_of(SourceContainer::M4a, SourceCodec::Flac, AudioFormat::M4a);
+        let decision = decide(&m4a_flac, Some("flac"), None);
+        assert_eq!(
+            (decision.output_format, decision.codec),
+            (AudioFormat::Flac, AudioCodec::Flac)
+        );
+        assert_eq!(decision.reasons.names(), vec!["container"]);
+
+        let decision = decide(&ogg_opus_source(), None, Some("m4a/opus"));
+        assert_eq!(
+            (decision.output_format, decision.codec),
+            (AudioFormat::M4a, AudioCodec::Opus)
+        );
+        assert_eq!(
+            decision.encoder.rate_control,
+            Some(RateControl::TargetBitrate { bitrate_kbps: 128 }),
+            "at the source's bitrate"
+        );
+
+        let as_is = decide(&ogg_opus_source(), None, Some("ogg/opus"));
+        assert!(as_is.direct_passthrough, "the file itself needs no copy");
     }
 
     #[test]

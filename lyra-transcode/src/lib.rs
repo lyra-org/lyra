@@ -19,7 +19,10 @@ mod output;
 mod resample;
 mod sink;
 
-pub use copy::hls_copy_fits;
+pub use copy::{
+    file_copy_fits,
+    hls_copy_fits,
+};
 pub use error::{
     Error,
     Result,

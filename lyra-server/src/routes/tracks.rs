@@ -623,13 +623,15 @@ async fn resolve_playback_transports(
         &source,
         knobs,
         delivery::DeliveryTarget::Download,
-    )?;
+    )
+    .await?;
     let stream = delivery::resolve_delivery(
         &stream_request,
         &source,
         knobs,
         delivery::DeliveryTarget::Stream,
-    )?;
+    )
+    .await?;
 
     // Parsed last so an unusable hls_codec never outranks a stream-request error, then
     // resolved as the playlist handler resolves it, so an hls_url is only minted when that

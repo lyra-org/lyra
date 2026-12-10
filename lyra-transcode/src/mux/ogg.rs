@@ -101,9 +101,14 @@ pub(crate) struct OggOpusFile {
 
 impl OggOpusFile {
     /// The stream of the Opus identification header `id_header`.
-    pub(crate) fn new(id_header: &[u8], mut sink: ByteSink) -> Result<Self> {
+    pub(crate) fn new(id_header: &[u8], sink: ByteSink) -> Result<Self> {
         let config = ogg::opus::Config::from_id_header(id_header)
             .map_err(|error| refused("Ogg Opus", error))?;
+        Self::of_config(config, sink)
+    }
+
+    /// The stream of `config`.
+    pub(crate) fn of_config(config: ogg::opus::Config, mut sink: ByteSink) -> Result<Self> {
         let writer = ogg::opus::Writer::new(config, VENDOR, SERIAL);
         sink.write_all(writer.header_pages())?;
         Ok(Self { writer, sink })

@@ -303,3 +303,42 @@ async fn a_remux_is_cached_apart_from_an_encode_of_its_format() -> anyhow::Resul
     assert!(answers[0].1 != answers[1].1);
     Ok(())
 }
+
+/// A source whose packets the format can't hold as they are, here FLAC whose first packet starts
+/// before its track does, is re-encoded in its own codec into the format rather than refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_whose_packets_do_not_fit_is_re_encoded_in_its_codec() -> anyhow::Result<()> {
+    let name = "flac-edited.m4a";
+    let track = whole(name);
+    let source_path = assets().join(name);
+    let source = decode(&source_path, None);
+    let duration_ms = (source.frames() as u64 * 1000).div_ceil(u64::from(source.rate));
+    let library = Library::of_file(&assets(), name, name, duration_ms).await?;
+    for (options, container, content_type) in [
+        (format("flac"), Container::Flac, "audio/flac"),
+        (format("ogg"), Container::Ogg, "audio/ogg"),
+    ] {
+        let label = format!("{name} {options:?}");
+        let (status, _, body) = library
+            .answer(Method::GET, track, options, Download, &HeaderMap::new())
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{label}");
+        let delivered = library.delivered(label.clone(), content_type.to_string(), body.clone());
+        assert_eq!(
+            (delivered.probed.container, delivered.probed.codec),
+            (container, Codec::Flac),
+            "{label}"
+        );
+        let path = library.scratch(&format!("re-encoded-{}", content_type.replace('/', "-")));
+        std::fs::write(&path, &body)?;
+        assert!(
+            packets(&path) != packets(&source_path),
+            "{label}: re-encoded"
+        );
+        assert!(
+            delivered.decoded.samples == source.samples,
+            "{label}: the source's decode"
+        );
+    }
+    Ok(())
+}

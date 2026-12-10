@@ -138,6 +138,7 @@ pub(crate) async fn resolve_track_delivery(
             prefer_vbr,
         },
         target,
-    )?;
+    )
+    .await?;
     Ok((source, delivery))
 }

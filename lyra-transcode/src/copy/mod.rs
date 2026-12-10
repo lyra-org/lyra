@@ -12,6 +12,7 @@ mod file;
 mod silence;
 
 pub(crate) use file::copy_file;
+pub use file::file_copy_fits;
 
 use std::{
     path::Path,

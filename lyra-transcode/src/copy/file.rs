@@ -9,9 +9,12 @@
 //! source's length, as Ogg Opus does by its header and its last granule position. ADTS and MP3
 //! frames have no way to leave out a delay, which a copy into them presents.
 
-use std::sync::atomic::{
-    AtomicU64,
-    Ordering,
+use std::{
+    path::Path,
+    sync::atomic::{
+        AtomicU64,
+        Ordering,
+    },
 };
 
 use chelys::mp4::Track;
@@ -120,6 +123,146 @@ impl Remux {
     }
 }
 
+/// How a copy writes a source's packets into a file, as it is set up from the source's codec
+/// configuration before a packet is read.
+enum Setup {
+    Mp4 {
+        track: Track,
+        length: Option<u64>,
+        alac_frames: Option<u32>,
+    },
+    Adts(AdtsFraming),
+    /// A FLAC file of this STREAMINFO.
+    Flac(Vec<u8>),
+    Mp3,
+    OggOpus {
+        config: chelys::ogg::opus::Config,
+        length: Option<u64>,
+    },
+    /// Ogg FLAC of this STREAMINFO.
+    OggFlac(Vec<u8>),
+}
+
+/// The setup of a copy of `source`'s packets into a file of `format`, read as it is written where
+/// `streaming`, or why the file can't hold them.
+fn setup(
+    source: &Source,
+    format: AudioFormat,
+    streaming: bool,
+) -> std::result::Result<Setup, String> {
+    let codec = source.codec;
+    let container = format.container(streaming);
+    let refused = |what: &str| {
+        format!(
+            "can't copy {what} into {}",
+            match (format, container) {
+                (AudioFormat::Aac, Container::Adts) => "ADTS",
+                _ => format.as_str(),
+            }
+        )
+    };
+    let config = || {
+        source
+            .extra_data()
+            .ok_or_else(|| refused(&format!("{codec:?} without its codec configuration")))
+    };
+    // A FLAC file and Ogg have no edit to leave out packets before the track's start.
+    let whole = || {
+        if source.priming() > 0 {
+            return Err(refused(&format!(
+                "{codec:?} whose packets start before its track does"
+            )));
+        }
+        Ok(())
+    };
+    Ok(match (container, codec) {
+        (Container::Mp4, SourceCodec::Aac | SourceCodec::Opus | SourceCodec::Alac) => {
+            let (track, timescale) = mp4_track(source, codec, config()?).map_err(|error| {
+                refused(&format!(
+                    "{codec:?} of a configuration MP4 refuses ({error})"
+                ))
+            })?;
+            let rate = u128::from(source.sample_rate);
+            Setup::Mp4 {
+                track,
+                length: source
+                    .frames
+                    .map(|frames| (u128::from(frames) * u128::from(timescale) / rate) as u64),
+                alac_frames: super::declared_packet_frames(codec, config()?),
+            }
+        }
+        (Container::Adts, SourceCodec::Aac) => {
+            Setup::Adts(adts_framing(config()?).map_err(|error| refused(&error))?)
+        }
+        (Container::Flac, SourceCodec::Flac) => {
+            whole()?;
+            Setup::Flac(
+                stream_info(config()?)
+                    .map_err(|error| refused(&error))?
+                    .to_vec(),
+            )
+        }
+        (Container::Mp3, SourceCodec::Mp3) => Setup::Mp3,
+        (Container::Ogg, SourceCodec::Opus) => Setup::OggOpus {
+            config: chelys::ogg::opus::Config::from_id_header(config()?).map_err(|error| {
+                refused(&format!(
+                    "Opus of an identification header Ogg refuses ({error})"
+                ))
+            })?,
+            length: source.frames,
+        },
+        (Container::Ogg, SourceCodec::Flac) => {
+            whole()?;
+            Setup::OggFlac(
+                stream_info(config()?)
+                    .map_err(|error| refused(&error))?
+                    .to_vec(),
+            )
+        }
+        (_, codec) => return Err(refused(&format!("{codec:?}"))),
+    })
+}
+
+impl Setup {
+    /// The file this copy writes to `sink`, read as it is written where `streaming`.
+    fn remux(self, streaming: bool, sink: ByteSink) -> Result<Remux> {
+        Ok(match self {
+            Self::Mp4 {
+                track,
+                length,
+                alac_frames,
+            } => Remux::Mp4 {
+                file: if streaming {
+                    Mp4File::fragmented(track, length, sink)?
+                } else {
+                    Mp4File::whole(track, sink)
+                },
+                length,
+                alac_frames,
+            },
+            Self::Adts(framing) => Remux::Adts {
+                framing,
+                file: FramedFile::new(&[], sink)?,
+                frame: Vec::new(),
+            },
+            Self::Flac(info) => Remux::Framed(FramedFile::new(&flac_header(&info), sink)?),
+            Self::Mp3 => Remux::Framed(FramedFile::new(&[], sink)?),
+            Self::OggOpus { config, length } => Remux::OggOpus {
+                file: OggOpusFile::of_config(config, sink)?,
+                length,
+            },
+            Self::OggFlac(info) => Remux::OggFlac(OggFlacFile::new(&info, sink)?),
+        })
+    }
+}
+
+/// Whether the packets of the audio at `input` copy into a file of `format`, read as it is
+/// written where `streaming`: whether a copy is set up, from the source's codec configuration,
+/// as it is before a packet is read.
+pub fn file_copy_fits(input: &Path, format: AudioFormat, streaming: bool) -> Result<bool> {
+    Ok(setup(&Source::open(input)?, format, streaming).is_ok())
+}
+
 /// Copies the whole of `source`'s packets into a file of `format`, read as it is written where
 /// `streaming`, as [`AudioFormat::copies`] tells which it takes.
 pub(crate) fn copy_file(
@@ -131,77 +274,9 @@ pub(crate) fn copy_file(
     copied: &AtomicU64,
 ) -> Result<()> {
     let codec = source.codec;
-    let container = format.container(streaming);
-    let refused = |what: &str| {
-        Error::InvalidOutputSpec(format!(
-            "can't copy {what} into {}",
-            match (format, container) {
-                (AudioFormat::Aac, Container::Adts) => "ADTS",
-                _ => format.as_str(),
-            }
-        ))
-    };
-    let extra = source.extra_data().map(<[u8]>::to_vec);
-    let config = || {
-        extra
-            .as_deref()
-            .ok_or_else(|| refused(&format!("{codec:?} without its codec configuration")))
-    };
-    // A FLAC file and Ogg have no edit to leave out packets before the track's start.
-    let whole = |codec: SourceCodec| {
-        if source.priming() > 0 {
-            return Err(refused(&format!(
-                "{codec:?} whose packets start before its track does"
-            )));
-        }
-        Ok(())
-    };
-    let mut remux = match (container, codec) {
-        (Container::Mp4, SourceCodec::Aac | SourceCodec::Opus | SourceCodec::Alac) => {
-            let (track, timescale) = mp4_track(&source, codec, config()?).map_err(|error| {
-                refused(&format!(
-                    "{codec:?} of a configuration MP4 refuses ({error})"
-                ))
-            })?;
-            let rate = u128::from(source.sample_rate);
-            let length = source
-                .frames
-                .map(|frames| (u128::from(frames) * u128::from(timescale) / rate) as u64);
-            let file = if streaming {
-                Mp4File::fragmented(track, length, sink)?
-            } else {
-                Mp4File::whole(track, sink)
-            };
-            Remux::Mp4 {
-                file,
-                length,
-                alac_frames: super::declared_packet_frames(codec, config()?),
-            }
-        }
-        (Container::Adts, SourceCodec::Aac) => Remux::Adts {
-            framing: adts_framing(config()?).map_err(|error| refused(&error))?,
-            file: FramedFile::new(&[], sink)?,
-            frame: Vec::new(),
-        },
-        (Container::Flac, SourceCodec::Flac) => {
-            whole(codec)?;
-            Remux::Framed(FramedFile::new(
-                &flac_header(stream_info(config()?).map_err(|error| refused(&error))?),
-                sink,
-            )?)
-        }
-        (Container::Mp3, SourceCodec::Mp3) => Remux::Framed(FramedFile::new(&[], sink)?),
-        (Container::Ogg, SourceCodec::Opus) => Remux::OggOpus {
-            file: OggOpusFile::new(config()?, sink)?,
-            length: source.frames,
-        },
-        (Container::Ogg, SourceCodec::Flac) => {
-            whole(codec)?;
-            let info = stream_info(config()?).map_err(|error| refused(&error))?;
-            Remux::OggFlac(OggFlacFile::new(info, sink)?)
-        }
-        (_, codec) => return Err(refused(&format!("{codec:?}"))),
-    };
+    let mut remux = setup(&source, format, streaming)
+        .map_err(Error::InvalidOutputSpec)?
+        .remux(streaming, sink)?;
     let mut any = false;
     while let Some(packet) = source.next_packet()? {
         stop()?;
@@ -421,6 +496,11 @@ mod tests {
         let source = read(input);
         let mut copied = None;
         for streaming in [false, true] {
+            assert!(
+                super::file_copy_fits(input, format, streaming).expect("reads"),
+                "{} fits {extension}, streaming {streaming}",
+                input.display()
+            );
             let out = dir.join(format!("copy-{streaming}.{extension}"));
             remux(input, format, streaming, &out)
                 .unwrap_or_else(|error| panic!("{} copies: {error}", input.display()));
@@ -550,6 +630,7 @@ mod tests {
         assert_remuxed(&asset("flac-16.flac"), AudioFormat::Ogg, "oga");
     }
 
+    /// A copy the format can't hold is refused before a packet is read, as its fit tells.
     #[test]
     fn a_copy_of_what_the_format_cannot_hold_is_refused() {
         let dir = scratch("remux-refused");
@@ -563,6 +644,10 @@ mod tests {
             ("flac-edited.m4a", AudioFormat::Flac),
             ("flac-edited.m4a", AudioFormat::Ogg),
         ] {
+            assert!(
+                !super::file_copy_fits(&asset(name), format, false).expect("reads"),
+                "{name} into {format:?}"
+            );
             let out = dir.join("copy");
             let error = remux(&asset(name), format, false, &out).expect_err(name);
             assert!(
@@ -570,6 +655,12 @@ mod tests {
                 "{name}: {error}"
             );
         }
+        // ADTS frames have no field for a program_config_element()'s channels, which MP4 takes.
+        let pce = asset("aac-51-pce.aac");
+        assert!(!super::file_copy_fits(&pce, AudioFormat::Aac, true).expect("reads"));
+        assert!(super::file_copy_fits(&pce, AudioFormat::M4a, false).expect("reads"));
+        let error = remux(&pce, AudioFormat::Aac, true, &dir.join("pce.aac")).expect_err("PCE");
+        assert!(matches!(error, Error::InvalidOutputSpec(_)), "{error}");
         let trimmed = Output::seekable(File::create(dir.join("trimmed")).expect("a file"))
             .audio_format(AudioFormat::M4a)
             .codec(AudioCodec::Copy);

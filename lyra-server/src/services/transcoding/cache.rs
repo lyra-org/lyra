@@ -1026,10 +1026,16 @@ fn run_encode(
         // The output may be of the file that replaced the source, which the key doesn't name.
         Ok(()) => outcome.fail(TranscodeFailed::SourceChanged),
         Err(message) => {
-            if !job.abort.load(Ordering::Acquire) && !shutdown.is_cancelled() {
+            let stopped = job.abort.load(Ordering::Acquire) || shutdown.is_cancelled();
+            if stopped {
+                outcome.fail(TranscodeFailed::encode(message));
+            } else if !input_unchanged() {
+                // The encode may have failed for the file that replaced the source.
+                outcome.fail(TranscodeFailed::SourceChanged);
+            } else {
                 tracing::warn!(error = %message, "transcode failed");
+                outcome.fail(TranscodeFailed::encode(message));
             }
-            outcome.fail(TranscodeFailed::encode(message));
         }
     }
 }
@@ -2010,6 +2016,27 @@ mod tests {
         );
         assert!(cache.entries().is_empty());
         assert_eq!(dir_entries(dir.path()), Vec::<PathBuf>::new());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_encode_of_a_changed_input_fails_as_changed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Arc::new(TranscodeCache::with_budget(LARGE, ABANDONED_ENCODE_GRACE));
+        let missing = dir
+            .path()
+            .join("missing.wav")
+            .to_string_lossy()
+            .into_owned();
+        let spec = |unchanged: bool| EncodeSpec {
+            input_unchanged: Box::new(move || unchanged),
+            ..mp3_spec(missing.clone(), 128)
+        };
+
+        let changed = encode(&cache, dir.path(), "changed", spec(false)).await;
+        assert!(matches!(changed, Err(TranscodeFailed::SourceChanged)));
+        let failed = encode(&cache, dir.path(), "failed", spec(true)).await;
+        assert!(matches!(failed, Err(TranscodeFailed::Encode(_))));
         Ok(())
     }
 

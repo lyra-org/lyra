@@ -167,6 +167,19 @@ async fn pick_source(
     .map_err(|err| anyhow::anyhow!("track source task panicked: {err}").into())
 }
 
+/// Whether `source`'s packets copy into a file of `format`, read as it is written where
+/// `streaming`, as [`lyra_transcode::file_copy_fits`] reads them.
+pub(super) async fn file_copy_fits(
+    source: &ValidatedTrackSource,
+    format: AudioFormat,
+    streaming: bool,
+) -> Result<bool, DeliveryError> {
+    read_packets(source, move |path| {
+        lyra_transcode::file_copy_fits(path, format, streaming)
+    })
+    .await
+}
+
 /// Whether `source`'s packets copy into HLS segments of `segment_type`, as
 /// [`lyra_transcode::hls_copy_fits`] reads them.
 pub(super) async fn hls_copy_fits(
