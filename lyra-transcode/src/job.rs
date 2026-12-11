@@ -94,7 +94,10 @@ use crate::{
             Container,
             PcmWriter,
         },
-        raw::FramedWriter,
+        raw::{
+            FramedFile,
+            FramedWriter,
+        },
         ts::StreamType,
     },
     output::{
@@ -529,7 +532,13 @@ fn run(transcode: Transcode, abort: &AtomicBool, frames: &AtomicU64) -> Result<(
             }
         };
     }
-    let expected = end.map(|end| end.saturating_sub(start));
+    // A FLAC seek table can use the declared length to reserve space, even
+    // though it must index the frames actually written through the end of input.
+    let expected = match output.resolved_codec() {
+        AudioCodec::Flac => end.or(source.frames),
+        _ => end,
+    }
+    .map(|end| end.saturating_sub(start));
     let source_bits = source.bits_per_sample;
     let range = Range {
         start,
@@ -778,13 +787,23 @@ fn writer(
     Ok(match (format, codec) {
         (AudioFormat::Mp3, AudioCodec::Mp3) => {
             let encoder = Mp3::new(settings, sink.rewritable(), None)?;
-            Box::new(FramedWriter::new(encoder, sink)?)
+            Box::new(FramedWriter::new(encoder, FramedFile::new(sink)))
         }
-        (AudioFormat::Aac, AudioCodec::Aac | AudioCodec::HeAac) if output.streaming => Box::new(
-            FramedWriter::new(Aac::new(settings, Framing::Adts, None)?, sink)?,
-        ),
+        (AudioFormat::Aac, AudioCodec::Aac | AudioCodec::HeAac) if output.streaming => {
+            Box::new(FramedWriter::new(
+                Aac::new(settings, Framing::Adts, None)?,
+                FramedFile::new(sink),
+            ))
+        }
         (AudioFormat::Flac, AudioCodec::Flac) => {
-            Box::new(FramedWriter::new(Flac::new(settings)?, sink)?)
+            let encoder = Flac::new(settings)?;
+            let file = FramedFile::flac(
+                &encoder.stream_info().to_bytes(),
+                settings.sample_rate,
+                expected,
+                sink,
+            )?;
+            Box::new(FramedWriter::new(encoder, file))
         }
         (AudioFormat::Ogg, AudioCodec::Vorbis) => Box::new(ogg::VorbisWriter::new(settings, sink)?),
         (AudioFormat::Ogg | AudioFormat::Opus, AudioCodec::Opus) => Box::new(ogg::OpusWriter::new(

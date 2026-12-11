@@ -50,7 +50,6 @@ use crate::{
         raw::{
             AdtsFraming,
             FramedFile,
-            flac_header,
         },
     },
     sink::ByteSink,
@@ -116,7 +115,7 @@ impl Remux {
     fn finish(self) -> Result<()> {
         match self {
             Self::Mp4 { file, length, .. } => file.finish(length),
-            Self::Adts { file, .. } | Self::Framed(file) => file.finish(None),
+            Self::Adts { file, .. } | Self::Framed(file) => file.finish(),
             Self::OggOpus { file, length } => file.finish(length),
             Self::OggFlac(file) => file.finish(None),
         }
@@ -133,7 +132,11 @@ enum Setup {
     },
     Adts(AdtsFraming),
     /// A FLAC file of this STREAMINFO.
-    Flac(Vec<u8>),
+    Flac {
+        info: Vec<u8>,
+        rate: u32,
+        frames: Option<u64>,
+    },
     Mp3,
     OggOpus {
         config: chelys::ogg::opus::Config,
@@ -196,11 +199,13 @@ fn setup(
         }
         (Container::Flac, SourceCodec::Flac) => {
             whole()?;
-            Setup::Flac(
-                stream_info(config()?)
+            Setup::Flac {
+                info: stream_info(config()?)
                     .map_err(|error| refused(&error))?
                     .to_vec(),
-            )
+                rate: source.sample_rate,
+                frames: source.frames,
+            }
         }
         (Container::Mp3, SourceCodec::Mp3) => Setup::Mp3,
         (Container::Ogg, SourceCodec::Opus) => Setup::OggOpus {
@@ -242,11 +247,13 @@ impl Setup {
             },
             Self::Adts(framing) => Remux::Adts {
                 framing,
-                file: FramedFile::new(&[], sink)?,
+                file: FramedFile::new(sink),
                 frame: Vec::new(),
             },
-            Self::Flac(info) => Remux::Framed(FramedFile::new(&flac_header(&info), sink)?),
-            Self::Mp3 => Remux::Framed(FramedFile::new(&[], sink)?),
+            Self::Flac { info, rate, frames } => {
+                Remux::Framed(FramedFile::flac(&info, rate, frames, sink)?)
+            }
+            Self::Mp3 => Remux::Framed(FramedFile::new(sink)),
             Self::OggOpus { config, length } => Remux::OggOpus {
                 file: OggOpusFile::of_config(config, sink)?,
                 length,
@@ -608,11 +615,57 @@ mod tests {
         }
     }
 
+    /// Grow the metadata as a download does, then check each point against
+    /// the original packets, starting the offsets after the last metadata block.
+    fn check_tagged_seek_table(path: &Path, source: &Read) {
+        use lofty::tag::{
+            Accessor,
+            Tag,
+            TagExt,
+            TagType,
+        };
+
+        let mut tag = Tag::new(TagType::VorbisComments);
+        tag.set_title("Tagged download".into());
+        tag.save_to_path(path, Default::default())
+            .expect("tags written");
+        let bytes = std::fs::read(path).expect("tagged FLAC");
+        let mut rest = &bytes[4..];
+        let mut table = None;
+        loop {
+            let kind = rest[0];
+            let size = u32::from_be_bytes([0, rest[1], rest[2], rest[3]]) as usize;
+            let (block, next) = rest[4..].split_at(size);
+            if kind & 0x7f == 3 {
+                assert!(table.replace(block).is_none());
+            }
+            rest = next;
+            if kind & 0x80 != 0 {
+                break;
+            }
+        }
+        let table = table.expect("seek table");
+        assert_eq!(table.len(), 3 * 18);
+        assert_eq!(rest, source.packets.concat());
+        for (i, point) in table.as_chunks::<18>().0.iter().enumerate() {
+            let sample = u64::from_be_bytes(point[..8].try_into().unwrap());
+            let offset = u64::from_be_bytes(point[8..16].try_into().unwrap()) as usize;
+            let samples = u16::from_be_bytes(point[16..].try_into().unwrap());
+            let frame = (i * 10 * source.rate as usize).div_ceil(4096);
+            assert_eq!(sample, (frame * 4096) as u64);
+            assert_eq!(
+                offset,
+                source.packets[..frame].iter().map(Vec::len).sum::<usize>()
+            );
+            assert_eq!(samples, 4096);
+        }
+    }
+
     #[test]
     fn flac_is_copied_into_ogg_and_back_as_it_is() {
         let dir = scratch("remux-flac");
         let native = dir.join("tone.flac");
-        wav(&dir.join("tone.wav"), 44_100, &tone(44_100, 20_000));
+        wav(&dir.join("tone.wav"), 8_000, &tone(8_000, 21 * 8_000));
         flac(&dir.join("tone.wav"), &native);
         let source = read(&native);
         for streaming in [false, true] {
@@ -621,11 +674,18 @@ mod tests {
             assert_eq!(read(&ogg), source, "Ogg FLAC, streaming {streaming}");
             let back = dir.join(format!("back-{streaming}.flac"));
             remux(&ogg, AudioFormat::Flac, streaming, &back).expect("Ogg FLAC copies");
-            assert_eq!(
-                std::fs::read(&back).expect("the copy"),
-                std::fs::read(&native).expect("the source"),
-                "the native stream again, byte for byte"
-            );
+            let bytes = std::fs::read(&back).expect("the copy");
+            if streaming {
+                assert_eq!(&bytes[..8], b"fLaC\x80\x00\x00\x22", "STREAMINFO alone");
+                assert_eq!(&bytes[42..], source.packets.concat());
+            } else {
+                assert_eq!(
+                    bytes,
+                    std::fs::read(&native).expect("the source"),
+                    "the encoded and copied files have identical seek tables and frames"
+                );
+                check_tagged_seek_table(&back, &source);
+            }
         }
         assert_remuxed(&asset("flac-16.flac"), AudioFormat::Ogg, "oga");
     }

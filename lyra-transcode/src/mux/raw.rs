@@ -5,6 +5,8 @@
 
 //! Streams that are their codec's frames one after another: MP3, ADTS and native FLAC.
 
+mod seek_table;
+
 use super::AudioWriter;
 use crate::{
     Error,
@@ -14,55 +16,71 @@ use crate::{
         EncodedPacket,
         PacketEncoder,
         aac::Aac,
-        flac::Flac,
+        flac::{
+            Flac,
+            StreamInfoBlock,
+        },
         mp3::Mp3,
     },
     sink::ByteSink,
 };
+use seek_table::SeekTable;
 
 /// An encoder whose frames, one after another, are the stream.
 pub(crate) trait FramedEncoder: PacketEncoder {
-    /// What the stream begins with, before its first frame.
-    fn header(&self) -> Vec<u8> {
-        Vec::new()
-    }
-
-    /// What replaces the beginning of the stream once it ends, where the output can be
-    /// rewritten: a header that counts what follows.
-    fn final_header(&mut self) -> Option<Vec<u8>> {
-        None
+    fn finish_file(&mut self, file: FramedFile) -> Result<()> {
+        file.finish()
     }
 }
 
-/// A stream of frames one after another, from an encoder or copied from a source, after a
-/// header of `header` bytes.
+/// A stream of frames one after another, from an encoder or copied from a source.
 pub(crate) struct FramedFile {
     sink: ByteSink,
+    seek_table: Option<SeekTable>,
 }
 
 impl FramedFile {
-    pub(crate) fn new(header: &[u8], mut sink: ByteSink) -> Result<Self> {
-        sink.write_all(header)?;
-        Ok(Self { sink })
+    pub(crate) fn new(sink: ByteSink) -> Self {
+        Self {
+            sink,
+            seek_table: None,
+        }
+    }
+
+    pub(crate) fn flac(
+        info: &[u8],
+        rate: u32,
+        expected: Option<u64>,
+        mut sink: ByteSink,
+    ) -> Result<Self> {
+        let seek_table = sink.rewritable().then(|| SeekTable::new(rate, expected));
+        sink.write_all(&flac_header(info, seek_table.is_none()))?;
+        if let Some(table) = &seek_table {
+            sink.write_all(&table.block())?;
+        }
+        Ok(Self { sink, seek_table })
     }
 
     pub(crate) fn push(&mut self, frame: &[u8]) -> Result<()> {
+        if let Some(table) = &mut self.seek_table {
+            let samples = crate::input::flac::block_size(frame)
+                .and_then(|size| u16::try_from(size).ok())
+                .ok_or_else(|| Error::Decode("a FLAC frame without a valid block size".into()))?;
+            table.frame(frame.len(), samples);
+        }
         self.sink.write_all(frame)
     }
 
-    /// Ends the stream, writing `header` over its beginning where given and the output can be
-    /// rewritten.
-    pub(crate) fn finish(mut self, header: Option<&[u8]>) -> Result<()> {
-        if let Some(header) = header {
-            self.sink.rewrite_at(0, header)?;
+    pub(crate) fn finish(mut self) -> Result<()> {
+        if let Some(table) = self.seek_table {
+            self.sink
+                .rewrite_at(8 + StreamInfoBlock::LEN as u64, &table.block())?;
         }
         self.sink.finish()
     }
 }
 
-/// An MP3 stream, whose Xing/Info tag is filled in once it ends; AAC in ADTS frames; or a
-/// native FLAC stream, its marker and STREAMINFO alone as its metadata, then its frames
-/// (RFC 9639, clause 6), STREAMINFO given its length and frame sizes once it ends.
+/// MP3, ADTS or native FLAC, written a frame at a time.
 pub(crate) struct FramedWriter<E> {
     encoder: E,
     file: FramedFile,
@@ -70,13 +88,12 @@ pub(crate) struct FramedWriter<E> {
 }
 
 impl<E: FramedEncoder> FramedWriter<E> {
-    pub(crate) fn new(encoder: E, sink: ByteSink) -> Result<Self> {
-        let file = FramedFile::new(&encoder.header(), sink)?;
-        Ok(Self {
+    pub(crate) fn new(encoder: E, file: FramedFile) -> Self {
+        Self {
             encoder,
             file,
             packets: Vec::new(),
-        })
+        }
     }
 
     fn drain(&mut self) -> Result<()> {
@@ -96,34 +113,33 @@ impl<E: FramedEncoder> AudioWriter for FramedWriter<E> {
     fn finish(mut self: Box<Self>) -> Result<()> {
         self.encoder.finish(&mut self.packets)?;
         self.drain()?;
-        let header = self.encoder.final_header();
-        self.file.finish(header.as_deref())
+        self.encoder.finish_file(self.file)
     }
 }
 
 impl FramedEncoder for Mp3 {
-    fn final_header(&mut self) -> Option<Vec<u8>> {
-        self.take_info_tag()
+    fn finish_file(&mut self, mut file: FramedFile) -> Result<()> {
+        if let Some(header) = self.take_info_tag() {
+            file.sink.rewrite_at(0, &header)?;
+        }
+        file.finish()
     }
 }
 
 impl FramedEncoder for Aac {}
 
 impl FramedEncoder for Flac {
-    fn header(&self) -> Vec<u8> {
-        flac_header(&self.stream_info().to_bytes())
-    }
-
-    fn final_header(&mut self) -> Option<Vec<u8>> {
-        Some(self.header())
+    fn finish_file(&mut self, mut file: FramedFile) -> Result<()> {
+        // Leave the marker and metadata block header in place.
+        file.sink.rewrite_at(8, &self.stream_info().to_bytes())?;
+        file.finish()
     }
 }
 
-/// The marker and a last metadata block of STREAMINFO, whose data is `info`.
-pub(crate) fn flac_header(info: &[u8]) -> Vec<u8> {
+pub(crate) fn flac_header(info: &[u8], last: bool) -> Vec<u8> {
     let mut header = Vec::with_capacity(4 + 4 + info.len());
     header.extend_from_slice(b"fLaC");
-    header.extend_from_slice(&streaminfo_block(info, true));
+    header.extend_from_slice(&streaminfo_block(info, last));
     header
 }
 
