@@ -4438,7 +4438,7 @@ FILE "album.flac" WAVE
         crate::services::testing::init_default_test_state()?;
         let split = SplitSheet::new("cue-whole-file", |_| Ok(())).await?;
 
-        let (source, delivery) = resolve_track_delivery(
+        let (source, delivery, _) = resolve_track_delivery(
             &split.kept_segment,
             &TrackAccess::PublicPluginRoute(Caller::User("listener".to_string())),
             ServeTrackOptions::default(),

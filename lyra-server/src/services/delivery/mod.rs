@@ -12,6 +12,7 @@ pub(crate) mod decision;
 mod hls;
 mod options;
 mod source;
+pub(crate) mod tags;
 
 pub(crate) use access::{
     TrackAccess,
@@ -40,6 +41,7 @@ pub(crate) use hls::{
     segmentable,
 };
 pub(crate) use options::{
+    DownloadMetadata,
     ServeTrackOptions,
     reject_unbound_options,
 };
@@ -97,7 +99,7 @@ pub(crate) async fn describe_stream(
     access: &TrackAccess,
     options: ServeTrackOptions,
 ) -> Result<DeliveryDescription, DeliveryError> {
-    let (source, delivery) =
+    let (source, delivery, _) =
         resolve_track_delivery(track_id, access, options, DeliveryTarget::Stream).await?;
     Ok(delivery.describe(&source))
 }
@@ -109,8 +111,16 @@ pub(crate) async fn resolve_track_delivery(
     access: &TrackAccess,
     options: ServeTrackOptions,
     target: DeliveryTarget,
-) -> Result<(ValidatedTrackSource, DeliveryDecision), DeliveryError> {
+) -> Result<
+    (
+        ValidatedTrackSource,
+        DeliveryDecision,
+        Option<tags::DownloadTags>,
+    ),
+    DeliveryError,
+> {
     let ServeTrackOptions {
+        metadata,
         format,
         codec,
         copy_profiles,
@@ -122,10 +132,9 @@ pub(crate) async fn resolve_track_delivery(
         start_offset_ms,
     } = options;
     let validated = validate_request(format, codec, copy_profiles)?;
-    let source = apply_request_start_offset(
-        validate_and_get_track_source(track_id, access).await?,
-        start_offset_ms,
-    )?;
+    let metadata = (!target.is_streaming()).then(|| metadata.unwrap_or_default());
+    let (source, tags) = source::source_with_tags(track_id, access, metadata).await?;
+    let source = apply_request_start_offset(source, start_offset_ms)?;
 
     let delivery = resolve_delivery(
         &validated,
@@ -140,5 +149,5 @@ pub(crate) async fn resolve_track_delivery(
         target,
     )
     .await?;
-    Ok((source, delivery))
+    Ok((source, delivery, tags))
 }

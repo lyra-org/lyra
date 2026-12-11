@@ -46,6 +46,7 @@ pub(crate) struct MediaTokenStore(Mutex<HashMap<String, MediaTokenGrant>>);
 /// fetches exactly what was decided when the token was issued.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DeliveryOptions {
+    pub(crate) metadata: Option<crate::services::delivery::DownloadMetadata>,
     pub(crate) format: Option<String>,
     pub(crate) codec: Option<String>,
     pub(crate) copy_profiles: Option<String>,

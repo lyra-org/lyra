@@ -19,8 +19,16 @@ assert(api.response.stream_track("track", {}).kind == "stream_track", "empty opt
 local waiting = api.response.stream_track("track", { format = "mp3", wait_for_transcode = true })
 assert(waiting.options.wait_for_transcode == true, "a stream waits for its transcode")
 
-local download = api.response.download_track("track", { format = "flac" })
+local download = api.response.download_track("track", { format = "flac", metadata = "file" })
 assert(download.kind == "download_track" and download.options.format == "flac")
+
+assert(download.options.metadata == "file")
+refuses("unknown metadata", 'metadata must be one of "track", "file"', function()
+	return api.response.download_track("track", { metadata = "none" } :: any)
+end)
+refuses("stream metadata", "unknown field 'metadata'", function()
+	return api.response.stream_track("track", { metadata = "track" } :: any)
+end)
 
 local hls = api.response.hls_playlist("track", { preferred_codecs = { "opus" }, channels = 2 })
 assert(hls.kind == "hls_playlist" and hls.options.preferred_codecs[1] == "opus")

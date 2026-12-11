@@ -68,6 +68,7 @@ use crate::{
             ValidatedTrackSource,
             activity,
             resolve_track_delivery,
+            tags::DownloadTags,
         },
         playback_sources::SourceVersion,
     },
@@ -130,21 +131,23 @@ pub(crate) async fn track_response(
     target: DeliveryTarget,
     wait_for_transcode: bool,
 ) -> Result<Response<Body>, AppError> {
-    let (source, delivery) = resolve_track_delivery(track_id, access, options, target).await?;
-    let response = if delivery.direct_passthrough {
-        source_file_response(method, &source, delivery.content_type, headers).await?
-    } else {
-        transcoded::transcoded_response(
-            method,
-            headers,
-            access.caller(),
-            source,
-            delivery,
-            target,
-            wait_for_transcode,
-        )
-        .await?
-    };
+    let (source, delivery, tags) =
+        resolve_track_delivery(track_id, access, options, target).await?;
+    let response =
+        if delivery.direct_passthrough && !matches!(tags, Some(DownloadTags::Track { .. })) {
+            source_file_response(method, &source, delivery.content_type, headers).await?
+        } else {
+            transcoded::transcoded_response(
+                method,
+                headers,
+                access.caller(),
+                source,
+                delivery,
+                tags,
+                wait_for_transcode,
+            )
+            .await?
+        };
     Ok(response.map(counted_as_playing))
 }
 
@@ -937,6 +940,7 @@ pub(crate) mod tests {
                 purpose: TrackPurpose::Download,
             },
             ServeTrackOptions {
+                metadata: Some(crate::services::delivery::DownloadMetadata::File),
                 codec: Some("copy".to_string()),
                 ..ServeTrackOptions::default()
             },
@@ -1358,6 +1362,115 @@ pub(crate) mod tests {
             )
             .await?;
         Ok(response.status())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn downloads_bind_metadata_and_refresh_tags_without_changing_audio() -> anyhow::Result<()>
+    {
+        use crate::services::transcoding::testing::packets;
+        use axum::body::{
+            Body,
+            to_bytes,
+        };
+        use axum::http::header::ETAG;
+        use lofty::{
+            file::TaggedFileExt,
+            tag::Accessor,
+        };
+        use tower::ServiceExt;
+
+        let _guard = runtime_test_lock().await;
+        let dir = initialize_test_runtime().await?;
+        let id = prepare_streamable_track(&dir).await?;
+        let headers =
+            create_user_with_permissions("downloader", vec![Permission::Download]).await?;
+        let source = dir.join("integration_track.flac");
+        let original = std::fs::read(&source)?;
+        let file_title = lofty::read_from_path(&source)?
+            .primary_tag()
+            .unwrap()
+            .title()
+            .unwrap()
+            .into_owned();
+        let download = |query: String| {
+            let uri = format!("/{id}?{query}");
+            async move {
+                let response = super::download_routes()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .uri(uri)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let etag = response.headers()[ETAG].clone();
+                Ok::<_, anyhow::Error>((etag, to_bytes(response.into_body(), usize::MAX).await?))
+            }
+        };
+        let default = playback_url_query(&id, &headers, "download_url", "").await?;
+        let (old, _) = download(default.clone()).await?;
+        let cover = dir.join("cover.png");
+        image::RgbImage::new(8, 8).save(&cover)?;
+        let bytes = std::fs::read(&cover)?;
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<()> {
+                let track_id = lyra_db::lookup::find_node_id_by_id(db, &id)?.unwrap();
+                let mut track = lyra_db::tracks::get_by_id(db, track_id)?.unwrap();
+                track.track_title = "Catalog title".into();
+                lyra_db::tracks::update(db, &track)?;
+                lyra_db::covers::upsert(
+                    db,
+                    track_id,
+                    lyra_db::covers::CoverSource::Manual,
+                    lyra_db::Cover {
+                        db_id: None,
+                        id: nanoid(),
+                        path: cover.to_string_lossy().into_owned(),
+                        mime_type: "image/png".into(),
+                        hash: format!("{:032x}", xxh3::hash128_with_seed(&bytes, 0)),
+                        blurhash: None,
+                        provider_id: None,
+                    },
+                )?;
+                Ok(())
+            })
+            .await?;
+        let (new, body) = download(default.clone()).await?;
+        assert_ne!(old, new);
+        assert_eq!(
+            send_download(format!("/{id}?{default}&metadata=file")).await?,
+            StatusCode::BAD_REQUEST
+        );
+        let tagged = dir.join("download.flac");
+        std::fs::write(&tagged, body)?;
+        assert_eq!(packets(&source), packets(&tagged));
+        let read = lofty::read_from_path(&tagged)?;
+        let tag = read.primary_tag().unwrap();
+        assert_eq!(tag.title().as_deref(), Some("Catalog title"));
+        assert_eq!(tag.pictures()[0].data(), bytes);
+        let file = playback_url_query(&id, &headers, "download_url", "metadata=file").await?;
+        assert_eq!(download(file).await?.1.as_ref(), original);
+        for (mode, title) in [("track", "Catalog title"), ("file", file_title.as_str())] {
+            let query = playback_url_query(
+                &id,
+                &headers,
+                "download_url",
+                &format!("metadata={mode}&format=mp3"),
+            )
+            .await?;
+            let path = dir.join("download.mp3");
+            std::fs::write(&path, download(query).await?.1)?;
+            let read = lofty::read_from_path(&path)?;
+            let tag = read.primary_tag().unwrap();
+            assert_eq!(tag.title().as_deref(), Some(title));
+            if mode == "track" {
+                assert_eq!(tag.pictures()[0].data(), bytes);
+            }
+        }
+        assert_eq!(std::fs::read(source)?, original);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2353,7 +2466,10 @@ pub(crate) mod tests {
                 &no_headers,
                 &track_id,
                 &access,
-                ServeTrackOptions::default(),
+                ServeTrackOptions {
+                    metadata: Some(crate::services::delivery::DownloadMetadata::File),
+                    ..ServeTrackOptions::default()
+                },
                 crate::services::delivery::DeliveryTarget::Download,
                 false,
             )

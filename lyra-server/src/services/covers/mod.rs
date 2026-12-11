@@ -192,6 +192,7 @@ pub(crate) use image::{
     MAX_COVER_BYTES,
     TransformCache,
     cover_mime_from_path,
+    download_cover,
     forget_cover_transforms,
     parse_cover_image_format,
     render_cover,

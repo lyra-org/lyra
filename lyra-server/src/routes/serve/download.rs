@@ -35,10 +35,12 @@ use crate::{
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Deserialize)]
 struct DownloadQuery {
+    #[cfg_attr(feature = "docgen", schemars(description = super::query_docs::DOWNLOAD_METADATA))]
+    metadata: Option<crate::services::delivery::DownloadMetadata>,
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Scoped download token returned by `POST /api/tracks/{id}/playback-url`. It fixes the format, codec and transcode settings, so a request with one passes none of them; only `start_offset_ms` may vary."
+            description = "Scoped download token returned by `POST /api/tracks/{id}/playback-url`. It fixes the format, codec, metadata and transcode settings, so a request with one passes none of them; only `start_offset_ms` may vary."
         )
     )]
     media_token: Option<String>,
@@ -123,6 +125,7 @@ async fn get_download(
         &track_id,
         &access,
         ServeTrackOptions {
+            metadata: query.metadata,
             format: query.format,
             codec: query.codec,
             copy_profiles: query.copy_profiles,

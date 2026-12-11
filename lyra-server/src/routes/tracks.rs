@@ -551,6 +551,7 @@ fn non_empty(value: Option<&String>) -> Option<String> {
 /// The delivery the stream and download tokens are issued for.
 fn file_delivery_options(query: &PlaybackUrlQuery) -> DeliveryOptions {
     DeliveryOptions {
+        metadata: None,
         format: non_empty(query.format.as_ref()),
         codec: non_empty(query.codec.as_ref()),
         copy_profiles: query.copy_profiles.clone(),
@@ -696,7 +697,13 @@ async fn create_track_playback_url(
 
     let (download_url, download_delivery) =
         if delivery::authorize_track_purpose(&auth.principal, TrackPurpose::Download).is_ok() {
-            let download_token = issue(TrackPurpose::Download, file_delivery_options(&query));
+            let download_token = issue(
+                TrackPurpose::Download,
+                DeliveryOptions {
+                    metadata: query.metadata,
+                    ..file_delivery_options(&query)
+                },
+            );
             expires_at = expires_at.min(download_token.expires_at);
             (
                 Some(build_download_url(&id, &download_token.token, &query)),
@@ -790,6 +797,8 @@ fn get_track_docs(op: TransformOperation) -> TransformOperation {
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Deserialize)]
 struct PlaybackUrlQuery {
+    #[cfg_attr(feature = "docgen", schemars(description = super::serve::query_docs::DOWNLOAD_METADATA))]
+    metadata: Option<crate::services::delivery::DownloadMetadata>,
     #[cfg_attr(
         feature = "docgen",
         schemars(
@@ -929,12 +938,12 @@ fn create_track_playback_url_docs(op: TransformOperation) -> TransformOperation 
          and credential that requested it: it stops working once that session or API key is \
          revoked, the user is removed, or the user loses access to the track, and it answers \
          410 Gone once the track's source file has changed since it was issued. A token also fixes \
-         the delivery it was issued for: the URLs carry no format, codec or transcode settings, a \
+         the delivery it was issued for: the URLs carry no format, codec, metadata or transcode settings, a \
          request that adds any is rejected, and only `start_offset_ms` and, on `stream_url`, \
          `wait_for_transcode` may change per request.\n\n\
          `stream_delivery` and `download_delivery` describe what their URLs deliver without starting \
-         anything: whether the source file is served as it is or transcoded and why, and the \
-         delivered container, codec, content type, bitrate, sample rate, channels and bit depth. \
+         anything: whether the audio is remuxed or transcoded and why, and the \
+         delivered container, codec, content type, bitrate, sample rate, channels and bit depth. Rewriting download tags alone keeps `transcode` false. \
          `hls_delivery` describes the segments `hls_url` delivers likewise: whether the source's audio \
          is segmented as it is, the segment container, and the codec, bitrate, sample rate, channels \
          and bit depth of their audio. They describe \
@@ -3658,6 +3667,7 @@ mod tests {
     #[test]
     fn build_stream_url_carries_only_the_token_start_offset_and_wait() {
         let query = PlaybackUrlQuery {
+            metadata: None,
             format: Some("mp3".to_string()),
             codec: Some("copy,mp3".to_string()),
             copy_profiles: Some("mp3/mp3".to_string()),
@@ -3684,6 +3694,7 @@ mod tests {
         assert_eq!(
             file_delivery_options(&query),
             DeliveryOptions {
+                metadata: None,
                 format: Some("mp3".to_string()),
                 codec: Some("copy,mp3".to_string()),
                 copy_profiles: Some("mp3/mp3".to_string()),
@@ -3705,6 +3716,7 @@ mod tests {
         hls_codec: Option<&str>,
     ) -> PlaybackUrlQuery {
         PlaybackUrlQuery {
+            metadata: None,
             format: format.map(str::to_string),
             codec: codec.map(str::to_string),
             copy_profiles: None,

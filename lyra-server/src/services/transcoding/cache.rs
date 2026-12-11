@@ -21,6 +21,7 @@
 //!
 //! Every method here does blocking file I/O; call them off the async workers.
 
+use crate::services::delivery::tags::DownloadTags;
 use std::{
     collections::HashMap,
     fmt::Debug,
@@ -129,6 +130,8 @@ impl EncodeId {
 
 /// The encode to run when a key has no cached or running transcode.
 pub(crate) struct EncodeSpec {
+    pub(crate) tags: Option<DownloadTags>,
+    pub(crate) copy_file: bool,
     pub(crate) input_path: String,
     pub(crate) start_ms: Option<u64>,
     pub(crate) end_ms: Option<u64>,
@@ -270,7 +273,7 @@ impl Job {
     }
 }
 
-/// Gives up its job's permit when dropped: held by the encode's thread until it exits.
+/// Held until both the encoder thread and any download tagging have finished.
 struct ThreadPermit(Arc<Job>);
 
 impl Drop for ThreadPermit {
@@ -481,15 +484,23 @@ impl TranscodeCache {
         let encode_input = super::testing::fed_input(spec.input_path);
         #[cfg(not(test))]
         let encode_input = spec.input_path;
-        let transcode = build_encode(
-            self,
-            &job,
-            write_file,
-            encode_input,
-            spec.start_ms,
-            spec.end_ms,
-            spec.configure,
-        );
+        let writer = PartWriter {
+            file: write_file,
+            position: 0,
+            written: 0,
+            job: Arc::clone(&job),
+            cache: Arc::downgrade(self),
+        };
+        let audio = if spec.copy_file {
+            AudioWork::Copy(writer)
+        } else {
+            let output = (spec.configure)(Output::seekable(writer));
+            AudioWork::Encode(
+                Transcode::new(encode_input, output)
+                    .start_ms(spec.start_ms)
+                    .end_ms(spec.end_ms),
+            )
+        };
         let outcome = EncodeOutcome {
             cache: Arc::downgrade(self),
             key,
@@ -504,7 +515,8 @@ impl TranscodeCache {
         tokio::task::spawn_blocking(move || {
             run_encode(
                 outcome,
-                transcode,
+                audio,
+                spec.tags,
                 final_path,
                 input_unchanged,
                 stop,
@@ -883,25 +895,9 @@ impl Seek for PartWriter {
     }
 }
 
-fn build_encode(
-    cache: &Arc<TranscodeCache>,
-    job: &Arc<Job>,
-    file: File,
-    input_path: String,
-    start_ms: Option<u64>,
-    end_ms: Option<u64>,
-    configure: Box<dyn FnOnce(Output) -> Output + Send>,
-) -> Transcode {
-    let output = Output::seekable(PartWriter {
-        file,
-        position: 0,
-        written: 0,
-        job: Arc::clone(job),
-        cache: Arc::downgrade(cache),
-    });
-    Transcode::new(input_path, configure(output))
-        .start_ms(start_ms)
-        .end_ms(end_ms)
+enum AudioWork {
+    Copy(PartWriter),
+    Encode(Transcode),
 }
 
 /// Settles an encode's entry exactly once: finished, failed, or, if the encode thread unwinds
@@ -976,51 +972,37 @@ struct EncodeStop {
 
 fn run_encode(
     outcome: EncodeOutcome,
-    transcode: Transcode,
+    audio: AudioWork,
+    tags: Option<DownloadTags>,
     final_path: PathBuf,
     input_unchanged: Box<dyn Fn() -> bool + Send>,
     stop: EncodeStop,
     input_path: String,
 ) {
-    let EncodeStop {
-        stalled_timeout,
-        abort_timeout,
-        shutdown,
-    } = stop;
     let job = Arc::clone(&outcome.job);
-    let mut progress = ((written(&job), 0), Instant::now());
-    let started = transcode.start();
-    match &started {
-        Ok(handle) => handle.hold_until_exit(ThreadPermit(Arc::clone(&job))),
-        Err(_) => job.release_permit(),
+    let shutdown = stop.shutdown.clone();
+    let permit = Arc::new(ThreadPermit(Arc::clone(&job)));
+    let copied = matches!(audio, AudioWork::Copy(_));
+    let result = match audio {
+        AudioWork::Copy(mut writer) => File::open(&input_path)
+            .and_then(|mut file| io::copy(&mut file, &mut writer))
+            .map(|_| ())
+            .map_err(|err| err.to_string()),
+        AudioWork::Encode(transcode) => {
+            encode_audio(&outcome, transcode, stop, &input_path, Arc::clone(&permit))
+        }
     }
-    let result = match started {
-        Ok(mut handle) => loop {
-            // An MP4 download writes nothing until its encode ends, but decodes all along.
-            let now = (written(&job), handle.frames_decoded());
-            if now != progress.0 {
-                progress = (now, Instant::now());
-            }
-            let stalled = progress.1.elapsed() >= stalled_timeout;
-            if shutdown.is_cancelled() || job.abort.load(Ordering::Acquire) || stalled {
-                if let Err(err) = handle.abort_with_timeout(abort_timeout) {
-                    tracing::debug!(error = %err, "stopped transcode reported an error");
-                }
-                if stalled && let Some(cache) = outcome.cache.upgrade() {
-                    cache.record_stalled(input_path);
-                }
-                break Err(if stalled {
-                    "the transcode stopped making progress".to_string()
-                } else {
-                    "transcode stopped".to_string()
-                });
-            }
-            if let Some(result) = handle.wait_completion_timeout(ENCODE_POLL_INTERVAL) {
-                break result.map_err(|err| err.to_string());
-            }
-        },
-        Err(err) => Err(err.to_string()),
-    };
+    .and_then(|()| {
+        if job.abort.load(Ordering::Acquire) || shutdown.is_cancelled() {
+            return Err("transcode stopped".to_string());
+        }
+        if let Some(tags) = tags {
+            tags.write(&input_path, &job.part_path, copied)
+                .map_err(|err| format!("writing download metadata: {err:#}"))?;
+        }
+        Ok(())
+    });
+    drop(permit);
     match result {
         Ok(()) if input_unchanged() => outcome.finish(final_path),
         // The output may be of the file that replaced the source, which the key doesn't name.
@@ -1037,6 +1019,54 @@ fn run_encode(
                 outcome.fail(TranscodeFailed::encode(message));
             }
         }
+    }
+}
+
+fn encode_audio(
+    outcome: &EncodeOutcome,
+    transcode: Transcode,
+    stop: EncodeStop,
+    input_path: &str,
+    permit: Arc<ThreadPermit>,
+) -> Result<(), String> {
+    let job = Arc::clone(&outcome.job);
+    let EncodeStop {
+        stalled_timeout,
+        abort_timeout,
+        shutdown,
+    } = stop;
+
+    let mut progress = ((written(&job), 0), Instant::now());
+    let started = transcode.start();
+    if let Ok(handle) = &started {
+        handle.hold_until_exit(permit);
+    }
+    match started {
+        Ok(mut handle) => loop {
+            // An MP4 download writes nothing until its encode ends, but decodes all along.
+            let now = (written(&job), handle.frames_decoded());
+            if now != progress.0 {
+                progress = (now, Instant::now());
+            }
+            let stalled = progress.1.elapsed() >= stalled_timeout;
+            if shutdown.is_cancelled() || job.abort.load(Ordering::Acquire) || stalled {
+                if let Err(err) = handle.abort_with_timeout(abort_timeout) {
+                    tracing::debug!(error = %err, "stopped transcode reported an error");
+                }
+                if stalled && let Some(cache) = outcome.cache.upgrade() {
+                    cache.record_stalled(input_path.to_owned());
+                }
+                break Err(if stalled {
+                    "the transcode stopped making progress".to_string()
+                } else {
+                    "transcode stopped".to_string()
+                });
+            }
+            if let Some(result) = handle.wait_completion_timeout(ENCODE_POLL_INTERVAL) {
+                break result.map_err(|err| err.to_string());
+            }
+        },
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -1243,6 +1273,8 @@ mod tests {
                     .codec(AudioCodec::Mp3)
                     .audio_bitrate_kbps(bitrate_kbps)
             }),
+            tags: None,
+            copy_file: false,
             input_unchanged: Box::new(|| true),
         }
     }
@@ -1698,6 +1730,8 @@ mod tests {
                     .audio_format(AudioFormat::M4a)
                     .codec(AudioCodec::Alac)
             }),
+            tags: None,
+            copy_file: false,
             input_unchanged: Box::new(|| true),
         };
 

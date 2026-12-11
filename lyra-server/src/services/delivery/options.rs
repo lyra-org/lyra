@@ -9,8 +9,18 @@ use super::{
 };
 use crate::services::auth::media_tokens::DeliveryOptions;
 
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DownloadMetadata {
+    #[default]
+    Track,
+    File,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ServeTrackOptions {
+    pub(crate) metadata: Option<DownloadMetadata>,
     pub(crate) format: Option<String>,
     pub(crate) codec: Option<String>,
     pub(crate) copy_profiles: Option<String>,
@@ -25,6 +35,7 @@ pub(crate) struct ServeTrackOptions {
 impl ServeTrackOptions {
     pub(crate) fn delivery(&self) -> DeliveryOptions {
         DeliveryOptions {
+            metadata: self.metadata,
             format: self.format.clone(),
             codec: self.codec.clone(),
             copy_profiles: self.copy_profiles.clone(),
@@ -44,6 +55,7 @@ impl ServeTrackOptions {
         };
         reject_unbound_options(&self.delivery())?;
         let DeliveryOptions {
+            metadata,
             format,
             codec,
             copy_profiles,
@@ -54,6 +66,7 @@ impl ServeTrackOptions {
             prefer_vbr,
         } = token.options.clone();
         Ok(Self {
+            metadata,
             format,
             codec,
             copy_profiles,

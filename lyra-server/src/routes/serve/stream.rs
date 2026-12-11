@@ -131,6 +131,7 @@ async fn get_stream(
         &track_id,
         &access,
         ServeTrackOptions {
+            metadata: None,
             format: query.format,
             codec: query.codec,
             copy_profiles: query.copy_profiles,

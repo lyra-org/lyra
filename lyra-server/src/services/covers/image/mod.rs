@@ -271,8 +271,50 @@ fn transform_refusal(header: &CoverHeader) -> Option<&'static str> {
     }
 }
 
-fn transform_cover_file(path: &Path, options: &CoverTransformOptions) -> Result<Vec<u8>> {
+/// Reads on a download worker. A FLAC block's 24-bit length includes its picture header.
+/// Keep a WebP intact where possible and skip an image we can't safely convert.
+pub(crate) fn download_cover(
+    path: &Path,
+    hash: &str,
+    accepts_webp: bool,
+) -> Result<Option<(Vec<u8>, &'static str)>> {
     let bytes = read_cover_file(path)?;
+    ensure!(
+        xxh3_128_hex_bytes(&bytes) == hash,
+        "cover changed during download"
+    );
+    let header = bounded_cover_header(&mut Cursor::new(&bytes), bytes.len() as u64)?;
+    if bytes.len() < 0xff_0000 && (accepts_webp || header.format != image::ImageFormat::WebP) {
+        return Ok(Some((bytes, cover_mime_from_format(header.format))));
+    }
+    if transform_refusal(&header).is_some() {
+        return Ok(None);
+    }
+    let _slot = tokio::runtime::Handle::current()
+        .block_on(DECODE_SLOTS.acquire())
+        .expect("the cover decode semaphore is never closed");
+    let jpeg = transform_cover(
+        path,
+        bytes,
+        &CoverTransformOptions {
+            format: Some(image::ImageFormat::Jpeg),
+            max_width: Some(2048),
+            max_height: Some(2048),
+            quality: None,
+        },
+    )?;
+    Ok(Some((jpeg, "image/jpeg")))
+}
+
+fn transform_cover_file(path: &Path, options: &CoverTransformOptions) -> Result<Vec<u8>> {
+    transform_cover(path, read_cover_file(path)?, options)
+}
+
+fn transform_cover(
+    path: &Path,
+    bytes: Vec<u8>,
+    options: &CoverTransformOptions,
+) -> Result<Vec<u8>> {
     let (header, image) = decode_cover(&bytes)
         .with_context(|| format!("failed to decode cover image '{}'", path.display()))?;
     drop(bytes);

@@ -56,6 +56,7 @@ impl HlsPlaylistOptions {
             return Ok(self);
         };
         reject_unbound_options(&DeliveryOptions {
+            metadata: None,
             format: None,
             codec: self.codec,
             copy_profiles: None,

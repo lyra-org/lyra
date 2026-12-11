@@ -963,9 +963,9 @@ impl DeliveryDecision {
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct DeliveryDescription {
-    /// `false` when the source file is served as it is.
+    /// `false` when the original audio and container are kept. A download can still rewrite tags.
     pub(crate) transcode: bool,
-    /// Why the source file isn't served as it is: `container`, `codec`, `bitrate`,
+    /// Why the audio or container changes: `container`, `codec`, `bitrate`,
     /// `sample_rate`, `channels`, `bit_depth`, or `range` (a CUE segment or a start offset).
     /// `container` alone where the source's audio is copied into another container as it is.
     /// Empty for the source file.

@@ -100,7 +100,8 @@ pub(crate) enum CoverFormat {
 
 const COVER_FIELDS: &[&str] = &["format", "quality", "max_width", "max_height"];
 
-const SERVE_FIELDS: &[&str] = &[
+const DOWNLOAD_FIELDS: &[&str] = &[
+    "metadata",
     "format",
     "preferred_codecs",
     "bitrate_bps",
@@ -188,6 +189,13 @@ pub(crate) fn stream_request(
     })
 }
 
+#[harmony_macros::string_enum(description = "Where a download gets its tags and artwork.")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Metadata {
+    Track,
+    File,
+}
+
 /// The options of a `download_track` response, read from `options`.
 pub(crate) fn download_options(
     options: &luau::Value,
@@ -196,8 +204,15 @@ pub(crate) fn download_options(
     let Some(table) = options_table(options, owner)? else {
         return Ok(ServeTrackOptions::default());
     };
-    args::reject_unknown_fields(&table, owner, SERVE_FIELDS)?;
-    serve_options(&table, owner)
+    args::reject_unknown_fields(&table, owner, DOWNLOAD_FIELDS)?;
+    let mut options = serve_options(&table, owner)?;
+    options.metadata = args::optional_string_enum::<Metadata>(&table, "metadata", owner)?.map(
+        |value| match value {
+            Metadata::Track => crate::services::delivery::DownloadMetadata::Track,
+            Metadata::File => crate::services::delivery::DownloadMetadata::File,
+        },
+    );
+    Ok(options)
 }
 
 /// The options of an `hls_playlist` response, read from `options`.
@@ -267,6 +282,7 @@ pub(crate) fn cover_options(
 
 fn serve_options(table: &luau::Table, owner: &str) -> luau::runtime::Result<ServeTrackOptions> {
     Ok(ServeTrackOptions {
+        metadata: None,
         format: args::optional_string_enum::<DeliveryFormat>(table, "format", owner)?
             .map(|format| format.as_str().to_string()),
         codec: codecs(table, owner, false)?,
@@ -378,11 +394,21 @@ fn codec_preference(value: &[u8], name: &str) -> luau::runtime::Result<&'static 
 /// `TrackServeOptions`, the options of `download_track`, with the unions its fields name.
 #[cfg(feature = "docgen")]
 pub(crate) fn track_serve_options_interface() -> InterfaceDescriptor {
-    serve_interface("TrackServeOptions")
+    let mut descriptor = serve_interface("TrackServeOptions");
+    let choices = Metadata::VALUES
+        .iter()
+        .copied()
+        .map(LuauType::string_literal)
+        .collect();
+    descriptor.fields.push(option_field(
+        "metadata",
+        LuauType::optional(LuauType::union(choices)),
+        "Use the track's tags and selected cover (track, the default) or the source file's embedded tags and artwork (file).",
+    ));
+    descriptor
 }
 
-/// `TrackStreamOptions`, the options of `stream_track` and `playback_sources.decide`: those of
-/// `TrackServeOptions`, `wait_for_transcode` and `public`.
+/// `TrackStreamOptions`, the options of `stream_track` and `playback_sources.decide`: the audio options, `wait_for_transcode` and `public`.
 #[cfg(feature = "docgen")]
 pub(crate) fn track_stream_options_interface() -> InterfaceDescriptor {
     let mut descriptor = serve_interface("TrackStreamOptions");

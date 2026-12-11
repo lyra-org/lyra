@@ -23,8 +23,8 @@ use crate::{
         auth::caller::Caller,
         delivery::{
             DeliveryDecision,
-            DeliveryTarget,
             ValidatedTrackSource,
+            tags::DownloadTags,
         },
         transcoding::{
             cache::{
@@ -71,7 +71,7 @@ impl From<TranscodeFailed> for AppError {
 fn cache_key(
     source: &ValidatedTrackSource,
     delivery: &DeliveryDecision,
-    target: DeliveryTarget,
+    tags: &Option<DownloadTags>,
 ) -> CacheKey {
     CacheKey::of(&(
         &source.version,
@@ -81,7 +81,8 @@ fn cache_key(
         delivery.output_format,
         delivery.codec,
         delivery.encoder,
-        target.is_streaming(),
+        delivery.direct_passthrough,
+        tags,
     ))
 }
 
@@ -101,12 +102,12 @@ pub(super) async fn transcoded_response(
     caller: Caller,
     source: ValidatedTrackSource,
     delivery: DeliveryDecision,
-    target: DeliveryTarget,
+    tags: Option<DownloadTags>,
     wait_for_transcode: bool,
 ) -> Result<Response<Body>, AppError> {
-    let streaming = target.is_streaming();
+    let streaming = tags.is_none();
     let may_follow = streaming && !wait_for_transcode;
-    let key = cache_key(&source, &delivery, target);
+    let key = cache_key(&source, &delivery, &tags);
     let cache = STATE.generation().transcode_cache.clone();
 
     if method == Method::HEAD {
@@ -127,6 +128,8 @@ pub(super) async fn transcoded_response(
     let version = source.version.clone();
     let full_path = source.full_path.clone();
     let spec = EncodeSpec {
+        tags,
+        copy_file: delivery.direct_passthrough,
         input_unchanged: Box::new(move || {
             SourceVersion::read(version.source_public_id.clone(), &full_path)
                 .is_ok_and(|current| current == version)

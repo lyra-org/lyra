@@ -12,6 +12,8 @@ use lyra_transcode::{
 
 use crate::services::hls::codec::HLS_CODECS;
 
+pub(crate) const DOWNLOAD_METADATA: &str = "Download tags and artwork. `track` (default) uses the track's catalog metadata and selected cover, keeping the audio intact when no conversion is requested. `file` uses embedded tags and pictures, returning the original bytes when possible and translating supported fields on conversion. Streams and HLS are unaffected.";
+
 fn ticked<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     names
         .into_iter()

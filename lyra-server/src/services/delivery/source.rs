@@ -13,9 +13,11 @@ use std::path::PathBuf;
 
 use super::{
     DeliveryError,
+    DownloadMetadata,
     TrackAccess,
     access::require_live_principal,
     authorize_track_purpose,
+    tags::DownloadTags,
 };
 use crate::services::{
     STATE,
@@ -101,7 +103,8 @@ pub(crate) fn apply_request_start_offset(
 
 /// What a track's source is looked up from once the database read is over.
 struct SourceLookup {
-    track: lyra_db::Track,
+    track_public_id: String,
+    tags: Option<DownloadTags>,
     /// Whether the track has any source, available or not.
     has_sources: bool,
     candidates: Vec<PlaybackSource>,
@@ -113,6 +116,7 @@ struct SourceLookup {
 async fn read_source_lookup(
     track_id: &str,
     access: &TrackAccess,
+    metadata: Option<DownloadMetadata>,
 ) -> Result<SourceLookup, DeliveryError> {
     STATE.db.read(|db| {
         let principal = match access.held() {
@@ -140,7 +144,15 @@ async fn read_source_lookup(
             has_sources: !lyra_db::track_sources::get_by_track(db, track_db_id)?.is_empty(),
             candidates: playback_source_service::candidates(db, &track, false)?,
             roots: MediaRoots::for_principal(db, principal.as_ref())?,
-            track,
+            track_public_id: track.id.clone(),
+            tags: match metadata {
+                None => None,
+                Some(DownloadMetadata::File) => Some(DownloadTags::File),
+                Some(DownloadMetadata::Track) => {
+                    let viewer = crate::services::catalog::Viewer::of(db, principal)?;
+                    Some(DownloadTags::track(db, &viewer, track_db_id, track)?)
+                }
+            },
         })
     })
 }
@@ -252,12 +264,21 @@ pub(crate) async fn validate_and_get_track_source(
     track_id: &str,
     access: &TrackAccess,
 ) -> Result<ValidatedTrackSource, DeliveryError> {
+    Ok(source_with_tags(track_id, access, None).await?.0)
+}
+
+pub(super) async fn source_with_tags(
+    track_id: &str,
+    access: &TrackAccess,
+    metadata: Option<DownloadMetadata>,
+) -> Result<(ValidatedTrackSource, Option<DownloadTags>), DeliveryError> {
     let SourceLookup {
-        track,
+        track_public_id,
+        tags,
         has_sources,
         candidates,
         roots,
-    } = read_source_lookup(track_id, access).await?;
+    } = read_source_lookup(track_id, access, metadata).await?;
 
     let Some((source, version)) = pick_source(candidates, roots).await? else {
         return Err(if has_sources {
@@ -275,21 +296,24 @@ pub(crate) async fn validate_and_get_track_source(
         ));
     }
 
-    Ok(ValidatedTrackSource {
-        source_id: source.source_db_id,
-        version,
-        track_public_id: track.id.clone(),
-        input_path: source.input_path,
-        entry_format: playback_source_service::transcoder_format(source.format),
-        source_codec: source
-            .format
-            .codec
-            .and_then(playback_source_service::transcoder_codec),
-        full_path: source.full_path,
-        start_ms: source.start_ms,
-        end_ms: source.end_ms,
-        format: source.format,
-    })
+    Ok((
+        ValidatedTrackSource {
+            source_id: source.source_db_id,
+            version,
+            track_public_id,
+            input_path: source.input_path,
+            entry_format: playback_source_service::transcoder_format(source.format),
+            source_codec: source
+                .format
+                .codec
+                .and_then(playback_source_service::transcoder_codec),
+            full_path: source.full_path,
+            start_ms: source.start_ms,
+            end_ms: source.end_ms,
+            format: source.format,
+        },
+        tags,
+    ))
 }
 
 #[cfg(test)]
