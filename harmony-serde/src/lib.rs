@@ -3,6 +3,7 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+mod decode;
 mod encoder;
 mod node;
 mod write;
@@ -75,7 +76,7 @@ impl SerdeModule {
         returns(JsonValue)
     )]
     fn json_decode(vm: &luau::Vm, input: String) -> luau::runtime::Result<luau::Value> {
-        let json: serde_json::Value = serde_json::from_str(&input)
+        let decode::Json(json) = serde_json::from_str(&input)
             .map_err(|error| runtime_error("JSON decode failed", error))?;
         json_to_luau(vm, json, 0)
     }
@@ -97,7 +98,7 @@ impl SerdeModule {
     )]
     fn yaml_decode(vm: &luau::Vm, input: String) -> luau::runtime::Result<luau::Value> {
         let options = serde_saphyr::options! { strict_booleans: true };
-        let json: serde_json::Value = serde_saphyr::from_str_with_options(&input, options)
+        let decode::Json(json) = serde_saphyr::from_str_with_options(&input, options)
             .map_err(|error| runtime_error("YAML decode failed", error))?;
         json_to_luau(vm, json, 0)
     }

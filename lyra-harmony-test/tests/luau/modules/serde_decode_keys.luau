@@ -7,3 +7,11 @@ assert(serde.json.decode(serde.json.encode({ ["c\0d"] = true }))["c\0d"] == true
 
 local yaml = serde.yaml.decode('"a\\0b": 1\na: 2\n')
 assert(yaml["a\0b"] == 1 and yaml.a == 2, "YAML keys")
+
+local token = "$serde_json::private::RawValue"
+local nested = { { [token] = "true" }, { [""] = "empty", ["@"] = "at" } }
+for _, format in { serde.json, serde.yaml } do
+	local items = format.decode(format.encode(nested))
+	assert(type(items[1]) == "table" and items[1][token] == "true", "literal raw value key")
+	assert(items[2][""] == "empty" and items[2]["@"] == "at", "empty and @ keys")
+end
