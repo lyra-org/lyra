@@ -196,6 +196,11 @@ impl Serialize for Encoded<'_> {
             Node::Object(entries) => {
                 let mut map = serializer.serialize_map(Some(entries.len()))?;
                 for (key, value) in entries.iter() {
+                    if meter.markup.is_some() && matches!(&**key, "" | "@") {
+                        return Err(S::Error::custom(
+                            "XML element and attribute names cannot be empty",
+                        ));
+                    }
                     let element = match key.as_bytes().first() {
                         Some(b'@') => {
                             // ` name=""`.
@@ -333,6 +338,12 @@ pub(crate) fn xml(
     max_bytes: usize,
     too_large: &dyn Fn() -> String,
 ) -> luau::runtime::Result<String> {
+    if root.is_empty() {
+        return Err(runtime_error(
+            "XML encode failed",
+            "element name cannot be empty",
+        ));
+    }
     let meter = Meter::xml(max_bytes, max_bytes);
     let mut sink = Sink::new(String::new(), max_bytes);
     let result = quick_xml::se::to_writer_with_root(
