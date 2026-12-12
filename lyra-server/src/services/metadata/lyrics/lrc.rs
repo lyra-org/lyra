@@ -347,12 +347,17 @@ mod tests {
 
     #[test]
     fn parse_enhanced_lrc_words_uses_character_positions_not_bytes() {
-        // "héllo" is 5 chars / 6 bytes — assertions catch a byte-counting regression.
-        let (cleaned, words) = parse_enhanced_lrc_words("<00:01.00>héllo<00:02.00>").unwrap();
-        assert_eq!(cleaned, "héllo");
-        assert_eq!(words.len(), 1);
-        assert_eq!(words[0].char_start, 0);
-        assert_eq!(words[0].char_end, 5);
+        let input = "[00:03]later\n[00:01]♪ <00:01.20>月<00:01.50>héllo<00:02>";
+        for lines in [
+            parse(input).unwrap(),
+            parse_lenient(input).unwrap().unwrap(),
+        ] {
+            assert_eq!(plain_text(&lines), "♪ 月héllo\nlater");
+            let words = &lines[0].words;
+            assert_eq!(words.len(), 2);
+            assert_eq!((words[0].char_start, words[0].char_end), (2, 3));
+            assert_eq!((words[1].char_start, words[1].char_end), (3, 8));
+        }
     }
 
     #[test]
