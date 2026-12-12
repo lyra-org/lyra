@@ -653,6 +653,39 @@ fn a_started_restart_runs_as_a_task_and_ends_like_a_restart() {
 }
 
 #[test]
+fn stopping_a_waiting_restart_ends_the_entrypoint_and_its_delayed_work() -> anyhow::Result<()> {
+    let runtime = StagedRuntime::new(
+        &[(
+            "demo",
+            &[],
+            r#"
+                local tasks = require('@test/tasks')
+                tasks.later(0.05, function() tasks.record('late') end)
+                tasks.forever()
+            "#,
+        )],
+        &[],
+    )?;
+    let mut restart = std::pin::pin!(runtime.start_plugin_restart("demo")?.expect("entrypoint"));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    runtime.run_ready();
+    assert!(restart.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(runtime.next_delay(), Some(LATER));
+
+    runtime.stop_plugin("demo")?;
+    runtime.run_ready();
+    let std::task::Poll::Ready(result) = restart.as_mut().poll(&mut cx) else {
+        panic!("the stopped restart is still waiting");
+    };
+    let error = result.expect_err("the restart was cancelled");
+    assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
+    assert!(leftover_tasks(&runtime)?.is_empty());
+    runtime.advance(LATER);
+    assert!(runtime.recorded().is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_restart_whose_entrypoint_fails_ends_the_run_from_its_task() -> anyhow::Result<()> {
     let runtime = StagedRuntime::new(
         &[(
