@@ -19,6 +19,8 @@ What trips up code using agdb in Lyra. For the API, read the
   `select().elements::<T>().search()`) to read them.
 - Searches return nodes and edges alike; add `where_().node()` or `where_().edge()`.
 - `order_by` sorts after the full search; it does not short-circuit.
+- A search filtered by edge key still scans the node's edges in the search direction.
+  An unbounded collection of edges can slow unrelated queries in that direction.
 - `select().search()` doesn't fail on missing keys; filter with conditions.
 - Keys and values are type-strict: `"1"` is not `1`. `bool` is stored as `u64`.
 - Derived `DbType`s omit `Option` fields that are `None`, and inserting an element only sets the
