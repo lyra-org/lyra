@@ -2136,6 +2136,17 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn relative_rate_limit_resets_count_seconds_from_now() {
+        let headers = super::HttpHeaderMap(std::collections::BTreeMap::from([
+            ("ratelimit-remaining".into(), "3".into()),
+            ("ratelimit-reset".into(), "60".into()),
+        ]));
+        let info = super::parse_rate_limit_headers(&headers).unwrap();
+        assert_eq!(info.remaining, 3);
+        assert_eq!(info.reset_at, Instant::now() + Duration::from_secs(60));
+    }
+
     #[test]
     fn rate_limit_reset_past_instant_range_is_ignored() {
         let headers = super::HttpHeaderMap(std::collections::BTreeMap::from([

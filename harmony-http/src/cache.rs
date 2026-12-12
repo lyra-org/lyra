@@ -635,6 +635,10 @@ mod tests {
         proxied.headers = Some(HttpHeaderMap(
             [("proxy-authorization".to_string(), "x".to_string())].into(),
         ));
+        let mut cookie_header = options(url, Some(60_000));
+        cookie_header.headers = Some(HttpHeaderMap(
+            [("CoOkIe".to_string(), "theme=light".to_string())].into(),
+        ));
         let mut with_cookies = options(url, Some(60_000));
         with_cookies.cookies = Some(HttpHeaderMap(
             [("session".to_string(), "x".to_string())].into(),
@@ -643,7 +647,14 @@ mod tests {
         with_body.body = Some(crate::LuaBinaryInput(b"x".to_vec()));
         let mut posted = options(url, Some(60_000));
         posted.method = HttpMethod::Post;
-        for request in [authorized, proxied, with_cookies, with_body, posted] {
+        for request in [
+            authorized,
+            proxied,
+            cookie_header,
+            with_cookies,
+            with_body,
+            posted,
+        ] {
             let cache = new_cache();
             let upstream = Upstream::new(vec![ok("first"), ok("second")]);
             get(&cache, &upstream, "p", request.clone()).await;

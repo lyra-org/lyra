@@ -519,6 +519,14 @@ mod tests {
                     covered == 1,
                     "{granted} covering {item}"
                 );
+                if let HostEntry::Host(host) = entry(item) {
+                    let url = format!("https://{host}/");
+                    assert_eq!(
+                        allows(&[granted], &url),
+                        covered == 1,
+                        "{granted} allowing {url}"
+                    );
+                }
             }
         }
 
