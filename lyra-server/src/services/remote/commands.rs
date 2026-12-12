@@ -175,26 +175,29 @@ mod tests {
         let mut handoff_responses = JoinSet::new();
         handoff_responses.spawn(std::future::pending::<OutgoingMessage>());
 
-        let mut response_ids = Vec::new();
-        for id in ["first", "second"] {
+        let declare = |id: &str| {
+            serde_json::json!({
+                "action": "declare_capabilities", "id": id, "commands": [],
+            })
+        };
+        let missing_target = serde_json::json!({"action": "pause", "id": "bad"});
+        for (command, status) in [
+            (declare("first"), "ok"),
+            (missing_target, "error"),
+            (declare("second"), "ok"),
+        ] {
             let response = tokio::time::timeout(
                 std::time::Duration::from_millis(100),
-                handle_message(
-                    ClientCommand::DeclareCapabilities {
-                        id: id.to_string(),
-                        commands: Vec::new(),
-                    },
-                    connection_id,
-                ),
+                respond(&command.to_string(), &mut handoff_responses, connection_id),
             )
             .await
-            .expect("inline command should not wait for detached handoff");
-            let OutgoingMessage::Response(response) = response else {
-                anyhow::bail!("ordinary command should produce a response");
-            };
-            response_ids.push(response.id);
+            .expect("inline command should not wait for detached handoff")
+            .expect("inline response");
+            let message = serde_json::to_value(response)?;
+            assert_eq!(message["type"], "response");
+            assert_eq!(message["id"], command["id"]);
+            assert_eq!(message["status"], status);
         }
-        assert_eq!(response_ids, ["first", "second"]);
 
         abort_handoff_responses(&mut handoff_responses).await;
         registry::unregister(connection_id).await;
