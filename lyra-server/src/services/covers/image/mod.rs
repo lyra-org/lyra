@@ -819,6 +819,19 @@ mod tests {
         assert!(compute_blurhash(&text).is_none());
     }
 
+    #[test]
+    fn converting_a_cover_fits_both_bounds_without_stretching_or_enlarging_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_cover(&dir, "cover.png", &encoded(image::ImageFormat::Png, 24, 12));
+        for (width, height, expected) in [(16, 6, (12, 6)), (8, 6, (8, 4)), (48, 48, (24, 12))] {
+            let request = options(Some(image::ImageFormat::Jpeg), Some(width), Some(height));
+            let bytes = transform_cover_file(&path, &request).expect("transform");
+            let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+                .expect("JPEG rendition");
+            assert_eq!((image.width(), image.height()), expected);
+        }
+    }
+
     #[tokio::test]
     async fn covers_that_would_not_transform_safely_are_served_as_they_are() {
         let dir = tempfile::tempdir().expect("tempdir");
