@@ -655,10 +655,11 @@ mod tests {
                 "https://example.test/a/b/%7e{id}%2F",
             ),
         ] {
-            let parsed = IdLinkTemplate::parse(template);
+            let parsed = IdLinkTemplate::parse(template).expect(template);
+            assert_eq!(parsed.to_string(), normalized, "{template}");
             assert_eq!(
-                parsed.map(|parsed| parsed.to_string()).as_deref(),
-                Ok(normalized),
+                IdLinkTemplate::parse(normalized).unwrap(),
+                parsed,
                 "{template}"
             );
         }
@@ -704,6 +705,11 @@ mod tests {
         assert_eq!(
             query.render("1&b=2#f").as_deref(),
             Some("https://example.test/?id=1%26b%3D2%23f&b=1")
+        );
+        let fragment = IdLinkTemplate::parse("https://example.test/a?lang=en#track-{id}").unwrap();
+        assert_eq!(
+            fragment.render("a/b?c#d&e").as_deref(),
+            Some("https://example.test/a?lang=en#track-a%2Fb%3Fc%23d%26e")
         );
         for id in ["", "  ", ".", ".."] {
             assert_eq!(path.render(id), None, "{id:?}");
