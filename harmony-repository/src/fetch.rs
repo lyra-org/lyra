@@ -822,6 +822,25 @@ mod tests {
     }
 
     #[test]
+    fn unwrapped_archives_keep_their_top_level_files() {
+        for files in [
+            &[("repository.json", "{}")][..],
+            &[("repository.json", "{}"), ("demo/plugin.json", "{}")],
+        ] {
+            let bytes = targz(files);
+            let dir = TempDir::new().unwrap();
+            let budget = UnpackBudget::with_limits(2 * files.len() as u64, files.len());
+            let _reservation = extract_within(&bytes, dir.path(), &budget).unwrap();
+
+            let root = locate_root(dir.path()).unwrap();
+            assert_eq!(root, dir.path());
+            for (name, contents) in files {
+                assert_eq!(std::fs::read_to_string(root.join(name)).unwrap(), *contents);
+            }
+        }
+    }
+
+    #[test]
     fn skipped_symlinks_cannot_redirect_extraction() {
         let outside = TempDir::new().unwrap();
         let sentinel = outside.path().join("sentinel");
