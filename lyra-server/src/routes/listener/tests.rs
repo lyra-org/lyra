@@ -589,9 +589,15 @@ async fn trusted_peers_are_held_only_to_the_global_cap() {
         TrustedProxies::parse(["127.0.0.1"]).unwrap(),
     )
     .await;
-    let _first = held_connection(server.addr).await;
-    let _second = held_connection(server.addr).await;
+    let http = held_connection(server.addr).await;
+    let socket = upgraded_socket(server.addr).await;
     assert!(!is_served(server.addr).await);
+
+    drop(socket);
+    assert!(becomes_served(server.addr).await);
+    drop(http);
+    let _replacement = held_connection(server.addr).await;
+    assert!(becomes_served(server.addr).await);
 }
 
 #[tokio::test]
