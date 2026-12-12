@@ -560,6 +560,23 @@ mod tests {
     }
 
     #[test]
+    fn filename_matching_uses_album_artists_from_later_files() {
+        let path = "/music/Album/01 Björk - Aurora.flac";
+        let mut first = tagged(path, &[], None);
+        first.album_artists.push("Various Artists".to_string());
+        let mut second = tagged("/music/Album/02 Echo.flac", &["Guest"], Some("Echo"));
+        second.album_artists.push("Björk".to_string());
+        let tracks = process_raw_tags(vec![first, second]);
+
+        let inferred = tracks
+            .iter()
+            .find(|track| track.file_path.as_deref() == Some(path))
+            .expect("first file");
+        assert_eq!(inferred.title.as_deref(), Some("Aurora"));
+        assert_eq!(inferred.artists, Some(vec!["Björk".to_string()]));
+    }
+
+    #[test]
     fn process_raw_tags_takes_no_features_from_an_untrusted_file_name() {
         let raw = RawTrackTags {
             file_path: "/tmp/Album/Container (feat. Guest).flac".to_string(),
@@ -1427,6 +1444,33 @@ mod tests {
     const ELEVEN: [&str; 11] = [
         "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven",
     ];
+
+    #[test]
+    fn matching_disc_folders_merge_only_within_their_album_group() {
+        let mut other = album_folder("/music/Other/Disc 3", "Live", &["Encore"]);
+        other.coalesce_group_key = 1;
+        let releases = coalesce_release_groups(vec![
+            album_folder("/music/Show/DISK_02", "Live", &["Second"]),
+            other,
+            album_folder("/music/Show/CD-1", "Live", &["First"]),
+        ]);
+
+        let mut discs = releases
+            .iter()
+            .map(|release| positions(release))
+            .collect::<Vec<_>>();
+        discs.sort();
+        assert_eq!(
+            discs,
+            [
+                vec![
+                    (Some(1), Some(1), "First".to_string()),
+                    (Some(2), Some(1), "Second".to_string())
+                ],
+                vec![(Some(3), Some(1), "Encore".to_string())],
+            ]
+        );
+    }
 
     #[test]
     fn a_nested_folder_of_other_tracks_assembles_as_the_next_disc() {
