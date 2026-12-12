@@ -509,6 +509,20 @@ mod tests {
     }
 
     #[test]
+    fn ranges_stay_within_empty_and_single_byte_bodies() {
+        for range in [
+            "bytes=0-",
+            "bytes=0-0",
+            "bytes=-1",
+            "bytes=-18446744073709551615",
+        ] {
+            assert_eq!(parse(range, 0), None, "{range}");
+            assert_eq!(parse(range, 1), Some((0, 0)), "{range}");
+        }
+        assert_eq!(parse("bytes=-0", 1), None);
+    }
+
+    #[test]
     fn range_end_past_size_is_clamped() {
         assert_eq!(parse("bytes=0-99999999999", 1000), Some((0, 999)));
         assert_eq!(parse("bytes=500-1000", 1000), Some((500, 999)));
