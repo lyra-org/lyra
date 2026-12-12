@@ -755,7 +755,7 @@ fn extract_cookies(headers: &reqwest::header::HeaderMap) -> HttpHeaderMap {
             .iter()
             .filter_map(|value| {
                 let val_str = value.to_str().ok()?;
-                let (cookie_pair, _) = val_str.split_once(';')?;
+                let cookie_pair = val_str.split(';').next()?;
                 let (name, value) = cookie_pair.split_once('=')?;
                 Some((name.trim().to_string(), value.trim().to_string()))
             })
@@ -3255,6 +3255,25 @@ mod tests {
         assert_eq!(
             super::jittered_backoff(std::time::Duration::ZERO),
             std::time::Duration::ZERO,
+        );
+    }
+
+    #[test]
+    fn response_cookies_keep_values_with_or_without_attributes() {
+        use reqwest::header::{
+            HeaderMap,
+            SET_COOKIE,
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.append(SET_COOKIE, "theme=light".parse().unwrap());
+        headers.append(SET_COOKIE, "layout=a=b; Path=/; Secure".parse().unwrap());
+        assert_eq!(
+            super::extract_cookies(&headers).0,
+            std::collections::BTreeMap::from([
+                ("theme".into(), "light".into()),
+                ("layout".into(), "a=b".into()),
+            ])
         );
     }
 
