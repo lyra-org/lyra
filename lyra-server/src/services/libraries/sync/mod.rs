@@ -6284,6 +6284,98 @@ FILE "a.flac" WAVE
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn moving_an_album_marks_only_the_removed_file_missing() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("move-album").await?;
+        let old = root.join("Album");
+        let new = root.join("Renamed");
+        for number in 1..=3 {
+            album_file(&old.join(format!("{number}.flac")), "Album", number)?;
+        }
+        sync(&library).await?;
+        let before = snapshot(&library).await?;
+
+        let removed = old.join("2.flac");
+        std::fs::remove_file(&removed)?;
+        std::fs::rename(&old, &new)?;
+        sync(&library).await?;
+
+        let after = snapshot(&library).await?;
+        for name in ["1.flac", "3.flac"] {
+            let moved = new.join(name);
+            assert_eq!(before[&old.join(name)].1.len(), 1);
+            assert_eq!(after[&moved], before[&old.join(name)]);
+            assert!(!after.contains_key(&old.join(name)));
+            assert!(!entry_for(&library, &moved).await?.is_missing());
+        }
+        assert_eq!(after[&removed], before[&removed]);
+        assert!(entry_for(&library, &removed).await?.is_missing());
+
+        sync(&library).await?;
+        assert_eq!(snapshot(&library).await?, after);
+        assert!(entry_for(&library, &removed).await?.is_missing());
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retagged_copy_joins_the_same_album_as_on_a_fresh_scan() -> anyhow::Result<()> {
+        use lofty::prelude::*;
+
+        async fn check_album(library: &Library, one: &Path, two: &Path) -> anyhow::Result<()> {
+            assert_eq!(catalog_releases().await?, [("Album".to_string(), 2)]);
+            assert_eq!(
+                sole_release_of(library, one).await?,
+                sole_release_of(library, two).await?
+            );
+            for (file, title, artist) in [(one, "Album 1", "Ann"), (two, "Second", "Bo")] {
+                let track = track_of_file(library, file).await?;
+                STATE.db.read(|db| -> anyhow::Result<()> {
+                    let stored = lyra_db::tracks::get_by_id(db, track)?.expect("track");
+                    assert_eq!(stored.track_title, title);
+                    let artists = lyra_db::artists::get(db, track)?;
+                    assert_eq!(artists.len(), 1);
+                    assert_eq!(artists[0].artist_name, artist);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (root, library) = empty_library("retag-copy").await?;
+        let one = root.join("Album/1.flac");
+        let two = root.join("Album/2.flac");
+        artist_file(&one, "Album", "Ann", 1)?;
+        sync(&library).await?;
+        std::fs::copy(&one, &two)?;
+        retag(&two, |tag| {
+            tag.set_album("Single".to_string());
+            tag.set_title("Second".to_string());
+            tag.set_artist("Bo".to_string());
+            tag.set_track(2);
+        })?;
+        sync(&library).await?;
+        assert_eq!(release_title_of(&library, &two).await?, "Single");
+        assert_ne!(
+            sole_release_of(&library, &one).await?,
+            sole_release_of(&library, &two).await?
+        );
+
+        retag(&two, |tag| tag.set_album("Album".to_string()))?;
+        sync(&library).await?;
+        check_album(&library, &one, &two).await?;
+
+        crate::services::testing::init_default_test_state()?;
+        let fresh = super::super::prepare_capture_library(root.clone()).await?;
+        check_album(&fresh, &one, &two).await?;
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_file_found_elsewhere_after_going_missing_is_revived() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::services::testing::init_default_test_state()?;
