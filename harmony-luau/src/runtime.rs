@@ -332,6 +332,8 @@ pub struct StandardLibraries {
     pub string: bool,
     pub math: bool,
     pub bit32: bool,
+    pub buffer: bool,
+    pub utf8: bool,
     pub os: bool,
 }
 
@@ -348,6 +350,8 @@ impl StandardLibraries {
             string: true,
             math: true,
             bit32: true,
+            buffer: true,
+            utf8: true,
             os: true,
         }
     }
@@ -521,6 +525,8 @@ impl Vm {
             (libraries.string, c"string"),
             (libraries.math, c"math"),
             (libraries.bit32, c"bit32"),
+            (libraries.buffer, c"buffer"),
+            (libraries.utf8, c"utf8"),
         ];
         let mut stack = Stack::main(self);
         for (_, name) in opened.into_iter().filter(|(open, _)| *open) {
@@ -3304,21 +3310,26 @@ mod tests {
         vm.open_standard_libraries(StandardLibraries {
             string: true,
             table: true,
+            buffer: true,
             ..StandardLibraries::none()
         })?;
         let values = vm.eval(
-            Arc::<[u8]>::from(&b"return string ~= nil, table ~= nil, math == nil"[..]),
+            &b"return string ~= nil, table ~= nil, math == nil, buffer ~= nil, utf8 == nil"[..],
             ChunkOrigin::default(),
         )?;
+        assert_eq!(values, vec![Value::Boolean(true); 5]);
+        assert_eq!(stack_top(&vm), 0);
 
-        assert_eq!(
-            values,
-            vec![
-                Value::Boolean(true),
-                Value::Boolean(true),
-                Value::Boolean(true)
-            ]
-        );
+        let vm = Vm::new()?;
+        vm.open_standard_libraries(StandardLibraries {
+            utf8: true,
+            ..StandardLibraries::none()
+        })?;
+        let values = vm.eval(
+            &b"return utf8 ~= nil, buffer == nil"[..],
+            ChunkOrigin::default(),
+        )?;
+        assert_eq!(values, vec![Value::Boolean(true); 2]);
         assert_eq!(stack_top(&vm), 0);
         Ok(())
     }
@@ -3384,6 +3395,10 @@ mod tests {
         vm.open_standard_libraries(StandardLibraries::all_supported())?;
         vm.sandbox()?;
 
+        vm.eval(
+            &b"assert(table.isfrozen(buffer) and table.isfrozen(utf8))\nassert(vector == nil)"[..],
+            ChunkOrigin::default(),
+        )?;
         assert!(matches!(
             vm.eval(
                 Arc::<[u8]>::from(&b"string.extra = true"[..]),

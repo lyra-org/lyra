@@ -20,3 +20,9 @@ assert(typed.headers["content-type"] == nil, "a plugin's header replaces the def
 assert(api.query.bool(query, "flag", false) == true)
 assert(tostring(api.query.int(query, "count", nil, 1, 20)) == "12")
 assert(table.concat(api.query.csv(query, "csv"), "|") == "a|b|c")
+
+local input = buffer.fromstring("\0\255")
+local binary = api.response.bytes(200, input)
+buffer.writeu8(input, 0, 1)
+assert(binary.kind == "bytes" and typeof(binary.body) == "buffer")
+assert(buffer.tostring(binary.body) == "\0\255", "the response keeps its own copy")

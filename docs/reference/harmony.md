@@ -39,9 +39,12 @@ shape of the modules plugins see, follow [the plugin API conventions](../plugin-
 
 - `Runtime` opens the libraries, registers modules and installs globals, then calls `Vm::sandbox`
   last. Globals and libraries are read-only from then on, so install anything shared before it.
+- Plugins get the base library, `coroutine`, `table`, `string`, `math`, `bit32`, `buffer`, `utf8` and
+  a restricted `os` with `time`, `clock` and `date`. The standard Luau type checker also recognizes
+  `vector`. Harmony leaves it closed because its Rust bindings cannot represent vector values.
 - Every thread that runs plugin code needs `Thread::sandbox`.
 - `open_standard_libraries` removes `getfenv` and `setfenv`, which would reach any function's
-  globals, including its `require`. `os` is a safe subset.
+  globals, including its `require`.
 
 ## The Gateway
 

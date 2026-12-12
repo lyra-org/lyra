@@ -12,7 +12,7 @@ end
 local response = respond(function(writer)
 	writer:write("one,")
 	writer:write("")
-	writer:write("two")
+	writer:write(buffer.fromstring("two"))
 end, { ["content-type"] = "text/csv" })
 assert(response.kind == "stream" and response.status == 200, `{response.kind} {response.status}`)
 assert(response.headers["content-type"] == "text/csv", "the content type is the plugin's")

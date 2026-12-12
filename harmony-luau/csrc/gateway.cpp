@@ -36,6 +36,8 @@ const luaL_Reg libraries[] = {
     {LUA_STRLIBNAME, luaopen_string},
     {LUA_MATHLIBNAME, luaopen_math},
     {LUA_BITLIBNAME, luaopen_bit32},
+    {LUA_BUFFERLIBNAME, luaopen_buffer},
+    {LUA_UTF8LIBNAME, luaopen_utf8},
 };
 
 // What the thread data of a cancelled thread points at.
