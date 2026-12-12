@@ -261,6 +261,21 @@ mod tests {
     }
 
     #[test]
+    fn normalized_origins_can_be_saved_and_read_back() {
+        for (raw, expected) in [
+            (
+                " HTTPS://BÜCHER.example:443/ ",
+                "https://xn--bcher-kva.example",
+            ),
+            ("http://[2001:0db8::1]:8080/", "http://[2001:db8::1]:8080"),
+        ] {
+            let origin = normalize_origin(raw).expect(raw);
+            assert_eq!(origin, expected);
+            assert_eq!(normalize_origin(&origin).unwrap(), origin);
+        }
+    }
+
+    #[test]
     fn origin_rejects_paths_queries_and_credentials() {
         for raw in [
             "https://example.com/app",

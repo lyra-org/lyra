@@ -146,6 +146,17 @@ mod tests {
     }
 
     #[test]
+    fn canonical_entries_restore_the_same_ranges() {
+        let trusted = proxies(&[" ::ffff:192.0.2.0/120 ", "2001:0db8::1/128", "192.0.2.4/32"]);
+        let saved = trusted.entries();
+        assert_eq!(saved, ["192.0.2.0/24", "2001:db8::1", "192.0.2.4"]);
+        assert_eq!(
+            TrustedProxies::parse(saved.iter().map(String::as_str)).unwrap(),
+            trusted
+        );
+    }
+
+    #[test]
     fn a_bare_address_is_a_single_host() {
         let trusted = proxies(&["192.0.2.1", "2001:db8::1"]);
         assert!(trusted.contains(ip("192.0.2.1")));
