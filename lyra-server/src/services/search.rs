@@ -398,6 +398,14 @@ mod tests {
     }
 
     #[test]
+    fn a_query_matches_its_own_name_exactly() {
+        for name in ["  Straße   AC/DC  ", "Björk — 夜に駆ける", "!!!"] {
+            let needle = Needle::parse(name).expect(name);
+            assert_eq!(needle.score(name), Some(Tier::Exact), "{name:?}");
+        }
+    }
+
+    #[test]
     fn exact_names_beat_prefixes_beat_words() {
         let needle = Needle::parse("Blue").expect("a query");
         assert_eq!(needle.score("blue"), Some(Tier::Exact));
