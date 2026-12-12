@@ -759,6 +759,13 @@ mod tests {
     }
 
     #[test]
+    fn normalized_tag_names_are_stable() {
+        let name = normalize_tag_name("\u{200B} Cafe\u{301} \u{FEFF}").unwrap();
+        assert_eq!(name, "Café");
+        assert_eq!(normalize_tag_name(&name).unwrap(), name);
+    }
+
+    #[test]
     fn normalize_handles_zero_width_armored_whitespace() {
         assert_eq!(
             normalize_tag_name("\u{200B} Chill \u{FEFF}").unwrap(),
