@@ -166,6 +166,23 @@ impl TracksModule {
     }
 
     #[harmony(
+        description = "Whether the caller and every user in `user_ids` can all see every track in `track_ids`, so playback shared among them shows none of them a track they can't see. A user or track that doesn't exist makes it `false`; with no tracks it is `true` once every user exists. This tells the caller what libraries those users can reach, so it is for checking what a shared playback session may play. Needs the `lyra.tracks.all` scope too.",
+        returns(bool)
+    )]
+    async fn can_share(
+        user_ids: UniqueIds,
+        track_ids: UniqueIds,
+        #[context] db: crate::plugins::db::Db,
+        #[context] principal: crate::services::auth::Principal,
+    ) -> luau::runtime::Result<bool> {
+        db.read(|db| {
+            let principal_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
+            services::playbacks::tracks_shareable(db, principal_db_id, &user_ids.0, &track_ids.0)
+                .map_err(crate::plugins::runtime_error)
+        })
+    }
+
+    #[harmony(
         description = "The tracks with these ids that the caller can see, keyed by id.",
         returns(HashMap<String, Track>)
     )]

@@ -1,0 +1,51 @@
+[[users]]
+key = "owner"
+
+[[users]]
+key = "friend"
+
+[[api_keys]]
+key = "owner_phone"
+user = "owner"
+
+[[api_keys]]
+key = "friend_phone"
+user = "friend"
+
+[[libraries]]
+key = "music"
+name = "Music"
+users = ["owner", "friend"]
+
+[[libraries]]
+key = "vault"
+name = "Vault"
+users = ["owner"]
+
+[[releases]]
+key = "open"
+title = "Open"
+library = "music"
+
+[[releases]]
+key = "hidden"
+title = "Hidden"
+library = "vault"
+
+[[tracks]]
+key = "song"
+title = "Song"
+release = "open"
+duration_ms = 60000
+
+[[tracks]]
+key = "other"
+title = "Other"
+release = "open"
+duration_ms = 60000
+
+[[tracks]]
+key = "secret"
+title = "Secret"
+release = "hidden"
+duration_ms = 60000

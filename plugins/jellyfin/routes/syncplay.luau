@@ -5,6 +5,7 @@
 -- www.meshiplaw.com/lyra.
 
 local api = require("@lyra/api")
+local tracks = require("@lyra/tracks")
 
 local task = require("@harmony/task")
 
@@ -254,13 +255,65 @@ local function syncplay_item_accessible(_principal: session.Principal, item_id: 
 	return playback.resolve_track_for_playback(item_ids.decode(item_id)) ~= nil
 end
 
+-- Whether the principal can see every item in the group's queue. Each check yields, so the queue
+-- is read again until no item queued meanwhile is left unchecked.
 local function syncplay_group_accessible(principal: session.Principal, group: SyncPlayGroup): boolean
-	for _, queue_item in group.queue do
-		if not syncplay_item_accessible(principal, queue_item.ItemId) then
-			return false
+	local checked: { [string]: boolean } = {}
+	local pending = true
+	while pending do
+		pending = false
+		for _, queue_item in table.clone(group.queue) do
+			if not checked[queue_item.ItemId] then
+				if not syncplay_item_accessible(principal, queue_item.ItemId) then
+					return false
+				end
+				checked[queue_item.ItemId] = true
+				pending = true
+			end
 		end
 	end
 	return true
+end
+
+-- The user ids of the group's members, each once and sorted.
+local function syncplay_member_user_ids(group: SyncPlayGroup): { string }
+	local seen: { [string]: boolean } = {}
+	local user_ids: { string } = {}
+	for _, participant in group.participants do
+		if not seen[participant.user_id] then
+			seen[participant.user_id] = true
+			table.insert(user_ids, participant.user_id)
+		end
+	end
+	table.sort(user_ids)
+	return user_ids
+end
+
+-- Whether every member of the session's group can see every one of the items, as upstream
+-- requires before the queue changes. The check yields, so it runs again until the group's members
+-- are the ones it checked; false once the session is no longer in the group.
+local function syncplay_members_can_share(
+	entry: SessionEntry,
+	group: SyncPlayGroup,
+	items: { SyncPlayQueueItem }
+): boolean
+	local track_ids: { string } = {}
+	for _, item in items do
+		table.insert(track_ids, item_ids.decode(item.ItemId) :: string)
+	end
+	local checked: string? = nil
+	while syncplay_session_to_group[entry.session_id] == group do
+		local user_ids = syncplay_member_user_ids(group)
+		local members = table.concat(user_ids, "\n")
+		if members == checked then
+			return true
+		end
+		if not tracks.can_share(user_ids, track_ids) then
+			return false
+		end
+		checked = members
+	end
+	return false
 end
 
 local function syncplay_parse_queue_items(
@@ -381,6 +434,8 @@ local function syncplay_send_group_update_entry(
 	syncplay_send_entry(entry, "SyncPlayGroupUpdate", syncplay_update(group_id, update_type, data))
 end
 
+-- Sends to the members `filter` picks as the message was built. Each send yields, so a member
+-- that left meanwhile, or joined since, isn't sent a message about a group it wasn't checked for.
 local function syncplay_send_filter(
 	group: SyncPlayGroup,
 	from_session_id: string,
@@ -388,17 +443,21 @@ local function syncplay_send_filter(
 	message_type: string,
 	data: JsonValue
 )
+	local recipients: { SyncPlayParticipant } = {}
 	for session_id, participant in group.participants do
-		local should_send = filter == "all"
+		if
+			filter == "all"
 			or (filter == "current" and session_id == from_session_id)
 			or (filter == "except" and session_id ~= from_session_id)
 			or (filter == "ready" and not participant.buffering)
-		if not should_send then
-			continue
+		then
+			table.insert(recipients, participant)
 		end
+	end
 
-		local entry = sessions[session_id]
-		if entry then
+	for _, participant in recipients do
+		local entry = sessions[participant.session_id]
+		if entry and group.participants[participant.session_id] == participant then
 			syncplay_send_entry(entry, message_type, data)
 		end
 	end
@@ -472,6 +531,13 @@ local function syncplay_play_queue_update(group: SyncPlayGroup, reason: string):
 		ShuffleMode = group.shuffle_mode,
 		RepeatMode = group.repeat_mode,
 	}
+end
+
+-- Sends the group's queue to one of its members, unless the member has left it.
+local function syncplay_send_play_queue(entry: SessionEntry, group: SyncPlayGroup, reason: string)
+	if syncplay_session_to_group[entry.session_id] == group then
+		syncplay_send_group_update_entry(entry, group.id, "PlayQueue", syncplay_play_queue_update(group, reason))
+	end
 end
 
 local function syncplay_broadcast_queue_update(group: SyncPlayGroup, from_session_id: string, reason: string)
@@ -761,6 +827,9 @@ end
 -- As upstream, a member joining a stopped group is told to stop. Any other group pauses where
 -- playback is until the member has loaded the queue, then resumes if it was playing.
 local function syncplay_session_joined(group: SyncPlayGroup, entry: SessionEntry)
+	if syncplay_session_to_group[entry.session_id] ~= group then
+		return
+	end
 	if group.state == "Idle" then
 		syncplay_send_entry(entry, "SyncPlayCommand", syncplay_command(group, "Stop"))
 		return
@@ -773,7 +842,7 @@ local function syncplay_session_joined(group: SyncPlayGroup, entry: SessionEntry
 		syncplay_set_state(group, "Waiting")
 		group.resume_playing = false
 	end
-	syncplay_send_group_update_entry(entry, group.id, "PlayQueue", syncplay_play_queue_update(group, "NewPlaylist"))
+	syncplay_send_play_queue(entry, group, "NewPlaylist")
 	local participant = group.participants[entry.session_id]
 	if participant then
 		participant.buffering = true
@@ -989,18 +1058,25 @@ function module.register(session_entries: { [string]: SessionEntry }, owned_sess
 		end
 
 		local group = syncplay_groups[group_id]
-		if not group then
-			syncplay_send_group_update_entry(entry :: SessionEntry, item_ids.EMPTY_GUID, "GroupDoesNotExist", "")
-			return api.response.empty(204)
-		end
-		if not syncplay_group_accessible(principal, group) then
-			syncplay_send_group_update_entry(entry :: SessionEntry, group.id, "LibraryAccessDenied", "")
-			return api.response.empty(204)
-		end
-
-		local existing_group = syncplay_session_to_group[(entry :: SessionEntry).session_id]
-		if existing_group and existing_group.id ~= group.id then
-			syncplay_leave_entry(entry :: SessionEntry, true)
+		-- Checking the queue and leaving another group both yield, so they repeat until the
+		-- group is still there and its queue checked with nothing left to leave, and the member
+		-- is added without yielding after that.
+		while true do
+			if not group or syncplay_groups[group.id] ~= group then
+				syncplay_send_group_update_entry(entry :: SessionEntry, item_ids.EMPTY_GUID, "GroupDoesNotExist", "")
+				return api.response.empty(204)
+			end
+			if not syncplay_group_accessible(principal, group) then
+				syncplay_send_group_update_entry(entry :: SessionEntry, group.id, "LibraryAccessDenied", "")
+				return api.response.empty(204)
+			end
+			local existing_group = syncplay_session_to_group[(entry :: SessionEntry).session_id]
+			if syncplay_groups[group.id] == group and (existing_group == nil or existing_group == group) then
+				break
+			end
+			if existing_group and existing_group ~= group then
+				syncplay_leave_entry(entry :: SessionEntry, true)
+			end
 		end
 
 		syncplay_add_participant(group, entry :: SessionEntry)
@@ -1041,10 +1117,13 @@ function module.register(session_entries: { [string]: SessionEntry }, owned_sess
 		if not queue then
 			return responses.bad_request(parse_err)
 		end
+		local group_value = group :: SyncPlayGroup
+		if not syncplay_members_can_share(entry :: SessionEntry, group_value, queue) then
+			return api.response.empty(204)
+		end
 		local playing_position = syncplay_number(body.PlayingItemPosition, 0) or 0
 		local start_ticks = syncplay_number(body.StartPositionTicks, 0)
 
-		local group_value = group :: SyncPlayGroup
 		group_value.queue = queue
 		syncplay_set_current_index(group_value, playing_position)
 		group_value.run_time_ticks = syncplay_current_run_time(group_value)
@@ -1193,8 +1272,11 @@ function module.register(session_entries: { [string]: SessionEntry }, owned_sess
 			return responses.bad_request(parse_err)
 		end
 
-		local mode = syncplay_enum(body.Mode, SYNCPLAY_QUEUE_MODES, "Queue")
 		local group_value = group :: SyncPlayGroup
+		if not syncplay_members_can_share(entry :: SessionEntry, group_value, new_items) then
+			return api.response.empty(204)
+		end
+		local mode = syncplay_enum(body.Mode, SYNCPLAY_QUEUE_MODES, "Queue")
 		if mode == "QueueNext" and group_value.current_index >= 0 then
 			local insert_index = group_value.current_index + 1
 			for offset, item in new_items do
@@ -1330,12 +1412,7 @@ function module.register(session_entries: { [string]: SessionEntry }, owned_sess
 		end
 		local playlist_item_id = syncplay_normalize_guid(body.PlaylistItemId)
 		if not syncplay_known_current_item(group_value, playlist_item_id) then
-			syncplay_send_group_update_entry(
-				entry :: SessionEntry,
-				group_value.id,
-				"PlayQueue",
-				syncplay_play_queue_update(group_value, "SetCurrentItem")
-			)
+			syncplay_send_play_queue(entry :: SessionEntry, group_value, "SetCurrentItem")
 			return api.response.empty(204)
 		end
 		if group_value.state == "Idle" then
@@ -1389,12 +1466,7 @@ function module.register(session_entries: { [string]: SessionEntry }, owned_sess
 		end
 		local playlist_item_id = syncplay_normalize_guid(body.PlaylistItemId)
 		if not syncplay_known_current_item(group_value, playlist_item_id) then
-			syncplay_send_group_update_entry(
-				entry :: SessionEntry,
-				group_value.id,
-				"PlayQueue",
-				syncplay_play_queue_update(group_value, "SetCurrentItem")
-			)
+			syncplay_send_play_queue(entry :: SessionEntry, group_value, "SetCurrentItem")
 			local participant = group_value.participants[(entry :: SessionEntry).session_id]
 			if participant then
 				participant.buffering = true

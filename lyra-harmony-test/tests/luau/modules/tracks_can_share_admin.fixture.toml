@@ -1,0 +1,37 @@
+run_as = "admin"
+
+[[users]]
+key = "admin"
+admin = true
+
+[[users]]
+key = "outsider"
+
+[[libraries]]
+key = "vault"
+name = "Vault"
+users = ["outsider"]
+
+[[libraries]]
+key = "music"
+name = "Music"
+
+[[releases]]
+key = "hidden"
+title = "Hidden"
+library = "vault"
+
+[[releases]]
+key = "open"
+title = "Open"
+library = "music"
+
+[[tracks]]
+key = "secret"
+title = "Secret"
+release = "hidden"
+
+[[tracks]]
+key = "song"
+title = "Song"
+release = "open"

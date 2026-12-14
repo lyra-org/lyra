@@ -1,0 +1,44 @@
+run_as = "listener"
+
+[[users]]
+key = "listener"
+
+[[users]]
+key = "friend"
+
+[[users]]
+key = "outsider"
+
+[[users]]
+key = "admin"
+admin = true
+
+[[libraries]]
+key = "music"
+name = "Music"
+users = ["listener", "friend"]
+
+[[libraries]]
+key = "vault"
+name = "Vault"
+users = ["friend", "outsider"]
+
+[[releases]]
+key = "open"
+title = "Open"
+library = "music"
+
+[[releases]]
+key = "hidden"
+title = "Hidden"
+library = "vault"
+
+[[tracks]]
+key = "song"
+title = "Song"
+release = "open"
+
+[[tracks]]
+key = "secret"
+title = "Secret"
+release = "hidden"

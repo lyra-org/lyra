@@ -987,18 +987,73 @@ pub(crate) fn accessible_track_ids(
     Ok(accessible)
 }
 
+/// Whether the principal and every one of the users `user_ids` names can see every one of these
+/// tracks, each through any of the libraries holding it. A user or track that doesn't exist makes
+/// it false; no tracks are seen by anyone.
+pub(crate) fn tracks_shareable(
+    db: &impl lyra_db::DbAccess,
+    principal_db_id: DbId,
+    user_ids: &[String],
+    track_ids: &[String],
+) -> Result<bool, PlaybackError> {
+    let mut user_db_ids = HashSet::with_capacity(user_ids.len() + 1);
+    user_db_ids.insert(principal_db_id);
+    for user_id in user_ids {
+        let Some(user_db_id) = crate::services::auth::accounts::get_by_public_id(db, user_id)?
+            .and_then(|user| user.db_id)
+        else {
+            return Ok(false);
+        };
+        user_db_ids.insert(user_db_id);
+    }
+    let mut restricted = Vec::with_capacity(user_db_ids.len());
+    for user_db_id in user_db_ids {
+        if !lyra_db::roles::has_admin_role(db, user_db_id)? {
+            restricted.push(lyra_db::libraries::accessible_library_ids(db, user_db_id)?);
+        }
+    }
+
+    let mut checked = HashSet::with_capacity(track_ids.len());
+    for public_id in track_ids {
+        if !checked.insert(public_id.as_str()) {
+            continue;
+        }
+        let Some(track_db_id) = existing_track_db_id(db, public_id)? else {
+            return Ok(false);
+        };
+        if restricted.is_empty() {
+            continue;
+        }
+        let libraries = lyra_db::libraries::get_for_entity(db, track_db_id)?;
+        if !restricted
+            .iter()
+            .all(|accessible_library_ids| libraries_in_scope(&libraries, accessible_library_ids))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn existing_track_db_id(
+    db: &impl lyra_db::DbAccess,
+    public_id: &str,
+) -> Result<Option<DbId>, PlaybackError> {
+    let Some(track_db_id) = lyra_db::lookup::find_node_id_by_id(db, public_id)? else {
+        return Ok(None);
+    };
+    Ok(lyra_db::tracks::get_by_id(db, track_db_id)?.map(|_| track_db_id))
+}
+
 fn track_id_accessible(
     db: &impl lyra_db::DbAccess,
     public_id: &str,
     is_admin: bool,
     accessible_library_ids: &HashSet<String>,
 ) -> Result<bool, PlaybackError> {
-    let Some(track_db_id) = lyra_db::lookup::find_node_id_by_id(db, public_id)? else {
+    let Some(track_db_id) = existing_track_db_id(db, public_id)? else {
         return Ok(false);
     };
-    if lyra_db::tracks::get_by_id(db, track_db_id)?.is_none() {
-        return Ok(false);
-    }
     track_accessible_in_scope(db, track_db_id, is_admin, accessible_library_ids)
 }
 
@@ -1011,9 +1066,20 @@ fn track_accessible_in_scope(
     if is_admin {
         return Ok(true);
     }
-    Ok(lyra_db::libraries::get_for_entity(db, track_db_id)?
+    Ok(libraries_in_scope(
+        &lyra_db::libraries::get_for_entity(db, track_db_id)?,
+        accessible_library_ids,
+    ))
+}
+
+/// Whether any of the libraries holding a track is among `accessible_library_ids`.
+fn libraries_in_scope(
+    libraries: &[lyra_db::Library],
+    accessible_library_ids: &HashSet<String>,
+) -> bool {
+    libraries
         .iter()
-        .any(|library| accessible_library_ids.contains(&library.id)))
+        .any(|library| accessible_library_ids.contains(&library.id))
 }
 
 /// A queue as its reader can play it: its tracks the reader can see, with the position to resume

@@ -546,7 +546,7 @@ scopes! {
     TracksAll => {
         id: "lyra.tracks.all",
         within: Tracks,
-        functions: &["visible_to"],
+        functions: &["visible_to", "can_share"],
         effects: &[Effect::ReadsPersonal(PersonalKind::LibraryAccess, Users::All)],
     },
     Users => {
@@ -1851,6 +1851,7 @@ mod tests {
             "lyra/tracks",
             &[
                 "visible_to(user_id, ids) [lyra.tracks.all]",
+                "can_share(user_ids, track_ids) [lyra.tracks.all]",
                 "get(ids)",
                 "streamable(ids)",
                 "query(query)",
