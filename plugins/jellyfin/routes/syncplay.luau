@@ -31,6 +31,8 @@ type OwnedSessionResolver = (string?, session.Principal) -> SessionEntry?
 type SyncPlayQueueItem = {
 	ItemId: string,
 	PlaylistItemId: string,
+	-- How long the item runs, read when it was queued, so reading it never yields.
+	run_time_ticks: number?,
 }
 
 type SyncPlayParticipant = {
@@ -316,10 +318,7 @@ local function syncplay_members_can_share(
 	return false
 end
 
-local function syncplay_parse_queue_items(
-	principal: session.Principal,
-	value: JsonValue?
-): ({ SyncPlayQueueItem }?, string?)
+local function syncplay_parse_queue_items(value: JsonValue?): ({ SyncPlayQueueItem }?, string?)
 	if type(value) ~= "table" then
 		return nil, "missing item ids"
 	end
@@ -330,12 +329,14 @@ local function syncplay_parse_queue_items(
 		if not item_id then
 			return nil, "invalid item id"
 		end
-		if not syncplay_item_accessible(principal, item_id) then
+		local track = playback.resolve_track_for_playback(item_ids.decode(item_id))
+		if not track then
 			return nil, "item not found"
 		end
 		table.insert(result, {
 			ItemId = item_id,
 			PlaylistItemId = item_ids.new_guid(),
+			run_time_ticks = if track.duration_ms then track.duration_ms * TICKS_PER_MILLISECOND else nil,
 		})
 	end
 	return result, nil
@@ -566,9 +567,7 @@ end
 -- How long the current item runs, in ticks, when Lyra knows it.
 local function syncplay_current_run_time(group: SyncPlayGroup): number?
 	local item = syncplay_current_item(group)
-	local track = if item then playback.resolve_track_for_playback(item_ids.decode(item.ItemId)) else nil
-	local duration_ms = if track then track.duration_ms else nil
-	return if duration_ms then duration_ms * TICKS_PER_MILLISECOND else nil
+	return if item then item.run_time_ticks else nil
 end
 
 -- Starts the current item over, as a new current item does.
@@ -792,6 +791,11 @@ local function syncplay_remove_participant(group: SyncPlayGroup, entry: SessionE
 	end
 end
 
+-- Whether the entry is still its session's open socket, which a member must be.
+local function syncplay_session_live(entry: SessionEntry): boolean
+	return sessions[entry.session_id] == entry and not entry.sender:is_closed()
+end
+
 local function syncplay_leave_entry(entry: SessionEntry, notify: boolean)
 	local group = syncplay_session_to_group[entry.session_id]
 	if not group then
@@ -818,7 +822,15 @@ local function syncplay_leave_entry(entry: SessionEntry, notify: boolean)
 	if notify then
 		syncplay_send_group_update_entry(entry, group.id, "GroupLeft", group.id)
 	end
-	syncplay_remove_participant(group, entry)
+	-- Sends yield, so the session may have left and joined again meanwhile, as a new member.
+	if group.participants[entry.session_id] ~= participant then
+		return
+	end
+	if participant then
+		syncplay_remove_participant(group, entry)
+	elseif syncplay_session_to_group[entry.session_id] == group then
+		syncplay_session_to_group[entry.session_id] = nil
+	end
 	if notify and syncplay_groups[group.id] ~= nil then
 		syncplay_broadcast_group_update(group, entry.session_id, "except", "UserLeft", username)
 	end
@@ -852,9 +864,14 @@ local function syncplay_session_joined(group: SyncPlayGroup, entry: SessionEntry
 	syncplay_broadcast_command(group, entry.session_id, "ready", "Pause")
 end
 
-local function syncplay_new_group(entry: SessionEntry, group_name: string?): SyncPlayGroup
-	if syncplay_session_to_group[entry.session_id] then
+-- The group made for the session, or nil when its socket closed while it left its group. Leaving
+-- yields, so the session leaves again whatever group it joined meanwhile.
+local function syncplay_new_group(entry: SessionEntry, group_name: string?): SyncPlayGroup?
+	while syncplay_session_to_group[entry.session_id] do
 		syncplay_leave_entry(entry, true)
+	end
+	if not syncplay_session_live(entry) then
+		return nil
 	end
 
 	local now = syncplay_now()
@@ -1037,6 +1054,9 @@ function module.register(session_entries: { [string]: SessionEntry }, owned_sess
 		local body = syncplay_body(ctx)
 		local group_name = if type(body.GroupName) == "string" then requests.trim(body.GroupName :: string) else nil
 		local group = syncplay_new_group(entry :: SessionEntry, group_name)
+		if not group then
+			return responses.not_found("session not found")
+		end
 		return api.response.json(200, syncplay_group_info(group))
 	end)
 
@@ -1079,6 +1099,9 @@ function module.register(session_entries: { [string]: SessionEntry }, owned_sess
 			end
 		end
 
+		if not syncplay_session_live(entry :: SessionEntry) then
+			return responses.not_found("session not found")
+		end
 		syncplay_add_participant(group, entry :: SessionEntry)
 		syncplay_send_group_update_entry(entry :: SessionEntry, group.id, "GroupJoined", syncplay_group_info(group))
 		syncplay_broadcast_group_update(
@@ -1107,13 +1130,13 @@ function module.register(session_entries: { [string]: SessionEntry }, owned_sess
 	end)
 
 	route("POST", "/SyncPlay/SetNewQueue", function(ctx: ApiContext)
-		local principal, entry, group, group_err = syncplay_require_group(ctx)
+		local _principal, entry, group, group_err = syncplay_require_group(ctx)
 		if group_err then
 			return group_err
 		end
 
 		local body = syncplay_body(ctx)
-		local queue, parse_err = syncplay_parse_queue_items(principal :: session.Principal, body.PlayingQueue)
+		local queue, parse_err = syncplay_parse_queue_items(body.PlayingQueue)
 		if not queue then
 			return responses.bad_request(parse_err)
 		end
@@ -1261,13 +1284,13 @@ function module.register(session_entries: { [string]: SessionEntry }, owned_sess
 	end)
 
 	route("POST", "/SyncPlay/Queue", function(ctx: ApiContext)
-		local principal, entry, group, group_err = syncplay_require_group(ctx)
+		local _principal, entry, group, group_err = syncplay_require_group(ctx)
 		if group_err then
 			return group_err
 		end
 
 		local body = syncplay_body(ctx)
-		local new_items, parse_err = syncplay_parse_queue_items(principal :: session.Principal, body.ItemIds)
+		local new_items, parse_err = syncplay_parse_queue_items(body.ItemIds)
 		if not new_items then
 			return responses.bad_request(parse_err)
 		end

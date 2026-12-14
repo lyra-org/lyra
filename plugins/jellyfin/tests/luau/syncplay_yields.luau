@@ -14,6 +14,9 @@ local armed: { [string]: boolean } = {}
 local held: { [string]: boolean } = {}
 local held_device: string?
 local held_message: any
+local closed: { [string]: boolean } = {}
+local entries: { [string]: any } = {}
+local usernames: { [string]: string } = {}
 local calling: string
 syncplay.register(sessions, function(session_id: string, principal: any): any
 	local entry = sessions[session_id]
@@ -21,13 +24,14 @@ syncplay.register(sessions, function(session_id: string, principal: any): any
 		local device = calling
 		inboxes[device] = {}
 		raw[device] = {}
+		usernames[device] = principal.username
 		entry = {
 			session_id = session_id,
 			user_id = principal.user_id,
 			info = { UserName = principal.username },
 			sender = {
 				is_closed = function()
-					return false
+					return closed[device] == true
 				end,
 				send = function(_, message: string)
 					if armed[device] then
@@ -45,6 +49,7 @@ syncplay.register(sessions, function(session_id: string, principal: any): any
 			},
 		}
 		sessions[session_id] = entry
+		entries[device] = entry
 	end
 	return entry
 end)
@@ -54,6 +59,9 @@ local devices = {
 	b = fixture.api_keys.friend_phone,
 	c = fixture.api_keys.owner_phone,
 	d = fixture.api_keys.owner_phone,
+	e = fixture.api_keys.friend_phone,
+	f = fixture.api_keys.friend_phone,
+	g = fixture.api_keys.friend_phone,
 }
 
 local function post(device: string, path: string, body: any?): any
@@ -74,6 +82,44 @@ local function post(device: string, path: string, body: any?): any
 	})
 end
 
+-- Closes a device's socket as its handler does once the client goes away.
+local function disconnect(device: string)
+	closed[device] = true
+	local entry = entries[device]
+	if sessions[entry.session_id] == entry then
+		syncplay.disconnect_entry(entry)
+		sessions[entry.session_id] = nil
+	end
+end
+
+-- The usernames of a group's members, as the owner's first device reads them.
+local function members(id: string): { [string]: boolean }
+	calling = "a"
+	local response = harness.plugin:call(syncplay.handlers["GET /SyncPlay/{id}"], {
+		plugin_id = "jellyfin",
+		request = {
+			method = "GET",
+			path = "/",
+			headers = {
+				authorization = `MediaBrowser Token="{devices.a}", Client="Test", Device="a", DeviceId="a", Version="1"`,
+			},
+			query = {},
+			body_raw = "",
+		},
+		params = { id = id },
+	})
+	local names = {}
+	for _, name in response.body.Participants do
+		names[name] = true
+	end
+	return names
+end
+
+-- Checks whether the friend is a member of the group.
+local function check_member(id: string, expected: boolean, why: string)
+	assert((members(id)[usernames.b] == true) == expected, why)
+end
+
 -- Waits for `ready` to hold, which the test's own steps make true; the bound only stops a hang.
 local function wait_until(ready: () -> boolean, what: string)
 	for _ = 1, 1000 do
@@ -85,16 +131,34 @@ local function wait_until(ready: () -> boolean, what: string)
 	error(`never happened: {what}`)
 end
 
--- Posts in a thread of its own, returning a check of whether it has finished.
-local function post_in_background(device: string, path: string, body: any?): () -> boolean
+-- Posts in a thread of its own, returning a check of whether it has finished and its response.
+local function post_in_background(device: string, path: string, body: any?): (() -> boolean, { response: any })
 	local done = false
+	local result = {}
 	task.spawn(function()
-		post(device, path, body)
+		result.response = post(device, path, body)
 		done = true
 	end)
 	return function()
 		return done
-	end
+	end, result
+end
+
+-- Holds the next message sent to `device` while `path` is posted from another thread, returning
+-- the finished check and the response once the hold is reached.
+local function post_held(device: string, path: string, body: any?): (() -> boolean, { response: any })
+	held_device = nil
+	armed[device] = true
+	local finished, result = post_in_background(device, path, body)
+	wait_until(function()
+		return held_device == device
+	end, `{path} is held`)
+	return finished, result
+end
+
+local function release(finished: () -> boolean, what: string)
+	held[held_device :: string] = false
+	wait_until(finished, what)
 end
 
 local ids = fixture.ids
@@ -202,3 +266,28 @@ for _, message in inboxes[rejoining] do
 		"the member that joined again isn't sent the update built before it did"
 	)
 end
+
+-- A session whose socket closes while it joins isn't added to the group.
+local open_group = post("a", "New", { GroupName = "Open" }).body.GroupId
+post("e", "New", { GroupName = "Away" })
+local joining = post_held("e", "Join", { GroupId = open_group })
+disconnect("e")
+release(joining, "the join finishes")
+assert(not members(open_group)[usernames.e], "a closed session never becomes a member")
+
+-- A session making a group while it joins another ends up in only the group it made last.
+local joined_group = post("c", "New", { GroupName = "Joined" }).body.GroupId
+post("f", "New", { GroupName = "First" })
+local making, made = post_held("f", "New", { GroupName = "Made" })
+post("f", "Join", { GroupId = joined_group })
+check_member(joined_group, true, "the join adds the member")
+release(making, "the new group is made")
+check_member(joined_group, false, "the member left the group it joined to make another")
+check_member(made.response.body.GroupId, true, "the member is in the group it made")
+
+-- A leave held while the session joins the same group again leaves the new membership.
+post("g", "Join", { GroupId = joined_group })
+local leaving = post_held("g", "Leave")
+post("g", "Join", { GroupId = joined_group })
+release(leaving, "the leave finishes")
+check_member(joined_group, true, "the member that joined again stays")
