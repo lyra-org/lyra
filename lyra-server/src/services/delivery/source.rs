@@ -237,8 +237,7 @@ async fn read_packets(
         }
         fits => Ok(fits.map_err(|err| {
             anyhow::Error::new(err).context(format!(
-                "failed to read the packets of {}",
-                source.full_path.display()
+                "failed to read the packets of the file of track {track_id}"
             ))
         })?),
     }
@@ -386,7 +385,8 @@ mod tests {
             .await
             .expect_err("the file isn't audio");
         assert!(
-            matches!(&unreadable, DeliveryError::Internal(_)),
+            matches!(&unreadable, DeliveryError::Internal(error)
+                if !format!("{error:#}").contains(&*dir.path().to_string_lossy())),
             "{unreadable:?}"
         );
 

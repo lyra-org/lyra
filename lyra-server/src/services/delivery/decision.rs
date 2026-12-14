@@ -399,10 +399,13 @@ fn resolve_output(
         }
     };
     let unsupported_source = || {
-        DeliveryError::bad_request(format!(
-            "Track source has unsupported format: {}",
-            source.full_path.to_string_lossy()
-        ))
+        DeliveryError::bad_request(match source.format.container {
+            Some(container) => format!(
+                "Track source has unsupported format: {}",
+                container.as_str()
+            ),
+            None => "Track source has unsupported format".to_string(),
+        })
     };
     if validated.codecs.is_empty() {
         if keep && let Some(kept) = copied() {
@@ -2038,6 +2041,28 @@ mod tests {
             Resolved::Kept(kept) => (kept.format(), AudioCodec::Copy),
             Resolved::Encoded(format, codec) => (format, codec),
         })
+    }
+
+    #[test]
+    fn an_unsupported_source_is_refused_without_its_path() {
+        let validated = validate_request(None, None, None).expect("parses");
+        let mut source = flac_source(None, None);
+        source.entry_format = None;
+        source.source_codec = None;
+        source.full_path = PathBuf::from("/music/Private Artist/song.ape");
+        source.input_path = source.full_path.to_string_lossy().into_owned();
+        for (container, expected) in [
+            (
+                Some(SourceContainer::Ape),
+                "Track source has unsupported format: ape",
+            ),
+            (None, "Track source has unsupported format"),
+        ] {
+            source.format.container = container;
+            let err = resolve_output(&validated, &source, true, false)
+                .expect_err("an unknown entry format is refused");
+            assert_eq!(bad_request_message(err), expected);
+        }
     }
 
     #[test]
