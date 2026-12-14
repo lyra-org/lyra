@@ -3691,6 +3691,10 @@ FILE "album.flac" WAVE
             format!("{err:#}").contains("failed to list covers"),
             "{err:#}"
         );
+        assert!(
+            !format!("{err:#}").contains(&*root.to_string_lossy()),
+            "{err:#}"
+        );
         let entry = entry_for(&library, &readable)
             .await?
             .db_id

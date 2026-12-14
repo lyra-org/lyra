@@ -516,8 +516,11 @@ async fn render_cover_on(
 }
 
 pub(crate) fn read_cover_hash(path: &Path) -> anyhow::Result<String> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("failed to read cover {}", path.display()))?;
+    let bytes = std::fs::read(path)
+        .inspect_err(|err| {
+            tracing::warn!(path = %path.display(), error = %err, "failed to read a cover file");
+        })
+        .context("failed to read a cover file")?;
     Ok(xxh3_128_hex_bytes(&bytes))
 }
 
@@ -607,6 +610,13 @@ mod tests {
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).expect("write test cover");
         path
+    }
+
+    #[test]
+    fn an_unreadable_cover_hash_names_no_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let error = read_cover_hash(&dir.path().join("Private.png")).expect_err("no file");
+        assert!(!format!("{error:#}").contains("Private"), "{error:#}");
     }
 
     fn options(

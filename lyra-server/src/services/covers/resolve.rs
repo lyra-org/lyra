@@ -145,19 +145,18 @@ pub(crate) fn is_cover_file(path: &Path) -> bool {
 /// The directory's cover image `roots` allow; none when the directory doesn't exist.
 fn find_cover_in_directory(dir: &Path, roots: &MediaRoots) -> Result<Option<PathBuf>> {
     let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
+    let unlisted = |err: std::io::Error| {
+        tracing::warn!(dir = %dir.display(), error = %err, "failed to list covers");
+        anyhow::Error::from(err).context("failed to list covers in a folder")
+    };
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(anyhow::Error::from(err)
-                .context(format!("failed to list covers in {}", dir.display())));
-        }
+        Err(err) => return Err(unlisted(err)),
     };
 
     for entry in entries {
-        let path = entry
-            .with_context(|| format!("failed to list covers in {}", dir.display()))?
-            .path();
+        let path = entry.map_err(unlisted)?.path();
         let Some(priority) = cover_file_priority(&path) else {
             continue;
         };

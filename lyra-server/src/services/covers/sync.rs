@@ -148,27 +148,27 @@ pub(super) async fn download_cover(
 }
 
 async fn write_cover_image(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("failed to create cover directory {}", parent.display()))?;
-    }
-
     let temp = path.with_file_name(format!(".lyra-cover-tmp-{}", nanoid()));
     let written = async {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .context("failed to create the cover directory")?;
+        }
         let mut file = fs::File::create(&temp)
             .await
-            .with_context(|| format!("failed to create temporary cover file {}", temp.display()))?;
+            .context("failed to create a temporary cover file")?;
         file.write_all(bytes)
             .await
-            .with_context(|| format!("failed to write temporary cover file {}", temp.display()))?;
+            .context("failed to write a temporary cover file")?;
         file.flush().await?;
         fs::rename(&temp, path)
             .await
-            .with_context(|| format!("failed to finalize cover file {}", path.display()))
+            .context("failed to finalize the cover file")
     }
     .await;
-    if written.is_err() {
+    if let Err(err) = &written {
+        tracing::warn!(path = %path.display(), error = %format!("{err:#}"), "failed to store a cover");
         let _ = fs::remove_file(&temp).await;
     }
     written
@@ -1716,6 +1716,18 @@ mod tests {
                 .contains("no longer has a release cover handler"),
             "{error:#}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_cover_write_names_no_path() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocker = dir.path().join("Private");
+        std_fs::write(&blocker, "a file where the cover directory goes")?;
+        let error = write_cover_image(&blocker.join("cover.png"), b"image")
+            .await
+            .expect_err("the directory can't be made");
+        assert!(!format!("{error:#}").contains("Private"), "{error:#}");
         Ok(())
     }
 

@@ -120,7 +120,9 @@ impl MediaRoots {
     /// The file to open for `path`, or why it may not be served, logging a refusal. Blocks on the
     /// disk.
     pub(crate) fn resolve(&self, path: &Path) -> anyhow::Result<PathBuf> {
-        let target = regular_target(path)?;
+        let target = regular_target(path).inspect_err(|err| {
+            tracing::debug!(path = %path.display(), error = %format!("{err:#}"), "file not resolved");
+        })?;
         if self.admits(path, &target) {
             return Ok(target);
         }
@@ -129,10 +131,7 @@ impl MediaRoots {
             target = %target.display(),
             "refused a file outside the roots it may come from"
         );
-        bail!(
-            "path '{}' is outside library and cover roots",
-            path.display()
-        );
+        bail!("the file is outside library and cover roots");
     }
 
     /// [`Self::resolve`] off the async threads.
@@ -291,12 +290,10 @@ impl MediaRoots {
 
 /// The regular file `path` leads to.
 fn regular_target(path: &Path) -> anyhow::Result<PathBuf> {
-    let target = std::fs::canonicalize(path)
-        .with_context(|| format!("failed to resolve path '{}'", path.display()))?;
-    let metadata = std::fs::metadata(&target)
-        .with_context(|| format!("failed to read path '{}'", path.display()))?;
+    let target = std::fs::canonicalize(path).context("failed to resolve the file's path")?;
+    let metadata = std::fs::metadata(&target).context("failed to read the file's metadata")?;
     if !metadata.is_file() {
-        bail!("path '{}' is not a regular file", path.display());
+        bail!("the path is not a regular file");
     }
     Ok(target)
 }
@@ -407,6 +404,25 @@ mod tests {
         roots
             .resolve(path)
             .is_err_and(|err| err.to_string().contains("outside library"))
+    }
+
+    #[test]
+    fn a_refused_or_missing_file_fails_without_its_path() -> anyhow::Result<()> {
+        let layout = layout(false)?;
+        let outside = layout.outside.join("Private Artist.flac");
+        fs::write(&outside, "audio")?;
+        let directory = layout.library.join("Private Album.flac");
+        fs::create_dir_all(&directory)?;
+        let roots = layout.system();
+        for path in [
+            outside,
+            directory,
+            layout.library.join("Private Missing.flac"),
+        ] {
+            let err = roots.resolve(&path).expect_err("not served");
+            assert!(!format!("{err:#}").contains("Private"), "{err:#}");
+        }
+        Ok(())
     }
 
     #[test]
