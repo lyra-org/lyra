@@ -311,7 +311,7 @@ fn detail_to_release_response(
     let total = |index: usize| totals.get(index).copied().unwrap_or_default();
 
     Ok(ReleaseResponse {
-        available: Some(availability.release(detail.release_db_id)),
+        available: availability.release(detail.release_db_id),
         id: detail.release.id,
         title: detail.release.release_title,
         sort_title: detail.release.sort_title,

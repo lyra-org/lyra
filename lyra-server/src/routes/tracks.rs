@@ -387,7 +387,7 @@ fn track_detail_to_response(
             .collect()
     });
     TrackResponse {
-        available: Some(chains.available(&detail.track)),
+        available: chains.available(&detail.track),
         chain: chains.get(&detail.track),
         id: detail.track.id.clone(),
         title: detail.track.track_title,

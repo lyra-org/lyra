@@ -281,11 +281,10 @@ pub struct ReleaseResponse {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Whether the release can play: false when it holds tracks and none of them can, true otherwise, including for a release with no tracks; omitted for a release the caller can't see."
+            description = "Whether the release can play: false when the caller can't see it or when it holds tracks and none of them can, true otherwise, including for a release with no tracks."
         )
     )]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub available: Option<bool>,
+    pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sort_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -344,13 +343,11 @@ impl ReleaseResponse {
     /// The response for `release`, with its availability as `index` has it.
     pub(crate) fn new(release: lyra_db::Release, availability: &Availability) -> Self {
         Self {
-            available: Some(
-                release
-                    .db_id
-                    .clone()
-                    .map(DbId::from)
-                    .is_none_or(|id| availability.release(id)),
-            ),
+            available: release
+                .db_id
+                .clone()
+                .map(DbId::from)
+                .is_none_or(|id| availability.release(id)),
             id: release.id,
             title: release.release_title,
             sort_title: release.sort_title,
@@ -374,7 +371,7 @@ impl ReleaseResponse {
         Self {
             id,
             title: "unavailable".to_string(),
-            available: None,
+            available: false,
             sort_title: None,
             release_type: None,
             secondary_types: None,
@@ -435,11 +432,10 @@ pub struct TrackResponse {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Whether the track can play: false when none of its files is there; omitted for a track the caller can't see."
+            description = "Whether the track can play: false when none of its files is there or when the caller can't see the track."
         )
     )]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub available: Option<bool>,
+    pub available: bool,
     #[cfg_attr(
         feature = "docgen",
         schemars(description = "The track's chain; omitted when the track is in none.")
@@ -610,7 +606,7 @@ impl TrackChains {
 
     pub(crate) fn response(&self, track: lyra_db::Track) -> TrackResponse {
         TrackResponse {
-            available: Some(self.available(&track)),
+            available: self.available(&track),
             chain: self.get(&track),
             id: track.id,
             title: track.track_title,
@@ -634,7 +630,7 @@ impl TrackResponse {
         Self {
             id,
             title: "unavailable".to_string(),
-            available: None,
+            available: false,
             sort_title: None,
             year: None,
             disc: None,
@@ -659,11 +655,10 @@ pub struct ArtistResponse {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Whether anything the artist is credited on can play; false for an artist credited on nothing, omitted for an artist the caller can't see."
+            description = "Whether anything the artist is credited on can play; false for an artist credited on nothing or one the caller can't see."
         )
     )]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub available: Option<bool>,
+    pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sort_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -763,13 +758,11 @@ impl ArtistResponse {
     /// The response for `artist`, with its availability as `index` has it.
     pub(crate) fn new(artist: lyra_db::Artist, availability: &Availability) -> Self {
         Self {
-            available: Some(
-                artist
-                    .db_id
-                    .clone()
-                    .map(DbId::from)
-                    .is_none_or(|id| availability.artist(id)),
-            ),
+            available: artist
+                .db_id
+                .clone()
+                .map(DbId::from)
+                .is_none_or(|id| availability.artist(id)),
             id: artist.id,
             name: artist.artist_name,
             sort_name: artist.sort_name,
@@ -805,7 +798,7 @@ impl ArtistResponse {
         Self {
             id,
             name: "unavailable".to_string(),
-            available: None,
+            available: false,
             sort_name: None,
             artist_type: None,
             description: None,

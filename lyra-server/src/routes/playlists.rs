@@ -2004,11 +2004,16 @@ mod tests {
             assert_eq!(tracks[0]["track"]["id"], visible.as_str());
             assert_eq!(tracks[1]["track"]["id"], "");
             assert_eq!(tracks[1]["track"]["title"], "unavailable");
+            assert_eq!(tracks[0]["track"]["available"], true);
+            assert_eq!(tracks[1]["track"]["available"], false);
             assert!(
                 !playlist.to_string().contains(&hidden),
                 "the hidden track's id leaks: {playlist}"
             );
         }
+        let hidden_row = &read["tracks"][1];
+        assert_eq!(hidden_row["artists"][0]["available"], false);
+        assert_eq!(hidden_row["release"]["available"], false);
         Ok(())
     }
 
@@ -2314,6 +2319,7 @@ mod tests {
         assert_eq!(entries[1]["position"], 2);
         assert_eq!(entries[1]["track"]["id"], "");
         assert_eq!(entries[1]["track"]["title"], "unavailable");
+        assert_eq!(entries[1]["track"]["available"], false);
         assert_eq!(entries.as_array().map(Vec::len), Some(2));
 
         // Once every entry is gone the request adds again.
