@@ -84,13 +84,7 @@ pub(super) async fn report_progress(
 
         let queue = playbacks::queue_from_playback(&record.playback).map_err(map_playback_error)?;
         let current_track_public_id = queue.current_track_id();
-        if let Some(track_id) = request.track_id.as_deref()
-            && track_id != current_track_public_id
-        {
-            return Err(AppError::bad_request(format!(
-                "track_id {track_id} does not match queue current track {current_track_public_id}"
-            )));
-        }
+        let current_track_missing = || AppError::not_found("queue current track not found");
         let current_track_db_id = lyra_db::lookup::find_node_id_by_id(db, current_track_public_id)?
             .filter(|db_id| {
                 lyra_db::tracks::get_by_id(db, *db_id)
@@ -98,15 +92,20 @@ pub(super) async fn report_progress(
                     .flatten()
                     .is_some()
             })
-            .ok_or_else(|| {
-                AppError::not_found(format!("track not found: {current_track_public_id}"))
-            })?;
+            .ok_or_else(current_track_missing)?;
         crate::services::auth::access::require_entity_accessible(
             db,
             principal,
             current_track_db_id,
-            || AppError::not_found(format!("track not found: {current_track_public_id}")),
+            current_track_missing,
         )?;
+        if let Some(track_id) = request.track_id.as_deref()
+            && track_id != current_track_public_id
+        {
+            return Err(AppError::bad_request(format!(
+                "track_id {track_id} does not match queue current track {current_track_public_id}"
+            )));
+        }
         Ok((user_db_id, record, current_track_db_id))
     })?;
 
@@ -208,7 +207,7 @@ pub(super) async fn report_progress(
 #[cfg(feature = "docgen")]
 pub(super) fn progress_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Report playback progress").description(
-        "Reports track-scoped state against an exact queue revision of the stored queue, which may hold tracks `GET /api/me/playbacks/{id}/queue` leaves out; replace the queue with that answer first when it is `pruned`. A `play_id` other than the current track session's starts a new session and pauses the replaced one at its last reported position; a `play_id` whose session was replaced gets a `play_conflict` 409 for as long as the server keeps that session (a few minutes after it goes idle), and so does the `play_id` of a queue a plugin saved, since resuming one starts a new play; a stale `queue_revision` gets a `queue_revision_conflict` 409. A target handling handoff_queue continues the command's `play_id`, or starts a new play when it gives none, and completes the handoff by including its opaque handoff_token and connection_session_key here after applying the queue. A playback without a server-managed queue gets a `queue_unavailable` 409. A handoff_token this report can't claim gets a `handoff_refused` 409, whose `message` says why, before anything changes. A `handoff_failed` 409 comes after the report was saved, so the report may still have taken effect: moved the position, started a track session and paused the one it replaced, or recorded a listen. The server then pauses the reported play only while it is still playing as the playback's current session at the same queue revision, unchanged since the report and driven by no connection.",
+        "Reports track-scoped state against an exact queue revision of the stored queue, which may hold tracks `GET /api/me/playbacks/{id}/queue` leaves out; replace the queue with that answer first when it is `pruned`, as a stored current track that is gone or the caller can't see gets a 404, and a `track_id` other than the stored current track a 400. A `play_id` other than the current track session's starts a new session and pauses the replaced one at its last reported position; a `play_id` whose session was replaced gets a `play_conflict` 409 for as long as the server keeps that session (a few minutes after it goes idle), and so does the `play_id` of a queue a plugin saved, since resuming one starts a new play; a stale `queue_revision` gets a `queue_revision_conflict` 409. A target handling handoff_queue continues the command's `play_id`, or starts a new play when it gives none, and completes the handoff by including its opaque handoff_token and connection_session_key here after applying the queue. A playback without a server-managed queue gets a `queue_unavailable` 409. A handoff_token this report can't claim gets a `handoff_refused` 409, whose `message` says why, before anything changes. A `handoff_failed` 409 comes after the report was saved, so the report may still have taken effect: moved the position, started a track session and paused the one it replaced, or recorded a listen. The server then pauses the reported play only while it is still playing as the playback's current session at the same queue revision, unchanged since the report and driven by no connection.",
     )
     .response::<409, Json<PlaybackProgressConflict>>()
 }

@@ -933,14 +933,14 @@ async fn replacing_a_pruned_queue_lets_progress_follow_it() -> anyhow::Result<()
     );
     assert_eq!(pruned.position_ms, 0);
 
-    let progress = |queue_revision, play_id: &str| {
+    let progress = |queue_revision, play_id: &str, track_id: Option<String>| {
         report_progress(
             headers.clone(),
             Path(created.id.clone()),
             Json(PlaybackProgressRequest {
                 play_id: play_id.to_string(),
                 queue_revision,
-                track_id: Some(second_track_id.clone()),
+                track_id,
                 position_ms: Some(500),
                 duration_ms: Some(90_000),
                 state: Some(PlaybackState::Playing),
@@ -951,11 +951,19 @@ async fn replacing_a_pruned_queue_lets_progress_follow_it() -> anyhow::Result<()
             }),
         )
     };
-    let refused = match progress(1, NEXT_TEST_PLAY_ID).await {
-        Ok(_) => panic!("progress goes by the stored queue, whose current track is hidden"),
-        Err(error) => error.into_response().status(),
-    };
-    assert_eq!(refused, StatusCode::BAD_REQUEST);
+    for track_id in [Some(second_track_id.clone()), None] {
+        let refused = match progress(1, NEXT_TEST_PLAY_ID, track_id).await {
+            Ok(_) => panic!("progress goes by the stored queue, whose current track is hidden"),
+            Err(error) => error.into_response(),
+        };
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(refused.into_body(), 64 * 1024).await?;
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            !body.contains(&fixture.first_track_id),
+            "the hidden current track's id leaks: {body}"
+        );
+    }
 
     let Json(replaced) = replace_queue(
         headers.clone(),
@@ -974,9 +982,13 @@ async fn replacing_a_pruned_queue_lets_progress_follow_it() -> anyhow::Result<()
     assert!(!stored.pruned);
     assert_eq!(stored.snapshot, pruned.snapshot);
 
-    let Json(progressed) = progress(replaced.revision, NEXT_TEST_PLAY_ID)
-        .await
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let Json(progressed) = progress(
+        replaced.revision,
+        NEXT_TEST_PLAY_ID,
+        Some(second_track_id.clone()),
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     assert_eq!(progressed.queue_revision, Some(2));
     assert_eq!(
         progressed.current.as_ref().unwrap().track_id,
