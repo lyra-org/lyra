@@ -212,6 +212,12 @@ struct PlaylistResponse {
 #[derive(Serialize)]
 struct PlaylistTrackResponse {
     entry_id: String,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "The entry's track. For a track the caller can't see, a placeholder titled `unavailable` with an empty `id`, and placeholders for its `artists` and `release` when they are included."
+        )
+    )]
     track: TrackResponse,
     #[serde(skip_serializing_if = "Option::is_none")]
     artists: Option<Vec<ArtistResponse>>,
@@ -644,7 +650,7 @@ fn build_track_response(
     if !crate::services::auth::access::entity_accessible(db, principal, track_db_id)? {
         return Ok(PlaylistTrackResponse {
             entry_id,
-            track: TrackResponse::unavailable(track.id),
+            track: TrackResponse::unavailable(String::new()),
             artists: inc
                 .artists
                 .then(|| vec![ArtistResponse::unavailable(String::new())]),
@@ -1945,6 +1951,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn another_users_public_playlist_hides_the_ids_of_tracks_the_viewer_cannot_see()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let world = RequestWorld::new().await?;
+        let theirs = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let theirs = seed_playlist(db, world.other, "Theirs")?;
+                let mut public = lyra_db::playlists::get_by_id(db, theirs)?.expect("playlist");
+                public.is_public = Some(true);
+                lyra_db::playlists::update(db, &public)?;
+                lyra_db::playlists::add_tracks(
+                    db,
+                    theirs,
+                    &[world.visible[0], world.hidden],
+                    None,
+                )?;
+                Ok(theirs)
+            })
+            .await?;
+        let [theirs, visible, hidden] = [
+            world.public_id(theirs).await?,
+            world.public_id(world.visible[0]).await?,
+            world.public_id(world.hidden).await?,
+        ];
+
+        let (status, read) = world
+            .send(
+                "GET",
+                &format!("/{theirs}?inc=tracks,artists,releases"),
+                serde_json::Value::Null,
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, listed) = world
+            .send("GET", "/?inc=tracks", serde_json::Value::Null)
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let listed = listed["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|item| item["id"] == theirs.as_str())
+            .cloned()
+            .ok_or_else(|| anyhow!("playlist not listed: {listed}"))?;
+
+        for playlist in [&read, &listed] {
+            let tracks = &playlist["tracks"];
+            assert_eq!(entry_ids_of(tracks).len(), 2);
+            assert!(entry_ids_of(tracks).iter().all(|id| !id.is_empty()));
+            assert_eq!(tracks[0]["track"]["id"], visible.as_str());
+            assert_eq!(tracks[1]["track"]["id"], "");
+            assert_eq!(tracks[1]["track"]["title"], "unavailable");
+            assert!(
+                !playlist.to_string().contains(&hidden),
+                "the hidden track's id leaks: {playlist}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn check_lists_the_callers_own_playlists_holding_each_track() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
         let world = RequestWorld::new().await?;
@@ -2244,7 +2312,7 @@ mod tests {
         renumbered["position"] = 1.into();
         assert_eq!(entries[0], renumbered);
         assert_eq!(entries[1]["position"], 2);
-        assert_eq!(entries[1]["track"]["id"], fading_id);
+        assert_eq!(entries[1]["track"]["id"], "");
         assert_eq!(entries[1]["track"]["title"], "unavailable");
         assert_eq!(entries.as_array().map(Vec::len), Some(2));
 
