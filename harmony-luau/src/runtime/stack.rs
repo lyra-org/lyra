@@ -431,13 +431,15 @@ impl<'a> Stack<'a> {
     }
 
     /// Loads a chunk whose environment holds `globals`, and reads and writes every other global
-    /// in the table `scope`.
+    /// in the table `scope`. With `fast_calls`, the chunk runs Luau's built-in functions without
+    /// looking them up, which takes every library of theirs open and no way to replace them.
     pub(super) fn load_with_globals(
         &mut self,
         chunk_name: &CStr,
         bytecode: &[u8],
         globals: &[(&str, &Value)],
         scope: &RegistryRef,
+        fast_calls: bool,
     ) -> Result<()> {
         // Luau gives a loaded chunk the environment of the state loading it.
         let loader = self.push_new_thread()?;
@@ -456,10 +458,17 @@ impl<'a> Stack<'a> {
         }
         loader.set_readonly(StackIndex::TOP, true)?;
         loader.set_metatable(StackIndex::relative(-2))?;
+        loader.set_readonly(StackIndex::TOP, true)?;
         loader.own(1);
         // SAFETY: a live state, with the environment table on top.
         unsafe { sys::lua_replace(loader.raw(), sys::LUA_GLOBALSINDEX) };
         loader.load(chunk_name, bytecode)?;
+        // After loading, which would otherwise keep the value each global has now: chunks of a
+        // scope see each other's writes.
+        // SAFETY: a live state, whose globals are the environment table.
+        unsafe {
+            sys::lua_setsafeenv(loader.raw(), sys::LUA_GLOBALSINDEX, c_int::from(fast_calls));
+        }
         loader.own(1);
         // SAFETY: both are live threads of one VM, and the chunk is on top of the loader.
         unsafe { gateway::xmove(loader.raw(), self.raw(), 1) }

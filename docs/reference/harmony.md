@@ -8,7 +8,9 @@ shape of the modules plugins see, follow [the plugin API conventions](../plugin-
 ## The VM
 
 - All plugins share one `Vm`, with a memory limit of 256 MiB by default. Each plugin's chunks get
-  their own global scope, which reads through to the shared globals and keeps the plugin's writes.
+  their own global scope, which reads through to the shared globals and keeps the plugin's writes. A
+  write to the name of a shared global, such as `print` or `string`, or to one the chunk was
+  given, such as `require`, fails.
 - `Vm` is `Rc`-based and not `Send`, as are its handles. The server's VM lives on the
   `lyra-plugin-executor` thread, and everything else reaches it through the executor's queue.
   `InterruptSignal` is what crosses threads to stop running code.
@@ -42,6 +44,11 @@ shape of the modules plugins see, follow [the plugin API conventions](../plugin-
 - Plugins get the base library, `coroutine`, `table`, `string`, `math`, `bit32`, `buffer`, `utf8` and
   a restricted `os` with `time`, `clock` and `date`. The standard Luau type checker also recognizes
   `vector`. Harmony leaves it closed because its Rust bindings cannot represent vector values.
+- Chunks loaded with globals into a sandboxed VM get a safe environment: Luau runs built-in
+  functions such as `string.byte` there without looking them up. It doesn't check that their
+  library is open either, so `Vm::sandbox` allows this only when `FAST_CALLED_GLOBALS` are all
+  there, and the compiler is told that `vector` changes, which keeps it out of fast calls. When
+  upgrading Luau, check `Compiler/src/Builtins.cpp` for libraries new to either list.
 - Every thread that runs plugin code needs `Thread::sandbox`.
 - `open_standard_libraries` removes `getfenv` and `setfenv`, which would reach any function's
   globals, including its `require`.

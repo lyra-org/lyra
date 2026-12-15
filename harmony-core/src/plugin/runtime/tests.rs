@@ -936,7 +936,7 @@ fn a_plugin_cannot_change_the_globals_or_libraries_another_plugin_sees() -> anyh
                 r#"
                     local tasks = require('@test/tasks')
                     written = "first"
-                    print = nil
+                    tasks.record(tostring(pcall(function() print = nil end)))
                     tasks.record(tostring(pcall(function() string.upper = string.lower end)))
                     tasks.record(tostring(pcall(function() _G.written = "first" end)))
                     return {}
@@ -959,7 +959,7 @@ fn a_plugin_cannot_change_the_globals_or_libraries_another_plugin_sees() -> anyh
     assert!(runtime.exec_all().is_empty());
     assert_eq!(
         *recorded.lock().expect("recorded mutex poisoned"),
-        ["false", "false", "nil", "function", "A"]
+        ["false", "false", "false", "nil", "function", "A"]
     );
     Ok(())
 }

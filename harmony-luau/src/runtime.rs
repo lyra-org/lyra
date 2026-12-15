@@ -324,6 +324,11 @@ struct SourcePosition {
 /// function.
 const CALLER_SEARCH_LEVELS: c_int = 8;
 
+/// The globals holding what Luau's fast calls run, the base library by one of its functions, but
+/// for `vector`, which [`state::compile`] keeps out of them.
+const FAST_CALLED_GLOBALS: [&[u8]; 6] =
+    [b"type", b"table", b"string", b"math", b"bit32", b"buffer"];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StandardLibraries {
     pub base: bool,
@@ -394,6 +399,8 @@ struct VmInner {
     native_calls: RefCell<Vec<NonNull<sys::lua_State>>>,
     /// How many host future polls are running, outside any Luau call.
     host_polls: Cell<usize>,
+    /// Whether the shared globals are frozen with every library Luau's fast calls run open.
+    fast_calls: Cell<bool>,
     started_at: Instant,
 }
 
@@ -413,6 +420,7 @@ impl Vm {
                 stacks: stack::LiveStacks::default(),
                 native_calls: RefCell::default(),
                 host_polls: Cell::default(),
+                fast_calls: Cell::default(),
                 started_at: Instant::now(),
             }),
         };
@@ -546,8 +554,23 @@ impl Vm {
         Ok(())
     }
 
+    /// Freezes the shared globals and libraries. Chunks [`Vm::load_chunk_with_globals`] loads from
+    /// then on call the built-in functions fast, when all the libraries those are in are open.
     pub fn sandbox(&self) -> Result<()> {
-        Stack::main(self).sandbox_globals()
+        Stack::main(self).sandbox_globals()?;
+        let mut open = true;
+        for name in FAST_CALLED_GLOBALS {
+            open &= self.has_shared_global(name)?;
+        }
+        self.inner.fast_calls.set(open);
+        Ok(())
+    }
+
+    fn has_shared_global(&self, name: &[u8]) -> Result<bool> {
+        let mut stack = Stack::main(self);
+        stack.push_globals()?;
+        stack.raw_get_field(StackIndex::TOP, name)?;
+        Ok(stack.type_at(StackIndex::TOP) != sys::LUA_TNIL)
     }
 
     pub fn load_chunk(&self, chunk: &Chunk) -> Result<Function> {
@@ -562,13 +585,34 @@ impl Vm {
     }
 
     /// A table for [`Vm::load_chunk_with_globals`] that reads through to the
-    /// shared globals and keeps the writes of the chunks loaded with it.
+    /// shared globals and keeps the writes of the chunks loaded with it. A
+    /// write to the name of a shared global fails: fast calls never look the
+    /// name up, so some code would miss the replacement.
     pub fn create_global_scope(&self) -> Result<Table> {
+        let write = self.create_function(
+            ChunkOrigin::default(),
+            Arc::new(|mut frame| {
+                let scope: Table = frame.args.read()?;
+                let name: Value = frame.args.read()?;
+                let value: Value = frame.args.read()?;
+                if let Value::String(name) = &name
+                    && frame.vm.has_shared_global(name)?
+                {
+                    return Err(Error::Runtime(format!(
+                        "the global '{}' is built in and can't be replaced",
+                        String::from_utf8_lossy(name)
+                    )));
+                }
+                scope.set_key(name, value)
+            }),
+        )?;
         let mut stack = Stack::main(self);
         stack.create_table(0, 0)?;
-        stack.create_table(0, 1)?;
+        stack.create_table(0, 2)?;
         stack.push_globals()?;
         stack.raw_set_field(StackIndex::relative(-2), b"__index")?;
+        stack.push_ref(&write.reference)?;
+        stack.raw_set_field(StackIndex::relative(-2), b"__newindex")?;
         stack.set_readonly(StackIndex::TOP, true)?;
         stack.set_metatable(StackIndex::relative(-2))?;
         Ok(Table {
@@ -579,7 +623,7 @@ impl Vm {
     /// Loads `chunk` with an environment of its own holding `globals`. Every
     /// other global is read from and written to `scope`, so chunks sharing a
     /// scope share their globals. Functions the chunk creates share its
-    /// environment.
+    /// environment, whose `globals` they can't replace.
     pub fn load_chunk_with_globals(
         &self,
         chunk: &Chunk,
@@ -593,6 +637,7 @@ impl Vm {
             bytecode.as_bytes(),
             globals,
             &scope.reference,
+            self.inner.fast_calls.get(),
         )?;
         self.record_chunk_origin(chunk);
         Ok(Function {
@@ -4511,6 +4556,93 @@ mod tests {
             )?,
             vec![Value::Nil, Value::Nil]
         );
+        Ok(())
+    }
+
+    fn sandboxed_vm(libraries: StandardLibraries) -> Result<Vm> {
+        let vm = Vm::new()?;
+        vm.open_standard_libraries(libraries)?;
+        vm.sandbox()?;
+        Ok(vm)
+    }
+
+    fn call_in_scope(vm: &Vm, scope: &Table, source: &str) -> Result<Vec<Value>> {
+        vm.load_chunk_with_globals(
+            &Chunk::new(Arc::<[u8]>::from(source.as_bytes()), ChunkOrigin::default()),
+            &[("own", &Value::Number(7.0))],
+            scope,
+        )?
+        .call(&[])
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "requires Luau C VM")]
+    fn chunks_cannot_replace_the_globals_they_are_given() -> Result<()> {
+        let vm = sandboxed_vm(StandardLibraries::all_supported())?;
+        let scope = vm.create_global_scope()?;
+        for source in ["string = {}", "type = nil", "own = 1"] {
+            assert!(
+                matches!(call_in_scope(&vm, &scope, source), Err(Error::Runtime(_))),
+                "{source}"
+            );
+        }
+        call_in_scope(&vm, &scope, "written = 1 written = nil written = 2")?;
+        assert_eq!(
+            call_in_scope(&vm, &scope, "return written, own, type(string.sub)")?,
+            [
+                Value::Number(2.0),
+                Value::Number(7.0),
+                Value::String(b"function".to_vec())
+            ]
+        );
+        assert_eq!(stack_top(&vm), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "requires Luau C VM")]
+    fn sandboxed_chunks_call_built_in_functions_fast() -> Result<()> {
+        let vm = sandboxed_vm(StandardLibraries::all_supported())?;
+        let scope = vm.create_global_scope()?;
+        let signal = InterruptSignal::new();
+        signal.raise();
+        // Luau checks for an interrupt where a chunk calls a function and where it returns, and a
+        // fast call is neither.
+        for (source, reached) in [("fast = math.abs(-1)", true), ("slow = os.clock()", false)] {
+            let interrupted = vm.interrupt_after_or_on(Duration::from_secs(600), Some(&signal));
+            call_in_scope(&vm, &scope, source).expect_err("the raised signal stops the chunk");
+            drop(interrupted);
+            let name = source.split(' ').next().expect("an assigned name");
+            let written = call_in_scope(&vm, &scope, &format!("return {name} ~= nil"))?;
+            assert_eq!(written, [Value::Boolean(reached)], "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "requires Luau C VM")]
+    fn a_closed_library_stays_closed_to_sandboxed_chunks() -> Result<()> {
+        let vm = sandboxed_vm(StandardLibraries::all_supported())?;
+        let scope = vm.create_global_scope()?;
+        for source in [
+            "return vector.create(1, 2, 3)",
+            "local create = vector.create return create(1, 2, 3)",
+        ] {
+            assert!(
+                matches!(call_in_scope(&vm, &scope, source), Err(Error::Runtime(_))),
+                "{source}"
+            );
+        }
+
+        let vm = sandboxed_vm(StandardLibraries {
+            math: false,
+            ..StandardLibraries::all_supported()
+        })?;
+        let scope = vm.create_global_scope()?;
+        assert!(matches!(
+            call_in_scope(&vm, &scope, "return math.abs(-1)"),
+            Err(Error::Runtime(_))
+        ));
         Ok(())
     }
 

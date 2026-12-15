@@ -277,16 +277,19 @@ pub(super) fn compile(source: &[u8], options: CompileOptions) -> Result<Compiled
 }
 
 fn compile_here(source: &[u8], options: CompileOptions) -> Result<CompiledBytecode> {
+    // Harmony opens no `vector` library, and a fast call would make vectors without it. The
+    // compiler makes none for a global it takes to change.
+    let mutable_globals = [c"vector".as_ptr(), ptr::null()];
     let mut compile_options = sys::lua_CompileOptions {
         optimizationLevel: options.optimization_level,
         debugLevel: options.debug_level,
         typeInfoLevel: options.type_info_level,
-        mutableGlobals: ptr::null(),
+        mutableGlobals: mutable_globals.as_ptr(),
         disabledBuiltins: ptr::null(),
     };
     let mut len = 0usize;
-    // SAFETY: `source` is `source.len()` readable bytes, and the options and length outlive the
-    // call.
+    // SAFETY: `source` is `source.len()` readable bytes, and the options, the names they
+    // point to and the length outlive the call.
     let ptr = unsafe {
         sys::luau_compile(
             source.as_ptr().cast(),
