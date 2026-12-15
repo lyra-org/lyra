@@ -5,9 +5,11 @@ local first_guid, second_guid = item_ids.encode(first) :: string, item_ids.encod
 
 -- A Lyra id and its GUID convert both ways.
 assert(#first_guid == 32 and string.match(first_guid, "^[0-9a-f]+$"), first_guid)
+assert(second_guid == "000420c41461c824a2cc34e3d047dfbf", "clients keep the GUIDs they were given")
 assert(item_ids.decode(first_guid) == first and item_ids.decode(second_guid) == second)
 assert(item_ids.encode("short") == nil and item_ids.encode(nil) == nil)
 assert(item_ids.encode(string.rep("!", 21)) == nil, "a character outside the alphabet")
+assert(item_ids.encode(`!{string.rep("a", 20)}`) == nil and item_ids.encode(`{string.rep("a", 20)}!`) == nil)
 
 -- A GUID is read dashed or not, in either case, and written one way.
 local dashed = string.format(

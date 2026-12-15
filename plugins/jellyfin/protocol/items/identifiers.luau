@@ -14,12 +14,22 @@ local NANOID_ALPHABET = "_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ
 local NANOID_LENGTH = 21
 local GUID_HEX_LENGTH = 32
 
-local nanoid_char_to_index: { [number]: number } = {}
 local nanoid_index_to_byte: { [number]: number } = {}
 for i = 1, 64 do
 	local byte = string.byte(NANOID_ALPHABET, i)
-	nanoid_char_to_index[byte] = i - 1
 	nanoid_index_to_byte[i - 1] = byte
+end
+
+-- The hex digits of an id's first character, which the two zero bits make two, and of each pair of
+-- characters after it, whose 12 bits make three. Listings encode ids by the thousand.
+local first_to_hex: { [string]: string? } = {}
+local pair_to_hex: { [string]: string? } = {}
+for i = 1, 64 do
+	local first = string.sub(NANOID_ALPHABET, i, i)
+	first_to_hex[first] = string.format("%02x", i - 1)
+	for j = 1, 64 do
+		pair_to_hex[first .. string.sub(NANOID_ALPHABET, j, j)] = string.format("%03x", (i - 1) * 64 + j - 1)
+	end
 end
 
 local HEX_ENCODE = "0123456789abcdef"
@@ -36,25 +46,18 @@ local function nanoid_to_hex(nanoid: string): string?
 		return nil
 	end
 
-	local hex_parts: { string } = {}
-	local acc = 0
-	local bits = 2
-
-	for i = 1, NANOID_LENGTH do
-		local index = nanoid_char_to_index[string.byte(nanoid, i)]
-		if index == nil then
+	local hex = first_to_hex[string.sub(nanoid, 1, 1)]
+	if hex == nil then
+		return nil
+	end
+	for i = 2, NANOID_LENGTH, 2 do
+		local digits = pair_to_hex[string.sub(nanoid, i, i + 1)]
+		if digits == nil then
 			return nil
 		end
-		acc = bit32.bor(bit32.lshift(acc, 6), index)
-		bits += 6
-		while bits >= 4 do
-			bits -= 4
-			local nibble = bit32.band(bit32.rshift(acc, bits), 0xF)
-			table.insert(hex_parts, string.sub(HEX_ENCODE, nibble + 1, nibble + 1))
-		end
+		hex ..= digits
 	end
-
-	return table.concat(hex_parts)
+	return hex
 end
 
 local function hex_to_nanoid(hex: string): string?
