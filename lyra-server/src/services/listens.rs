@@ -459,7 +459,6 @@ pub(crate) fn stats(
             None => {}
         }
     }
-    // One context, so the kinds share one read of the viewer's totals.
     let cx = Context::with(catalog::index::snapshot(db)?, db, viewer);
     let mut stats = match unique_track_id_pairs {
         Some(pairs) => merged_track_stats(&cx, tracks, pairs)?,
@@ -499,7 +498,6 @@ fn merged_track_stats(
     unique_track_id_pairs: &HashSet<(String, String)>,
 ) -> Result<HashMap<DbId, ListenStats>, CatalogError> {
     let (db, viewer) = (cx.db, cx.viewer);
-    let totals = cx.listen_totals("listen stats")?;
     let mut merged_by_track = Vec::with_capacity(tracks.len());
     for track in tracks {
         let mut merged = Vec::new();
@@ -514,10 +512,16 @@ fn merged_track_stats(
         }
         merged_by_track.push((track, merged));
     }
+    let totals = cx.listen_totals(
+        merged_by_track
+            .iter()
+            .flat_map(|(_, merged)| merged.iter().copied()),
+        "listen stats",
+    )?;
     Ok(merged_by_track
         .into_iter()
         .filter_map(|(track, merged)| {
-            let stats = ListenStats::over(merged.iter().filter_map(|id| totals.get(id)).copied());
+            let stats = ListenStats::over(merged.iter().filter_map(|id| totals.get(*id)));
             (stats.count > 0).then_some((track, stats))
         })
         .collect())

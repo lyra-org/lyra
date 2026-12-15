@@ -554,12 +554,13 @@ pub(crate) fn track_totals(
 ) -> Result<std::collections::HashMap<u32, TrackTotals>, CatalogError> {
     let index = &cx.index;
     let listens = if listens {
-        cx.listen_totals("listen sort keys")?
+        let tracks = tracks_by_owner
             .iter()
-            .filter_map(|(track, total)| Some((index.tracks.slot(*track)?, *total)))
-            .collect()
+            .flat_map(|(_, tracks)| tracks)
+            .map(|track| index.tracks.id(*track));
+        Some(cx.listen_totals(tracks, "listen sort keys")?)
     } else {
-        std::collections::HashMap::new()
+        None
     };
     Ok(tracks_by_owner
         .iter()
@@ -573,7 +574,10 @@ pub(crate) fn track_totals(
                 if duration != index::MISSING {
                     totals.total_duration = totals.total_duration.saturating_add(duration);
                 }
-                if let Some(total) = listens.get(track) {
+                if let Some(total) = listens
+                    .as_ref()
+                    .and_then(|listens| listens.get(index.tracks.id(*track)))
+                {
                     totals.listen_count = totals.listen_count.saturating_add(total.count);
                     totals.last_played_at =
                         totals.last_played_at.max(Some(total.last_played_at_ms));

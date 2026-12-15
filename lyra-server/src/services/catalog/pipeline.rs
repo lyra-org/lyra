@@ -9,23 +9,22 @@
 use lyra_db::DbAccess;
 
 use std::{
+    cell::RefCell,
     cmp::Ordering,
     collections::{
         BTreeSet,
         HashMap,
         HashSet,
     },
-    sync::{
-        Arc,
-        OnceLock,
-    },
+    rc::Rc,
+    sync::Arc,
 };
 
 use agdb::DbId;
 
 use lyra_db::{
     favorites::FavoriteKind,
-    listens::ListenTotal,
+    listens::ListenTotals,
     ratings::{
         RatingBounds,
         RatingFilter,
@@ -222,21 +221,26 @@ pub(crate) struct Context<'a> {
     pub(crate) db: &'a dyn lyra_db::DbAccess,
     pub(crate) viewer: &'a Viewer,
     pub(crate) scope: Arc<Scope>,
-    listen_totals: OnceLock<HashMap<DbId, ListenTotal>>,
+    listen_totals: RefCell<Option<Rc<ListenTotals>>>,
 }
 
 impl<'a> Context<'a> {
-    /// The viewer's listens by track, read once however many keys and kinds count them.
+    /// The viewer's listens to `tracks`, read once for the keys that count the same tracks.
     pub(crate) fn listen_totals(
         &self,
+        tracks: impl Iterator<Item = DbId> + Clone,
         needed_by: &str,
-    ) -> Result<&HashMap<DbId, ListenTotal>, CatalogError> {
-        if let Some(totals) = self.listen_totals.get() {
-            return Ok(totals);
-        }
+    ) -> Result<Rc<ListenTotals>, CatalogError> {
         let user = self.viewer.user_db_id(needed_by)?;
-        let totals = lyra_db::listens::totals(&self.db, user)?;
-        Ok(self.listen_totals.get_or_init(|| totals))
+        let mut latest = self.listen_totals.borrow_mut();
+        if let Some(totals) = latest.as_ref()
+            && totals.covers(tracks.clone())
+        {
+            return Ok(Rc::clone(totals));
+        }
+        let totals = Rc::new(lyra_db::listens::totals_of(&self.db, user, tracks)?);
+        *latest = Some(Rc::clone(&totals));
+        Ok(totals)
     }
 
     /// The links between kinds, as far as the viewer can see them.
@@ -323,7 +327,7 @@ impl<'a> Context<'a> {
             db,
             viewer,
             scope,
-            listen_totals: OnceLock::new(),
+            listen_totals: RefCell::default(),
         }
     }
 }

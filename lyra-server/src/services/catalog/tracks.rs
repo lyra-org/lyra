@@ -400,16 +400,16 @@ impl Catalog for Tracks {
                 linked(&|| least_over_releases(&|release| artist_name(links.release_lead(release))))
             }
             TrackKey::ListenCount | TrackKey::LastPlayedAt => {
-                let listens = cx
-                    .listen_totals("listen sort keys")?
-                    .iter()
-                    .filter_map(|(track, total)| Some((tracks.slot(*track)?, *total)))
-                    .collect::<HashMap<_, _>>();
-                Column::computed(tracks.len(), slots, |slot| match key {
-                    TrackKey::ListenCount => {
-                        Some(listens.get(&slot).map_or(0, |total| total.count))
+                let listens = cx.listen_totals(
+                    slots.iter().map(|slot| tracks.id(*slot)),
+                    "listen sort keys",
+                )?;
+                Column::computed(tracks.len(), slots, |slot| {
+                    let total = listens.get(tracks.id(slot));
+                    match key {
+                        TrackKey::ListenCount => Some(total.map_or(0, |total| total.count)),
+                        _ => total.map(|total| total.last_played_at_ms),
                     }
-                    _ => listens.get(&slot).map(|total| total.last_played_at_ms),
                 })
             }
             TrackKey::Rating => ratings_column(cx, tracks, slots, false)?,

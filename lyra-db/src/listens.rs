@@ -48,6 +48,30 @@ pub struct ListenTotal {
     pub last_played_at_ms: u64,
 }
 
+/// A user's totals as [`totals_of`] read them: those of the tracks asked for, or of every track.
+#[derive(Debug, Default)]
+pub struct ListenTotals {
+    by_track: HashMap<DbId, ListenTotal>,
+    /// The tracks asked for, or `None` when every total was read.
+    tracks: Option<HashSet<DbId>>,
+}
+
+impl ListenTotals {
+    /// The total of a track this [`covers`](Self::covers), if the user listened to it.
+    pub fn get(&self, track_db_id: DbId) -> Option<ListenTotal> {
+        debug_assert!(self.covers([track_db_id]));
+        self.by_track.get(&track_db_id).copied()
+    }
+
+    /// Whether the read looked at all of `track_db_ids`.
+    pub fn covers(&self, track_db_ids: impl IntoIterator<Item = DbId>) -> bool {
+        match &self.tracks {
+            Some(tracks) => track_db_ids.into_iter().all(|id| tracks.contains(&id)),
+            None => true,
+        }
+    }
+}
+
 /// Inserts the user's listen of the track and counts it in the user's totals; the caller owns
 /// the transaction, and whatever else a listen updates.
 pub fn insert(
@@ -117,9 +141,80 @@ pub fn set_played_ms(
 
 /// The user's totals for every track they listened to.
 pub fn totals(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<HashMap<DbId, ListenTotal>> {
+    match totals_node(db, user_db_id)? {
+        Some(node) => every_total(db, node),
+        None => Ok(HashMap::new()),
+    }
+}
+
+/// The user's totals for `track_db_ids`, read from whichever side of the totals' edges has fewer
+/// to go through: the tracks', or the user's, which has one for every track they listened to.
+pub fn totals_of(
+    db: &impl DbAccess,
+    user_db_id: DbId,
+    track_db_ids: impl IntoIterator<Item = DbId>,
+) -> anyhow::Result<ListenTotals> {
     let Some(node) = totals_node(db, user_db_id)? else {
-        return Ok(HashMap::new());
+        return Ok(ListenTotals::default());
     };
+    match fewer_tracks(db, node, track_db_ids)? {
+        Some(tracks) => Ok(ListenTotals {
+            by_track: totals_by_track(db, node, &tracks)?,
+            tracks: Some(tracks),
+        }),
+        None => Ok(ListenTotals {
+            by_track: every_total(db, node)?,
+            tracks: None,
+        }),
+    }
+}
+
+/// What reading one of a totals node's edges with its values costs, in inbound edges of a track
+/// gone through.
+const TOTAL_READ_COST: u64 = 6;
+/// What looking at one track costs before any of its inbound edges, in the same unit.
+const TRACK_READ_COST: u64 = 50;
+
+/// The distinct `track_db_ids`, if going through their inbound edges costs less than reading
+/// every total of `node`.
+fn fewer_tracks(
+    db: &impl DbAccess,
+    node: DbId,
+    track_db_ids: impl IntoIterator<Item = DbId>,
+) -> anyhow::Result<Option<HashSet<DbId>>> {
+    let edges = |ids: &[DbId]| -> anyhow::Result<u64> {
+        Ok(super::graph::edge_count_map(db, ids)?.values().sum())
+    };
+    let every_total = edges(&[node])?.saturating_mul(TOTAL_READ_COST);
+    let mut tracks = HashSet::new();
+    let mut cost = 0;
+    for track in track_db_ids {
+        if tracks.insert(track) {
+            cost += TRACK_READ_COST;
+            if cost >= every_total {
+                return Ok(None);
+            }
+        }
+    }
+    cost += edges(&tracks.iter().copied().collect::<Vec<_>>())?;
+    Ok((cost < every_total).then_some(tracks))
+}
+
+fn totals_by_track(
+    db: &impl DbAccess,
+    node: DbId,
+    tracks: &HashSet<DbId>,
+) -> anyhow::Result<HashMap<DbId, ListenTotal>> {
+    let mut by_track = HashMap::new();
+    for &track in tracks {
+        if let Some(edge) = total_edge(db, node, track)? {
+            by_track.insert(track, read_total(db, edge)?);
+        }
+    }
+    Ok(by_track)
+}
+
+fn every_total(db: &impl DbAccess, node: DbId) -> anyhow::Result<HashMap<DbId, ListenTotal>> {
     db.exec(
         QueryBuilder::select()
             .search()
@@ -606,6 +701,70 @@ mod tests {
 
         assert!(totals(&db, user).is_err());
         assert!(total(&db, user, track).is_err());
+        assert!(totals_by_track(&db, node, &HashSet::from([track])).is_err());
+        assert!(totals_of(&db, user, [track]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn totals_read_by_track_and_by_user_agree() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let user = insert_user(&mut db, "listener")?;
+        let other_user = insert_user(&mut db, "other")?;
+        let silent = insert_user(&mut db, "silent")?;
+        let mut played = Vec::new();
+        for at in 0..60 {
+            let track = insert_track(&mut db, &format!("Track {at}"))?;
+            insert_listen(&mut db, user, track, at)?;
+            played.push(track);
+        }
+        insert_listen(&mut db, user, played[0], 500)?;
+        insert_listen(&mut db, other_user, played[0], 9_000)?;
+        let unplayed = insert_track(&mut db, "Unplayed")?;
+        insert_listen(&mut db, other_user, unplayed, 9_000)?;
+
+        let few = [played[0], played[1], unplayed, played[1]];
+        let read = totals_of(&db, user, few)?;
+        assert!(read.covers(few));
+        assert!(!read.covers([played[2]]), "only the few were looked at");
+        assert_eq!(read.get(played[0]), Some(of(2, 500)));
+        assert_eq!(read.get(played[1]), Some(of(1, 1)));
+        assert_eq!(read.get(unplayed), None);
+
+        let every = totals_of(&db, user, played.iter().copied())?;
+        assert!(every.covers([played[2], unplayed]), "every total was read");
+        assert_eq!(every.by_track, totals(&db, user)?);
+        for track in few {
+            assert_eq!(every.get(track), read.get(track));
+        }
+
+        let none = totals_of(&db, silent, few)?;
+        assert!(none.covers(few));
+        assert_eq!(none.get(played[0]), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_track_with_many_listens_is_read_from_the_users_side() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let user = insert_user(&mut db, "listener")?;
+        let quiet = insert_track(&mut db, "Quiet")?;
+        let busy = insert_track(&mut db, "Busy")?;
+        for track in [quiet, busy] {
+            insert_listen(&mut db, user, track, 1_000)?;
+        }
+        for at in 0..18 {
+            let track = insert_track(&mut db, &format!("Track {at}"))?;
+            insert_listen(&mut db, user, track, at)?;
+        }
+        for at in 0..100 {
+            insert_listen(&mut db, user, busy, at)?;
+        }
+
+        assert!(!totals_of(&db, user, [quiet])?.covers([busy]));
+        let read = totals_of(&db, user, [busy])?;
+        assert!(read.covers([quiet]));
+        assert_eq!(read.get(busy), Some(of(101, 1_000)));
         Ok(())
     }
 
