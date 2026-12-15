@@ -1,0 +1,102 @@
+run_as = "listener"
+
+# "Album" by Amy holds Song and Other, "Second" by Bob holds Third. The listener favorited Song,
+# Second, Amy and the playlist "Mix"; the other user favorited the rest.
+
+[[users]]
+key = "listener"
+
+[[users]]
+key = "other"
+
+[[libraries]]
+key = "music"
+name = "Music"
+users = ["listener", "other"]
+
+[[artists]]
+key = "amy"
+name = "Amy"
+
+[[artists]]
+key = "bob"
+name = "Bob"
+
+[[releases]]
+key = "album"
+title = "Album"
+library = "music"
+artists = ["amy"]
+
+[[releases]]
+key = "second"
+title = "Second"
+library = "music"
+artists = ["bob"]
+
+[[tracks]]
+key = "song"
+title = "Song"
+release = "album"
+artists = ["amy"]
+
+[[tracks]]
+key = "plain"
+title = "Other"
+release = "album"
+artists = ["amy"]
+
+[[tracks]]
+key = "third"
+title = "Third"
+release = "second"
+artists = ["bob"]
+
+[[playlists]]
+key = "mix"
+owner = "listener"
+name = "Mix"
+tracks = ["song"]
+
+[[playlists]]
+key = "rest"
+owner = "listener"
+name = "Rest"
+public = true
+tracks = ["plain"]
+
+[[favorites]]
+user = "listener"
+target = "song"
+
+[[favorites]]
+user = "listener"
+target = "second"
+
+[[favorites]]
+user = "listener"
+target = "amy"
+
+[[favorites]]
+user = "listener"
+target = "mix"
+
+[[favorites]]
+user = "other"
+target = "plain"
+
+[[favorites]]
+user = "other"
+target = "third"
+
+[[favorites]]
+user = "other"
+target = "album"
+
+[[favorites]]
+user = "other"
+target = "bob"
+
+[[favorites]]
+user = "other"
+target = "rest"

@@ -25,8 +25,6 @@ local constants = require("../../constants")
 local libraries = require("@lyra/libraries")
 local playlist_access = require("../playlist_access")
 
-local FAVORITE_ENTITY_KINDS = { "track", "release", "artist", "playlist" }
-
 local artwork = require("./images")
 local enrichment = require("./enrichment")
 local item_ids = require("./identifiers")
@@ -105,7 +103,7 @@ type LibraryInfo = {
 	language: string?,
 	country: string?,
 }
-type FavoriteLookup = options_module.FavoriteLookup
+type FavoriteLookup = { [string]: boolean }
 type ItemsQueryOptions = options_module.ItemsQueryOptions
 type CoverInfo = artwork.ResolvedCoverInfo
 type ArtistRelationMap = { [string]: { Artist }? }
@@ -1526,50 +1524,10 @@ function helpers.append_track_stubs(stubs: { ItemInfo }, track_items: { Track })
 	end
 end
 
-function helpers.favorite_id_lookup(options: ItemsQueryOptions?): FavoriteLookup?
-	if options and type(options._favorite_id_lookup) == "table" then
-		return options._favorite_id_lookup
-	end
-
-	local user_id = if options then options.user_id else nil
-	local lookup: FavoriteLookup = {}
-	if not user_id then
-		if options then
-			options._favorite_id_lookup = lookup
-		end
-		return lookup
-	end
-
-	for _, kind in FAVORITE_ENTITY_KINDS do
-		local ok, ids = pcall(favorites.list_ids, kind)
-		if ok and type(ids) == "table" then
-			for _, target_id in ids do
-				lookup[target_id] = true
-			end
-		else
-			-- `favorites.list_ids` errors rather than silently truncating above the server cap.
-			-- Surface as a warning so power users with very large favorite sets see why the
-			-- IsFavorite filter returns zero items for that kind.
-			warn(`favorites.list_ids failed for user_id={user_id} kind={kind}: {tostring(ids)}`)
-		end
-	end
-
-	if options then
-		options._favorite_id_lookup = lookup
-	end
-
-	return lookup
-end
-
 function helpers.new_realization_context(options: ItemsQueryOptions): ItemContext
-	local favorite_lookup: FavoriteLookup = {}
-	if options.enable_user_data ~= false then
-		favorite_lookup = helpers.favorite_id_lookup(options) or {}
-	end
-
 	return {
 		user_id = options.user_id,
-		favorite_lookup = favorite_lookup,
+		favorite_lookup = {},
 		play_count_lookup = {},
 		last_played_lookup = {},
 		include_user_data = options.enable_user_data ~= false,
@@ -1896,6 +1854,23 @@ function helpers.prefetch_track_stats_and_media(
 	end
 end
 
+-- Only the listed items show whether they are favorites, not the albums of listed tracks.
+function helpers.prefetch_favorites(context: ItemContext, seed: RealizationSeedInfo): ()
+	if context.include_user_data ~= true then
+		return
+	end
+	local ids = table.clone(seed.track_ids)
+	table.move(seed.listed_release_ids, 1, #seed.listed_release_ids, #ids + 1, ids)
+	table.move(seed.artist_ids, 1, #seed.artist_ids, #ids + 1, ids)
+	table.move(seed.playlist_ids, 1, #seed.playlist_ids, #ids + 1, ids)
+	if #ids == 0 then
+		return
+	end
+	for id in favorites.get(ids) do
+		context.favorite_lookup[id] = true
+	end
+end
+
 function helpers.prefetch_ratings(context: ItemContext, seed: RealizationSeedInfo): ()
 	if context.include_user_data ~= true then
 		return
@@ -1994,6 +1969,7 @@ function helpers.build_realization_context(stubs: { ItemInfo }, options: ItemsQu
 	helpers.prefetch_provider_ids(context, seed)
 	helpers.prefetch_artist_people_relations(context, seed)
 	helpers.prefetch_track_stats_and_media(context, seed, options)
+	helpers.prefetch_favorites(context, seed)
 	helpers.prefetch_ratings(context, seed)
 	helpers.prefetch_track_lyrics(context, seed)
 	helpers.prefetch_playlist_covers(context, seed)

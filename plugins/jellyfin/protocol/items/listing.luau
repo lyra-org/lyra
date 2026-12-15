@@ -296,13 +296,6 @@ local function playlist_source(options: ItemsQueryOptions, scope: Scope): Source
 	for _, id in item_ids.decode_list(options.exclude_item_ids) do
 		excluded[id] = true
 	end
-	local favorite: { [string]: boolean }? = nil
-	if is_favorite ~= nil then
-		favorite = {}
-		for _, id in favorites.list_ids("playlist") do
-			(favorite :: { [string]: boolean })[id] = true
-		end
-	end
 	local search = if options.search_term then string.lower(options.search_term) else nil
 
 	-- `Ids` may name any playlist the caller can see; without it, every one lists.
@@ -316,6 +309,16 @@ local function playlist_source(options: ItemsQueryOptions, scope: Scope): Source
 	else
 		candidates = playlist_access.list_visible()
 	end
+	local candidate_ids: { string } = {}
+	for _, playlist in candidates do
+		local id: string = playlist.id
+		table.insert(candidate_ids, id)
+	end
+
+	local favorited: { [string]: number }? = nil
+	if is_favorite ~= nil then
+		favorited = if #candidate_ids > 0 then favorites.get(candidate_ids) else {}
+	end
 
 	-- `Tags` keeps the playlists the caller tagged, matched ignoring case as on catalog items.
 	local tagged: { [string]: boolean }? = nil
@@ -323,11 +326,6 @@ local function playlist_source(options: ItemsQueryOptions, scope: Scope): Source
 		local wanted_tags: { [string]: boolean } = {}
 		for _, name in options.tags do
 			wanted_tags[string.lower(name)] = true
-		end
-		local candidate_ids: { string } = {}
-		for _, playlist in candidates do
-			local id: string = playlist.id
-			table.insert(candidate_ids, id)
 		end
 		local found: { [string]: boolean } = {}
 		for id, infos in tags.by_target(candidate_ids) do
@@ -347,7 +345,7 @@ local function playlist_source(options: ItemsQueryOptions, scope: Scope): Source
 		if
 			excluded[id]
 			or (tagged ~= nil and not tagged[id])
-			or (favorite ~= nil and (favorite[id] == true) ~= is_favorite)
+			or (favorited ~= nil and (favorited[id] ~= nil) ~= is_favorite)
 			or (search ~= nil and string.find(string.lower(playlist.name or ""), search, 1, true) == nil)
 		then
 			continue

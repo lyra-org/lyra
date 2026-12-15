@@ -19,8 +19,6 @@ type TagInfoMap = { [string]: { tags_module.TagInfo } }
 
 local DEFAULT_ITEMS_FIELDS = constants.DEFAULT_ITEMS_FIELDS
 
-export type FavoriteLookup = { [string]: boolean }
-
 -- Ids are Jellyfin item ids (hex); translation to Lyra ids happens when a query is built.
 export type ItemsQueryOptions = {
 	include_item_types: { string },
@@ -84,7 +82,6 @@ export type ItemsQueryOptions = {
 	user_id: string?,
 	-- Whether that user is an admin, who deletes any playlist it sees.
 	is_admin: boolean,
-	_favorite_id_lookup: FavoriteLookup?,
 	_genre_infos_by_release_id: { [string]: { genres.GenreInfo } }?,
 	_tag_infos_by_item_id: TagInfoMap?,
 }
@@ -288,7 +285,6 @@ function module.parse(query: ApiQueryParams?): ItemsQueryOptions
 		resume = false,
 		user_id = nil,
 		is_admin = false,
-		_favorite_id_lookup = nil,
 		_genre_infos_by_release_id = nil,
 		_tag_infos_by_item_id = nil,
 	}
