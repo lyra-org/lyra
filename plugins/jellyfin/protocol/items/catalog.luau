@@ -2072,6 +2072,74 @@ function module.people_of_stubs(stubs: { ItemInfo }, options: ItemsQueryOptions)
 	return people_by_id
 end
 
+-- The tracks, albums, artists and playlists among `ids` that item reads find, by id, with only what
+-- their user data is told by: what its key is made of and a track's run time. With them, the album
+-- each track shows, as when realizing, by the track's id. Reads by Lyra id, as a listing's ids are
+-- translated over and over.
+function module.user_data_items(
+	ids: { string },
+	options: ItemsQueryOptions
+): ({ [string]: ItemInfo }, { [string]: string })
+	local context = helpers.new_realization_context(options)
+	local items: { [string]: ItemInfo } = {}
+	local album_ids: { [string]: string } = {}
+
+	local found_tracks = tracks.query({ ids = ids, available = true }).items
+	local track_ids: { string } = {}
+	for _, track in found_tracks do
+		table.insert(track_ids, track.id)
+	end
+	if #track_ids > 0 then
+		helpers.merge_relation_map(context.track_releases_by_track_id, releases.by_track(track_ids))
+	end
+	for _, track in found_tracks do
+		local item: ItemInfo = {
+			Name = requests.trim(track.track_title) or "Unknown Track",
+			Type = "Audio",
+			IndexNumber = track.track,
+			ParentIndexNumber = track.disc,
+			RunTimeTicks = enrichment.ms_to_ticks(track.duration_ms),
+		}
+		items[track.id] = item
+		-- Covers only decide between several albums.
+		local several = #(context.track_releases_by_track_id[track.id] or {}) > 1
+		local album = helpers.resolve_release_for_track(track, nil, several, context)
+		if album then
+			album_ids[track.id] = album.id
+		end
+	end
+
+	local found_releases = releases.query({ ids = ids, available = true }).items
+	local release_ids: { string } = {}
+	for _, release in found_releases do
+		table.insert(release_ids, release.id)
+	end
+	if #release_ids > 0 then
+		local projections = entities.get(release_ids, { include = "credits" })
+		for _, id in release_ids do
+			context.credited_artists_by_owner_id[id] = helpers.projection_credits(projections[id])
+		end
+	end
+	for _, release in found_releases do
+		local item: ItemInfo = {
+			Name = requests.trim(release.release_title) or "Unknown Album",
+			Type = "MusicAlbum",
+			AlbumArtist = (helpers.collect_artist_projection(release.id, context)),
+		}
+		items[release.id] = item
+	end
+
+	for _, artist in artists_module.query({ ids = ids, available = true }).items do
+		local item: ItemInfo = { Name = requests.trim(artist.artist_name) or "Unknown Artist", Type = "MusicArtist" }
+		items[artist.id] = item
+	end
+	for _, playlist in playlist_access.find_many(ids) do
+		local item: ItemInfo = { Name = requests.trim(playlist.name) or "Untitled Playlist", Type = "Playlist" }
+		items[playlist.id] = item
+	end
+	return items, album_ids
+end
+
 -- Artwork routes are public, so this resolves names without a caller; it only ever leads to
 -- image bytes. People are artists, so it serves both.
 function module.find_artist_id_by_name(name: string): string?

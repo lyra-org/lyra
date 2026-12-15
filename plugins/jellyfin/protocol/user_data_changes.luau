@@ -18,8 +18,9 @@ local task = require("@harmony/task")
 
 local active_sessions = require("./active_sessions")
 local catalog = require("./items/catalog")
+local constants = require("../constants")
 local item_ids = require("./items/identifiers")
-local listing = require("./items/listing")
+local options_module = require("./items/options")
 local requests = require("./items/requests")
 local user_data = require("./items/user_data")
 local websocket = require("./websocket")
@@ -46,37 +47,80 @@ local function user_data_key(item: ItemInfo, item_hex_id: string?): string?
 	return item_hex_id
 end
 
--- The user's `UserItemDataDto` of the item, read afresh.
-function module.user_data_json(item_id: string, item: ItemInfo, user_id: string): JsonObject
-	local item_hex_id = item_ids.encode(item_id)
-	local is_track = requests.trim(item.Type) == "Audio"
-	local last_played: { [string]: number } = {}
-	if is_track then
-		local stats = listens.get({ item_id })[item_id]
-		if stats and stats.last_played_at_ms ~= nil then
-			last_played[item_id] = stats.last_played_at_ms
+-- The user's `UserItemDataDto`s of the items, by id, read afresh.
+local function user_data_jsons(items: { [string]: ItemInfo }, user_id: string): { [string]: JsonObject }
+	local ids: { string } = {}
+	local track_ids: { string } = {}
+	for id, item in items do
+		table.insert(ids, id)
+		if requests.trim(item.Type) == "Audio" then
+			table.insert(track_ids, id)
 		end
 	end
-	return user_data.user_data_to_json(user_data.get_user_data({
-		item_id = item_id,
-		user_id = user_id,
-		item_hex_id = item_hex_id,
-		key = user_data_key(item, item_hex_id),
-		include_favorite = true,
-		include_play_count = is_track,
-		include_position = is_track,
-		include_rating = true,
-		last_played_lookup = last_played,
-		run_time_ticks = item.RunTimeTicks,
-	}))
+	local jsons: { [string]: JsonObject } = {}
+	if #ids == 0 then
+		return jsons
+	end
+
+	local favorite_lookup: { [string]: boolean } = {}
+	for id in favorites.get(ids) do
+		favorite_lookup[id] = true
+	end
+	local rating_lookup = ratings.get(ids)
+	local play_counts: { [string]: number } = {}
+	local last_played: { [string]: number } = {}
+	local positions: { [string]: number } = {}
+	if #track_ids > 0 then
+		local stats = listens.get(track_ids)
+		for id, entry in stats do
+			last_played[id] = entry.last_played_at_ms
+		end
+		local counted = if constants.RESOLVE_MERGE_TRACK_COUNT
+			then listens.get(track_ids, { merge_unique_external_ids = true })
+			else stats
+		for _, id in track_ids do
+			local entry = counted[id]
+			play_counts[id] = if entry then entry.count else 0
+		end
+		for id, bookmark in bookmarks.get(track_ids) do
+			positions[id] = bookmark.position_ms
+		end
+	end
+
+	for id, item in items do
+		local item_hex_id = item_ids.encode(id)
+		local is_track = requests.trim(item.Type) == "Audio"
+		jsons[id] = user_data.user_data_to_json(user_data.get_user_data({
+			item_id = id,
+			user_id = user_id,
+			item_hex_id = item_hex_id,
+			key = user_data_key(item, item_hex_id),
+			include_favorite = true,
+			include_play_count = is_track,
+			include_position = is_track,
+			include_rating = true,
+			favorite_lookup = favorite_lookup,
+			play_count_lookup = play_counts,
+			last_played_lookup = last_played,
+			position_lookup = positions,
+			rating_lookup = rating_lookup,
+			run_time_ticks = item.RunTimeTicks,
+		}))
+	end
+	return jsons
+end
+
+-- The user's `UserItemDataDto` of the item, read afresh.
+function module.user_data_json(item_id: string, item: ItemInfo, user_id: string): JsonObject
+	return user_data_jsons({ [item_id] = item }, user_id)[item_id]
 end
 
 -- As upstream, which gathers the changes of half a second into one message.
 local WINDOW_SECONDS = 0.5
 
--- The most `UserItemDataDto`s one message carries, so a burst of changes, such as a submitted
--- batch of listens, is read a part at a time rather than holding the plugin runtime for all of it.
--- The rest follow in the next windows.
+-- The most `UserItemDataDto`s one message carries, and changed items one window reads, so a burst of
+-- changes, such as a submitted batch of listens, is read a part at a time rather than holding the
+-- plugin runtime for all of it. The rest follow in the next windows.
 local MAX_MESSAGE_ITEMS = 50
 -- Past this many changed items waiting on a socket, a few windows' worth, further ones are dropped.
 local MAX_PENDING_ITEMS = 250
@@ -118,7 +162,7 @@ function module.subscribe()
 	end)
 end
 
-type Dto = { item_id: string, json: JsonObject }
+type Dto = { json: JsonObject, album_id: string? }
 
 -- Whether the socket's user no longer verifies, which closes the socket.
 local function lost_user(entry: active_sessions.SessionEntry, err: any): boolean
@@ -129,75 +173,126 @@ local function lost_user(entry: active_sessions.SessionEntry, err: any): boolean
 	return true
 end
 
--- The user's data of the item and, as upstream goes up one level for the indicators a parent
--- shows, of a track's album, leaving out what `listed` holds and what the user can't see. An album
--- that fails to read is left out alone. Raises when the item fails to read, or the user no longer
--- verifies.
-local function dtos_of(item_id: string, user_id: string, listed: { [string]: boolean }): { Dto }
-	local dtos: { Dto } = {}
-	if listed[item_id] then
-		return dtos
+-- The user's data of each item the user can see, by id, with the album a track shows.
+local function read(ids: { string }, user_id: string): { [string]: Dto }
+	local options = options_module.parse(nil)
+	options.user_id = user_id
+	local items, album_ids = catalog.user_data_items(ids, options)
+	local dtos: { [string]: Dto } = {}
+	for id, json in user_data_jsons(items, user_id) do
+		dtos[id] = { json = json, album_id = album_ids[id] }
 	end
-	local item = listing.find_item_by_id(item_id, user_id)
-	if not item then
-		return dtos
-	end
-	table.insert(dtos, { item_id = item_id, json = module.user_data_json(item_id, item, user_id) })
+	return dtos
+end
 
-	local album_id = if requests.trim(item.Type) == "Audio" then item_ids.decode(item.AlbumId) else nil
-	if album_id and not listed[album_id] then
-		local ok, album_json = pcall(function(): JsonObject?
-			local album = listing.find_item_by_id(album_id, user_id)
-			return if album then module.user_data_json(album_id, album, user_id) else nil
-		end)
-		if ok and album_json then
-			table.insert(dtos, { item_id = album_id, json = album_json })
-		elseif not ok then
-			if errors.kind(album_json) == "unauthenticated" then
-				error(album_json)
-			end
-			warn(`could not read user data of album {album_id} (user_id={user_id}): {album_json}`)
+-- Reads the items together, or one by one when that fails, so that an item that fails to read is
+-- left out alone. Raises when the user no longer verifies.
+local function read_each(ids: { string }, user_id: string): { [string]: Dto }
+	if #ids == 0 then
+		return {}
+	end
+	local ok, result = pcall(read, ids, user_id)
+	if ok then
+		return result
+	elseif errors.kind(result) == "unauthenticated" then
+		error(result)
+	end
+	local dtos: { [string]: Dto } = {}
+	for _, id in ids do
+		local read_ok, found = pcall(read, { id }, user_id)
+		if read_ok then
+			dtos[id] = found[id]
+		elseif errors.kind(found) == "unauthenticated" then
+			error(found)
+		else
+			warn(`could not read user data of item {id} (user_id={user_id}): {found}`)
 		end
 	end
 	return dtos
 end
 
+-- The user's data of the items and, as upstream goes up one level for the indicators a parent
+-- shows, of the tracks' albums.
+local function read_with_albums(ids: { string }, user_id: string): { [string]: Dto }
+	local dtos = read_each(ids, user_id)
+	local wanted: { [string]: boolean } = {}
+	for _, id in ids do
+		wanted[id] = true
+	end
+	local album_ids: { string } = {}
+	for _, id in ids do
+		local dto = dtos[id]
+		local album_id = if dto then dto.album_id else nil
+		if album_id and not wanted[album_id] then
+			wanted[album_id] = true
+			table.insert(album_ids, album_id)
+		end
+	end
+	for id, dto in read_each(album_ids, user_id) do
+		dtos[id] = dto
+	end
+	return dtos
+end
+
 -- Sends the socket upstream's `UserDataChanged` for the items waiting on it, the oldest first and
--- each once, up to `MAX_MESSAGE_ITEMS`; the rest keep waiting. An item that fails to read is
--- dropped alone. Must run in the socket's own dispatch: the handlers that note a change act for
--- no user, and the data is the socket's user's to read.
+-- each once, a track followed by its album, up to `MAX_MESSAGE_ITEMS`; the rest keep waiting. Must
+-- run in the socket's own dispatch: the handlers that note a change act for no user, and the data is
+-- the socket's user's to read.
 function module.flush(entry: active_sessions.SessionEntry)
 	local pending = entry.changed_items
-	local queue = pending.queue
-	if #queue == 0 then
+	if #pending.queue == 0 then
 		return
 	end
 
+	-- Taken off the queue before they are read, so that a change made meanwhile queues its item again.
+	local taken = table.move(pending.queue, 1, math.min(#pending.queue, MAX_MESSAGE_ITEMS), 1, {})
+	pending.queue = table.move(pending.queue, #taken + 1, #pending.queue, 1, {})
+	for _, item_id in taken do
+		pending.queued[item_id] = nil
+	end
+
 	local user_id = entry.user_id
+	local read_ok, result = pcall(read_with_albums, taken, user_id)
+	if not read_ok then
+		if not lost_user(entry, result) then
+			warn(`could not read changed user data (user_id={user_id}): {result}`)
+		end
+		return
+	end
+	local dtos = result :: { [string]: Dto }
+
 	local list: { api.JsonValue } = {}
 	local listed: { [string]: boolean } = {}
-	local taken = 0
-	for _, item_id in queue do
-		local ok, result = pcall(dtos_of, item_id, user_id, listed)
-		local dtos: { Dto } = {}
-		if ok then
-			dtos = result :: { Dto }
-		elseif lost_user(entry, result) then
-			return
-		else
-			warn(`could not read user data of item {item_id} (user_id={user_id}): {result}`)
+	local waiting: { string } = {}
+	for index, item_id in taken do
+		local dto = dtos[item_id]
+		local told: { string } = {}
+		if dto and not listed[item_id] then
+			table.insert(told, item_id)
+			local album_id = dto.album_id
+			if album_id and dtos[album_id] and not listed[album_id] then
+				table.insert(told, album_id)
+			end
 		end
-		if #list > 0 and #list + #dtos > MAX_MESSAGE_ITEMS then
+		if #list + #told > MAX_MESSAGE_ITEMS then
+			table.move(taken, index, #taken, 1, waiting)
 			break
 		end
-		taken += 1
-		pending.queued[item_id] = nil
-		for _, dto in dtos do
-			listed[dto.item_id] = true
-			table.insert(list, dto.json :: api.JsonValue)
+		for _, id in told do
+			listed[id] = true
+			table.insert(list, dtos[id].json :: api.JsonValue)
 		end
 	end
-	pending.queue = table.move(queue, taken + 1, #queue, 1, {})
+
+	-- What didn't fit goes back before what has queued since, unless it has queued again itself.
+	local queue: { string } = {}
+	for _, item_id in waiting do
+		if not pending.queued[item_id] then
+			pending.queued[item_id] = true
+			table.insert(queue, item_id)
+		end
+	end
+	pending.queue = table.move(pending.queue, 1, #pending.queue, #queue + 1, queue)
 
 	if #list == 0 then
 		return

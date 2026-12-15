@@ -3,7 +3,8 @@ run_as = "listener"
 # The listener and the other user are granted "Music", whose "Album" by Amy holds Song, and the
 # listener owns the playlist "Mix". "Music" also holds the releases "Bulk 01" to "Bulk 26", each
 # with the one track "Bulk track 01" to "Bulk track 26". The listener is not granted "Closed",
-# whose "Hidden" holds Secret, a favorite of the listener's from before.
+# whose "Hidden" holds Secret, a favorite of the listener's from before. "Gone" by Gil holds only
+# Lost, whose file is missing.
 
 [[users]]
 key = "listener"
@@ -324,3 +325,21 @@ library = "music"
 key = "bulk_track_26"
 title = "Bulk track 26"
 release = "bulk_release_26"
+
+[[artists]]
+key = "gil"
+name = "Gil"
+
+[[releases]]
+key = "gone"
+title = "Gone"
+library = "music"
+artists = ["gil"]
+
+[[tracks]]
+key = "lost"
+title = "Lost"
+release = "gone"
+artists = ["gil"]
+file = "song.opus"
+missing = true

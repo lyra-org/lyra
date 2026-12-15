@@ -6,6 +6,7 @@ local serde = require("@harmony/serde")
 local task = require("@harmony/task")
 
 local active_sessions = require("../../protocol/active_sessions")
+local catalog = require("../../protocol/items/catalog")
 local item_ids = require("../../protocol/items/identifiers")
 local listing = require("../../protocol/items/listing")
 local user_data = require("../../routes/user_data")
@@ -196,23 +197,32 @@ assert(waiting(phone_entry) == ids.secret, "the change waits on the socket")
 quiet("an item the user can't see")
 assert(waiting(phone_entry) == "", "and waits no longer")
 
+-- Nor is one whose files are all missing, which item reads leave out too.
+for _, key in { "lost", "gone", "gil" } do
+	assert(ratings.set(ids[key], 3))
+	assert(listing.find_item_by_id(ids[key], fixture.users.listener) == nil, `{key} reads as no item`)
+end
+quiet("items without a file left")
+
 -- An item that fails to read is dropped alone: the ones around it are still told. A track whose
 -- album fails to read goes without it.
 do
-	local find_item_by_id = listing.find_item_by_id
+	local user_data_items = catalog.user_data_items
 	local failing: { [string]: boolean } = { [ids.mix] = true, [ids.bulk_release_02] = true }
-	listing.find_item_by_id = function(item_id: string?, ...: any): any
-		if item_id and failing[item_id] then
-			error(`cannot read {item_id}`)
+	catalog.user_data_items = function(wanted: { string }, options: any): ...any
+		for _, item_id in wanted do
+			if failing[item_id] then
+				error(`cannot read {item_id}`)
+			end
 		end
-		return find_item_by_id(item_id, ...)
+		return user_data_items(wanted, options)
 	end
 	assert(ratings.set(ids.bulk_release_01, 3))
 	assert(favorites.remove(ids.mix))
 	assert(ratings.set(ids.bulk_track_02, 3))
 	assert(ratings.set(ids.bulk_release_03, 3))
 	list = pushed("changes around one that fails")
-	listing.find_item_by_id = find_item_by_id
+	catalog.user_data_items = user_data_items
 	local told = {}
 	for _, dto in list do
 		table.insert(told, dto.ItemId)
@@ -237,6 +247,29 @@ do
 	assert(#second == 2 and second[1].ItemId == hex(ids.bulk_track_26), "the rest follow")
 	assert(second[2].ItemId == hex(ids.bulk_release_26), "with its album")
 	quiet("the burst is told once")
+end
+
+-- A change made while its item is being read is told in the next window.
+do
+	local user_data_items = catalog.user_data_items
+	local changed_meanwhile = false
+	catalog.user_data_items = function(wanted: { string }, options: any): ...any
+		local found, album_ids = user_data_items(wanted, options)
+		if not changed_meanwhile then
+			changed_meanwhile = true
+			assert(ratings.set(ids.album, 2))
+			harness.task:wait(0.1)
+		end
+		return found, album_ids
+	end
+	assert(ratings.set(ids.album, 5))
+	harness.task:wait(0.1)
+	user_data_changes.flush(phone_entry)
+	catalog.user_data_items = user_data_items
+	assert(#phone == 1 and waiting(phone_entry) == ids.album, "the album waits again")
+	table.remove(phone)
+	list = pushed("the change made meanwhile")
+	assert(#list == 1 and list[1].Rating == 4, "the later rating")
 end
 
 -- A socket's own thread reports what waits on it once a window.
