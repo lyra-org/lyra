@@ -574,11 +574,13 @@ local PODCAST = "podcast"
 local NOT_STREAMABLE = "The song can't be streamed"
 
 -- The track's source, and how Lyra sends it as it is; nil without a source, and without a
--- delivery when Lyra can't send the source as it is.
+-- delivery when Lyra can't send the source as it is, or, for a span of a file, in its own codec, as
+-- it has no encoder for Monkey's Audio.
 local function source_of(track_id: string): (SourceDescription?, DeliveryDescription?)
 	local direct = decide(track_id, nil)
 	if direct then
-		return direct.source, direct
+		local own = not direct.transcode or direct.codec == direct.source.codec
+		return direct.source, if own then direct else nil
 	end
 	return playback_sources.get({ track_id })[track_id], nil
 end

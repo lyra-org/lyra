@@ -96,6 +96,15 @@ local mp3_only = { directPlayProfiles = { { containers = { "flac" } } }, transco
 local wavpack_as_mp3 = decide(ids.wavpack, mp3_only)
 assert(not wavpack_as_mp3.canTranscode and wavpack_as_mp3.transcodeStream == nil, "no MP3 of WavPack")
 assert(decide(ids.he_aac, mp3_only).canTranscode, "an MP3 of HE-AAC")
+-- Monkey's Audio plays directly as a whole file; a span of one, which Lyra can't encode in its
+-- format, only transcodes.
+local ape =
+	{ directPlayProfiles = { { containers = { "ape" }, audioCodecs = { "ape" } } }, transcodingProfiles = { TO_FLAC } }
+assert(decide(ids.ape, ape).canDirectPlay, "a whole APE file")
+assert(decide(ids.ape, mp3_only).canTranscode, "an MP3 of an APE file")
+local ape_span = decide(ids.ape_span, ape)
+assert(not ape_span.canDirectPlay and ape_span.canTranscode, "a span of an APE file")
+assert(ape_span.transcodeStream.codec == "flac", `span codec {ape_span.transcodeStream.codec}`)
 local mp4 = { directPlayProfiles = { { containers = { "mp4" }, audioCodecs = { "flac" } } } }
 assert(not decide(ids.hires, mp4).canDirectPlay, "a FLAC file isn't an MP4 one")
 

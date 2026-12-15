@@ -419,7 +419,7 @@ impl DescribeInterface for DeliveryDescription {
             field(
                 "container",
                 String::luau_type(),
-                Some("The delivered format, as the `format` option names it."),
+                Some("The delivered format, as the `format` option names it, or as `source.container` does for a source file served in a format that option doesn't take."),
             ),
             field("codec", Option::<String>::luau_type(), None),
             field("content_type", String::luau_type(), None),

@@ -112,6 +112,26 @@ async fn flac_16_bit() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ape_16_bit() -> anyhow::Result<()> {
+    check("ape-16.ape", Length::Exact, Exact(16)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ape_24_bit() -> anyhow::Result<()> {
+    check("ape-24.ape", Length::Exact, Exact(24)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ape_is_served_as_it_is() -> anyhow::Result<()> {
+    check_served_as_is("ape-16.ape", "audio/x-ape").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wavpack_is_served_as_it_is() -> anyhow::Result<()> {
+    check_served_as_is("wavpack.wv", "audio/x-wavpack").await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn mp3_cbr_with_a_lame_header() -> anyhow::Result<()> {
     check_lossy("mp3-cbr.mp3", Length::Exact, 22.0).await
 }

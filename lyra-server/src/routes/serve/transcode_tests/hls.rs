@@ -757,6 +757,11 @@ async fn flac_segments_in_fragmented_mp4_decode_as_the_track() -> anyhow::Result
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn segments_of_an_ape_decode_as_the_track() -> anyhow::Result<()> {
+    check_rendition(whole("ape-long.ape"), FLAC).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn segments_of_the_start_of_a_file_decode_as_the_track() -> anyhow::Result<()> {
     check_rendition(part("sweep-long.flac", 0, 6_500), FLAC).await
 }

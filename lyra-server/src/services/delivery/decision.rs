@@ -300,19 +300,82 @@ const REMUX_FORMATS: [AudioFormat; 7] = [
     AudioFormat::Mp3,
 ];
 
+/// The format of a delivered file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileFormat {
+    /// One the transcoder writes.
+    Written(AudioFormat),
+    /// One it doesn't, which only a source file sent as it is has.
+    Ape,
+    Musepack,
+    WavPack,
+}
+
+impl FileFormat {
+    /// The format of the source file, when its scan told it.
+    fn of(source: &ValidatedTrackSource) -> Option<Self> {
+        if let Some(format) = source.entry_format {
+            return Some(Self::Written(format));
+        }
+        match source.format.container? {
+            SourceContainer::Ape => Some(Self::Ape),
+            SourceContainer::Mpc => Some(Self::Musepack),
+            SourceContainer::WavPack => Some(Self::WavPack),
+            // MPEG audio of another layer than MP3's.
+            SourceContainer::Mp3 => Some(Self::Written(AudioFormat::Mp3)),
+            _ => None,
+        }
+    }
+
+    fn written(self) -> Option<AudioFormat> {
+        match self {
+            Self::Written(format) => Some(format),
+            Self::Ape | Self::Musepack | Self::WavPack => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Written(format) => format.as_str(),
+            Self::Ape => SourceContainer::Ape.as_str(),
+            Self::Musepack => SourceContainer::Mpc.as_str(),
+            Self::WavPack => SourceContainer::WavPack.as_str(),
+        }
+    }
+
+    fn mime_type(self, streaming: bool) -> &'static str {
+        match self {
+            Self::Written(format) => format.mime_type(streaming),
+            Self::Ape => "audio/x-ape",
+            Self::Musepack => "audio/x-musepack",
+            Self::WavPack => "audio/x-wavpack",
+        }
+    }
+
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Written(format) => format.extension(),
+            Self::Ape => "ape",
+            Self::Musepack => "mpc",
+            Self::WavPack => "wv",
+        }
+    }
+}
+
 /// How a delivery keeps the source's audio as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kept {
     /// The source file, as it is, of this format.
-    AsIs(AudioFormat),
+    AsIs(FileFormat),
     /// The source's packets, copied into a file of this format.
     Remuxed(AudioFormat),
 }
 
 impl Kept {
-    fn format(self) -> AudioFormat {
+    fn format(self) -> FileFormat {
         match self {
-            Self::AsIs(format) | Self::Remuxed(format) => format,
+            Self::AsIs(format) => format,
+            Self::Remuxed(format) => FileFormat::Written(format),
         }
     }
 }
@@ -358,7 +421,7 @@ fn remuxes_into(source: &ValidatedTrackSource, format: AudioFormat, streaming: b
 /// `copy_profiles` lists: the source file as it is where the format is its own, and else its
 /// packets copied into the format where the transcoder copies them. Without preferences, the
 /// request is as of `copy` then the default codec of the requested format, or else the
-/// source's.
+/// source's, or else FLAC for lossless audio in a format the transcoder doesn't write.
 fn resolve_output(
     validated: &ValidatedRequest,
     source: &ValidatedTrackSource,
@@ -367,13 +430,14 @@ fn resolve_output(
 ) -> Result<Resolved, DeliveryError> {
     let requested = validated.format;
     let as_is = validated.allows_copy_of(source);
-    let own = |format: AudioFormat| Kept::AsIs(source.entry_format.unwrap_or(format));
+    let own_file = FileFormat::of(source);
+    let own = |format: AudioFormat| Kept::AsIs(own_file.unwrap_or(FileFormat::Written(format)));
     let copied = || match requested {
         Some(format) if is_own_format(source, format, streaming) => as_is.then(|| own(format)),
         Some(format) => (remuxes_into(source, format, streaming)
             && validated.allows_remux_into(source, format, streaming))
         .then_some(Kept::Remuxed(format)),
-        None => match source.entry_format {
+        None => match own_file {
             Some(format) if as_is => Some(Kept::AsIs(format)),
             _ => validated.copy_profiles.as_ref().and_then(|_| {
                 REMUX_FORMATS
@@ -413,6 +477,7 @@ fn resolve_output(
         }
         let format = requested
             .or(source.entry_format)
+            .or_else(|| source.format.is_lossless().then_some(AudioFormat::Flac))
             .ok_or_else(unsupported_source)?;
         return Ok(encoded(format, format.default_codec()));
     }
@@ -786,7 +851,7 @@ impl DeliveryTarget {
         matches!(self, Self::Stream)
     }
 
-    fn content_type(self, output_format: AudioFormat) -> &'static str {
+    fn content_type(self, output_format: FileFormat) -> &'static str {
         output_format.mime_type(self.is_streaming())
     }
 }
@@ -926,7 +991,7 @@ impl TranscodeReasons {
 /// The single resolved answer to "what are we delivering, and how".
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DeliveryDecision {
-    pub(crate) output_format: AudioFormat,
+    pub(crate) output_format: FileFormat,
     pub(crate) codec: AudioCodec,
     pub(crate) content_type: &'static str,
     /// The source file can be served verbatim; no transcode is needed.
@@ -945,7 +1010,10 @@ impl DeliveryDecision {
     }
 
     pub(crate) fn configure_output(&self, output: Output) -> Output {
-        let mut output = output.audio_format(self.output_format).codec(self.codec);
+        let mut output = output.codec(self.codec);
+        if let FileFormat::Written(format) = self.output_format {
+            output = output.audio_format(format);
+        }
         if let Some(rate_control) = self.encoder.rate_control {
             output = rate_control.apply(output);
         }
@@ -973,7 +1041,8 @@ pub(crate) struct DeliveryDescription {
     /// `container` alone where the source's audio is copied into another container as it is.
     /// Empty for the source file.
     pub(crate) reasons: Vec<&'static str>,
-    /// The delivered file format, as the `format` request option names it.
+    /// The delivered file format, as the `format` request option names it, or as
+    /// `source.container` does for a source file served in a format that option doesn't take.
     pub(crate) container: &'static str,
     /// The delivered audio codec, as the `codec` request option names it; the source's codec when
     /// its audio is served as it is, in its file or copied into another container, and absent
@@ -1049,10 +1118,12 @@ impl DeliveryDecision {
 /// re-encoded in them.
 fn source_encoding(
     source: &ValidatedTrackSource,
-    kept: AudioFormat,
+    kept: FileFormat,
 ) -> Option<(AudioFormat, AudioCodec)> {
     let codec = source.source_codec.filter(AudioCodec::encodes)?;
-    if kept.supports_codec(codec) {
+    if let Some(kept) = kept.written()
+        && kept.supports_codec(codec)
+    {
         return Some((kept, codec));
     }
     let format = source.entry_format?;
@@ -1235,7 +1306,8 @@ pub(crate) async fn resolve_delivery(
 ) -> Result<DeliveryDecision, DeliveryError> {
     let decision = decide_delivery(validated, source, knobs, target, true)?;
     if decision.remuxes()
-        && !file_copy_fits(source, decision.output_format, target.is_streaming()).await?
+        && let Some(format) = decision.output_format.written()
+        && !file_copy_fits(source, format, target.is_streaming()).await?
     {
         return decide_delivery(validated, source, knobs, target, false);
     }
@@ -1298,7 +1370,8 @@ fn decide_delivery(
                     Some(kept),
                 ),
                 SourceAudioChoice::OwnCodec(codec, policy) => {
-                    let format = own.map_or(kept.format(), |(format, _)| format);
+                    let format =
+                        own.map_or(kept.format(), |(format, _)| FileFormat::Written(format));
                     (format, codec, policy, None)
                 }
                 SourceAudioChoice::Convert => {
@@ -1312,7 +1385,7 @@ fn decide_delivery(
                         }
                     })?;
                     (
-                        format,
+                        FileFormat::Written(format),
                         codec,
                         apply_transcode_policy(knobs, codec, source.into())?,
                         None,
@@ -1321,7 +1394,7 @@ fn decide_delivery(
             }
         }
         Resolved::Encoded(format, codec) => (
-            format,
+            FileFormat::Written(format),
             codec,
             apply_transcode_policy(knobs, codec, source.into())?,
             None,
@@ -1343,8 +1416,13 @@ fn decide_delivery(
         }
     } else {
         let container = match source.format.container.and_then(transcoder_container) {
-            Some(container) => container != output_format.container(streaming),
-            None => source.entry_format != Some(output_format),
+            Some(container) => {
+                output_format
+                    .written()
+                    .map(|format| format.container(streaming))
+                    != Some(container)
+            }
+            None => FileFormat::of(source) != Some(output_format),
         };
         let bitrate = policy.bitrate_bps.is_some();
         let sample_rate = policy.sample_rate_hz.is_some();
@@ -1391,6 +1469,7 @@ mod tests {
         DeliveryDecision,
         DeliveryTarget,
         EncoderSettings,
+        FileFormat,
         RateControl,
         Resolved,
         SourceAudio,
@@ -1445,9 +1524,9 @@ mod tests {
 
     fn configure(format: AudioFormat, codec: AudioCodec, policy: &TranscodePolicy) -> Output {
         DeliveryDecision {
-            output_format: format,
+            output_format: FileFormat::Written(format),
             codec,
-            content_type: DeliveryTarget::Stream.content_type(format),
+            content_type: DeliveryTarget::Stream.content_type(FileFormat::Written(format)),
             direct_passthrough: false,
             encoder: EncoderSettings::resolve(codec, policy),
             sample_rate_hz: None,
@@ -2038,7 +2117,12 @@ mod tests {
         source.entry_format = entry_format;
         source.source_codec = entry_format.map(|format| format.default_codec());
         Ok(match resolve_output(&validated, &source, true, keep)? {
-            Resolved::Kept(kept) => (kept.format(), AudioCodec::Copy),
+            Resolved::Kept(kept) => (
+                kept.format()
+                    .written()
+                    .expect("a format the transcoder writes"),
+                AudioCodec::Copy,
+            ),
             Resolved::Encoded(format, codec) => (format, codec),
         })
     }
@@ -2049,12 +2133,12 @@ mod tests {
         let mut source = flac_source(None, None);
         source.entry_format = None;
         source.source_codec = None;
-        source.full_path = PathBuf::from("/music/Private Artist/song.ape");
+        source.full_path = PathBuf::from("/music/Private Artist/song.mpc");
         source.input_path = source.full_path.to_string_lossy().into_owned();
         for (container, expected) in [
             (
-                Some(SourceContainer::Ape),
-                "Track source has unsupported format: ape",
+                Some(SourceContainer::Mpc),
+                "Track source has unsupported format: mpc",
             ),
             (None, "Track source has unsupported format"),
         ] {
@@ -2063,6 +2147,84 @@ mod tests {
                 .expect_err("an unknown entry format is refused");
             assert_eq!(bad_request_message(err), expected);
         }
+    }
+
+    /// A source in a container the transcoder doesn't write.
+    fn unwritten_source(container: SourceContainer, codec: SourceCodec) -> ValidatedTrackSource {
+        let mut source = flac_source(None, None);
+        source.format.container = Some(container);
+        source.format.codec = Some(codec);
+        source.entry_format = crate::services::playback_sources::transcoder_format(source.format);
+        source.source_codec = crate::services::playback_sources::transcoder_codec(codec);
+        source
+    }
+
+    #[test]
+    fn a_file_of_a_format_the_transcoder_does_not_write_is_sent_as_it_is() {
+        for (container, codec, name, content_type) in [
+            (SourceContainer::Ape, SourceCodec::Ape, "ape", "audio/x-ape"),
+            (
+                SourceContainer::Mpc,
+                SourceCodec::Musepack8,
+                "mpc",
+                "audio/x-musepack",
+            ),
+            (
+                SourceContainer::WavPack,
+                SourceCodec::WavPack,
+                "wavpack",
+                "audio/x-wavpack",
+            ),
+            (SourceContainer::Mp3, SourceCodec::Mp2, "mp3", "audio/mpeg"),
+        ] {
+            let source = unwritten_source(container, codec);
+            for preference in [None, Some("copy"), Some("copy,opus")] {
+                let decision = stream_with(&source, preference, TranscodeKnobs::default());
+                let label = format!("{codec:?} {preference:?}");
+                assert!(decision.direct_passthrough, "{label}");
+                let described = decision.describe(&source);
+                assert_eq!(
+                    (
+                        described.transcode,
+                        described.container,
+                        described.content_type
+                    ),
+                    (false, name, content_type),
+                    "{label}"
+                );
+                assert_eq!(described.codec, Some(codec.as_str()), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn part_of_an_ape_file_is_converted_to_flac_or_the_codec_asked_for() {
+        let mut source = unwritten_source(SourceContainer::Ape, SourceCodec::Ape);
+        source.start_ms = Some(1_000);
+        for (codec, format, encoded) in [
+            (None, AudioFormat::Flac, AudioCodec::Flac),
+            (Some("copy,opus"), AudioFormat::Opus, AudioCodec::Opus),
+        ] {
+            let decision = stream_with(&source, codec, TranscodeKnobs::default());
+            assert_eq!(
+                (decision.output_format, decision.codec),
+                (FileFormat::Written(format), encoded),
+                "{codec:?}"
+            );
+            assert!(decision.reasons.range, "{codec:?}");
+        }
+
+        source.format.codec_version = Some(3_970);
+        let validated = validate_request(None, None, None).expect("parses");
+        let refused = decide_delivery(
+            &validated,
+            &source,
+            TranscodeKnobs::default(),
+            DeliveryTarget::Stream,
+            true,
+        )
+        .expect_err("audio Lyra can't decode can't be cut");
+        assert!(bad_request_message(refused).contains("can't be decoded"));
     }
 
     #[test]
@@ -2173,7 +2335,10 @@ mod tests {
 
         let unlisted = stream_with_copy_profiles(&flac, Some("copy,m4a/opus"), "m4a/aac")
             .expect("an unlisted flac resolves");
-        assert_eq!(unlisted.output_format, AudioFormat::M4a);
+        assert_eq!(
+            unlisted.output_format,
+            FileFormat::Written(AudioFormat::M4a)
+        );
         assert_eq!(unlisted.codec, AudioCodec::Opus);
         assert_eq!(unlisted.content_type, "audio/mp4");
     }
@@ -2187,7 +2352,11 @@ mod tests {
         ] {
             let decision = stream(&source, None, Some(codec), TranscodeKnobs::default())
                 .expect("the request resolves");
-            assert_eq!(decision.output_format, format, "{codec}");
+            assert_eq!(
+                decision.output_format,
+                FileFormat::Written(format),
+                "{codec}"
+            );
             assert_eq!(decision.codec, AudioCodec::HeAac, "{codec}");
             assert_eq!(decision.content_type, content_type, "{codec}");
         }
@@ -2207,7 +2376,10 @@ mod tests {
         .expect("flac source streams as-is");
 
         assert!(decision.direct_passthrough);
-        assert_eq!(decision.output_format, AudioFormat::Flac);
+        assert_eq!(
+            decision.output_format,
+            FileFormat::Written(AudioFormat::Flac)
+        );
         assert_eq!(decision.codec, AudioCodec::Copy);
         assert_eq!(decision.encoder.rate_control, None);
         assert_eq!(decision.content_type, "audio/flac");
@@ -2303,7 +2475,10 @@ mod tests {
             stream_with_copy_profiles(&m4a_source(Some(SourceCodec::Alac)), None, "m4a/aac")
                 .expect("an alac m4a resolves");
         assert!(!decision.direct_passthrough);
-        assert_eq!(decision.output_format, AudioFormat::M4a);
+        assert_eq!(
+            decision.output_format,
+            FileFormat::Written(AudioFormat::M4a)
+        );
         assert_eq!(decision.codec, AudioCodec::Aac);
         assert_eq!(decision.reasons.names(), vec!["codec"]);
     }
@@ -2338,14 +2513,17 @@ mod tests {
         let remuxed = stream_with_copy_profiles(&ogg_opus, Some("copy,aac"), "flac/flac,m4a/opus")
             .expect("an unlisted ogg opus resolves");
         assert!(!remuxed.direct_passthrough);
-        assert_eq!(remuxed.output_format, AudioFormat::M4a);
+        assert_eq!(remuxed.output_format, FileFormat::Written(AudioFormat::M4a));
         assert_eq!(remuxed.codec, AudioCodec::Copy);
         assert_eq!(remuxed.content_type, "audio/mp4");
         assert_eq!(remuxed.reasons.names(), vec!["container"]);
 
         let converted = stream_with_copy_profiles(&ogg_opus, Some("copy,aac"), "m4a/aac")
             .expect("an ogg opus of no listed container resolves");
-        assert_eq!(converted.output_format, AudioFormat::M4a);
+        assert_eq!(
+            converted.output_format,
+            FileFormat::Written(AudioFormat::M4a)
+        );
         assert_eq!(converted.codec, AudioCodec::Aac);
     }
 
@@ -2358,7 +2536,10 @@ mod tests {
         let decision = stream_with_copy_profiles(&flac, Some("copy,opus"), "flac/flac")
             .expect("a trimmed flac resolves");
         assert!(!decision.direct_passthrough);
-        assert_eq!(decision.output_format, AudioFormat::Flac);
+        assert_eq!(
+            decision.output_format,
+            FileFormat::Written(AudioFormat::Flac)
+        );
         assert_eq!(decision.codec, AudioCodec::Flac);
         assert_eq!(decision.reasons.names(), vec!["range"]);
 
@@ -2397,7 +2578,11 @@ mod tests {
                 TranscodeKnobs::default(),
             );
             assert!(!decision.direct_passthrough, "{codec:?}");
-            assert_eq!(decision.output_format, AudioFormat::Mp3, "{codec:?}");
+            assert_eq!(
+                decision.output_format,
+                FileFormat::Written(AudioFormat::Mp3),
+                "{codec:?}"
+            );
             assert_eq!(decision.codec, AudioCodec::Mp3, "{codec:?}");
             assert_eq!(
                 decision.encoder.rate_control,
@@ -2431,7 +2616,10 @@ mod tests {
             Some("copy,opus"),
             TranscodeKnobs::default(),
         );
-        assert_eq!(decision.output_format, AudioFormat::Ogg);
+        assert_eq!(
+            decision.output_format,
+            FileFormat::Written(AudioFormat::Ogg)
+        );
         assert_eq!(decision.codec, AudioCodec::Vorbis);
         assert_eq!(
             decision.encoder.rate_control,
@@ -2474,7 +2662,10 @@ mod tests {
             Some("copy,opus"),
             TranscodeKnobs::default(),
         );
-        assert_eq!(unknown.output_format, AudioFormat::Opus);
+        assert_eq!(
+            unknown.output_format,
+            FileFormat::Written(AudioFormat::Opus)
+        );
         assert_eq!(unknown.codec, AudioCodec::Opus);
 
         let validated = validate_request(None, Some("copy".to_string()), None).expect("parses");
@@ -2550,7 +2741,7 @@ mod tests {
                 ..TranscodeKnobs::default()
             },
         );
-        assert_eq!(capped.output_format, AudioFormat::Flac);
+        assert_eq!(capped.output_format, FileFormat::Written(AudioFormat::Flac));
         assert_eq!(capped.codec, AudioCodec::Flac);
 
         let resampled = stream_with(
@@ -2572,7 +2763,10 @@ mod tests {
         mp3_in_m4a.format.container = Some(SourceContainer::M4a);
 
         let decision = stream_with(&mp3_in_m4a, Some("copy,aac"), TranscodeKnobs::default());
-        assert_eq!(decision.output_format, AudioFormat::M4a);
+        assert_eq!(
+            decision.output_format,
+            FileFormat::Written(AudioFormat::M4a)
+        );
         assert_eq!(decision.codec, AudioCodec::Aac);
         assert_eq!(
             decision.encoder.rate_control,
@@ -2592,7 +2786,10 @@ mod tests {
         opus_in_m4a.format.sample_rate_hz = Some(48_000);
 
         let decision = stream_with(&opus_in_m4a, Some("copy,aac"), TranscodeKnobs::default());
-        assert_eq!(decision.output_format, AudioFormat::M4a);
+        assert_eq!(
+            decision.output_format,
+            FileFormat::Written(AudioFormat::M4a)
+        );
         assert_eq!(decision.codec, AudioCodec::Opus);
         assert_eq!(decision.reasons.names(), vec!["range"]);
         assert_eq!(
@@ -2860,7 +3057,10 @@ mod tests {
             true,
         )
         .expect("a downmixed trimmed flac resolves");
-        assert_eq!(decision.output_format, AudioFormat::Opus);
+        assert_eq!(
+            decision.output_format,
+            FileFormat::Written(AudioFormat::Opus)
+        );
         assert_eq!(decision.codec, AudioCodec::Opus);
     }
 
@@ -2887,7 +3087,10 @@ mod tests {
         let decision =
             stream_with_copy_profiles(&source, Some("copy,aac"), "").expect("an aac m4a resolves");
         assert!(decision.direct_passthrough);
-        assert_eq!(decision.output_format, AudioFormat::M4a);
+        assert_eq!(
+            decision.output_format,
+            FileFormat::Written(AudioFormat::M4a)
+        );
         assert_eq!(decision.codec, AudioCodec::Copy);
         assert!(decision.reasons.names().is_empty());
 
@@ -2938,7 +3141,10 @@ mod tests {
         let decision = decide_delivery(&validated, &mp3, downmix, DeliveryTarget::Stream, true)
             .expect("m4a streams as fragmented mp4");
         assert!(!decision.direct_passthrough);
-        assert_eq!(decision.output_format, AudioFormat::M4a);
+        assert_eq!(
+            decision.output_format,
+            FileFormat::Written(AudioFormat::M4a)
+        );
         assert_eq!(decision.codec, AudioCodec::Aac);
     }
 
@@ -2963,7 +3169,10 @@ mod tests {
         )
         .expect("the source can be transcoded to Opus");
 
-        assert_eq!(decision.output_format, AudioFormat::Opus);
+        assert_eq!(
+            decision.output_format,
+            FileFormat::Written(AudioFormat::Opus)
+        );
         assert_eq!(decision.codec, AudioCodec::Opus);
         assert_eq!(decision.encoder.channels, Some(1));
         assert_eq!(
@@ -3040,7 +3249,7 @@ mod tests {
         assert!(!decision.direct_passthrough, "{case}");
         assert_eq!(
             (decision.output_format, decision.codec),
-            (format, AudioCodec::Copy),
+            (FileFormat::Written(format), AudioCodec::Copy),
             "{case}"
         );
         assert_eq!(decision.content_type, content_type, "{case}");
@@ -3321,7 +3530,11 @@ mod tests {
             let case = format!("{:?} {format:?} {codec:?} {target:?}", source.format.codec);
             let decision = resolve(source, format, codec, TranscodeKnobs::default(), target);
             assert!(decision.direct_passthrough, "{case}");
-            assert_eq!(decision.output_format, output, "{case}");
+            assert_eq!(
+                decision.output_format,
+                FileFormat::Written(output),
+                "{case}"
+            );
             assert_eq!(decision.content_type, content_type, "{case}");
             assert!(decision.reasons.names().is_empty(), "{case}");
         }
@@ -3339,7 +3552,7 @@ mod tests {
         );
         assert_eq!(
             (decision.output_format, decision.codec),
-            (AudioFormat::M4a, AudioCodec::Aac)
+            (FileFormat::Written(AudioFormat::M4a), AudioCodec::Aac)
         );
         assert_eq!(decision.reasons.names(), vec!["container"]);
 
@@ -3374,7 +3587,7 @@ mod tests {
         );
         assert_eq!(
             (decision.output_format, decision.codec),
-            (AudioFormat::M4a, AudioCodec::Opus)
+            (FileFormat::Written(AudioFormat::M4a), AudioCodec::Opus)
         );
         assert_eq!(
             decision.encoder.rate_control,
@@ -3395,7 +3608,7 @@ mod tests {
         );
         assert_eq!(
             (capped.output_format, capped.codec),
-            (AudioFormat::M4a, AudioCodec::Opus)
+            (FileFormat::Written(AudioFormat::M4a), AudioCodec::Opus)
         );
         assert_eq!(
             capped.encoder.rate_control,
@@ -3416,7 +3629,7 @@ mod tests {
         );
         assert_eq!(
             (decision.output_format, decision.codec),
-            (AudioFormat::Ogg, AudioCodec::Flac)
+            (FileFormat::Written(AudioFormat::Ogg), AudioCodec::Flac)
         );
         assert_eq!(decision.encoder.bit_depth, Some(16));
     }
@@ -3442,14 +3655,14 @@ mod tests {
         let decision = decide(&m4a_flac, Some("flac"), None);
         assert_eq!(
             (decision.output_format, decision.codec),
-            (AudioFormat::Flac, AudioCodec::Flac)
+            (FileFormat::Written(AudioFormat::Flac), AudioCodec::Flac)
         );
         assert_eq!(decision.reasons.names(), vec!["container"]);
 
         let decision = decide(&ogg_opus_source(), None, Some("m4a/opus"));
         assert_eq!(
             (decision.output_format, decision.codec),
-            (AudioFormat::M4a, AudioCodec::Opus)
+            (FileFormat::Written(AudioFormat::M4a), AudioCodec::Opus)
         );
         assert_eq!(
             decision.encoder.rate_control,
@@ -3562,7 +3775,10 @@ mod tests {
         let decision = stream(&source, None, None, capped_to(16)).expect("the cap resolves");
 
         assert!(!decision.direct_passthrough);
-        assert_eq!(decision.output_format, AudioFormat::Flac);
+        assert_eq!(
+            decision.output_format,
+            FileFormat::Written(AudioFormat::Flac)
+        );
         assert_eq!(decision.codec, AudioCodec::Flac);
         assert_eq!(decision.encoder.bit_depth, Some(16));
         assert_eq!(decision.reasons.names(), vec!["bit_depth"]);
@@ -3589,7 +3805,10 @@ mod tests {
         let source = with_bit_depth(m4a_source(Some(SourceCodec::Alac)), 24);
         let decision = stream(&source, None, None, capped_to(16)).expect("the cap resolves");
 
-        assert_eq!(decision.output_format, AudioFormat::M4a);
+        assert_eq!(
+            decision.output_format,
+            FileFormat::Written(AudioFormat::M4a)
+        );
         assert_eq!(
             decision.codec,
             AudioCodec::Alac,
@@ -3608,7 +3827,7 @@ mod tests {
         source.format.codec = Some(SourceCodec::PcmS24Le);
 
         let own = stream(&source, None, None, capped_to(16)).expect("the cap resolves");
-        assert_eq!(own.output_format, AudioFormat::Wav);
+        assert_eq!(own.output_format, FileFormat::Written(AudioFormat::Wav));
         assert_eq!(own.codec, AudioCodec::PcmS16Le);
         assert_eq!(own.describe(&source).bit_depth, Some(16));
 
@@ -3775,7 +3994,11 @@ mod tests {
                     TranscodeKnobs::default(),
                 );
                 let label = format!("{container:?} {codec:?}");
-                assert_eq!(decision.output_format, format, "{label}");
+                assert_eq!(
+                    decision.output_format,
+                    FileFormat::Written(format),
+                    "{label}"
+                );
                 assert_eq!(decision.codec, AudioCodec::HeAac, "{label}");
                 assert_eq!(decision.reasons.names(), vec!["range"], "{label}");
                 assert_eq!(
@@ -3807,7 +4030,7 @@ mod tests {
             .expect("the request resolves");
         assert_eq!(
             (remuxed.output_format, remuxed.codec),
-            (AudioFormat::Aac, AudioCodec::Copy),
+            (FileFormat::Written(AudioFormat::Aac), AudioCodec::Copy),
             "HE-AAC copied into ADTS"
         );
     }
@@ -3822,7 +4045,11 @@ mod tests {
         ] {
             let decision = stream(&source, format, Some("he_aac"), TranscodeKnobs::default())
                 .expect("the request resolves");
-            assert_eq!(decision.output_format, expected, "{format:?}");
+            assert_eq!(
+                decision.output_format,
+                FileFormat::Written(expected),
+                "{format:?}"
+            );
             assert_eq!(decision.codec, AudioCodec::HeAac, "{format:?}");
             assert_eq!(decision.content_type, content_type, "{format:?}");
             assert_eq!(

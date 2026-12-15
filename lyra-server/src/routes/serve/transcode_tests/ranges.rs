@@ -99,6 +99,18 @@ async fn copying_part_of_a_flac_reencodes_it_exactly() -> anyhow::Result<()> {
     .await
 }
 
+/// The part spans the end of the file's first frame, at 3.34 seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn part_of_an_ape_is_sent_as_flac_exactly() -> anyhow::Result<()> {
+    check(
+        part("ape-long.ape", 3_000, 5_000),
+        ServeTrackOptions::default(),
+        Stream(Container::Flac, Codec::Flac, 22_050),
+        &[Exact(16)],
+    )
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn copying_part_of_a_wav_reencodes_it_exactly() -> anyhow::Result<()> {
     check(
