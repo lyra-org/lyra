@@ -20,6 +20,7 @@ use agdb::{
     CountComparison,
     DbElement,
     DbId,
+    DbType,
     DbValue,
     QueryBuilder,
 };
@@ -71,25 +72,40 @@ pub fn get_for_release(
     db: &impl DbAccess,
     release_db_id: DbId,
 ) -> anyhow::Result<Vec<ReleaseChain>> {
-    let chain_db_ids = super::graph::neighbor_ids(db, release_db_id, "Chain")?;
-    if chain_db_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let chains: HashMap<DbId, Chain> =
-        super::graph::bulk_fetch_typed(db, chain_db_ids.clone(), "Chain")?;
-    let mut release_chains = Vec::with_capacity(chain_db_ids.len());
-    for chain_db_id in chain_db_ids {
-        let Some(chain) = chains.get(&chain_db_id) else {
-            continue;
-        };
-        let mut members = member_edges(db, chain_db_id)?;
-        members.sort_by_key(|(_, position)| *position);
+    let chains = db
+        .exec(
+            QueryBuilder::select()
+                .elements::<Chain>()
+                .search()
+                .from(release_db_id)
+                .where_()
+                .neighbor()
+                .and()
+                .key("db_element_id")
+                .value("Chain")
+                .query(),
+        )?
+        .elements;
+    let mut release_chains = Vec::with_capacity(chains.len());
+    for element in chains {
+        let chain_db_id = element.id;
+        let chain = Chain::from_db_element(element)?;
         release_chains.push(ReleaseChain {
-            id: chain.id.clone(),
-            track_db_ids: members.into_iter().map(|(track, _)| track).collect(),
+            id: chain.id,
+            track_db_ids: member_edges(db, chain_db_id)?
+                .into_iter()
+                .map(|member| member.track)
+                .collect(),
         });
     }
+    sort_chains(db, &mut release_chains)?;
+    Ok(release_chains)
+}
 
+fn sort_chains(db: &impl DbAccess, release_chains: &mut [ReleaseChain]) -> anyhow::Result<()> {
+    if release_chains.len() < 2 {
+        return Ok(());
+    }
     let first_tracks = release_chains
         .iter()
         .filter_map(|chain| chain.track_db_ids.first().copied())
@@ -112,7 +128,18 @@ pub fn get_for_release(
             .then_with(|| super::compare_option(&left_track, &right_track))
             .then_with(|| left.id.cmp(&right.id))
     });
-    Ok(release_chains)
+    Ok(())
+}
+
+fn total_chains(db: &impl DbAccess) -> anyhow::Result<u64> {
+    Ok(db
+        .exec(
+            QueryBuilder::select()
+                .edge_count_from()
+                .ids("chains")
+                .query(),
+        )?
+        .result)
 }
 
 /// The chain place of each of `track_db_ids` that is chained.
@@ -123,28 +150,55 @@ pub fn links_for_tracks(
     if track_db_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let wanted: HashSet<DbId> = track_db_ids.iter().copied().collect();
-    // Chains are few and hand-made, so one walk over every member edge beats a
-    // search per track.
-    let edges = db.exec(
-        QueryBuilder::select()
-            .search()
-            .from("chains")
-            .where_()
-            .edge()
-            .and()
-            .distance(CountComparison::Equal(3))
-            .and()
-            .keys(POSITION_KEY)
-            .query(),
-    )?;
+    let count = total_chains(db)?;
+    if count == 0 {
+        return Ok(HashMap::new());
+    }
+    let wanted: HashSet<DbId> = track_db_ids.iter().copied().filter(|id| id.0 > 0).collect();
     let mut positions = Vec::new();
-    for edge in edges.elements {
-        if !wanted.contains(&edge.to) {
-            continue;
+    // Walk the smaller side: incoming edges for a few tracks, or the chain collection
+    // once for a catalog-sized request.
+    if wanted.len() as u64 <= count {
+        for track in wanted {
+            let query = QueryBuilder::select()
+                .search()
+                .to(track)
+                .where_()
+                .edge()
+                .and()
+                .distance(CountComparison::Equal(1))
+                .and()
+                .keys(POSITION_KEY)
+                .query();
+            let edges = match db.exec(query) {
+                Err(error) if error.ty == agdb::DbErrorType::NotFound => continue,
+                result => result?,
+            };
+            for edge in edges.elements {
+                if let Some(position) = edge_position(&edge.values) {
+                    positions.push((track, edge.from, position));
+                }
+            }
         }
-        if let Some(position) = edge_position(&edge.values) {
-            positions.push((edge.to, edge.from, position));
+    } else {
+        let edges = db.exec(
+            QueryBuilder::select()
+                .search()
+                .from("chains")
+                .where_()
+                .edge()
+                .and()
+                .distance(CountComparison::Equal(3))
+                .and()
+                .keys(POSITION_KEY)
+                .query(),
+        )?;
+        for edge in edges.elements {
+            if wanted.contains(&edge.to)
+                && let Some(position) = edge_position(&edge.values)
+            {
+                positions.push((edge.to, edge.from, position));
+            }
         }
     }
     if positions.is_empty() {
@@ -189,60 +243,86 @@ pub fn replace_for_release(
     release_db_id: DbId,
     chains: &[Vec<DbId>],
 ) -> anyhow::Result<Result<Vec<ReleaseChain>, ChainError>> {
-    if super::releases::get_by_id(db, release_db_id)?.is_none() {
+    if !super::graph::is_kind(db, release_db_id, "Release")? {
         return Ok(Err(ChainError::ReleaseNotFound));
     }
-    if let Err(error) = validate(db, release_db_id, chains)? {
+    let existing = super::graph::neighbor_ids(db, release_db_id, "Chain")?;
+    if chains.is_empty() {
+        remove_ids(db, &existing)?;
+        return Ok(Ok(Vec::new()));
+    }
+    if let Err(error) = validate(db, release_db_id, &existing, chains)? {
         return Ok(Err(error));
     }
+    remove_ids(db, &existing)?;
 
-    remove_ids(db, &super::graph::neighbor_ids(db, release_db_id, "Chain")?)?;
-    for track_db_ids in chains {
-        let chain_db_id = db
-            .exec_mut(
-                QueryBuilder::insert()
-                    .element(&Chain {
-                        db_id: None,
-                        id: nanoid(),
-                    })
-                    .query(),
-            )?
-            .ids()[0];
-        db.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from("chains")
-                .to(chain_db_id)
-                .query(),
-        )?;
-        super::graph::ensure_owned_edge(db, release_db_id, chain_db_id)?;
-        let positions = (0_u64..)
-            .take(track_db_ids.len())
-            .map(|position| vec![(POSITION_KEY, position).into()])
-            .collect::<Vec<_>>();
-        db.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from(chain_db_id)
-                .to(track_db_ids.as_slice())
-                .values(positions)
-                .query(),
-        )?;
+    let nodes = chains
+        .iter()
+        .map(|_| Chain {
+            db_id: None,
+            id: nanoid(),
+        })
+        .collect::<Vec<_>>();
+    let ids = db
+        .exec_mut(QueryBuilder::insert().elements(&nodes).query())?
+        .ids();
+    db.exec_mut(
+        QueryBuilder::insert()
+            .edges()
+            .from("chains")
+            .to(ids.as_slice())
+            .query(),
+    )?;
+    db.exec_mut(
+        QueryBuilder::insert()
+            .edges()
+            .from(release_db_id)
+            .to(ids.as_slice())
+            .values_uniform([("owned", 1).into()])
+            .query(),
+    )?;
+
+    let mut from = Vec::new();
+    let mut to = Vec::new();
+    let mut positions = Vec::new();
+    for (id, tracks) in ids.into_iter().zip(chains) {
+        for (position, &track) in (0_u64..).zip(tracks) {
+            from.push(id);
+            to.push(track);
+            positions.push(vec![(POSITION_KEY, position).into()]);
+        }
     }
-    Ok(Ok(get_for_release(db, release_db_id)?))
+    db.exec_mut(
+        QueryBuilder::insert()
+            .edges()
+            .from(from)
+            .to(to)
+            .values(positions)
+            .query(),
+    )?;
+    let mut stored = nodes
+        .into_iter()
+        .zip(chains)
+        .map(|(node, tracks)| ReleaseChain {
+            id: node.id,
+            track_db_ids: tracks.clone(),
+        })
+        .collect::<Vec<_>>();
+    sort_chains(db, &mut stored)?;
+    Ok(Ok(stored))
 }
 
 fn validate(
     db: &impl DbAccess,
     release_db_id: DbId,
+    existing: &[DbId],
     chains: &[Vec<DbId>],
 ) -> anyhow::Result<Result<(), ChainError>> {
     let release_tracks: HashSet<DbId> = super::graph::neighbor_ids(db, release_db_id, "Track")?
         .into_iter()
         .collect();
-    let release_chains: HashSet<DbId> = super::graph::neighbor_ids(db, release_db_id, "Chain")?
-        .into_iter()
-        .collect();
+    let has_other_chains = total_chains(db)? > existing.len() as u64;
+    let release_chains: HashSet<DbId> = existing.iter().copied().collect();
     let mut seen = HashSet::new();
     for track_db_ids in chains {
         if track_db_ids.len() < 2 {
@@ -255,9 +335,10 @@ fn validate(
             if !release_tracks.contains(&track_db_id) {
                 return Ok(Err(ChainError::TrackNotOnRelease(track_db_id)));
             }
-            if super::graph::inbound_neighbor_ids(db, track_db_id, "Chain")?
-                .iter()
-                .any(|chain_db_id| !release_chains.contains(chain_db_id))
+            if has_other_chains
+                && super::graph::inbound_neighbor_ids(db, track_db_id, "Chain")?
+                    .iter()
+                    .any(|chain_db_id| !release_chains.contains(chain_db_id))
             {
                 return Ok(Err(ChainError::ChainedElsewhere(track_db_id)));
             }
@@ -304,31 +385,7 @@ pub fn hand_over(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow::Res
     chain_db_ids.sort_unstable();
     chain_db_ids.dedup();
     for chain_db_id in chain_db_ids {
-        let mut members = member_edges(db, chain_db_id)?;
-        members.sort_by_key(|(_, position)| *position);
-        let tracks = members
-            .into_iter()
-            .map(|(track, _)| track)
-            .filter(|track| *track != to)
-            .map(|track| if track == from { to } else { track })
-            .collect::<Vec<_>>();
-        super::graph::remove_edges_between(db, chain_db_id, to)?;
-        super::graph::remove_edges_between(db, chain_db_id, from)?;
-        if tracks.len() < 2 {
-            remove_ids(db, &[chain_db_id])?;
-            continue;
-        }
-        if tracks.contains(&to) {
-            db.exec_mut(
-                QueryBuilder::insert()
-                    .edges()
-                    .from(chain_db_id)
-                    .to(to)
-                    .values_uniform([(POSITION_KEY, 0_u64).into()])
-                    .query(),
-            )?;
-        }
-        renumber(db, chain_db_id, &tracks)?;
+        update_members(db, chain_db_id, to, Some(from))?;
     }
     Ok(())
 }
@@ -337,34 +394,61 @@ pub fn hand_over(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow::Res
 /// tracks goes.
 pub fn leave(db: &mut impl DbAccessMut, track: DbId) -> anyhow::Result<()> {
     for chain_db_id in super::graph::inbound_neighbor_ids(db, track, "Chain")? {
-        let mut members = member_edges(db, chain_db_id)?;
-        members.sort_by_key(|(_, position)| *position);
-        let tracks = members
-            .into_iter()
-            .map(|(member, _)| member)
-            .filter(|member| *member != track)
-            .collect::<Vec<_>>();
-        super::graph::remove_edges_between(db, chain_db_id, track)?;
-        if tracks.len() < 2 {
-            remove_ids(db, &[chain_db_id])?;
-        } else {
-            renumber(db, chain_db_id, &tracks)?;
-        }
+        update_members(db, chain_db_id, track, None)?;
     }
     Ok(())
 }
 
-/// Numbers the chain's member edges in the order of `tracks`.
-fn renumber(db: &mut impl DbAccessMut, chain_db_id: DbId, tracks: &[DbId]) -> anyhow::Result<()> {
-    for (position, &track) in (0_u64..).zip(tracks) {
-        for edge in super::graph::direct_edge_ids(db, chain_db_id, track)? {
-            db.exec_mut(
-                QueryBuilder::insert()
-                    .values_uniform([(POSITION_KEY, position).into()])
-                    .ids(edge)
-                    .query(),
-            )?;
+/// Remove the track's old place and optionally give it another track's place.
+fn update_members(
+    db: &mut impl DbAccessMut,
+    chain: DbId,
+    track: DbId,
+    replace: Option<DbId>,
+) -> anyhow::Result<()> {
+    let members = member_edges(db, chain)?;
+    let mut remove = Vec::new();
+    let mut changed = Vec::new();
+    let mut positions = Vec::new();
+    let mut insert = None;
+    let mut position = 0_u64;
+    for member in members {
+        if member.track == track {
+            remove.push(member.edge);
+            continue;
         }
+        if Some(member.track) == replace {
+            remove.push(member.edge);
+            insert = Some(position);
+        } else if member.position != position {
+            changed.push(member.edge);
+            positions.push(vec![(POSITION_KEY, position).into()]);
+        }
+        position += 1;
+    }
+    if position < 2 {
+        return remove_ids(db, &[chain]);
+    }
+    if !remove.is_empty() {
+        db.exec_mut(QueryBuilder::remove().ids(remove).query())?;
+    }
+    if let Some(position) = insert {
+        db.exec_mut(
+            QueryBuilder::insert()
+                .edges()
+                .from(chain)
+                .to(track)
+                .values_uniform([(POSITION_KEY, position).into()])
+                .query(),
+        )?;
+    }
+    if !changed.is_empty() {
+        db.exec_mut(
+            QueryBuilder::insert()
+                .values(positions)
+                .ids(changed)
+                .query(),
+        )?;
     }
     Ok(())
 }
@@ -383,8 +467,14 @@ fn remove_ids(db: &mut impl DbAccessMut, chain_db_ids: &[DbId]) -> anyhow::Resul
     Ok(())
 }
 
-fn member_edges(db: &impl DbAccess, chain_db_id: DbId) -> anyhow::Result<Vec<(DbId, u64)>> {
-    Ok(db
+struct Member {
+    edge: DbId,
+    track: DbId,
+    position: u64,
+}
+
+fn member_edges(db: &impl DbAccess, chain_db_id: DbId) -> anyhow::Result<Vec<Member>> {
+    let mut members = db
         .exec(
             QueryBuilder::select()
                 .search()
@@ -399,8 +489,16 @@ fn member_edges(db: &impl DbAccess, chain_db_id: DbId) -> anyhow::Result<Vec<(Db
         )?
         .elements
         .into_iter()
-        .filter_map(|edge| Some((edge.to, edge_position(&edge.values)?)))
-        .collect())
+        .filter_map(|edge| {
+            Some(Member {
+                edge: edge.id,
+                track: edge.to,
+                position: edge_position(&edge.values)?,
+            })
+        })
+        .collect::<Vec<_>>();
+    members.sort_unstable_by_key(|member| member.position);
+    Ok(members)
 }
 
 fn edge_position(values: &[agdb::DbKeyValue]) -> Option<u64> {
@@ -515,6 +613,48 @@ mod tests {
         assert_eq!(links[&t[2]].chain_id, stored[0].id);
         assert_eq!(links[&t[5]].position, 0);
         assert_eq!(links[&t[5]].chain_id, stored[1].id);
+        Ok(())
+    }
+
+    #[test]
+    fn individual_and_bulk_lookups_agree_after_replacement() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let urn = release_with_tracks(&mut db, "Urn", 7)?;
+        let t = &urn.tracks;
+        let pairs = vec![vec![t[5], t[1]], vec![t[0], t[3]], vec![t[2], t[4]]];
+        let stored = replace_for_release(&mut db, urn.release, &pairs)??;
+        assert_eq!(get_for_release(&db, urn.release)?, stored);
+        let all = links_for_tracks(&db, t)?;
+        assert_eq!(all.len(), 6);
+        for chain in &stored {
+            let pair = &chain.track_db_ids;
+            let links = links_for_tracks(&db, &[pair[0], pair[1], pair[0]])?;
+            assert_eq!(links.len(), 2);
+            for (position, track) in (0_u64..).zip(pair) {
+                assert_eq!(links[track], all[track]);
+                assert_eq!(links[track].position, position);
+                assert_eq!(links[track].chain_id, chain.id);
+                assert_eq!(links[track].release_db_id, urn.release);
+            }
+        }
+        assert!(links_for_tracks(&db, &[t[6], DbId(i64::MAX)])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn leaving_a_chain_renumbers_only_the_remaining_members_in_order() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let urn = release_with_tracks(&mut db, "Urn", 5)?;
+        let t = &urn.tracks;
+        let stored = replace_for_release(&mut db, urn.release, std::slice::from_ref(t))??;
+        db.transaction_mut(|tx| leave(tx, t[1]))?;
+        let links = links_for_tracks(&db, t)?;
+        assert_eq!(links.len(), 4);
+        for (position, track) in (0_u64..).zip([t[0], t[2], t[3], t[4]]) {
+            assert_eq!(links[&track].position, position);
+            assert_eq!(links[&track].chain_id, stored[0].id);
+        }
+        assert!(!links.contains_key(&t[1]));
         Ok(())
     }
 
