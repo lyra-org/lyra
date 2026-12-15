@@ -383,10 +383,10 @@ pub(crate) mod tests {
         let folder = db
             .exec_mut(agdb::QueryBuilder::insert().nodes().count(1).query())?
             .ids()[0];
-        let image = lyra_db::fixtures::insert_file_entry(&mut db, folder, "image.ape")?;
+        let image = lyra_db::fixtures::insert_file_entry(&mut db, folder, "image.wv")?;
         let flac = lyra_db::fixtures::insert_file_entry(&mut db, folder, "track.flac")?;
         for (entry, codec, cut) in [
-            (image, SourceCodec::Ape, true),
+            (image, SourceCodec::WavPack, true),
             (flac, SourceCodec::Flac, false),
         ] {
             db.transaction_mut(|t| {

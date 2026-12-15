@@ -35,6 +35,7 @@ use anyhow::{
 };
 use lofty::{
     aac::AacFile,
+    ape::ApeFile,
     config::ParseOptions,
     file::{
         AudioFile,
@@ -316,6 +317,12 @@ fn read_tagged_file(path: &std::path::Path, read_tags: bool) -> anyhow::Result<R
             let file = MpegFile::read_from(&mut probe.into_inner(), options)?;
             id3v2 = file.id3v2().map(id3v2_lyrics);
             let format = format::of_mpeg(file.properties());
+            (file.into(), VorbisFallbacks::default(), format)
+        }
+        FileType::Ape => {
+            let file = ApeFile::read_from(&mut probe.into_inner(), options)?;
+            id3v2 = file.id3v2().map(id3v2_lyrics);
+            let format = format::of_ape(file.properties());
             (file.into(), VorbisFallbacks::default(), format)
         }
         FileType::Mpc => {

@@ -1354,6 +1354,7 @@ mod tests {
                 let flac = SourceFormat {
                     container: Some(SourceContainer::Flac),
                     codec: Some(SourceCodec::Flac),
+                    codec_version: None,
                     sample_rate_hz: Some(96_000),
                     channel_count: Some(2),
                     bit_depth: Some(24),
@@ -1363,6 +1364,7 @@ mod tests {
                 let mp3 = SourceFormat {
                     container: Some(SourceContainer::Mp3),
                     codec: Some(SourceCodec::Mp3),
+                    codec_version: None,
                     sample_rate_hz: Some(44_100),
                     channel_count: Some(2),
                     bit_depth: None,

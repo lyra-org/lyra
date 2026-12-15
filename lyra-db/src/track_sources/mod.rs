@@ -41,6 +41,7 @@ pub struct TrackSource {
     pub end_ms: Option<u64>,
     pub container: Option<SourceContainer>,
     pub codec: Option<SourceCodec>,
+    pub codec_version: Option<u32>,
     pub sample_rate_hz: Option<u32>,
     pub channel_count: Option<u32>,
     pub bit_depth: Option<u32>,
@@ -76,6 +77,7 @@ impl TrackSource {
         SourceFormat {
             container: self.container,
             codec: self.codec,
+            codec_version: self.codec_version,
             sample_rate_hz: self.sample_rate_hz,
             channel_count: self.channel_count,
             bit_depth: self.bit_depth,
@@ -345,6 +347,7 @@ pub fn upsert(
         end_ms: source.end_ms,
         container: source.format.container,
         codec: source.format.codec,
+        codec_version: source.format.codec_version,
         sample_rate_hz: source.format.sample_rate_hz,
         channel_count: source.format.channel_count,
         bit_depth: source.format.bit_depth,
@@ -364,6 +367,7 @@ pub fn upsert(
                     ("end_ms", source_node.end_ms.is_none()),
                     ("container", source_node.container.is_none()),
                     ("codec", source_node.codec.is_none()),
+                    ("codec_version", source_node.codec_version.is_none()),
                     ("sample_rate_hz", source_node.sample_rate_hz.is_none()),
                     ("channel_count", source_node.channel_count.is_none()),
                     ("bit_depth", source_node.bit_depth.is_none()),
@@ -656,11 +660,16 @@ mod tests {
             insert_entry(&mut db)?,
             insert_entry(&mut db)?,
         );
-        let ape_cut = insert_track(&mut db, "APE cut")?;
+        let wavpack_cut = insert_track(&mut db, "WavPack cut")?;
         let flac_cut = insert_track(&mut db, "FLAC cut")?;
-        let whole = insert_track(&mut db, "Whole APE file")?;
-        let ape_cut_source =
-            coded_source(&mut db, ape_cut, image, SourceCodec::Ape, Some((sheet, 1)))?;
+        let whole = insert_track(&mut db, "Whole WavPack file")?;
+        let wavpack_cut_source = coded_source(
+            &mut db,
+            wavpack_cut,
+            image,
+            SourceCodec::WavPack,
+            Some((sheet, 1)),
+        )?;
         let flac_cut_source = coded_source(
             &mut db,
             flac_cut,
@@ -668,24 +677,64 @@ mod tests {
             SourceCodec::Flac,
             Some((sheet, 2)),
         )?;
-        let whole_source = coded_source(&mut db, whole, whole_file, SourceCodec::Ape, None)?;
+        let whole_source = coded_source(&mut db, whole, whole_file, SourceCodec::WavPack, None)?;
 
-        assert!(!is_available(&db, ape_cut_source)?);
+        assert!(!is_available(&db, wavpack_cut_source)?);
         assert!(is_available(&db, flac_cut_source)?);
         assert!(is_available(&db, whole_source)?);
         assert_eq!(
             super::super::catalog::read(&db)?.unavailable_tracks,
-            std::collections::HashSet::from([ape_cut])
+            std::collections::HashSet::from([wavpack_cut])
         );
 
         let alternate = insert_entry(&mut db)?;
-        coded_source(&mut db, ape_cut, alternate, SourceCodec::Flac, None)?;
-        assert!(track_available(&db, ape_cut)?);
+        coded_source(&mut db, wavpack_cut, alternate, SourceCodec::Flac, None)?;
+        assert!(track_available(&db, wavpack_cut)?);
         assert!(
             super::super::catalog::read(&db)?
                 .unavailable_tracks
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_cut_of_monkeys_audio_plays_when_lyra_decodes_its_version() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let track = insert_track(&mut db, "Cut")?;
+        let image = insert_entry(&mut db)?;
+        for (codec_version, plays) in [
+            (Some(3_970), false),
+            (Some(3_990), true),
+            (Some(4_110), false),
+            (None, true),
+        ] {
+            let source = db.transaction_mut(|t| {
+                upsert(
+                    t,
+                    track,
+                    image,
+                    TrackSourceUpsert {
+                        source_kind: CUE_SOURCE_KIND.to_string(),
+                        source_key: "cut".to_string(),
+                        is_primary: true,
+                        start_ms: Some(0),
+                        end_ms: Some(60_000),
+                        format: SourceFormat {
+                            container: Some(SourceContainer::Ape),
+                            codec: Some(SourceCodec::Ape),
+                            codec_version,
+                            ..Default::default()
+                        },
+                        gain: Default::default(),
+                    },
+                    None,
+                )
+            })?;
+            let stored = get_by_id(&db, source)?.expect("stored source");
+            assert_eq!(stored.codec_version, codec_version);
+            assert_eq!(is_available(&db, source)?, plays, "{codec_version:?}");
+        }
         Ok(())
     }
 

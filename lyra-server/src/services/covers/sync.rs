@@ -2149,6 +2149,7 @@ mod tests {
             end_ms: None,
             container: None,
             codec: None,
+            codec_version: None,
             sample_rate_hz: None,
             channel_count: None,
             bit_depth: None,

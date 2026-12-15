@@ -121,6 +121,9 @@ source_format_enum! {
 pub struct SourceFormat {
     pub container: Option<SourceContainer>,
     pub codec: Option<SourceCodec>,
+    /// The version of the file format holding `codec`'s audio, as its header gives it. Only stored
+    /// for Monkey's Audio, whose versions need different decoders.
+    pub codec_version: Option<u32>,
     pub sample_rate_hz: Option<u32>,
     pub channel_count: Option<u32>,
     pub bit_depth: Option<u32>,
@@ -180,13 +183,14 @@ impl SourceFormat {
             | Some(
                 SourceContainer::Aac
                 | SourceContainer::Aiff
+                | SourceContainer::Ape
                 | SourceContainer::Flac
                 | SourceContainer::M4a
                 | SourceContainer::Mp3
                 | SourceContainer::Ogg
                 | SourceContainer::Wav,
             ) => true,
-            Some(SourceContainer::Ape | SourceContainer::Mpc | SourceContainer::WavPack) => false,
+            Some(SourceContainer::Mpc | SourceContainer::WavPack) => false,
         };
         let codec = match self.codec {
             None
@@ -211,9 +215,10 @@ impl SourceFormat {
                 | SourceCodec::PcmS32Le
                 | SourceCodec::PcmU8,
             ) => true,
+            // Written by every Monkey's Audio since 3.99.
+            Some(SourceCodec::Ape) => matches!(self.codec_version, None | Some(3990)),
             Some(
-                SourceCodec::Ape
-                | SourceCodec::Musepack7
+                SourceCodec::Musepack7
                 | SourceCodec::Musepack8
                 | SourceCodec::Speex
                 | SourceCodec::WavPack,

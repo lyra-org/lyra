@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use lofty::{
+    ape::ApeProperties,
     file::FileType,
     iff::{
         aiff::{
@@ -176,6 +177,13 @@ pub(super) fn of_aiff(properties: &AiffProperties) -> SourceFormat {
         _ => None,
     };
     format(SourceContainer::Aiff, codec)
+}
+
+pub(super) fn of_ape(properties: &ApeProperties) -> SourceFormat {
+    SourceFormat {
+        codec_version: Some(properties.version().into()),
+        ..format(SourceContainer::Ape, Some(SourceCodec::Ape))
+    }
 }
 
 pub(super) fn of_mpc(properties: &MpcProperties) -> SourceFormat {
@@ -470,6 +478,46 @@ mod tests {
             container_and_codec(read_written("e.aiff", &aiff(24))?),
             expect(SourceContainer::Aiff, SourceCodec::PcmS24Be)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tells_ape_lyra_decodes_from_other_versions() -> anyhow::Result<()> {
+        let path = crate::services::transcoding::testing::assets().join("ape-16.ape");
+        let format = read_source_format(&path)?;
+        assert_eq!(
+            container_and_codec(format),
+            expect(SourceContainer::Ape, SourceCodec::Ape)
+        );
+        assert_eq!(format.codec_version, Some(3_990));
+        assert_eq!(format.file_duration_ms, Some(500));
+        assert!(format.decodable());
+        for version in [3_980, 4_110] {
+            let other = SourceFormat {
+                codec_version: Some(version),
+                ..format
+            };
+            assert!(!other.decodable(), "{version}");
+        }
+
+        // Version 3.97's header: the level, no flags, stereo at 44.1 kHz, no WAVE header or
+        // tail kept, and one frame of 44,100 blocks.
+        let mut old = b"MAC ".to_vec();
+        for value in [3_970_u16, 2_000, 0, 2] {
+            old.extend(value.to_le_bytes());
+        }
+        for value in [44_100_u32, 0, 0, 1, 44_100] {
+            old.extend(value.to_le_bytes());
+        }
+        old.resize(256, 0);
+        let format = read_written("old.ape", &old)?;
+        assert_eq!(
+            container_and_codec(format),
+            expect(SourceContainer::Ape, SourceCodec::Ape)
+        );
+        assert_eq!(format.codec_version, Some(3_970));
+        assert!(!format.decodable());
+        assert!(format.is_lossless());
         Ok(())
     }
 

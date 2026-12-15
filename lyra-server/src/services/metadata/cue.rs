@@ -1587,6 +1587,7 @@ FILE "02 second.wav" WAVE
         let wav = SourceFormat {
             container: Some(lyra_db::track_sources::SourceContainer::Wav),
             codec: Some(lyra_db::track_sources::SourceCodec::PcmS16Le),
+            codec_version: None,
             sample_rate_hz: Some(44_100),
             channel_count: Some(2),
             bit_depth: Some(16),
