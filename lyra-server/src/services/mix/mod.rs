@@ -206,14 +206,13 @@ pub(crate) async fn mix_on<S: CallSource>(
                 _ => None,
             };
             let links = chain_links(db, &tracks, pinned)?;
-            let tracks = keep_chains_together(tracks, &links);
             match pinned {
                 Some(pinned) => {
                     let seed = lyra_db::tracks::get_by_id(db, pinned)?
                         .ok_or_else(|| MixError::SeedNotFound(request.seeds[0].id.clone()))?;
                     pin_seed_and_truncate(seed, tracks, &links, limit)
                 }
-                None => tracks,
+                None => keep_chains_together(tracks, &links),
             }
         };
         let availability = crate::services::catalog::Availability::of(db)?;
@@ -327,13 +326,14 @@ fn chain_links(
     lyra_db::chains::links_for_tracks(db, &track_ids)
 }
 
-/// Gathers the chained tracks of `tracks` where their chain's first one sits, in chain order.
-/// Members the mix left out stay out.
+/// Gather the nth occurrence of each chain member at the first of those occurrences.
+/// Missing members leave the group incomplete.
 fn keep_chains_together(tracks: Vec<Track>, links: &HashMap<DbId, ChainLink>) -> Vec<Track> {
     if links.is_empty() {
         return tracks;
     }
 
+    let mut occurrences = HashMap::with_capacity(links.len());
     let mut chain_starts = HashMap::new();
     let mut keyed = tracks
         .into_iter()
@@ -345,16 +345,22 @@ fn keep_chains_together(tracks: Vec<Track>, links: &HashMap<DbId, ChainLink>) ->
                 .map(DbId::from)
                 .and_then(|track_db_id| links.get(&track_db_id));
             let key = match link {
-                Some(link) => (
-                    *chain_starts.entry(link.chain_db_id).or_insert(index),
-                    link.position,
-                ),
+                Some(link) => {
+                    let occurrence = occurrences
+                        .entry((link.chain_db_id, link.position))
+                        .or_insert(0usize);
+                    let start = chain_starts
+                        .entry((link.chain_db_id, *occurrence))
+                        .or_insert(index);
+                    *occurrence += 1;
+                    (*start, link.position)
+                }
                 None => (index, 0),
             };
             (key, track)
         })
         .collect::<Vec<_>>();
-    keyed.sort_by_key(|(key, _)| *key);
+    keyed.sort_unstable_by_key(|(key, _)| *key);
     keyed.into_iter().map(|(_, track)| track).collect()
 }
 
@@ -369,29 +375,21 @@ fn pin_seed_and_truncate(
 ) -> Vec<Track> {
     let seed_db_id = seed.db_id.clone().map(DbId::from);
     let seed_link = seed_db_id.and_then(|seed_db_id| links.get(&seed_db_id));
-    let mut followers = Vec::new();
-    let mut rest = Vec::with_capacity(tracks.len());
-    for track in tracks {
-        let track_db_id = track.db_id.clone().map(DbId::from);
-        if track_db_id.is_some() && track_db_id == seed_db_id {
-            continue;
-        }
-        let link = track_db_id.and_then(|track_db_id| links.get(&track_db_id));
-        match (seed_link, link) {
-            (Some(seed_link), Some(link)) if link.chain_db_id == seed_link.chain_db_id => {
-                if link.position > seed_link.position {
-                    followers.push((link.position, track));
-                }
-            }
-            _ => rest.push(track),
-        }
-    }
-    followers.sort_by_key(|(position, _)| *position);
-
-    let mut pinned = Vec::with_capacity(1 + followers.len() + rest.len());
+    let mut pinned = Vec::with_capacity(tracks.len() + 1);
     pinned.push(seed);
-    pinned.extend(followers.into_iter().map(|(_, track)| track));
-    pinned.extend(rest);
+    pinned.extend(tracks.into_iter().filter(|track| {
+        let id = track.db_id.clone().map(DbId::from);
+        if id.is_some() && id == seed_db_id {
+            return false;
+        }
+        match (seed_link, id.and_then(|id| links.get(&id))) {
+            (Some(seed), Some(link)) if link.chain_db_id == seed.chain_db_id => {
+                link.position > seed.position
+            }
+            _ => true,
+        }
+    }));
+    let mut pinned = keep_chains_together(pinned, links);
     pinned.truncate(limit);
     pinned
 }
@@ -671,6 +669,26 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn repeated_chain_members_pair_by_occurrence_even_when_counts_differ() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let (_, chain, others) = urn_with_others(&mut db)?;
+        let (a, b, c) = (chain[0], chain[1], chain[2]);
+        let (x, y) = (others[0], others[1]);
+        let input = [c, x, c, b, y, a, b, b];
+        let tracks = lyra_db::tracks::get_by_ids(&db, &input)?;
+        let mix = input
+            .iter()
+            .map(|id| tracks[id].clone())
+            .collect::<Vec<_>>();
+        let links = chain_links(&db, &mix, None)?;
+        assert_eq!(
+            ids_of(&keep_chains_together(mix, &links)),
+            [a, b, c, x, b, c, y, b]
+        );
+        Ok(())
+    }
+
     /// A blend of `mix` pinned on `seed`, as `pin_seed` orders it.
     fn instant(db: &impl DbAccess, seed: DbId, mix: &[DbId]) -> anyhow::Result<Vec<DbId>> {
         let mut by_id = lyra_db::tracks::get_by_ids(db, mix)?;
@@ -680,7 +698,6 @@ mod tests {
             .map(|id| by_id.remove(id).expect("mix track exists"))
             .collect::<Vec<_>>();
         let links = chain_links(db, &mix, Some(seed))?;
-        let mix = keep_chains_together(mix, &links);
         Ok(ids_of(&pin_seed_and_truncate(seed_track, mix, &links, 100)))
     }
 
