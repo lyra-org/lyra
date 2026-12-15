@@ -116,6 +116,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "ape-codec"
+version = "0.0.1"
+source = "git+https://github.com/StayBlue/ape-codec?rev=8c2e0d70c5e629d39946acdb7bfc4998a00d9406#8c2e0d70c5e629d39946acdb7bfc4998a00d9406"
+
+[[package]]
+name = "ape-codec-symphonia"
+version = "0.0.1"
+source = "git+https://github.com/StayBlue/ape-codec?rev=8c2e0d70c5e629d39946acdb7bfc4998a00d9406#8c2e0d70c5e629d39946acdb7bfc4998a00d9406"
+dependencies = [
+ "ape-codec",
+ "symphonia-core",
+]
+
+[[package]]
 name = "ar_archive_writer"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1768,6 +1782,7 @@ version = "0.0.3-dev.4"
 dependencies = [
  "aac-decoder-symphonia",
  "alac-encoder",
+ "ape-codec-symphonia",
  "chelys",
  "flac-codec",
  "lofty",

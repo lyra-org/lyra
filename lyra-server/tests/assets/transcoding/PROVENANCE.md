@@ -10,6 +10,7 @@ Raw PCM is synthesized by the script and written to a scratch file first.
 - lame: LAME 64bits version 4.0 (https://lame.sourceforge.io)
 - flac: flac 1.5.0
 - wavpack: wavpack 5.9.0
+- mac: --- Monkey's Audio Console Front End (v 13.45) Copyright 2000-2026 Matthew T. Ashland ---
 - speexenc: speexenc (Speex encoder) version 1.2.1 (compiled Oct 18 2026)
 - fdkaac: fdkaac 1.0.9
 
@@ -173,6 +174,27 @@ sweep, 16000 Hz, 1 channels, 15232 frames, raw s16
 sweep, 44100 Hz, 2 channels, 22050 frames, raw s16
 
     wavpack -q -y --raw-pcm=44100,16s,2,le wavpack.wv.raw -o wavpack.wv
+
+### ape-16.ape
+
+sweep, 44100 Hz, 2 channels, 22050 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 44100 -ch_layout stereo -i ape-16.ape.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a pcm_s16le ape-16.ape.raw.wav
+    mac ape-16.ape.raw.wav ape-16.ape -c3000
+
+### ape-24.ape
+
+sweep, 48000 Hz, 2 channels, 6000 frames, raw s24
+
+    ffmpeg -nostdin -y -v error -f s24le -ar 48000 -ch_layout stereo -i ape-24.ape.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a pcm_s24le ape-24.ape.raw.wav
+    mac ape-24.ape.raw.wav ape-24.ape -c4000
+
+### ape-long.ape
+
+sweep, 22050 Hz, 1 channels, 154350 frames, raw s16
+
+    ffmpeg -nostdin -y -v error -f s16le -ar 22050 -ch_layout mono -i ape-long.ape.raw -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a pcm_s16le ape-long.ape.raw.wav
+    mac ape-long.ape.raw.wav ape-long.ape -c2000
 
 ### mp3-cbr.mp3
 

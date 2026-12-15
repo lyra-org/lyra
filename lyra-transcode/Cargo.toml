@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 aac-decoder-symphonia = { workspace = true }
 alac-encoder = { git = "https://github.com/StayBlue/rust-alac-encoder", rev = "7fb066c5deb9efad7bcf3aaa4f267776df1d0861" }
+ape-codec-symphonia = { workspace = true }
 chelys = { git = "https://github.com/StayBlue/chelys", rev = "042cbe28025ad14739dded2914f44ea762db353e", default-features = false, features = ["aac", "mp3", "mp4", "ogg", "vorbis"] }
 flac-codec = { workspace = true }
 lofty = { workspace = true }

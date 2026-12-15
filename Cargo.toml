@@ -31,6 +31,7 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 aac-decoder-symphonia = "0.0.2"
 anyhow = "1"
+ape-codec-symphonia = { git = "https://github.com/StayBlue/ape-codec", rev = "8c2e0d70c5e629d39946acdb7bfc4998a00d9406" }
 base64 = "0.22"
 blake3 = "1.8"
 cc = "1"
@@ -82,8 +83,8 @@ symphonia-format-ogg = { git = "https://github.com/StayBlue/Symphonia", rev = "3
 symphonia-format-riff = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
 symphonia-metadata = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
 
-# aac-decoder-symphonia takes symphonia-core from crates.io; it must be the fork's for its decoder
-# to be one Symphonia's registry takes.
+# aac-decoder-symphonia and ape-codec-symphonia take symphonia-core from crates.io; it must be the
+# fork's for their readers and decoders to be Symphonia's.
 [patch.crates-io]
 symphonia-core = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
 

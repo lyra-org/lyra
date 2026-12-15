@@ -3,7 +3,7 @@
 
 The signals are the ones `services::transcoding::testing::signal` synthesizes; keep the two in
 step. Run from anywhere: `python3 generate.py`. Needs ffmpeg, ffprobe, lame, flac, wavpack,
-speexenc and fdkaac on PATH.
+Monkey's Audio's mac, speexenc and fdkaac on PATH.
 """
 
 import math
@@ -151,6 +151,9 @@ FIXTURES = {
     "alac-8k.m4a": ("sweep", 8000, 1, 15232, "s16", "ffmpeg", ["-c:a", "alac", "-frame_size", "4096", "-metadata", "title=alac-8k", "-metadata", "artist=Artist", "-metadata", "album=Album", "-f", "ipod"]),
     "alac-16k.m4a": ("sweep", 16000, 1, 15232, "s16", "ffmpeg", ["-c:a", "alac", "-frame_size", "4096", "-f", "ipod"]),
     "wavpack.wv": ("sweep", 44100, 2, 22050, "s16", "wavpack", []),
+    "ape-16.ape": ("sweep", 44100, 2, 22050, "s16", "mac", ["-c3000"]),
+    "ape-24.ape": ("sweep", 48000, 2, 6000, "s24", "mac", ["-c4000"]),
+    "ape-long.ape": ("sweep", 22050, 1, 154350, "s16", "mac", ["-c2000"]),
     "mp3-cbr.mp3": ("sweep", 44100, 2, 44100, "s16", "lame", ["-b", "128", "--cbr"]),
     "mp3-vbr.mp3": ("sweep", 44100, 2, 44100, "s16", "lame", ["-V", "4"]),
     "mp3-vbr-unindexed.mp3": ("sweep", 44100, 2, 88200, "s16", "lame", ["-V", "4", "-t"]),
@@ -242,6 +245,12 @@ def encode(name, spec, scratch):
         run([
             "wavpack", "-q", "-y", f"--raw-pcm={rate},16s,{channels},le", raw, "-o", out,
         ], commands)
+    elif encoder == "mac":
+        wav = raw + ".wav"
+        run(ffmpeg_input(raw, rate, channels, sample_format) + FFMPEG_OUTPUT + [
+            "-c:a", f"pcm_{FFMPEG_RAW[sample_format]}", wav,
+        ], commands)
+        run(["mac", wav, out, *args], commands)
     elif encoder == "fdkaac":
         run([
             "fdkaac", "-S", "--no-timestamp", "-R", f"--raw-channels={channels}",
@@ -504,6 +513,7 @@ def main():
         "lame": version(["lame", "--version"]),
         "flac": version(["flac", "--version"]),
         "wavpack": version(["wavpack", "--version"]),
+        "mac": version(["mac"]),
         "speexenc": version(["speexenc", "--version"]),
         "fdkaac": version(["fdkaac"]),
     }

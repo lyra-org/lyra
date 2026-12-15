@@ -25,6 +25,10 @@ use std::{
 };
 
 use aac_decoder_symphonia::AacDecoder;
+use ape_codec_symphonia::{
+    ApeDecoder,
+    ApeReader,
+};
 use lofty::file::FileType;
 use symphonia::{
     core::{
@@ -39,6 +43,7 @@ use symphonia::{
                     CODEC_ID_AAC,
                     CODEC_ID_ALAC,
                     CODEC_ID_FLAC,
+                    CODEC_ID_MONKEYS_AUDIO,
                     CODEC_ID_MP3,
                     CODEC_ID_OPUS,
                     CODEC_ID_VORBIS,
@@ -237,6 +242,7 @@ impl Source {
             FileType::Mp4 => Box::new(IsoMp4Reader::try_new(mss, options)?),
             FileType::Wav => Box::new(WavReader::try_new(mss, options)?),
             FileType::Aiff => Box::new(AiffReader::try_new(mss, options)?),
+            FileType::Ape => Box::new(ApeReader::try_new(mss, options)?),
             other => {
                 return Err(Error::UnsupportedInput(format!(
                     "no decoder for {other:?} files"
@@ -276,12 +282,16 @@ impl Source {
         } else {
             let options = AudioDecoderOptions::default();
             let unsupported = |error: SymphoniaError| Error::UnsupportedInput(error.to_string());
-            let decoder = if params.codec == CODEC_ID_AAC {
-                Box::new(AacDecoder::try_new(&params, &options).map_err(unsupported)?)
-            } else {
-                symphonia::default::get_codecs()
+            let decoder: Box<dyn AudioDecoder> = match params.codec {
+                CODEC_ID_AAC => {
+                    Box::new(AacDecoder::try_new(&params, &options).map_err(unsupported)?)
+                }
+                CODEC_ID_MONKEYS_AUDIO => {
+                    Box::new(ApeDecoder::try_new(&params, &options).map_err(unsupported)?)
+                }
+                _ => symphonia::default::get_codecs()
                     .make_audio_decoder(&params, &options)
-                    .map_err(unsupported)?
+                    .map_err(unsupported)?,
             };
             let trims = [CODEC_ID_AAC, CODEC_ID_MP3, CODEC_ID_VORBIS].contains(&params.codec);
             let codec = match params.codec {
@@ -827,6 +837,7 @@ mod tests {
             ("opus.m4a", ProbedCodec::Opus, 2),
             ("opus-51.m4a", ProbedCodec::Opus, 6),
             ("vorbis-stereo.ogg", ProbedCodec::Other, 2),
+            ("ape-16.ape", ProbedCodec::Other, 2),
         ] {
             let probed = probe_audio(&asset(name)).expect("reads");
             assert_eq!((probed.codec, probed.channels), (codec, channels), "{name}");
