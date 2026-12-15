@@ -197,6 +197,17 @@ mod tests {
     use super::*;
     use lofty::tag::Accessor;
 
+    /// Checks that `path` holds the title, artist, track number and `picture` of the test's source.
+    fn assert_tagged(path: &Path, picture: &[u8], name: &str) -> anyhow::Result<()> {
+        let file = Probe::open(path)?.guess_file_type()?.read()?;
+        let tag = file.primary_tag().unwrap();
+        assert_eq!(tag.title().as_deref(), Some("File title"), "{name}");
+        assert_eq!(tag.artist().as_deref(), Some("Artist"), "{name}");
+        assert_eq!(tag.track(), Some(3), "{name}");
+        assert_eq!(tag.pictures()[0].data(), picture, "{name}");
+        Ok(())
+    }
+
     #[test]
     fn file_tags_and_art_follow_the_audio_into_each_container() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -222,16 +233,19 @@ mod tests {
             "pcm-s16.wav",
             "pcm-s16.aiff",
             "aac.aac",
+            "ape-16.ape",
+            "wavpack.wv",
         ] {
             let output = dir.path().join("audio.part");
             std::fs::copy(assets.join(name), &output)?;
             DownloadTags::File.write(source.to_str().unwrap(), &output, false)?;
-            let file = Probe::open(&output)?.guess_file_type()?.read()?;
-            let tag = file.primary_tag().unwrap();
-            assert_eq!(tag.title().as_deref(), Some("File title"), "{name}");
-            assert_eq!(tag.artist().as_deref(), Some("Artist"), "{name}");
-            assert_eq!(tag.track(), Some(3), "{name}");
-            assert_eq!(tag.pictures()[0].data(), bytes, "{name}");
+            assert_tagged(&output, &bytes, name)?;
+
+            // And back out of it, into another.
+            let converted = dir.path().join("converted.part");
+            std::fs::copy(assets.join("flac-16.flac"), &converted)?;
+            DownloadTags::File.write(output.to_str().unwrap(), &converted, false)?;
+            assert_tagged(&converted, &bytes, name)?;
         }
         Ok(())
     }

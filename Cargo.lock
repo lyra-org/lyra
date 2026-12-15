@@ -1583,7 +1583,7 @@ dependencies = [
 [[package]]
 name = "lofty"
 version = "0.26.0"
-source = "git+https://github.com/StayBlue/lofty-rs?rev=9ea74baeb9dc08af50918e92ec5038741e6c6063#9ea74baeb9dc08af50918e92ec5038741e6c6063"
+source = "git+https://github.com/StayBlue/lofty-rs?rev=5cad65e1fa0bd602ad737151739dc3cb8db73fb7#5cad65e1fa0bd602ad737151739dc3cb8db73fb7"
 dependencies = [
  "byteorder",
  "data-encoding",
@@ -1597,7 +1597,7 @@ dependencies = [
 [[package]]
 name = "lofty_attr"
 version = "0.14.0"
-source = "git+https://github.com/StayBlue/lofty-rs?rev=9ea74baeb9dc08af50918e92ec5038741e6c6063#9ea74baeb9dc08af50918e92ec5038741e6c6063"
+source = "git+https://github.com/StayBlue/lofty-rs?rev=5cad65e1fa0bd602ad737151739dc3cb8db73fb7#5cad65e1fa0bd602ad737151739dc3cb8db73fb7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2011,7 +2011,7 @@ dependencies = [
 [[package]]
 name = "ogg_pager"
 version = "0.8.0"
-source = "git+https://github.com/StayBlue/lofty-rs?rev=9ea74baeb9dc08af50918e92ec5038741e6c6063#9ea74baeb9dc08af50918e92ec5038741e6c6063"
+source = "git+https://github.com/StayBlue/lofty-rs?rev=5cad65e1fa0bd602ad737151739dc3cb8db73fb7#5cad65e1fa0bd602ad737151739dc3cb8db73fb7"
 dependencies = [
  "byteorder",
 ]

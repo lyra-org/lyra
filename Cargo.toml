@@ -40,8 +40,9 @@ flate2 = "1"
 harmony-luau-sys = { git = "https://github.com/lyra-org/harmony-luau-sys" }
 harmony-luau = { path = "harmony-luau" }
 # The `lyra` branch adds exact ADTS and VBR MPEG lengths, MP4 edit list durations,
-# Ogg FLAC support and the nested ID3v2 chapter fix to upstream 0.26.
-lofty = { git = "https://github.com/StayBlue/lofty-rs", rev = "9ea74baeb9dc08af50918e92ec5038741e6c6063" }
+# Ogg FLAC support, the nested ID3v2 chapter fix and pictures in converted APE tags
+# to upstream 0.26.
+lofty = { git = "https://github.com/StayBlue/lofty-rs", rev = "5cad65e1fa0bd602ad737151739dc3cb8db73fb7" }
 md5 = "0.8"
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "json", "rustls-no-provider", "system-proxy"] }
