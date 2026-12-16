@@ -264,6 +264,7 @@ mod tests {
             connect,
             insert_release,
             insert_track,
+            place_track,
             test_user,
         },
         test_db::insert_library,
@@ -289,7 +290,7 @@ mod tests {
         connect(&mut db, library, release)?;
         let release_id = lyra_db::lookup::find_id_by_db_id(&db, release)?.unwrap();
         let hidden = insert_track(&mut db, "Hidden")?;
-        connect(&mut db, library, hidden)?;
+        place_track(&mut db, library, hidden)?;
         let principal = principal(&db, user, HashSet::from([library_id]));
         let without_access = Principal::for_user(&db, user, Vec::new(), HashSet::new());
         let other = users::create(&mut db, &test_user("bob")?)?;
@@ -371,7 +372,7 @@ mod tests {
         let library = insert_library(&mut db, "Music", "/tmp/lyra-ratings-hidden")?;
         let library_public_id = lyra_db::lookup::find_id_by_db_id(&db, library)?.unwrap();
         let track = insert_track(&mut db, "Track")?;
-        connect(&mut db, library, track)?;
+        place_track(&mut db, library, track)?;
         let visible = principal(&db, user, HashSet::from([library_public_id]));
         set_for_principal(&mut db, &visible, track, RatingValue::new(4).unwrap())?.announce();
 

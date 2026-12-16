@@ -302,8 +302,8 @@ mod tests {
         response::IntoResponse,
     };
     use lyra_db::fixtures::{
-        connect,
         insert_track,
+        place_track,
     };
     use lyra_db::test_db::insert_library;
     use tower::ServiceExt;
@@ -351,7 +351,7 @@ mod tests {
                 )?;
                 let library = insert_library(db, "Favorites", "/tmp/lyra-favorites-route")?;
                 let track = insert_track(db, "Favorite Track")?;
-                connect(db, library, track)?;
+                place_track(db, library, track)?;
                 Ok((
                     user_db_id,
                     lyra_db::lookup::find_id_by_db_id(db, track)?.unwrap(),
@@ -461,8 +461,8 @@ mod tests {
                 )?;
                 let visible = insert_track(db, "Visible Track")?;
                 let hidden = insert_track(db, "Hidden Track")?;
-                connect(db, visible_library, visible)?;
-                connect(db, hidden_library, hidden)?;
+                place_track(db, visible_library, visible)?;
+                place_track(db, hidden_library, hidden)?;
                 lyra_db::favorites::add(
                     db,
                     viewer,

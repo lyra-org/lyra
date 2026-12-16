@@ -454,21 +454,6 @@ mod tests {
         }
     }
 
-    fn attach_entity_to_library(
-        db: &mut impl DbAccessMut,
-        library_db_id: DbId,
-        target_db_id: DbId,
-    ) -> anyhow::Result<()> {
-        db.exec_mut(
-            QueryBuilder::insert()
-                .edges()
-                .from(library_db_id)
-                .to(target_db_id)
-                .query(),
-        )?;
-        Ok(())
-    }
-
     fn create_accessible_track(
         db: &mut impl DbAccessMut,
         user_db_id: DbId,
@@ -477,7 +462,7 @@ mod tests {
         let library =
             lyra_db::libraries::create_with_creator(db, library_insert("Tags"), user_db_id)?;
         let library_db_id = library.db_id.expect("library db id");
-        attach_entity_to_library(db, library_db_id, track_db_id)?;
+        lyra_db::fixtures::place_track(db, library_db_id, track_db_id)?;
         Ok((track_db_id, public_id, library_db_id))
     }
 

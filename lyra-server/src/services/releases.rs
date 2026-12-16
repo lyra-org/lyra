@@ -345,10 +345,8 @@ mod tests {
         let second = insert_track(&mut db, "Second")?;
         for track in [shared, second] {
             lyra_db::fixtures::link_track(&mut db, release_id, track)?;
-            connect(&mut db, shown, track)?;
             connect(&mut db, track, shown_file)?;
         }
-        connect(&mut db, hidden, shared)?;
         connect(&mut db, shared, hidden_file)?;
 
         let includes = ReleaseIncludes {

@@ -135,6 +135,18 @@ pub fn link_track(
     Ok(())
 }
 
+/// Puts the track on a new release in `library`, which is how a library holds a track.
+pub fn place_track(
+    db: &mut impl DbAccessMut,
+    library: DbId,
+    track_db_id: DbId,
+) -> anyhow::Result<DbId> {
+    let release = insert_release(db, "Release")?;
+    connect(db, library, release)?;
+    link_track(db, release, track_db_id)?;
+    Ok(release)
+}
+
 /// An audio file entry named `name`, held by `parent`, a library or directory entry.
 pub fn insert_file_entry(
     db: &mut impl DbAccessMut,

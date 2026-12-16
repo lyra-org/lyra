@@ -1618,7 +1618,7 @@ mod tests {
         )?;
         let mut track = |library: DbId, title: &str| -> anyhow::Result<(DbId, String)> {
             let track_db_id = insert_track(&mut db, title)?;
-            lyra_db::fixtures::connect(&mut db, library, track_db_id)?;
+            lyra_db::fixtures::place_track(&mut db, library, track_db_id)?;
             let public_id = lyra_db::lookup::find_id_by_db_id(&db, track_db_id)?
                 .expect("track must have a public ID");
             Ok((track_db_id, public_id))

@@ -282,6 +282,7 @@ mod tests {
             insert_artist,
             insert_release,
             insert_track,
+            place_track,
             test_user,
         },
         test_db::{
@@ -316,7 +317,7 @@ mod tests {
 
     fn track(setup: &mut Setup, duration_ms: Option<u64>) -> anyhow::Result<DbId> {
         let track = insert_track(&mut setup.db, "Track")?;
-        connect(&mut setup.db, setup.library, track)?;
+        place_track(&mut setup.db, setup.library, track)?;
         if let Some(duration_ms) = duration_ms {
             let mut stored = lyra_db::tracks::get_by_id(&setup.db, track)?.unwrap();
             stored.set_duration_ms(duration_ms);

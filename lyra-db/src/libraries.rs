@@ -1005,8 +1005,8 @@ mod tests {
         let artist = crate::fixtures::insert_artist(&mut db, "Shared artist")?;
         crate::fixtures::connect(&mut db, deleted_id, release)?;
         crate::fixtures::link_track(&mut db, release, track)?;
-        crate::fixtures::connect(&mut db, deleted_id, shared)?;
-        crate::fixtures::connect(&mut db, kept_id, shared)?;
+        crate::fixtures::place_track(&mut db, deleted_id, shared)?;
+        crate::fixtures::place_track(&mut db, kept_id, shared)?;
         crate::fixtures::connect(&mut db, track, artist)?;
         crate::fixtures::connect(&mut db, shared, artist)?;
         crate::metadata::layers::upsert(
@@ -1210,8 +1210,8 @@ mod tests {
             .ids()[0];
         crate::fixtures::connect(&mut db, deleted.db_id.unwrap(), entry_id)?;
         let track = crate::fixtures::insert_track(&mut db, "Shared")?;
-        crate::fixtures::connect(&mut db, deleted.db_id.unwrap(), track)?;
-        crate::fixtures::connect(&mut db, kept.db_id.unwrap(), track)?;
+        crate::fixtures::place_track(&mut db, deleted.db_id.unwrap(), track)?;
+        crate::fixtures::place_track(&mut db, kept.db_id.unwrap(), track)?;
         let (sheet, selected, unselected, source) =
             db.transaction_mut(|t| -> anyhow::Result<_> {
                 let sheet = crate::cue::sheets::upsert(t, entry_id, "hash")?;
@@ -1311,7 +1311,7 @@ mod tests {
             Ok(create_system(t, insert_request("Rollback", "rollback"))?)
         })?;
         let track = crate::fixtures::insert_track(&mut db, "Retained")?;
-        crate::fixtures::connect(&mut db, library.db_id.unwrap(), track)?;
+        crate::fixtures::place_track(&mut db, library.db_id.unwrap(), track)?;
         let result = db.transaction_mut(|t| -> anyhow::Result<()> {
             delete(t, &library)?;
             anyhow::bail!("abort")

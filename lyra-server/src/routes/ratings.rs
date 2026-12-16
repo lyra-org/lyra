@@ -425,8 +425,8 @@ mod tests {
         },
     };
     use lyra_db::fixtures::{
-        connect,
         insert_track,
+        place_track,
     };
     use lyra_db::test_db::insert_library;
     use tower::ServiceExt;
@@ -507,7 +507,7 @@ mod tests {
                 )?;
                 let library = insert_library(db, "Ratings", "/tmp/lyra-ratings-check-route")?;
                 let track = insert_track(db, "Checked Track")?;
-                connect(db, library, track)?;
+                place_track(db, library, track)?;
                 lyra_db::ratings::upsert(
                     db,
                     user_db_id,
@@ -637,8 +637,8 @@ mod tests {
                 let library = insert_library(db, "Averages", "/tmp/lyra-ratings-average-route")?;
                 let rated = insert_track(db, "Rated Track")?;
                 let unrated = insert_track(db, "Unrated Track")?;
-                connect(db, library, rated)?;
-                connect(db, library, unrated)?;
+                place_track(db, library, rated)?;
+                place_track(db, library, unrated)?;
                 for (user, value) in [(user_db_id, 2), (other_user_db_id, 5)] {
                     lyra_db::ratings::upsert(
                         db,

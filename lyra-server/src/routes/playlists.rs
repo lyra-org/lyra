@@ -1283,6 +1283,7 @@ mod tests {
         insert_artist,
         insert_release,
         insert_track,
+        place_track,
     };
     use lyra_db::test_db::new_test_db;
 
@@ -1864,10 +1865,10 @@ mod tests {
                     let mut visible = [DbId(0); 3];
                     for (index, track) in visible.iter_mut().enumerate() {
                         *track = insert_track(db, &format!("Visible {index}"))?;
-                        connect(db, visible_library, *track)?;
+                        place_track(db, visible_library, *track)?;
                     }
                     let hidden = insert_track(db, "Hidden")?;
-                    connect(db, hidden_library, hidden)?;
+                    place_track(db, hidden_library, hidden)?;
                     let release = insert_release(db, "Release")?;
                     connect(db, visible_library, release)?;
                     Ok(Self {
@@ -2202,12 +2203,12 @@ mod tests {
         let _guard = crate::services::testing::runtime_test_lock().await;
         let world = RequestWorld::new().await?;
         let [a, b, c] = world.visible;
-        let fading = STATE
+        let (fading, fading_release) = STATE
             .db
             .write(|db| -> anyhow::Result<_> {
                 let fading = insert_track(db, "Fading")?;
-                connect(db, world.visible_library, fading)?;
-                Ok(fading)
+                let release = place_track(db, world.visible_library, fading)?;
+                Ok((fading, release))
             })
             .await?;
         let (playlist, playlist_db_id) = world.create(None).await?;
@@ -2278,17 +2279,11 @@ mod tests {
                     5,
                     "deleting a held track changes the playlist"
                 );
-                let path = db
-                    .exec(
-                        agdb::QueryBuilder::search()
-                            .from(world.visible_library)
-                            .to(fading)
-                            .query(),
-                    )?
-                    .ids();
-                let library_edge = path.into_iter().filter(|id| id.0 < 0).collect::<Vec<_>>();
-                assert_eq!(library_edge.len(), 1);
-                db.exec_mut(agdb::QueryBuilder::remove().ids(library_edge).query())?;
+                assert!(lyra_db::graph::remove_edges_between(
+                    db,
+                    world.visible_library,
+                    fading_release
+                )?);
                 Ok(())
             })
             .await?;

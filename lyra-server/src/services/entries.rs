@@ -382,6 +382,7 @@ mod tests {
         fixtures::{
             connect,
             insert_track,
+            place_track,
             test_user,
         },
         test_db::{
@@ -434,8 +435,8 @@ mod tests {
         insert_entry(&mut db, shown_db_id, "shown.flac", EntryKind::File)?;
         let hidden_entry = insert_entry(&mut db, hidden_db_id, "hidden.flac", EntryKind::File)?;
         let shared_track = insert_track(&mut db, "Shared")?;
-        connect(&mut db, shown_db_id, shared_track)?;
-        connect(&mut db, hidden_db_id, shared_track)?;
+        place_track(&mut db, shown_db_id, shared_track)?;
+        place_track(&mut db, hidden_db_id, shared_track)?;
         connect(&mut db, shared_track, hidden_entry)?;
 
         let listener = Viewer::user(
@@ -465,7 +466,7 @@ mod tests {
         let shown_entry = insert_entry(&mut db, shown_db_id, "shown.flac", EntryKind::File)?;
         let hidden_entry = insert_entry(&mut db, hidden_db_id, "hidden.flac", EntryKind::File)?;
         let hidden_track = insert_track(&mut db, "Hidden")?;
-        connect(&mut db, hidden_db_id, hidden_track)?;
+        place_track(&mut db, hidden_db_id, hidden_track)?;
         connect(&mut db, hidden_track, hidden_entry)?;
 
         let listener = Viewer::user(
@@ -530,7 +531,7 @@ mod tests {
         let hidden_file = insert_entry(&mut db, hidden_db_id, "hidden.flac", EntryKind::File)?;
         // The shown library holds a track sourced from the hidden library's file.
         let track = insert_track(&mut db, "Shared")?;
-        connect(&mut db, shown_db_id, track)?;
+        place_track(&mut db, shown_db_id, track)?;
         connect(&mut db, track, hidden_file)?;
 
         let listener = Viewer::user(

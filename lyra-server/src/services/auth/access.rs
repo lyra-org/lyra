@@ -454,6 +454,7 @@ mod tests {
         fixtures::{
             connect,
             insert_track,
+            place_track,
             test_user,
         },
         libraries::LibraryInsert,
@@ -580,8 +581,8 @@ mod tests {
         let hidden = create_library(&mut db, "Hidden Shared", None)?;
         let track_db_id = insert_track(&mut db, "Shared Track")?;
 
-        connect(&mut db, visible.db_id.unwrap(), track_db_id)?;
-        connect(&mut db, hidden.db_id.unwrap(), track_db_id)?;
+        place_track(&mut db, visible.db_id.unwrap(), track_db_id)?;
+        place_track(&mut db, hidden.db_id.unwrap(), track_db_id)?;
 
         let mut principal = principal(&db, user_db_id, vec![]);
         principal.accessible_library_ids.insert(visible.id);

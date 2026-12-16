@@ -295,6 +295,7 @@ mod tests {
         connect,
         insert_release,
         insert_track,
+        place_track,
     };
     use lyra_db::test_db::insert_library;
     use tower::ServiceExt;
@@ -348,7 +349,7 @@ mod tests {
                 let release = insert_release(db, "Release")?;
                 let track = insert_track(db, "Bookmarked Track")?;
                 connect(db, library, release)?;
-                connect(db, library, track)?;
+                place_track(db, library, track)?;
                 Ok((
                     user_db_id,
                     lyra_db::lookup::find_id_by_db_id(db, track)?.unwrap(),

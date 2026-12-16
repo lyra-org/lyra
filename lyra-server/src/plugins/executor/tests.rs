@@ -595,7 +595,7 @@ fn plugin_executor_scopes_personal_lyrics_to_the_dispatch_principal() -> Result<
         let track_db_id = lyra_db::fixtures::insert_track(db, "Plugin Lyrics Track")?;
         let track_public_id = lyra_db::lookup::find_id_by_db_id(&*db, track_db_id)?
             .context("inserted track has public id")?;
-        lyra_db::fixtures::connect(db, library_db_id, track_db_id)?;
+        lyra_db::fixtures::place_track(db, library_db_id, track_db_id)?;
         lyra_db::providers::upsert(
             db,
             &lyra_db::ProviderConfig {
@@ -3234,7 +3234,7 @@ fn track_source_bindings_hide_inaccessible_tracks() -> Result<()> {
             .db
             .exec_mut(agdb::QueryBuilder::insert().element(&entry).query())?
             .ids()[0];
-        lyra_db::fixtures::connect(&mut fixture.db, library, track)?;
+        lyra_db::fixtures::place_track(&mut fixture.db, library, track)?;
         lyra_db::fixtures::connect(&mut fixture.db, file_library, entry_id)?;
         fixture.db.transaction_mut(|t| -> Result<()> {
             lyra_db::track_sources::upsert(

@@ -485,7 +485,7 @@ mod tests {
             .write(|db| -> anyhow::Result<_> {
                 let library = lyra_db::test_db::insert_library(db, "Open", "/tmp/lyra-open")?;
                 let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &track)?.expect("track");
-                lyra_db::fixtures::connect(db, library, track_db_id)?;
+                lyra_db::fixtures::place_track(db, library, track_db_id)?;
                 lyra_db::libraries::grant_access(
                     db,
                     listener.db_id,

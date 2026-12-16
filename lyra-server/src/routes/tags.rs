@@ -470,6 +470,7 @@ mod tests {
     use lyra_db::fixtures::{
         connect,
         insert_track,
+        place_track,
     };
     use lyra_db::test_db::insert_library;
     use tower::ServiceExt;
@@ -551,7 +552,7 @@ mod tests {
                 let library = insert_library(db, "Tag Pages", "/tmp/lyra-tags-pages")?;
                 for index in 0..5 {
                     let track = insert_track(db, &format!("Tagged {index}"))?;
-                    connect(db, library, track)?;
+                    place_track(db, library, track)?;
                     tag_service::create(db, user_db_id, track, &NewTag::parse("Mood", "blue")?)?;
                     let own = NewTag::parse(&format!("Tag {index}"), "blue")?;
                     tag_service::create(db, user_db_id, track, &own)?;
@@ -592,7 +593,7 @@ mod tests {
                 )?;
                 let library = insert_library(db, "Tags", "/tmp/lyra-tags-route")?;
                 let track = insert_track(db, "Tagged Track")?;
-                connect(db, library, track)?;
+                place_track(db, library, track)?;
                 Ok((
                     user_db_id,
                     lyra_db::lookup::find_id_by_db_id(db, track)?.unwrap(),
@@ -747,7 +748,7 @@ mod tests {
                 let visible = insert_track(db, "Visible Track")?;
                 let hidden = insert_track(db, "Hidden Track")?;
                 connect(db, visible_library, visible)?;
-                connect(db, hidden_library, hidden)?;
+                place_track(db, hidden_library, hidden)?;
                 tag_service::create(db, owner, visible, &NewTag::parse("Mood", "blue")?)?;
                 let tag_id = lyra_db::tags::list_for_user(db, owner)?
                     .pop()

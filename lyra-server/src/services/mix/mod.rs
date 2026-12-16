@@ -405,6 +405,7 @@ mod tests {
             connect,
             insert_release,
             insert_track,
+            place_track,
         },
         genres,
         test_db::{
@@ -457,7 +458,7 @@ mod tests {
                 let viewer_id = lyra_db::test_db::insert_user(db, "mix-recycle-viewer")?;
                 let library = insert_library(db, "Recycle Mix", "/tmp/lyra-recycle-mix")?;
                 let seed = insert_track(db, "Seed")?;
-                connect(db, library, seed)?;
+                place_track(db, library, seed)?;
                 let seed_id = lyra_db::lookup::find_id_by_db_id(db, seed)?.expect("seed public id");
                 Ok((
                     Principal::for_user(db, viewer_id, vec![Permission::Admin], HashSet::new()),
@@ -475,7 +476,7 @@ mod tests {
                     .expect("remove seed");
                 let recycled = insert_track(db, "Replacement").expect("insert replacement");
                 assert_eq!(recycled, seed_db_id, "agdb must reuse the seed DbId");
-                connect(db, library, recycled).expect("connect replacement");
+                place_track(db, library, recycled).expect("connect replacement");
             })
             .await;
         match mix {

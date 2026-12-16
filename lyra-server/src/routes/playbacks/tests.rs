@@ -899,8 +899,8 @@ async fn replacing_a_pruned_queue_lets_progress_follow_it() -> anyhow::Result<()
             let visible = lyra_db::test_db::insert_library(db, "Visible", "/lyra-visible")?;
             let first = lyra_db::lookup::find_node_id_by_id(db, &fixture.first_track_id)?.unwrap();
             let second = lyra_db::lookup::find_node_id_by_id(db, &second_track_id)?.unwrap();
-            lyra_db::fixtures::connect(db, hidden, first)?;
-            lyra_db::fixtures::connect(db, visible, second)?;
+            lyra_db::fixtures::place_track(db, hidden, first)?;
+            lyra_db::fixtures::place_track(db, visible, second)?;
             lyra_db::libraries::grant_access(
                 db,
                 fixture.user_db_id,

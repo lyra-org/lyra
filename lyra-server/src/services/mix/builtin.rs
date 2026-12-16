@@ -547,6 +547,7 @@ mod tests {
             insert_artist,
             insert_release,
             insert_track,
+            place_track,
         },
         genres,
         test_db::{
@@ -936,7 +937,7 @@ mod tests {
         let library_public_id = lyra_db::lookup::find_id_by_db_id(&db, library_id)?
             .ok_or_else(|| anyhow::anyhow!("library missing public id"))?;
         let track = insert_track(&mut db, "Visible Recent Track")?;
-        connect(&mut db, library_id, track)?;
+        place_track(&mut db, library_id, track)?;
         lyra_db::fixtures::insert_listen(&mut db, user_id, track, 1_000_000)?;
 
         let hidden = recent_listen_tracks(&db, user_id, Some(&HashSet::new()))?;

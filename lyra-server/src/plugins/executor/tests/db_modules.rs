@@ -452,8 +452,8 @@ fn libraries_expose_only_accessible_libraries_to_a_dispatch_principal() -> Resul
     let hidden_db_id = lyra_db::test_db::insert_library(&mut db, "Hidden Library", "/tmp/hidden")?;
     let shared_track_db_id = lyra_db::fixtures::insert_track(&mut db, "Shared Track")?;
     let hidden_track_db_id = lyra_db::fixtures::insert_track(&mut db, "Hidden Track")?;
-    lyra_db::fixtures::connect(&mut db, shared_db_id, shared_track_db_id)?;
-    lyra_db::fixtures::connect(&mut db, hidden_db_id, hidden_track_db_id)?;
+    lyra_db::fixtures::place_track(&mut db, shared_db_id, shared_track_db_id)?;
+    lyra_db::fixtures::place_track(&mut db, hidden_db_id, hidden_track_db_id)?;
     let shared_public_id = public_id(&db, shared_db_id)?;
     let hidden_public_id = public_id(&db, hidden_db_id)?;
     let shared_track_id = public_id(&db, shared_track_db_id)?;
@@ -527,7 +527,7 @@ fn libraries_refuse_a_client_dispatch_without_a_principal() -> Result<()> {
     let library_db_id =
         lyra_db::test_db::insert_library(&mut db, "Private Library", "/tmp/private")?;
     let track_db_id = lyra_db::fixtures::insert_track(&mut db, "Private Track")?;
-    lyra_db::fixtures::connect(&mut db, library_db_id, track_db_id)?;
+    lyra_db::fixtures::place_track(&mut db, library_db_id, track_db_id)?;
     let track_id = public_id(&db, track_db_id)?;
     let db = lyra_db::DbAsync::new(db);
 
@@ -839,8 +839,8 @@ fn stale_principal_cannot_use_favorites_of_a_user_with_its_recycled_db_id() -> R
         .context("inserted library has public id")?;
     let track_db_id = lyra_db::fixtures::insert_track(&mut db, "Favored Track")?;
     let other_track_db_id = lyra_db::fixtures::insert_track(&mut db, "Other Track")?;
-    lyra_db::fixtures::connect(&mut db, library_db_id, track_db_id)?;
-    lyra_db::fixtures::connect(&mut db, library_db_id, other_track_db_id)?;
+    lyra_db::fixtures::place_track(&mut db, library_db_id, track_db_id)?;
+    lyra_db::fixtures::place_track(&mut db, library_db_id, other_track_db_id)?;
     let (stale, current_db_id) = recycled_user_principal(
         &mut db,
         std::collections::HashSet::from([library_public_id]),

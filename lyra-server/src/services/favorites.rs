@@ -289,7 +289,7 @@ mod tests {
 
     use agdb::QueryBuilder;
     use lyra_db::fixtures::{
-        connect,
+        place_track,
         test_user,
     };
     use lyra_db::nanoid;
@@ -383,7 +383,7 @@ mod tests {
         let library_id = lyra_db::lookup::find_id_by_db_id(&db, library)?.expect("library id");
         let track_id = nanoid();
         let track = create_track(&mut db, &track_id)?;
-        connect(&mut db, library, track)?;
+        place_track(&mut db, library, track)?;
         let hidden_id = nanoid();
         let hidden = create_track(&mut db, &hidden_id)?;
         let principal = principal_for(&db, user, HashSet::from([library_id]));
@@ -514,9 +514,9 @@ mod tests {
         let favorited = create_track(&mut db, &nanoid())?;
         let unfavorited = create_track(&mut db, &nanoid())?;
         let hidden = create_track(&mut db, &nanoid())?;
-        connect(&mut db, visible_library, favorited)?;
-        connect(&mut db, visible_library, unfavorited)?;
-        connect(&mut db, hidden_library, hidden)?;
+        place_track(&mut db, visible_library, favorited)?;
+        place_track(&mut db, visible_library, unfavorited)?;
+        place_track(&mut db, hidden_library, hidden)?;
         add_for_principal(&mut db, &principal, favorited)?.announce();
         lyra_db::favorites::add(&mut db, user, hidden, FavoriteKind::Track, now_ms()?)?;
 
@@ -565,8 +565,8 @@ mod tests {
         let principal = principal_for(&db, user, HashSet::from([visible_library_id]));
         let track = create_track(&mut db, &nanoid())?;
         let hidden_track = create_track(&mut db, &nanoid())?;
-        connect(&mut db, visible_library, track)?;
-        connect(&mut db, hidden_library, hidden_track)?;
+        place_track(&mut db, visible_library, track)?;
+        place_track(&mut db, hidden_library, hidden_track)?;
         let own_playlist = create_playlist(&mut db, user, &nanoid(), false)?;
         let public_playlist = create_playlist(&mut db, other, &nanoid(), true)?;
         let private_playlist = create_playlist(&mut db, other, &nanoid(), false)?;
@@ -664,7 +664,7 @@ mod tests {
         let library_public_id = lyra_db::lookup::find_id_by_db_id(&db, library_db_id)?
             .expect("library should have a public id");
         let track = create_track(&mut db, &nanoid())?;
-        connect(&mut db, library_db_id, track)?;
+        place_track(&mut db, library_db_id, track)?;
 
         let principal = principal_for(&db, user, HashSet::from([library_public_id]));
         let outcome = remove_for_principal(&mut db, &principal, track)?.announce();

@@ -1071,7 +1071,6 @@ mod tests {
                 lyra_db::fixtures::link_track(db, release, track)?;
                 for library in [shown, hidden] {
                     connect(db, library, release)?;
-                    connect(db, library, track)?;
                 }
                 let shown_file = insert_file_entry(db, shown, "shown.flac")?;
                 let hidden_file = insert_file_entry(db, hidden, "hidden.flac")?;
