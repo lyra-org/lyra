@@ -142,7 +142,7 @@ async fn read_source_lookup(
 
         Ok(SourceLookup {
             has_sources: !lyra_db::track_sources::get_by_track(db, track_db_id)?.is_empty(),
-            candidates: playback_source_service::candidates(db, &track, false)?,
+            candidates: playback_source_service::candidates(db, track_db_id, false)?,
             roots: MediaRoots::for_principal(db, principal.as_ref())?,
             track_public_id: track.id.clone(),
             tags: match metadata {

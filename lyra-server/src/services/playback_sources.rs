@@ -31,7 +31,6 @@ use lyra_db::track_sources::{
 };
 use lyra_db::{
     Entry,
-    Track,
     entries::EntryKind,
 };
 
@@ -53,17 +52,13 @@ pub(crate) struct PlaybackSource {
     pub(crate) entry: Option<PlacedEntry>,
 }
 
-/// The sources `track` can play from, its primary one first. This only reads the database, for
+/// The sources the track `track_db_id` can play from, its primary one first. This only reads the database, for
 /// [`first_allowed`] to look at the disk once the read is over.
 pub(crate) fn candidates(
     db: &impl DbAccess,
-    track: &Track,
+    track_db_id: DbId,
     include_entry: bool,
 ) -> anyhow::Result<Vec<PlaybackSource>> {
-    let Some(track_db_id) = track.db_id.clone().map(DbId::from) else {
-        return Ok(Vec::new());
-    };
-
     let mut candidates = Vec::new();
     for file in source_files(db, track_db_id)? {
         if !file.playable {
@@ -410,9 +405,8 @@ pub(crate) mod tests {
                 )
             })?;
         }
-        let track = lyra_db::tracks::get_by_id(&db, track_db_id)?.expect("track");
 
-        let candidates = candidates(&db, &track, false)?;
+        let candidates = candidates(&db, track_db_id, false)?;
 
         assert_eq!(
             candidates

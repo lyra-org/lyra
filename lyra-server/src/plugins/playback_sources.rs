@@ -60,7 +60,10 @@ use lyra_db::track_sources::{
     SourceCodec,
     SourceContainer,
 };
-use std::collections::HashMap;
+use std::collections::{
+    HashMap,
+    HashSet,
+};
 
 #[cfg(feature = "docgen")]
 struct PlaybackSourceInfo;
@@ -173,24 +176,25 @@ fn sources(
     tracks: &Resolved,
     include_entry: bool,
 ) -> luau::runtime::Result<Vec<(DbId, playback_source_service::PlaybackSource)>> {
-    let found = lyra_db::tracks::get_existing_by_ids(db, tracks.db_ids())?;
     let sight = viewer.sight(db);
-    let mut sources = Vec::with_capacity(found.len());
-    for &track_id in tracks.db_ids() {
-        let Some(track) = found.get(&track_id) else {
-            continue;
-        };
-        if !sight.sees(track_id)? {
-            continue;
-        }
-        for source in playback_source_service::candidates(db, track, include_entry)? {
-            if sight.sees(source.entry_db_id)? {
-                sources.push((track_id, source));
-                break;
+    let mut candidates = Vec::new();
+    for track_id in lyra_db::graph::existing_ids(db, tracks.db_ids(), "Track")? {
+        if sight.sees(track_id)? {
+            for source in playback_source_service::candidates(db, track_id, include_entry)? {
+                candidates.push((track_id, source));
             }
         }
     }
-    Ok(sources)
+    let entry_ids = candidates
+        .iter()
+        .map(|(_, source)| source.entry_db_id)
+        .collect::<Vec<_>>();
+    let visible = crate::services::entries::visible_ids(db, viewer, &entry_ids)?
+        .into_iter()
+        .collect::<HashSet<_>>();
+    candidates.retain(|(_, source)| visible.contains(&source.entry_db_id));
+    candidates.dedup_by_key(|(track_id, _)| *track_id);
+    Ok(candidates)
 }
 
 fn keyed_sources(
