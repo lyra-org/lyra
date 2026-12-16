@@ -623,9 +623,9 @@ pub(crate) fn favorited_at_column<'a>(
     let favorited = if slots.is_empty() {
         std::collections::HashMap::new()
     } else {
-        lyra_db::favorites::first_favorited_at(&cx.db, user, kind)?
-            .into_iter()
-            .filter_map(|(id, ms)| Some((table.slot(id)?, u64::try_from(ms).ok()?)))
+        cx.favorited_at(user, kind)?
+            .iter()
+            .filter_map(|(id, ms)| Some((table.slot(*id)?, u64::try_from(*ms).ok()?)))
             .collect()
     };
     Ok(Column::computed(table.len(), slots, |slot| {

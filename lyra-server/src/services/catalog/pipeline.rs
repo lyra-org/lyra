@@ -179,8 +179,8 @@ impl PersonalFilter {
         };
         if let Some(favorite) = self.favorite {
             let user = cx.viewer.user_db_id("the favorite filter")?;
-            let favorites = lyra_db::favorites::target_ids(&cx.db, user, kind)?;
-            restrict(table.slots(&favorites), favorite);
+            let favorited = cx.favorited_at(user, kind)?;
+            restrict(table.slots(favorited.keys()), favorite);
         }
         if let Some(listened) = self.listened {
             let user = cx.viewer.user_db_id("the listened filter")?;
@@ -222,7 +222,11 @@ pub(crate) struct Context<'a> {
     pub(crate) viewer: &'a Viewer,
     pub(crate) scope: Arc<Scope>,
     listen_totals: RefCell<Option<Rc<ListenTotals>>>,
+    favorited_at: RefCell<Option<(FavoriteKind, FavoritedAt)>>,
 }
+
+/// When a user first favorited each favorite of one kind.
+type FavoritedAt = Rc<HashMap<DbId, i64>>;
 
 impl<'a> Context<'a> {
     /// The viewer's listens to `tracks`, read once for the keys that count the same tracks.
@@ -241,6 +245,26 @@ impl<'a> Context<'a> {
         let totals = Rc::new(lyra_db::listens::totals_of(&self.db, user, tracks)?);
         *latest = Some(Rc::clone(&totals));
         Ok(totals)
+    }
+
+    /// When `user`, the viewer's, favorited each of its favorites of `kind`, read once for the
+    /// filter and the sort key.
+    pub(crate) fn favorited_at(
+        &self,
+        user: DbId,
+        kind: FavoriteKind,
+    ) -> anyhow::Result<FavoritedAt> {
+        let mut latest = self.favorited_at.borrow_mut();
+        if let Some((read, favorited)) = latest.as_ref()
+            && *read == kind
+        {
+            return Ok(Rc::clone(favorited));
+        }
+        let favorited = Rc::new(lyra_db::favorites::first_favorited_at(
+            &self.db, user, kind,
+        )?);
+        *latest = Some((kind, Rc::clone(&favorited)));
+        Ok(favorited)
     }
 
     /// The links between kinds, as far as the viewer can see them.
@@ -328,6 +352,7 @@ impl<'a> Context<'a> {
             viewer,
             scope,
             listen_totals: RefCell::default(),
+            favorited_at: RefCell::default(),
         }
     }
 }
