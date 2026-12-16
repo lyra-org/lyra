@@ -297,9 +297,10 @@ pub(crate) fn by_track(
     tracks: &[DbId],
 ) -> Result<HashMap<DbId, Vec<PlacedEntry>>, CatalogError> {
     let libraries = viewer.visible_libraries(db)?;
+    let sight = viewer.sight(db);
     let mut entries = HashMap::new();
     for &track in tracks {
-        if lyra_db::tracks::get_by_id(db, track)?.is_none() || !viewer.sees_entity(db, track)? {
+        if lyra_db::tracks::get_by_id(db, track)?.is_none() || !sight.sees_entity(track)? {
             continue;
         }
         let mut placed = Vec::new();

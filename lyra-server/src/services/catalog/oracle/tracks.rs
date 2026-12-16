@@ -19,7 +19,7 @@ impl Old for Tracks {
     ) -> anyhow::Result<HashMap<DbId, ShuffleUnit>> {
         let mut units = HashMap::new();
         for (track, link) in lyra_db::chains::links_for_tracks(db, ids)? {
-            if viewer.sees_entity(db, link.release_db_id)? {
+            if walks_to(db, viewer, link.release_db_id)? {
                 units.insert(
                     track,
                     ShuffleUnit {

@@ -1635,6 +1635,24 @@ pub(crate) struct IndexCache {
     building: Mutex<()>,
 }
 
+impl IndexCache {
+    /// The kept snapshot, when it is of the commit at `stamp`.
+    fn at(&self, stamp: lyra_db::CatalogStamp) -> Option<Arc<Snapshot>> {
+        self.current
+            .get()
+            .filter(|snapshot| snapshot.stamp == Some(stamp))
+    }
+}
+
+/// The kept snapshot when it is of what `db` reads, without building one.
+pub(crate) fn current(db: &impl DbAccess) -> Option<Arc<Snapshot>> {
+    let state = crate::services::STATE.get()?;
+    let stamp = db
+        .catalog_stamp()
+        .filter(|stamp| state.db.get().stamped(*stamp))?;
+    state.generation().catalog_index.at(stamp)
+}
+
 /// Builds the server database's snapshot off the async workers, so the first query finds it.
 pub(crate) fn warm() {
     tokio::spawn(async {
@@ -1661,17 +1679,11 @@ pub(crate) fn snapshot(db: &impl DbAccess) -> anyhow::Result<Arc<Snapshot>> {
     };
     let generation = state.generation();
     let cache = &generation.catalog_index;
-    let fresh = |cache: &IndexCache| {
-        cache
-            .current
-            .get()
-            .filter(|snapshot| snapshot.stamp == Some(stamp))
-    };
-    if let Some(snapshot) = fresh(cache) {
+    if let Some(snapshot) = cache.at(stamp) {
         return Ok(snapshot);
     }
     let _building = cache.building.lock().expect("index build poisoned");
-    if let Some(snapshot) = fresh(cache) {
+    if let Some(snapshot) = cache.at(stamp) {
         return Ok(snapshot);
     }
     let started = std::time::Instant::now();

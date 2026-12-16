@@ -19,6 +19,7 @@ pub(crate) mod lookups;
 mod oracle;
 pub(crate) mod pipeline;
 pub(crate) mod releases;
+pub(crate) mod sight;
 pub(crate) mod tracks;
 #[cfg(test)]
 mod visibility;
@@ -250,36 +251,18 @@ impl Viewer {
         )?))
     }
 
-    /// Whether the viewer can see `entity_db_id`, which is visible through the libraries it
-    /// belongs to.
+    /// [`Sight::sees_entity`](sight::Sight::sees_entity) for one entity.
     pub(crate) fn sees_entity(
         &self,
-        db: &impl lyra_db::DbAccess,
+        db: &impl DbAccess,
         entity_db_id: DbId,
     ) -> anyhow::Result<bool> {
-        match self.restricted() {
-            None => Ok(true),
-            Some(principal) => {
-                crate::services::auth::access::entity_accessible(db, principal, entity_db_id)
-            }
-        }
+        self.sight(db).sees_entity(entity_db_id)
     }
 
-    /// Whether the viewer can see `node_db_id`, by the rule for its type. A missing node is
-    /// unseen; a graph search from it would fail.
+    /// [`Sight::sees`](sight::Sight::sees) for one node.
     pub(crate) fn sees(&self, db: &impl DbAccess, node_db_id: DbId) -> anyhow::Result<bool> {
-        match lyra_db::graph::element_kind(db, node_db_id)?.as_deref() {
-            None => Ok(false),
-            Some("Artist") => self.sees_artist(db, node_db_id),
-            Some("Playlist") => self.sees_playlist(db, node_db_id),
-            Some("Entry") => {
-                Ok(crate::services::entries::visible_entry(db, self, node_db_id)?.is_some())
-            }
-            Some("Genre") => Ok(self.sees_everything()
-                || lookups::visible::<genres::Genres>(db, self, &[node_db_id])?
-                    .contains(&node_db_id)),
-            Some(_) => self.sees_entity(db, node_db_id),
-        }
+        self.sight(db).sees(node_db_id)
     }
 
     /// The nodes of `node_db_ids` the viewer can see, in order.
@@ -288,9 +271,10 @@ impl Viewer {
         db: &impl DbAccess,
         node_db_ids: impl IntoIterator<Item = DbId>,
     ) -> anyhow::Result<Vec<DbId>> {
+        let sight = self.sight(db);
         let mut visible = Vec::new();
         for node_db_id in node_db_ids {
-            if self.sees(db, node_db_id)? {
+            if sight.sees(node_db_id)? {
                 visible.push(node_db_id);
             }
         }
@@ -313,18 +297,13 @@ impl Viewer {
         }
     }
 
-    /// Whether the viewer can see `artist_db_id`, which is visible through its releases.
+    /// [`Sight::sees_artist`](sight::Sight::sees_artist) for one artist.
     pub(crate) fn sees_artist(
         &self,
-        db: &impl lyra_db::DbAccess,
+        db: &impl DbAccess,
         artist_db_id: DbId,
     ) -> anyhow::Result<bool> {
-        match self.restricted() {
-            None => Ok(true),
-            Some(principal) => {
-                crate::services::auth::access::artist_accessible(db, principal, artist_db_id)
-            }
-        }
+        self.sight(db).sees_artist(artist_db_id)
     }
 }
 

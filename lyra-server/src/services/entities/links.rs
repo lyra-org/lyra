@@ -193,6 +193,7 @@ pub(crate) async fn entities_links<S: CallSource>(
         let principal = principal.current(db)?;
         let library_id = access::resolve_optional_library_filter(db, &principal, library_id)?;
         let viewer = Viewer::user(db, principal)?;
+        let sight = viewer.sight(db);
         let mut entities = HashMap::with_capacity(entity_ids.len());
         let mut seen = HashMap::new();
         let mut rows = IdLinkRows::default();
@@ -204,7 +205,7 @@ pub(crate) async fn entities_links<S: CallSource>(
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
                     let visible = match linked_kind(db, entity_db_id)? {
-                        Some(entity) if viewer.sees(db, entity_db_id)? => {
+                        Some(entity) if sight.sees(entity_db_id)? => {
                             rows.insert(
                                 entity_db_id,
                                 entity,

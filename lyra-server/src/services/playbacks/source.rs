@@ -115,8 +115,9 @@ fn sees_any_release(
     viewer: &Viewer,
     releases: Vec<DbId>,
 ) -> anyhow::Result<bool> {
+    let sight = viewer.sight(db);
     for release_db_id in releases {
-        if viewer.sees_entity(db, release_db_id)? {
+        if sight.sees_entity(release_db_id)? {
             return Ok(true);
         }
     }

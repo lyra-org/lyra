@@ -144,12 +144,10 @@ pub(crate) fn seen_by<V>(
     viewer: &Viewer,
     values: HashMap<DbId, V>,
 ) -> luau::runtime::Result<HashMap<DbId, V>> {
+    let sight = viewer.sight(db);
     let mut seen = HashMap::with_capacity(values.len());
     for (db_id, value) in values {
-        if viewer
-            .sees(db, db_id)
-            .map_err(crate::plugins::runtime_error)?
-        {
+        if sight.sees(db_id).map_err(crate::plugins::runtime_error)? {
             seen.insert(db_id, value);
         }
     }

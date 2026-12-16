@@ -174,16 +174,17 @@ fn sources(
     include_entry: bool,
 ) -> luau::runtime::Result<Vec<(DbId, playback_source_service::PlaybackSource)>> {
     let found = lyra_db::tracks::get_existing_by_ids(db, tracks.db_ids())?;
+    let sight = viewer.sight(db);
     let mut sources = Vec::with_capacity(found.len());
     for &track_id in tracks.db_ids() {
         let Some(track) = found.get(&track_id) else {
             continue;
         };
-        if !viewer.sees(db, track_id)? {
+        if !sight.sees(track_id)? {
             continue;
         }
         for source in playback_source_service::candidates(db, track, include_entry)? {
-            if viewer.sees(db, source.entry_db_id)? {
+            if sight.sees(source.entry_db_id)? {
                 sources.push((track_id, source));
                 break;
             }

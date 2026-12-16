@@ -567,6 +567,7 @@ pub(crate) fn project_visible_entities(
     library_id: Option<DbId>,
     ids: &mut IdIncludes<'_>,
 ) -> anyhow::Result<Vec<Option<EntityProjectionInfo>>> {
+    let sight = viewer.sight(db);
     let mut visible = Vec::with_capacity(query_ids.len());
     for query_id in query_ids {
         let entity_id = resolve_entity_id(db, query_id)?;
@@ -574,7 +575,7 @@ pub(crate) fn project_visible_entities(
             .as_deref()
             .and_then(DetectedEntityType::of_kind)
             .is_some();
-        visible.push((projectable && viewer.sees(db, entity_id)?).then_some(entity_id));
+        visible.push((projectable && sight.sees(entity_id)?).then_some(entity_id));
     }
 
     let query_ids = visible

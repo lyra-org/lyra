@@ -31,6 +31,7 @@ pub(crate) fn resolve(
     item_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, ResolvedCover>> {
     let viewer = filter.viewer();
+    let sight = viewer.sight(db);
     let mut owned = Vec::new();
     let mut genres = Vec::new();
     let mut playlists = Vec::new();
@@ -40,13 +41,13 @@ pub(crate) fn resolve(
             continue;
         }
         match lyra_db::graph::element_kind(db, item_id)?.as_deref() {
-            Some("Release") if viewer.sees_entity(db, item_id)? => {
+            Some("Release") if sight.sees_entity(item_id)? => {
                 owned.push(CoverTarget::Release(item_id));
             }
-            Some("Track") if viewer.sees_entity(db, item_id)? => {
+            Some("Track") if sight.sees_entity(item_id)? => {
                 owned.push(CoverTarget::Track(item_id));
             }
-            Some("Artist") if viewer.sees_artist(db, item_id)? => {
+            Some("Artist") if sight.sees_artist(item_id)? => {
                 owned.push(CoverTarget::Artist(item_id));
             }
             Some("Playlist") if viewer.sees_playlist(db, item_id)? => {

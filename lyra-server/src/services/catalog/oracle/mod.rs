@@ -6,6 +6,7 @@
 //! The scanning pipeline the index replaced, reading every candidate from the database, kept to
 //! check the index against. Search follows the index's rules, matched text by text.
 
+use crate::services::auth::access;
 use lyra_db::DbAccess;
 
 mod artists;
@@ -590,6 +591,22 @@ impl Row {
     }
 }
 
+/// Whether the viewer sees the release or track, without the index under test.
+fn walks_to(db: &impl DbAccess, viewer: &Viewer, id: DbId) -> anyhow::Result<bool> {
+    match viewer.restricted() {
+        Some(principal) => access::entity_accessible(db, principal, id),
+        None => Ok(true),
+    }
+}
+
+/// [`walks_to`] for an artist.
+fn walks_to_artist(db: &impl DbAccess, viewer: &Viewer, id: DbId) -> anyhow::Result<bool> {
+    match viewer.restricted() {
+        Some(principal) => access::artist_accessible(db, principal, id),
+        None => Ok(true),
+    }
+}
+
 /// The texts a search reaches beyond an entity's names: an artist's or genre's aliases, a
 /// release's artists, and a track's artists, release and release artists.
 fn related_texts(
@@ -601,7 +618,7 @@ fn related_texts(
     let artist_texts = |owners: &[DbId]| -> anyhow::Result<Vec<String>> {
         let mut texts = Vec::new();
         for artist in lyra_db::credits::credited_artist_ids(db, owners)? {
-            if !viewer.sees_artist(db, artist)? {
+            if !walks_to_artist(db, viewer, artist)? {
                 continue;
             }
             if let Some(artist) = lyra_db::artists::get_by_id(db, artist)? {
@@ -616,7 +633,7 @@ fn related_texts(
         "Track" => {
             let releases = lyra_db::graph::inbound_neighbor_ids(db, id, "Release")?
                 .into_iter()
-                .map(|release| Ok((release, viewer.sees_entity(db, release)?)))
+                .map(|release| Ok((release, walks_to(db, viewer, release)?)))
                 .filter_map(|seen: anyhow::Result<_>| match seen {
                     Ok((release, true)) => Some(Ok(release)),
                     Ok((_, false)) => None,

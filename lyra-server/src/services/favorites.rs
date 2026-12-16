@@ -188,14 +188,15 @@ pub(crate) fn favorited_at_seen_by(
     target_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, i64>> {
     let user_db_id = viewer.user_db_id("favorites")?;
+    let sight = viewer.sight(db);
     favorited_at(
         db,
         user_db_id,
         target_db_ids,
         |target_db_id, kind| match kind {
             FavoriteKind::Playlist => viewer.sees_playlist(db, target_db_id),
-            FavoriteKind::Artist => viewer.sees_artist(db, target_db_id),
-            FavoriteKind::Track | FavoriteKind::Release => viewer.sees_entity(db, target_db_id),
+            FavoriteKind::Artist => sight.sees_artist(target_db_id),
+            FavoriteKind::Track | FavoriteKind::Release => sight.sees_entity(target_db_id),
         },
     )
 }

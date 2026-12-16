@@ -18,7 +18,6 @@ use lyra_db::nanoid;
 use lyra_db::{
     Listen,
     ResolveId,
-    entities::MetadataEntityType,
 };
 
 use serde::{
@@ -30,7 +29,6 @@ use super::plugin_dispatch::send_update;
 use super::{
     auth::Principal,
     catalog::{
-        self,
         CatalogError,
         Viewer,
         artists::{
@@ -445,21 +443,26 @@ pub(crate) fn stats(
     target_db_ids: &[DbId],
     unique_track_id_pairs: Option<&HashSet<(String, String)>>,
 ) -> Result<HashMap<DbId, ListenStats>, CatalogError> {
+    let cx = Context::new(db, viewer)?;
+    let sight = cx.sight();
     let mut tracks = Vec::new();
     let mut releases = Vec::new();
     let mut artists = Vec::new();
     for &target_db_id in target_db_ids {
-        if !viewer.sees(db, target_db_id)? {
-            continue;
-        }
-        match lyra_db::entities::metadata_entity_type(db, target_db_id)? {
-            Some(MetadataEntityType::Track) => tracks.push(target_db_id),
-            Some(MetadataEntityType::Release) => releases.push(target_db_id),
-            Some(MetadataEntityType::Artist) => artists.push(target_db_id),
-            None => {}
+        if cx.index.tracks.slot(target_db_id).is_some() {
+            if sight.sees_entity(target_db_id)? {
+                tracks.push(target_db_id);
+            }
+        } else if cx.index.releases.slot(target_db_id).is_some() {
+            if sight.sees_entity(target_db_id)? {
+                releases.push(target_db_id);
+            }
+        } else if cx.index.artists.slot(target_db_id).is_some()
+            && sight.sees_artist(target_db_id)?
+        {
+            artists.push(target_db_id);
         }
     }
-    let cx = Context::with(catalog::index::snapshot(db)?, db, viewer);
     let mut stats = match unique_track_id_pairs {
         Some(pairs) => merged_track_stats(&cx, tracks, pairs)?,
         None => stats_of::<Tracks>(&cx, tracks, [TrackKey::ListenCount, TrackKey::LastPlayedAt])?,
@@ -497,16 +500,16 @@ fn merged_track_stats(
     tracks: Vec<DbId>,
     unique_track_id_pairs: &HashSet<(String, String)>,
 ) -> Result<HashMap<DbId, ListenStats>, CatalogError> {
-    let (db, viewer) = (cx.db, cx.viewer);
+    let sight = cx.sight();
     let mut merged_by_track = Vec::with_capacity(tracks.len());
     for track in tracks {
         let mut merged = Vec::new();
         for merged_id in super::playback_sessions::resolve_merged_track_ids_for_play_count(
-            &db,
+            &cx.db,
             track,
             unique_track_id_pairs,
         )? {
-            if viewer.sees_entity(&db, merged_id)? {
+            if sight.sees_entity(merged_id)? {
                 merged.push(merged_id);
             }
         }
