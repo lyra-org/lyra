@@ -616,7 +616,7 @@ mod tests {
             }],
             NOW_MS,
         )?
-        .announce();
+        .outcomes;
         Ok(outcomes.remove(play_id).expect("outcome"))
     }
 
