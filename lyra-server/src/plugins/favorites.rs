@@ -166,17 +166,7 @@ impl FavoritesModule {
             let user_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
             let ids = favorite_service::list_ids(db, user_db_id, kind)?;
             let viewer = ids::viewer_of(db, &principal)?;
-            let mut visible_ids = Vec::new();
-            for id in ids {
-                let visible = if kind == FavoriteKind::Playlist {
-                    viewer.sees_playlist(db, id)?
-                } else {
-                    crate::services::auth::access::entity_accessible(db, &principal, id)?
-                };
-                if visible {
-                    visible_ids.push(id);
-                }
-            }
+            let visible_ids = viewer.visible(db, ids)?;
             ids::public_id_list(db, &visible_ids)
         })
     }

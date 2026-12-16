@@ -171,12 +171,17 @@ fn resolve_owner(
     let owner_db_id = lyra_db::lookup::find_node_id_by_id(db, id)?.ok_or_else(not_found)?;
     match kind {
         CoverOwnerKind::Release | CoverOwnerKind::Artist => {
-            access::require_entity_accessible(db, principal, owner_db_id, not_found)?;
-            let exists = match kind {
-                CoverOwnerKind::Release => lyra_db::releases::get_by_id(db, owner_db_id)?.is_some(),
-                _ => lyra_db::artists::get_by_id(db, owner_db_id)?.is_some(),
+            let visible = match kind {
+                CoverOwnerKind::Release => {
+                    lyra_db::releases::get_by_id(db, owner_db_id)?.is_some()
+                        && access::entity_accessible(db, principal, owner_db_id)?
+                }
+                _ => {
+                    lyra_db::artists::get_by_id(db, owner_db_id)?.is_some()
+                        && access::artist_accessible(db, principal, owner_db_id)?
+                }
             };
-            if !exists {
+            if !visible {
                 return Err(not_found());
             }
         }
@@ -1111,6 +1116,63 @@ mod tests {
                 .read(|db| lyra_db::covers::get_source(db, release_db_id, CoverSource::Provider))?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_artist_is_not_seen_through_a_related_one() -> anyhow::Result<()> {
+        use lyra_db::{
+            CreditType,
+            artists::relations::{
+                self,
+                ArtistRelationType,
+            },
+            fixtures::{
+                connect,
+                connect_credit,
+                insert_artist,
+            },
+        };
+
+        let mut db = lyra_db::test_db::new_test_db()?;
+        let library = lyra_db::test_db::insert_library(&mut db, "Shown", "/covers/shown")?;
+        let release = insert_release(&mut db, "Release")?;
+        connect(&mut db, library, release)?;
+        let actor = insert_artist(&mut db, "Actor")?;
+        connect_credit(&mut db, release, actor, CreditType::Artist, None, 0)?;
+        let character = insert_artist(&mut db, "Character")?;
+        relations::link(
+            &mut db,
+            actor,
+            character,
+            ArtistRelationType::VoiceActor,
+            None,
+        )?;
+        let user = lyra_db::users::create(&mut db, &test_user("listener")?)?;
+        let public_id = |id| -> anyhow::Result<String> {
+            Ok(lyra_db::lookup::find_id_by_db_id(&db, id)?.expect("a public id"))
+        };
+        let listener = Principal::for_user(
+            &db,
+            user,
+            Vec::new(),
+            std::collections::HashSet::from([public_id(library)?]),
+        );
+
+        let owner = |artist| -> anyhow::Result<_> {
+            Ok(resolve_owner(
+                &db,
+                &listener,
+                CoverOwnerKind::Artist,
+                &public_id(artist)?,
+                Access::Read,
+            ))
+        };
+        assert_eq!(owner(actor)??, actor);
+        assert!(matches!(
+            owner(character)?,
+            Err(CoverSelectionError::NotFound(_))
+        ));
         Ok(())
     }
 }

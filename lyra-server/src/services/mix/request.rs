@@ -376,7 +376,7 @@ fn resolve_visible(
     } else if lyra_db::releases::get_by_id(db, db_id)?.is_some() {
         access::entity_accessible(db, principal, db_id)?.then_some(MixSeedType::Release)
     } else if lyra_db::artists::get_by_id(db, db_id)?.is_some() {
-        access::entity_accessible(db, principal, db_id)?.then_some(MixSeedType::Artist)
+        access::artist_accessible(db, principal, db_id)?.then_some(MixSeedType::Artist)
     } else if lyra_db::genres::get_by_id(db, db_id)?.is_some() {
         Some(MixSeedType::Genre)
     } else if lyra_db::playlists::get_by_id(db, db_id)?.is_some() {
@@ -572,5 +572,54 @@ mod tests {
                 query: false,
             }
         );
+    }
+
+    #[test]
+    fn an_artist_seed_is_not_seen_through_a_related_one() -> anyhow::Result<()> {
+        use lyra_db::{
+            CreditType,
+            artists::relations::{
+                self,
+                ArtistRelationType,
+            },
+            fixtures::{
+                connect,
+                connect_credit,
+                insert_artist,
+                insert_release,
+                test_user,
+            },
+        };
+
+        let mut db = lyra_db::test_db::new_test_db()?;
+        let library = lyra_db::test_db::insert_library(&mut db, "Shown", "/mix/shown")?;
+        let release = insert_release(&mut db, "Release")?;
+        connect(&mut db, library, release)?;
+        let actor = insert_artist(&mut db, "Actor")?;
+        connect_credit(&mut db, release, actor, CreditType::Artist, None, 0)?;
+        let character = insert_artist(&mut db, "Character")?;
+        relations::link(
+            &mut db,
+            actor,
+            character,
+            ArtistRelationType::VoiceActor,
+            None,
+        )?;
+        let user = lyra_db::users::create(&mut db, &test_user("listener")?)?;
+        let public_id = |id| -> anyhow::Result<String> {
+            Ok(lyra_db::lookup::find_id_by_db_id(&db, id)?.expect("a public id"))
+        };
+        let listener = crate::services::auth::Principal::for_user(
+            &db,
+            user,
+            Vec::new(),
+            std::collections::HashSet::from([public_id(library)?]),
+        );
+
+        let viewer = MixViewer::for_principal(&listener);
+        let resolved = |artist| resolve_visible(&db, &seed(&public_id(artist)?), &viewer);
+        assert!(resolved(actor)?.is_some());
+        assert!(resolved(character)?.is_none());
+        Ok(())
     }
 }
