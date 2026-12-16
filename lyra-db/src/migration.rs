@@ -45,6 +45,7 @@ mod source_file_lengths;
 mod source_gains;
 mod trackless_listens;
 mod uncounted_lengths;
+mod user_entry_nodes;
 
 /// The release before this version; its databases run every step in `STEPS`.
 pub(crate) const PREVIOUS_RELEASE: Option<&str> = Some("0.0.2");
@@ -66,6 +67,7 @@ pub(crate) const STEPS: &[Step] = &[
     ogg_flac_sources::run,
     edited_mp4_lengths::run,
     ape_versions::run,
+    user_entry_nodes::run,
 ];
 
 const STAMP_ALIAS: &str = "server";

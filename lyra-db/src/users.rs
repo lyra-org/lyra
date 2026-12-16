@@ -358,9 +358,9 @@ pub fn delete_user(db: &mut impl super::DbAccessMut, user_db_id: DbId) -> anyhow
     revoke_all_sessions_for_user(db, user_db_id)?;
     super::playbacks::delete_for_user(db, user_db_id)?;
     super::settings::plugins::remove_all_for_user(db, user_db_id)?;
-    super::favorites::remove_outbound_for_user(db, user_db_id)?;
-    super::ratings::remove_outbound_for_user(db, user_db_id)?;
-    super::bookmarks::remove_outbound_for_user(db, user_db_id)?;
+    super::favorites::remove_for_user(db, user_db_id)?;
+    super::ratings::remove_for_user(db, user_db_id)?;
+    super::bookmarks::remove_for_user(db, user_db_id)?;
     super::tags::remove_outbound_for_user(db, user_db_id)?;
     super::libraries::remove_access_edges_for_user(db, user_db_id)?;
     super::listens::remove_totals_for_user(db, user_db_id)?;
@@ -571,6 +571,50 @@ mod tests {
             crate::listens::total(&db, bob_db_id, track_db_id)?.map(|total| total.count),
             Some(1)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn delete_user_removes_the_nodes_of_the_users_entries() -> anyhow::Result<()> {
+        use crate::{
+            bookmarks,
+            favorites::{
+                self,
+                FavoriteKind,
+            },
+            ratings::{
+                self,
+                RatingValue,
+            },
+        };
+
+        let mut db = new_test_db()?;
+        let alice = crate::test_db::insert_user(&mut db, "alice")?;
+        let bob = crate::test_db::insert_user(&mut db, "bob")?;
+        let track = crate::fixtures::insert_track(&mut db, "song")?;
+        let nodes_without_entries = db.exec(QueryBuilder::select().node_count().query())?.result;
+        for user in [alice, bob] {
+            favorites::add(&mut db, user, track, FavoriteKind::Track, 1)?;
+            ratings::upsert(
+                &mut db,
+                user,
+                track,
+                RatingValue::new(3).expect("rating"),
+                1,
+            )?;
+            bookmarks::upsert(&mut db, user, track, 1_000, None, 1)?;
+        }
+
+        db.transaction_mut(|t| delete_user(t, alice))?;
+
+        assert_eq!(
+            db.exec(QueryBuilder::select().node_count().query())?.result,
+            nodes_without_entries - 1 + 3,
+            "only bob's three nodes are left"
+        );
+        assert!(favorites::has(&db, bob, track)?);
+        assert!(ratings::get(&db, bob, track)?.is_some());
+        assert!(bookmarks::get(&db, bob, track)?.is_some());
         Ok(())
     }
 

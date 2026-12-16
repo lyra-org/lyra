@@ -242,11 +242,6 @@ pub(crate) struct DisplayCoverTarget<'a> {
     pub(crate) public_id: &'a str,
 }
 
-pub(crate) struct DisplayCoverUser<'a> {
-    pub(crate) db_id: DbId,
-    pub(crate) public_id: &'a str,
-}
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -374,15 +369,10 @@ pub(crate) fn ensure_profile(
     db: &mut impl OutsideCatalogMut,
     scope: DisplayCoverScope,
     target: &DisplayCoverTarget<'_>,
-    user: Option<&DisplayCoverUser<'_>>,
+    user_public_id: Option<&str>,
     now_ms: u64,
 ) -> anyhow::Result<(DbId, DisplayCoverProfile)> {
-    let identity = profile_identity(
-        scope,
-        target.kind,
-        user.map(|user| user.public_id),
-        target.public_id,
-    );
+    let identity = profile_identity(scope, target.kind, user_public_id, target.public_id);
     if let Some((profile_db_id, mut profile)) = find_profile_by_identity(db, &identity)? {
         if profile.algorithm_version != ALGORITHM_VERSION {
             profile.algorithm_version = ALGORITHM_VERSION;
@@ -419,15 +409,6 @@ pub(crate) fn ensure_profile(
             .to(profile_db_id)
             .query(),
     )?;
-    if let Some(user) = user {
-        db.exec_outside(
-            QueryBuilder::insert()
-                .edges()
-                .from(user.db_id)
-                .to(profile_db_id)
-                .query(),
-        )?;
-    }
 
     Ok((profile_db_id, profile))
 }
@@ -1133,10 +1114,6 @@ pub fn record_genre_listen(
     let Some(user) = users::get_by_id(db, user_db_id)? else {
         return Ok(());
     };
-    let user = DisplayCoverUser {
-        db_id: user_db_id,
-        public_id: &user.id,
-    };
     let mut seen_release_genres = HashSet::new();
     let mut incremented_genres = HashSet::new();
     for (release_db_id, release_public_id, genres) in held {
@@ -1157,7 +1134,7 @@ pub fn record_genre_listen(
                 db,
                 DisplayCoverScope::User,
                 &target,
-                Some(&user),
+                Some(&user.id),
                 listened_at_ms,
             )?;
             let user_was_inactive = user_profile.user_total_listens == 0;

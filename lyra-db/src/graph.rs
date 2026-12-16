@@ -3,7 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use crate::DbAccessMut;
+use crate::{
+    DbAccessMut,
+    ExecOutside,
+    OutsideCatalogMut,
+};
 
 use std::collections::{
     HashMap,
@@ -44,6 +48,25 @@ pub(crate) fn direct_edges_from(
         .collect())
 }
 
+/// The node's outgoing edges with their values, newest first.
+pub(crate) fn select_edges_from(
+    db: &impl DbAccess,
+    from_id: DbId,
+) -> anyhow::Result<Vec<DbElement>> {
+    Ok(db
+        .exec(
+            QueryBuilder::select()
+                .search()
+                .from(from_id)
+                .where_()
+                .edge()
+                .and()
+                .distance(CountComparison::Equal(1))
+                .query(),
+        )?
+        .elements)
+}
+
 pub fn direct_edge_ids(db: &impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<Vec<DbId>> {
     Ok(direct_edges_from(db, from)?
         .into_iter()
@@ -70,9 +93,9 @@ pub fn remove_edges_between(
 }
 
 /// Where a retarget finds the edges its new target already holds: on each owner's side
-/// (a user's or a tag's edges), or among the new target's inbound edges. The target is the
-/// cheaper side when it has few inbound edges, like a release, and the owners when it has
-/// many, like an artist with its credits.
+/// (a user's favorites or ratings, or a tag's edges), or among the new target's inbound edges.
+/// The target is the cheaper side when it has few inbound edges, like a release, and the owners
+/// when it has many, like an artist with its credits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetargetLookup {
     Owners,
@@ -207,6 +230,54 @@ pub fn inbound_neighbor_ids(db: &impl DbAccess, to: DbId, kind: &str) -> anyhow:
                 .query(),
         )?
         .ids())
+}
+
+/// The user's `kind` node, which keeps their edges of one sort apart from the user's own. A user
+/// has one from their first such edge on.
+pub(crate) fn user_node(
+    db: &impl DbAccess,
+    user_db_id: DbId,
+    kind: &str,
+) -> anyhow::Result<Option<DbId>> {
+    Ok(neighbor_ids(db, user_db_id, kind)?.into_iter().next())
+}
+
+pub(crate) fn ensure_user_node(
+    db: &mut impl OutsideCatalogMut,
+    user_db_id: DbId,
+    kind: &str,
+) -> anyhow::Result<DbId> {
+    if let Some(node) = user_node(db, user_db_id, kind)? {
+        return Ok(node);
+    }
+    let node = db
+        .exec_outside(
+            QueryBuilder::insert()
+                .nodes()
+                .values([[("db_element_id", kind).into()]])
+                .query(),
+        )?
+        .ids()[0];
+    db.exec_outside(
+        QueryBuilder::insert()
+            .edges()
+            .from(user_db_id)
+            .to(node)
+            .query(),
+    )?;
+    Ok(node)
+}
+
+/// Removes the user's `kind` node with its edges.
+pub(crate) fn remove_user_node(
+    db: &mut impl OutsideCatalogMut,
+    user_db_id: DbId,
+    kind: &str,
+) -> anyhow::Result<()> {
+    if let Some(node) = user_node(db, user_db_id, kind)? {
+        db.exec_outside(QueryBuilder::remove().ids(node).query())?;
+    }
+    Ok(())
 }
 
 /// The `DbElement` type of the node `id`, or `None` when it is missing or untyped.

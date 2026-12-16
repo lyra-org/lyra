@@ -28,6 +28,8 @@ use super::graph::RetargetLookup;
 
 pub(crate) const LIST_IDS_CAP: usize = 10_000;
 
+/// Each user has one node of this type, with the edges to what they favorited.
+const NODE_KIND: &str = "Favorites";
 const KIND_KEY: &str = "favorite_kind";
 const FIRST_FAVORITED_KEY: &str = "first_favorited_at_ms";
 const LAST_REFRESHED_KEY: &str = "last_refreshed_at_ms";
@@ -110,7 +112,8 @@ pub fn add(
     kind: FavoriteKind,
     now_ms: i64,
 ) -> anyhow::Result<()> {
-    if let Some(edge_id) = find_favorite_edge(db, user_db_id, target_db_id)? {
+    let node = super::graph::ensure_user_node(db, user_db_id, NODE_KIND)?;
+    if let Some(edge_id) = find_favorite_edge(db, node, target_db_id)? {
         db.exec_mut(
             QueryBuilder::insert()
                 .values_uniform([(LAST_REFRESHED_KEY, now_ms).into()])
@@ -124,7 +127,7 @@ pub fn add(
         .exec_mut(
             QueryBuilder::insert()
                 .edges()
-                .from(user_db_id)
+                .from(node)
                 .to(target_db_id)
                 .query(),
         )?
@@ -148,7 +151,10 @@ pub fn remove(
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<bool> {
-    let Some(edge_id) = find_favorite_edge(db, user_db_id, target_db_id)? else {
+    let Some(node) = super::graph::user_node(db, user_db_id, NODE_KIND)? else {
+        return Ok(false);
+    };
+    let Some(edge_id) = find_favorite_edge(db, node, target_db_id)? else {
         return Ok(false);
     };
     db.exec_mut(QueryBuilder::remove().ids(edge_id).query())?;
@@ -156,7 +162,9 @@ pub fn remove(
 }
 
 pub fn has(db: &impl DbAccess, user_db_id: DbId, target_db_id: DbId) -> anyhow::Result<bool> {
-    Ok(find_favorite_edge(db, user_db_id, target_db_id)?.is_some())
+    Ok(read_user_favorite_edges(db, user_db_id)?
+        .iter()
+        .any(|element| element.to == target_db_id))
 }
 
 /// The user's favorites of `target_db_ids`, keyed by target; unfavorited targets are absent.
@@ -169,7 +177,7 @@ pub fn for_targets(
         return Ok(HashMap::new());
     }
     let requested: HashSet<DbId> = target_db_ids.iter().copied().collect();
-    Ok(read_outbound_favorite_edges(db, user_db_id)?
+    Ok(read_user_favorite_edges(db, user_db_id)?
         .into_iter()
         .filter_map(parse_favorite_edge)
         .filter(|edge| requested.contains(&edge.target_db_id))
@@ -192,7 +200,7 @@ pub fn target_ids(
     user_db_id: DbId,
     kind: FavoriteKind,
 ) -> anyhow::Result<HashSet<DbId>> {
-    Ok(read_outbound_favorite_edges(db, user_db_id)?
+    Ok(read_user_favorite_edges(db, user_db_id)?
         .into_iter()
         .filter_map(parse_favorite_edge)
         .filter(|edge| edge.kind == kind)
@@ -206,7 +214,7 @@ pub fn first_favorited_at(
     user_db_id: DbId,
     kind: FavoriteKind,
 ) -> anyhow::Result<HashMap<DbId, i64>> {
-    Ok(read_outbound_favorite_edges(db, user_db_id)?
+    Ok(read_user_favorite_edges(db, user_db_id)?
         .into_iter()
         .filter_map(parse_favorite_edge)
         .filter(|edge| edge.kind == kind)
@@ -221,7 +229,7 @@ fn list_ids_with_cap(
     cap: usize,
 ) -> anyhow::Result<Vec<DbId>> {
     let mut ids: Vec<DbId> = Vec::new();
-    for element in read_outbound_favorite_edges(db, user_db_id)? {
+    for element in read_user_favorite_edges(db, user_db_id)? {
         let Some(parsed) = parse_favorite_edge(element) else {
             continue;
         };
@@ -239,18 +247,8 @@ fn list_ids_with_cap(
     Ok(ids)
 }
 
-pub(crate) fn remove_outbound_for_user(
-    db: &mut impl DbAccessMut,
-    user_db_id: DbId,
-) -> anyhow::Result<()> {
-    let edge_ids: Vec<DbId> = read_outbound_favorite_edges(db, user_db_id)?
-        .into_iter()
-        .map(|element| element.id)
-        .collect();
-    if !edge_ids.is_empty() {
-        db.exec_mut(QueryBuilder::remove().ids(edge_ids).query())?;
-    }
-    Ok(())
+pub(crate) fn remove_for_user(db: &mut impl DbAccessMut, user_db_id: DbId) -> anyhow::Result<()> {
+    super::graph::remove_user_node(db, user_db_id, NODE_KIND)
 }
 
 pub(crate) fn remove_inbound_for_target(
@@ -289,14 +287,14 @@ pub fn retarget(
         ),
     };
     for element in moved_edges {
-        let user_db_id = element.from;
+        let node = element.from;
         let edge_id = element.id;
         let Some(moved) = parse_favorite_edge(element) else {
             continue;
         };
         let existing = match &on_target {
-            Some(on_target) => on_target.get(&user_db_id).copied(),
-            None => find_favorite_edge(db, user_db_id, to)?,
+            Some(on_target) => on_target.get(&node).copied(),
+            None => find_favorite_edge(db, node, to)?,
         };
         let (edge, first, last) = match existing {
             Some(existing) => {
@@ -318,13 +316,7 @@ pub fn retarget(
             }
             None => {
                 let edge = db
-                    .exec_mut(
-                        QueryBuilder::insert()
-                            .edges()
-                            .from(user_db_id)
-                            .to(to)
-                            .query(),
-                    )?
+                    .exec_mut(QueryBuilder::insert().edges().from(node).to(to).query())?
                     .ids()[0];
                 (
                     edge,
@@ -350,13 +342,13 @@ pub fn retarget(
 
 fn find_favorite_edge(
     db: &impl DbAccess,
-    user_db_id: DbId,
+    node: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<Option<DbId>> {
     // Query from the user's side. Avoids an `Id not found` error on a target
     // that has been deleted since the caller's last observation — in that case
     // the cascade has already removed the edge and we correctly return `None`.
-    for element in read_outbound_favorite_edges(db, user_db_id)? {
+    for element in super::graph::select_edges_from(db, node)? {
         if element.to == target_db_id {
             return Ok(Some(element.id));
         }
@@ -364,26 +356,14 @@ fn find_favorite_edge(
     Ok(None)
 }
 
-fn read_outbound_favorite_edges(
+fn read_user_favorite_edges(
     db: &impl DbAccess,
     user_db_id: DbId,
 ) -> anyhow::Result<Vec<DbElement>> {
-    let result = db.exec(
-        QueryBuilder::select()
-            .search()
-            .from(user_db_id)
-            .where_()
-            .edge()
-            .and()
-            .distance(CountComparison::Equal(1))
-            .end_where()
-            .query(),
-    )?;
-    Ok(result
-        .elements
-        .into_iter()
-        .filter(|element| element.from == user_db_id && element_is_favorite(element))
-        .collect())
+    match super::graph::user_node(db, user_db_id, NODE_KIND)? {
+        Some(node) => super::graph::select_edges_from(db, node),
+        None => Ok(Vec::new()),
+    }
 }
 
 fn read_inbound_favorite_edges(
@@ -504,7 +484,7 @@ mod tests {
         add(&mut db, user, track, FavoriteKind::Track, 1000)?;
         add(&mut db, user, track, FavoriteKind::Track, 5000)?;
 
-        let edges = read_outbound_favorite_edges(&db, user)?;
+        let edges = read_user_favorite_edges(&db, user)?;
         assert_eq!(edges.len(), 1, "re-add must not create a duplicate edge");
         let parsed = parse_favorite_edge(edges.into_iter().next().unwrap()).unwrap();
         assert_eq!(parsed.first_favorited_at_ms, 1000);
@@ -580,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_outbound_for_user_clears_all_favorites() -> anyhow::Result<()> {
+    fn remove_for_user_clears_all_favorites() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let user = create_test_user(&mut db)?;
         let track_a = create_test_track(&mut db)?;
@@ -589,7 +569,7 @@ mod tests {
         add(&mut db, user, track_a, FavoriteKind::Track, 1)?;
         add(&mut db, user, track_b, FavoriteKind::Track, 2)?;
 
-        remove_outbound_for_user(&mut db, user)?;
+        remove_for_user(&mut db, user)?;
 
         assert!(!has(&db, user, track_a)?);
         assert!(!has(&db, user, track_b)?);
@@ -656,10 +636,7 @@ mod tests {
             1,
             "only user_b's favorite edge should remain after deleting user_a",
         );
-        assert_eq!(
-            inbound[0].from, user_b,
-            "remaining favorite edge must originate from user_b",
-        );
+        assert!(has(&db, user_b, track)?, "user_b keeps their favorite");
 
         Ok(())
     }
@@ -723,6 +700,38 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn retargeting_moves_favorites_and_keeps_one_of_a_user_with_both() -> anyhow::Result<()> {
+        for lookup in [RetargetLookup::Owners, RetargetLookup::Target] {
+            let mut db = new_test_db()?;
+            let both = create_test_user(&mut db)?;
+            let from_only = create_test_user(&mut db)?;
+            let to_only = create_test_user(&mut db)?;
+            let from = create_test_track(&mut db)?;
+            let to = create_test_track(&mut db)?;
+            add(&mut db, both, to, FavoriteKind::Track, 10)?;
+            add(&mut db, both, from, FavoriteKind::Track, 5)?;
+            add(&mut db, both, to, FavoriteKind::Track, 30)?;
+            add(&mut db, from_only, from, FavoriteKind::Track, 7)?;
+            add(&mut db, to_only, to, FavoriteKind::Track, 8)?;
+
+            db.transaction_mut(|t| retarget(t, from, to, lookup))?;
+
+            for (user, times) in [(both, (5, 30)), (from_only, (7, 7)), (to_only, (8, 8))] {
+                assert_eq!(list_ids(&db, user, FavoriteKind::Track)?, vec![to]);
+                let edge = &for_targets(&db, user, &[to])?[&to];
+                assert_eq!(
+                    (edge.first_favorited_at_ms, edge.last_refreshed_at_ms),
+                    times
+                );
+            }
+            assert!(read_inbound_favorite_edges(&db, from)?.is_empty());
+            assert_eq!(read_inbound_favorite_edges(&db, to)?.len(), 3);
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "nightly")]
     mod benches {
         extern crate test;

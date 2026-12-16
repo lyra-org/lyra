@@ -215,20 +215,10 @@ fn totals_by_track(
 }
 
 fn every_total(db: &impl DbAccess, node: DbId) -> anyhow::Result<HashMap<DbId, ListenTotal>> {
-    db.exec(
-        QueryBuilder::select()
-            .search()
-            .from(node)
-            .where_()
-            .edge()
-            .and()
-            .distance(CountComparison::Equal(1))
-            .query(),
-    )?
-    .elements
-    .iter()
-    .map(|edge| Ok((edge.to, stored_total(edge)?)))
-    .collect()
+    super::graph::select_edges_from(db, node)?
+        .iter()
+        .map(|edge| Ok((edge.to, stored_total(edge)?)))
+        .collect()
 }
 
 /// The tracks the user has listened to at least once.
@@ -324,10 +314,7 @@ pub(crate) fn remove_totals_for_user(
     db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
 ) -> anyhow::Result<()> {
-    if let Some(node) = totals_node(db, user_db_id)? {
-        db.exec_outside(QueryBuilder::remove().ids(node).query())?;
-    }
-    Ok(())
+    super::graph::remove_user_node(db, user_db_id, TOTALS_KIND)
 }
 
 fn count(
@@ -340,24 +327,7 @@ fn count(
         count: 1,
         last_played_at_ms: started_at_ms,
     };
-    let Some(node) = totals_node(db, user_db_id)? else {
-        let node = db
-            .exec_outside(
-                QueryBuilder::insert()
-                    .nodes()
-                    .values([[("db_element_id", TOTALS_KIND).into()]])
-                    .query(),
-            )?
-            .ids()[0];
-        db.exec_outside(
-            QueryBuilder::insert()
-                .edges()
-                .from(user_db_id)
-                .to(node)
-                .query(),
-        )?;
-        return insert_total(db, node, track_db_id, first);
-    };
+    let node = super::graph::ensure_user_node(db, user_db_id, TOTALS_KIND)?;
     let Some(edge) = total_edge(db, node, track_db_id)? else {
         return insert_total(db, node, track_db_id, first);
     };
@@ -374,9 +344,7 @@ fn count(
 }
 
 fn totals_node(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Option<DbId>> {
-    Ok(super::graph::neighbor_ids(db, user_db_id, TOTALS_KIND)?
-        .into_iter()
-        .next())
+    super::graph::user_node(db, user_db_id, TOTALS_KIND)
 }
 
 /// The totals node's edge to the track, found among the track's inbound edges, which include

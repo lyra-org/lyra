@@ -21,6 +21,8 @@ use agdb::{
 use super::DbAccess;
 use super::graph::RetargetLookup;
 
+/// Each user has one node of this type, with the edges to what they rated.
+const NODE_KIND: &str = "Ratings";
 const VALUE_KEY: &str = "rating_value";
 const CREATED_AT_KEY: &str = "rating_created_at_ms";
 const UPDATED_AT_KEY: &str = "rating_updated_at_ms";
@@ -146,7 +148,8 @@ pub fn upsert(
     value: RatingValue,
     now_ms: i64,
 ) -> anyhow::Result<()> {
-    if let Some(edge_id) = find_rating_edge(db, user_db_id, target_db_id)? {
+    let node = super::graph::ensure_user_node(db, user_db_id, NODE_KIND)?;
+    if let Some(edge_id) = find_rating_edge(db, node, target_db_id)? {
         db.exec_mut(
             QueryBuilder::insert()
                 .values_uniform([
@@ -163,7 +166,7 @@ pub fn upsert(
         .exec_mut(
             QueryBuilder::insert()
                 .edges()
-                .from(user_db_id)
+                .from(node)
                 .to(target_db_id)
                 .query(),
         )?
@@ -186,7 +189,7 @@ pub fn get(
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<Option<RatingEdge>> {
-    for element in read_outbound_rating_edges(db, user_db_id)? {
+    for element in read_user_rating_edges(db, user_db_id)? {
         if element.to == target_db_id {
             return Ok(parse_rating_edge(element));
         }
@@ -203,7 +206,7 @@ pub fn values_for_targets(
         return Ok(HashMap::new());
     }
     let requested: HashSet<DbId> = target_db_ids.iter().copied().collect();
-    Ok(read_outbound_rating_edges(db, user_db_id)?
+    Ok(read_user_rating_edges(db, user_db_id)?
         .into_iter()
         .filter_map(parse_rating_edge)
         .filter(|edge| requested.contains(&edge.target_db_id))
@@ -237,7 +240,7 @@ pub fn rated_target_ids(
     user_db_id: DbId,
     bounds: RatingBounds,
 ) -> anyhow::Result<HashSet<DbId>> {
-    Ok(read_outbound_rating_edges(db, user_db_id)?
+    Ok(read_user_rating_edges(db, user_db_id)?
         .into_iter()
         .filter_map(parse_rating_edge)
         .filter(|edge| bounds.contains(edge.value))
@@ -247,7 +250,7 @@ pub fn rated_target_ids(
 
 #[cfg(test)]
 fn list(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Vec<RatingEdge>> {
-    Ok(read_outbound_rating_edges(db, user_db_id)?
+    Ok(read_user_rating_edges(db, user_db_id)?
         .into_iter()
         .filter_map(parse_rating_edge)
         .collect())
@@ -259,25 +262,18 @@ pub fn remove(
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<bool> {
-    let Some(edge_id) = find_rating_edge(db, user_db_id, target_db_id)? else {
+    let Some(node) = super::graph::user_node(db, user_db_id, NODE_KIND)? else {
+        return Ok(false);
+    };
+    let Some(edge_id) = find_rating_edge(db, node, target_db_id)? else {
         return Ok(false);
     };
     db.exec_mut(QueryBuilder::remove().ids(edge_id).query())?;
     Ok(true)
 }
 
-pub(crate) fn remove_outbound_for_user(
-    db: &mut impl DbAccessMut,
-    user_db_id: DbId,
-) -> anyhow::Result<()> {
-    let edge_ids: Vec<DbId> = read_outbound_rating_edges(db, user_db_id)?
-        .into_iter()
-        .map(|element| element.id)
-        .collect();
-    if !edge_ids.is_empty() {
-        db.exec_mut(QueryBuilder::remove().ids(edge_ids).query())?;
-    }
-    Ok(())
+pub(crate) fn remove_for_user(db: &mut impl DbAccessMut, user_db_id: DbId) -> anyhow::Result<()> {
+    super::graph::remove_user_node(db, user_db_id, NODE_KIND)
 }
 
 pub(crate) fn remove_inbound_for_target(
@@ -316,14 +312,14 @@ pub fn retarget(
         ),
     };
     for element in moved_edges {
-        let user_db_id = element.from;
+        let node = element.from;
         let edge_id = element.id;
         let Some(moved) = parse_rating_edge(element) else {
             continue;
         };
         let existing = match &on_target {
-            Some(on_target) => on_target.get(&user_db_id).copied(),
-            None => find_rating_edge(db, user_db_id, to)?,
+            Some(on_target) => on_target.get(&node).copied(),
+            None => find_rating_edge(db, node, to)?,
         };
         let (edge, kept) = match existing {
             Some(existing) => (
@@ -335,14 +331,8 @@ pub fn retarget(
                 ),
             ),
             None => (
-                db.exec_mut(
-                    QueryBuilder::insert()
-                        .edges()
-                        .from(user_db_id)
-                        .to(to)
-                        .query(),
-                )?
-                .ids()[0],
+                db.exec_mut(QueryBuilder::insert().edges().from(node).to(to).query())?
+                    .ids()[0],
                 None,
             ),
         };
@@ -372,35 +362,20 @@ pub fn retarget(
 
 fn find_rating_edge(
     db: &impl DbAccess,
-    user_db_id: DbId,
+    node: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<Option<DbId>> {
-    Ok(read_outbound_rating_edges(db, user_db_id)?
+    Ok(super::graph::select_edges_from(db, node)?
         .into_iter()
         .find(|element| element.to == target_db_id)
         .map(|element| element.id))
 }
 
-fn read_outbound_rating_edges(
-    db: &impl DbAccess,
-    user_db_id: DbId,
-) -> anyhow::Result<Vec<DbElement>> {
-    let result = db.exec(
-        QueryBuilder::select()
-            .search()
-            .from(user_db_id)
-            .where_()
-            .edge()
-            .and()
-            .distance(CountComparison::Equal(1))
-            .end_where()
-            .query(),
-    )?;
-    Ok(result
-        .elements
-        .into_iter()
-        .filter(|element| element.from == user_db_id && element_is_rating(element))
-        .collect())
+fn read_user_rating_edges(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Vec<DbElement>> {
+    match super::graph::user_node(db, user_db_id, NODE_KIND)? {
+        Some(node) => super::graph::select_edges_from(db, node),
+        None => Ok(Vec::new()),
+    }
 }
 
 fn read_inbound_rating_edges(
@@ -672,7 +647,7 @@ mod tests {
             .exec_mut(QueryBuilder::insert().edges().from(user).to(target).query())?
             .ids()[0];
 
-        remove_outbound_for_user(&mut db, user)?;
+        remove_for_user(&mut db, user)?;
 
         assert!(list(&db, user)?.is_empty());
         assert_eq!(
@@ -681,6 +656,47 @@ mod tests {
                 .len(),
             1,
         );
+        Ok(())
+    }
+
+    #[test]
+    fn retargeting_moves_ratings_and_keeps_one_of_a_user_with_both() -> anyhow::Result<()> {
+        for lookup in [RetargetLookup::Owners, RetargetLookup::Target] {
+            let mut db = new_test_db()?;
+            let both = create_node(&mut db)?;
+            let from_only = create_node(&mut db)?;
+            let to_only = create_node(&mut db)?;
+            let from = create_node(&mut db)?;
+            let to = create_node(&mut db)?;
+            for (user, target, value, at) in [
+                (both, to, 2, 10),
+                (both, from, 5, 20),
+                (from_only, from, 3, 7),
+                (to_only, to, 4, 8),
+            ] {
+                upsert(&mut db, user, target, RatingValue::new(value).unwrap(), at)?;
+            }
+
+            db.transaction_mut(|t| retarget(t, from, to, lookup))?;
+
+            for (user, value, created_at_ms, updated_at_ms) in
+                [(both, 5, 10, 20), (from_only, 3, 7, 7), (to_only, 4, 8, 8)]
+            {
+                assert_eq!(
+                    list(&db, user)?,
+                    vec![RatingEdge {
+                        target_db_id: to,
+                        value: RatingValue::new(value).unwrap(),
+                        created_at_ms,
+                        updated_at_ms,
+                    }]
+                );
+            }
+            assert_eq!(
+                averages_for_targets(&db, &[from, to])?,
+                HashMap::from([(to, 4.0)])
+            );
+        }
         Ok(())
     }
 }
