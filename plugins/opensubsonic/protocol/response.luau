@@ -144,8 +144,11 @@ export type StreamedList = {
 	each_batch: (emit: ({ JsonObject }) -> ()) -> (),
 }
 
--- Items fetched and encoded at a time, so a page of any size streams in bounded memory.
+-- Items built and encoded at a time, so a page of any size streams in bounded memory.
 local BATCH_SIZE = 500
+
+-- Items fetched at a time: more than a batch, since each fetch finds and sorts the whole list again.
+local FETCH_SIZE = 2000
 
 -- Hands `each` the items a batch at a time, in order.
 function module.in_batches<T>(items: { T }, each: ({ T }) -> ())
@@ -171,7 +174,7 @@ function module.batched<T>(name: string, items: { T }, build: ({ T }) -> { JsonO
 end
 
 -- The list `name` of up to `count` items from `offset` on, which `fetch` finds and `build` turns
--- into list items, a batch at a time.
+-- into list items a batch at a time.
 function module.paged<T>(
 	name: string,
 	count: number,
@@ -184,11 +187,11 @@ function module.paged<T>(
 		each_batch = function(emit)
 			local done = 0
 			while done < count do
-				local limit = math.min(BATCH_SIZE, count - done)
+				local limit = math.min(FETCH_SIZE, count - done)
 				local found = fetch(offset + done, limit)
-				if #found > 0 then
-					emit(build(found))
-				end
+				module.in_batches(found, function(batch)
+					emit(build(batch))
+				end)
 				if #found < limit then
 					break
 				end
