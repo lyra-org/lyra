@@ -718,7 +718,8 @@ fn accessible_tracks(
         track_db_ids
             .push(crate::plugins::ids::db_id(db, track_id)?.ok_or_else(|| not_found(track_id))?);
     }
-    let accessible = access::accessible_entities(db, principal, &track_db_ids)?;
+    let accessible =
+        crate::services::catalog::sight::accessible_entities(db, principal, &track_db_ids)?;
     for (track_id, track_db_id) in track_ids.iter().zip(&track_db_ids) {
         let exists = lyra_db::tracks::get_by_id(db, *track_db_id)?.is_some();
         if !exists || !accessible.contains(track_db_id) {
@@ -755,7 +756,8 @@ fn visible_entries(
         .iter()
         .map(|link| link.track_db_id)
         .collect::<Vec<_>>();
-    let accessible = access::accessible_entities(db, principal, &track_db_ids)?;
+    let accessible =
+        crate::services::catalog::sight::accessible_entities(db, principal, &track_db_ids)?;
     let public_ids = crate::plugins::ids::public_ids(db, &track_db_ids)?;
     Ok(links
         .into_iter()

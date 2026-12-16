@@ -296,7 +296,7 @@ pub(crate) fn holding_playlists(
     track_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<String>>> {
     let tracks = lyra_db::graph::existing_ids(db, track_db_ids, "Track")?;
-    let accessible = access::accessible_entities(db, principal, &tracks)?;
+    let accessible = crate::services::catalog::sight::accessible_entities(db, principal, &tracks)?;
     if accessible.is_empty() {
         return Ok(HashMap::new());
     }
@@ -363,7 +363,7 @@ pub(crate) fn summaries(
         .collect::<Vec<_>>();
     let tracks = lyra_db::tracks::get_by_ids(db, &track_db_ids)?;
     let accessible =
-        crate::services::auth::access::accessible_entities(db, principal, &track_db_ids)?;
+        crate::services::catalog::sight::accessible_entities(db, principal, &track_db_ids)?;
 
     Ok(tracks_by_playlist
         .into_iter()
@@ -1527,7 +1527,7 @@ mod tests {
                 .iter()
                 .map(|id| lyra_db::lookup::find_node_id_by_id(db, id).map(Option::unwrap))
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            access::accessible_entities(db, &viewer, &resolved)?;
+            crate::services::catalog::sight::accessible_entities(db, &viewer, &resolved)?;
             for &id in &resolved {
                 lyra_db::tracks::get_by_id(db, id)?;
             }

@@ -16,10 +16,7 @@ use lyra_db::{
 };
 
 use super::PlaybackError;
-use crate::services::auth::{
-    Principal,
-    access,
-};
+use crate::services::auth::Principal;
 
 /// A playback whose current track session is live.
 #[derive(Clone, Debug)]
@@ -59,7 +56,7 @@ pub(crate) fn list_active(
         .iter()
         .map(|current| current.track_db_id)
         .collect::<Vec<_>>();
-    let visible = access::accessible_entities(db, viewer, &track_db_ids)?;
+    let visible = crate::services::catalog::sight::accessible_entities(db, viewer, &track_db_ids)?;
 
     let mut active = Vec::with_capacity(current.len());
     for current in current {

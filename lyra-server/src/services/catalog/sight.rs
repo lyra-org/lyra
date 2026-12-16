@@ -3,14 +3,16 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::Arc,
+};
 
 use agdb::DbId;
 use lyra_db::DbAccess;
 
 use super::{
     Viewer,
-    genres::Genres,
     index::{
         self,
         Scope,
@@ -18,28 +20,83 @@ use super::{
         Table,
         bits::Bits,
     },
-    lookups,
     pipeline::Context,
 };
-use crate::services::auth::access;
+use crate::services::auth::{
+    Principal,
+    access,
+};
 
-/// What a viewer sees in one read or write, for checking many nodes. Releases, tracks and artists
-/// are looked up in the catalog index while a current one is kept, and checked in the graph
+/// What a viewer sees in one read or write, for checking many nodes. The catalog's entities are
+/// looked up in the catalog index while a current one is kept, and checked in the graph
 /// otherwise, so a check never builds the index.
 pub(crate) struct Sight<'a, D> {
     db: &'a D,
     viewer: &'a Viewer,
-    /// The index `db` reads and the scope of a viewer limited to some libraries.
-    indexed: Option<(Arc<Snapshot>, Arc<Scope>)>,
+    /// The index `db` reads, for a viewer limited to some libraries.
+    indexed: Option<Indexed>,
+}
+
+/// What an index shows of the libraries a principal was granted.
+struct Indexed {
+    index: Arc<Snapshot>,
+    scope: Arc<Scope>,
+}
+
+impl Indexed {
+    fn new(index: Arc<Snapshot>, principal: &Principal) -> Self {
+        let scope = index.scope_with(Some(&principal.accessible_library_ids), None);
+        Self { index, scope }
+    }
+
+    /// Whether the release or track is shown, or `None` when the index doesn't hold the node.
+    fn entity(&self, entity_db_id: DbId) -> Option<bool> {
+        let Self { index, scope } = self;
+        seen_in(&index.tracks, &scope.tracks, entity_db_id)
+            .or_else(|| seen_in(&index.releases, &scope.releases, entity_db_id))
+    }
+
+    /// [`Self::entity`] for an artist.
+    fn artist(&self, artist_db_id: DbId) -> Option<bool> {
+        seen_in(&self.index.artists, &self.scope.artists, artist_db_id)
+    }
+
+    /// [`Self::entity`] for a genre.
+    fn genre(&self, genre_db_id: DbId) -> Option<bool> {
+        seen_in(&self.index.genres, &self.scope.genres, genre_db_id)
+    }
+}
+
+/// The releases and tracks among `entity_db_ids` the principal can see, looked up as a [`Sight`]
+/// does.
+pub(crate) fn accessible_entities(
+    db: &impl DbAccess,
+    principal: &Principal,
+    entity_db_ids: &[DbId],
+) -> anyhow::Result<HashSet<DbId>> {
+    let ids = lyra_db::dedup_positive_ids(entity_db_ids);
+    if principal.permissions.contains(&lyra_db::Permission::Admin) {
+        return Ok(ids.into_iter().collect());
+    }
+    let indexed = index::current(db).map(|index| Indexed::new(index, principal));
+    let mut accessible = HashSet::new();
+    for id in ids {
+        let seen = match indexed.as_ref().and_then(|indexed| indexed.entity(id)) {
+            Some(seen) => seen,
+            None => access::entity_accessible(db, principal, id)?,
+        };
+        if seen {
+            accessible.insert(id);
+        }
+    }
+    Ok(accessible)
 }
 
 impl Viewer {
     pub(crate) fn sight<'a, D: DbAccess>(&'a self, db: &'a D) -> Sight<'a, D> {
-        let indexed = self.restricted().and_then(|principal| {
-            let index = index::current(db)?;
-            let scope = index.scope_with(Some(&principal.accessible_library_ids), None);
-            Some((index, scope))
-        });
+        let indexed = self
+            .restricted()
+            .and_then(|principal| Some(Indexed::new(index::current(db)?, principal)));
         Sight {
             db,
             viewer: self,
@@ -51,12 +108,10 @@ impl Viewer {
 impl<'a> Context<'a> {
     /// The viewer's sight through the index the context reads.
     pub(crate) fn sight(&self) -> Sight<'_, &'a dyn DbAccess> {
-        let indexed = self.viewer.restricted().map(|principal| {
-            let scope = self
-                .index
-                .scope_with(Some(&principal.accessible_library_ids), None);
-            (Arc::clone(&self.index), scope)
-        });
+        let indexed = self
+            .viewer
+            .restricted()
+            .map(|principal| Indexed::new(Arc::clone(&self.index), principal));
         Sight {
             db: &self.db,
             viewer: self.viewer,
@@ -69,9 +124,10 @@ impl<D: DbAccess> Sight<'_, D> {
     /// Whether the viewer can see `node_db_id`, by the rule for its type. A missing node is
     /// unseen; a graph search from it would fail.
     pub(crate) fn sees(&self, node_db_id: DbId) -> anyhow::Result<bool> {
-        if let Some(seen) = self
-            .entity_indexed(node_db_id)
-            .or_else(|| self.artist_indexed(node_db_id))
+        if let Some(indexed) = &self.indexed
+            && let Some(seen) = indexed
+                .entity(node_db_id)
+                .or_else(|| indexed.artist(node_db_id))
         {
             return Ok(seen);
         }
@@ -85,9 +141,7 @@ impl<D: DbAccess> Sight<'_, D> {
                         .is_some(),
                 )
             }
-            Some("Genre") => Ok(self.viewer.sees_everything()
-                || lookups::visible::<Genres>(self.db, self.viewer, &[node_db_id])?
-                    .contains(&node_db_id)),
+            Some("Genre") => self.sees_genre(node_db_id),
             Some(_) => self.sees_entity(node_db_id),
         }
     }
@@ -98,10 +152,32 @@ impl<D: DbAccess> Sight<'_, D> {
         let Some(principal) = self.viewer.restricted() else {
             return Ok(true);
         };
-        match self.entity_indexed(entity_db_id) {
+        match self
+            .indexed
+            .as_ref()
+            .and_then(|indexed| indexed.entity(entity_db_id))
+        {
             Some(seen) => Ok(seen),
             None => access::entity_accessible(self.db, principal, entity_db_id),
         }
+    }
+
+    /// Whether the viewer can see `genre_db_id`, which is visible through its releases.
+    fn sees_genre(&self, genre_db_id: DbId) -> anyhow::Result<bool> {
+        if self.viewer.sees_everything() {
+            return Ok(true);
+        }
+        if let Some(indexed) = &self.indexed
+            && let Some(seen) = indexed.genre(genre_db_id)
+        {
+            return Ok(seen);
+        }
+        for release_db_id in lyra_db::genres::get_releases(self.db, genre_db_id)? {
+            if self.sees_entity(release_db_id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the viewer can see `artist_db_id`, which is visible through its releases.
@@ -109,22 +185,14 @@ impl<D: DbAccess> Sight<'_, D> {
         let Some(principal) = self.viewer.restricted() else {
             return Ok(true);
         };
-        match self.artist_indexed(artist_db_id) {
+        match self
+            .indexed
+            .as_ref()
+            .and_then(|indexed| indexed.artist(artist_db_id))
+        {
             Some(seen) => Ok(seen),
             None => access::artist_accessible(self.db, principal, artist_db_id),
         }
-    }
-
-    /// Whether the index shows the release or track, or `None` when it doesn't hold the node.
-    fn entity_indexed(&self, entity_db_id: DbId) -> Option<bool> {
-        let (index, scope) = self.indexed.as_ref()?;
-        seen_in(&index.tracks, &scope.tracks, entity_db_id)
-            .or_else(|| seen_in(&index.releases, &scope.releases, entity_db_id))
-    }
-
-    fn artist_indexed(&self, artist_db_id: DbId) -> Option<bool> {
-        let (index, scope) = self.indexed.as_ref()?;
-        seen_in(&index.artists, &scope.artists, artist_db_id)
     }
 }
 
@@ -134,8 +202,6 @@ fn seen_in(table: &Table, seen: &Bits, id: DbId) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use lyra_db::{
         CreditType,
         artists::relations::{
@@ -157,10 +223,15 @@ mod tests {
         },
     };
 
-    use super::*;
+    use super::{
+        super::{
+            genres::Genres,
+            lookups,
+        },
+        *,
+    };
     use crate::services::{
         STATE,
-        auth::Principal,
         testing::{
             init_default_test_state,
             runtime_test_lock,
@@ -171,6 +242,7 @@ mod tests {
         viewers: Vec<Viewer>,
         entities: Vec<DbId>,
         artists: Vec<DbId>,
+        genres: Vec<DbId>,
         /// On a release both libraries hold, so every viewer with a library sees it.
         shared_track: DbId,
         missing: DbId,
@@ -204,6 +276,29 @@ mod tests {
             relations::link(db, actor, uncredited, ArtistRelationType::VoiceActor, None)?;
         }
         artists.push(uncredited);
+
+        let mut genres = Vec::new();
+        for (releases, name) in [
+            (vec![shared], "Shared"),
+            (vec![own, unplaced], "Own"),
+            (vec![other], "Other"),
+            (vec![unplaced], "In no library"),
+        ] {
+            for &release in &releases {
+                let mut names = lyra_db::genres::get_for_release(db, release)?
+                    .into_iter()
+                    .map(|genre| genre.name)
+                    .collect::<Vec<_>>();
+                names.push(name.to_string());
+                lyra_db::genres::sync_release_genres(db, release, &names)?;
+            }
+            let genre = lyra_db::genres::get_for_release(db, releases[0])?
+                .into_iter()
+                .find(|genre| genre.name == name)
+                .and_then(|genre| genre.db_id)
+                .expect("the genre just linked");
+            genres.push(genre.into());
+        }
 
         let removed = insert_track(db, "Removed")?;
         db.exec_mut(agdb::QueryBuilder::remove().ids(removed).query())?;
@@ -241,6 +336,7 @@ mod tests {
                 loose,
             ],
             artists,
+            genres,
             shared_track,
             missing: removed,
         })
@@ -265,7 +361,34 @@ mod tests {
                 assert_eq!(sight.sees_artist(id)?, seen, "artist {}", id.0);
                 assert_eq!(sight.sees(id)?, seen, "artist {}", id.0);
             }
+            for &id in &seeded.genres {
+                let mut seen = false;
+                for release in lyra_db::genres::get_releases(db, id)? {
+                    seen |= access::entity_accessible(db, principal, release)?;
+                }
+                assert_eq!(sight.sees(id)?, seen, "genre {}", id.0);
+                // Building the index here would hide a check that builds it.
+                if indexed {
+                    let listed = lookups::visible::<Genres>(db, viewer, &[id])?;
+                    assert_eq!(listed.contains(&id), seen, "listed genre {}", id.0);
+                }
+            }
             assert!(!sight.sees(seeded.missing)?);
+            assert_eq!(
+                index::current(db).is_some(),
+                indexed,
+                "a check builds no index"
+            );
+            let mut entities = HashSet::new();
+            for &id in &seeded.entities {
+                if access::entity_accessible(db, principal, id)? {
+                    entities.insert(id);
+                }
+            }
+            assert_eq!(
+                accessible_entities(db, principal, &seeded.entities)?,
+                entities
+            );
         }
         Ok(())
     }

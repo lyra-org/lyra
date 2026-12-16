@@ -3,10 +3,7 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use std::collections::{
-    HashMap,
-    HashSet,
-};
+use std::collections::HashMap;
 
 use agdb::DbId;
 
@@ -76,27 +73,6 @@ pub(crate) fn system_libraries_for_entity(
     entity_db_id: DbId,
 ) -> anyhow::Result<Vec<Library>> {
     lyra_db::libraries::get_for_entity(db, entity_db_id)
-}
-
-/// Return the unique entity ids accessible to the principal.
-pub(crate) fn accessible_entities(
-    db: &impl lyra_db::DbAccess,
-    principal: &Principal,
-    entity_db_ids: &[DbId],
-) -> anyhow::Result<HashSet<DbId>> {
-    if principal.permissions.contains(&lyra_db::Permission::Admin) {
-        return Ok(lyra_db::dedup_positive_ids(entity_db_ids)
-            .into_iter()
-            .collect());
-    }
-
-    let mut accessible = HashSet::new();
-    for entity_db_id in lyra_db::dedup_positive_ids(entity_db_ids) {
-        if entity_accessible(db, principal, entity_db_id)? {
-            accessible.insert(entity_db_id);
-        }
-    }
-    Ok(accessible)
 }
 
 pub(crate) fn entity_accessible(
@@ -442,6 +418,8 @@ pub(crate) fn resolve_optional_library_filter(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use lyra_db::DbAccess;
     use lyra_db::DbAccessMut;
     use std::path::PathBuf;
@@ -588,7 +566,7 @@ mod tests {
         principal.accessible_library_ids.insert(visible.id);
         assert!(entity_accessible(&db, &principal, track_db_id)?);
         assert_eq!(
-            accessible_entities(&db, &principal, &[track_db_id])?,
+            crate::services::catalog::sight::accessible_entities(&db, &principal, &[track_db_id])?,
             HashSet::from([track_db_id])
         );
 
