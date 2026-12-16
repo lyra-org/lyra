@@ -67,6 +67,106 @@ pub(crate) fn select_edges_from(
         .elements)
 }
 
+/// What reading one of a node's outgoing edges with its values costs, in inbound edges of a
+/// target gone through.
+const EDGE_READ_COST: u64 = 6;
+/// What looking at one target costs before any of its inbound edges, in the same unit.
+const TARGET_READ_COST: u64 = 50;
+
+/// A node's outgoing edges as [`select_edges_to`] read them.
+pub(crate) struct EdgesTo {
+    pub(crate) edges: Vec<DbElement>,
+    /// The targets `edges` are to, or `None` when they are all of the node's edges.
+    pub(crate) targets: Option<HashSet<DbId>>,
+}
+
+/// The node's edges to `targets` with their values, read from whichever side has fewer edges to
+/// go through: the targets' or the node's, which then gives all of the node's edges. A missing
+/// target has none.
+pub(crate) fn select_edges_to(
+    db: &impl DbAccess,
+    from_id: DbId,
+    targets: impl IntoIterator<Item = DbId>,
+) -> anyhow::Result<EdgesTo> {
+    let Some(targets) = cheaper_targets(db, from_id, targets)? else {
+        return Ok(EdgesTo {
+            edges: select_edges_from(db, from_id)?,
+            targets: None,
+        });
+    };
+    let mut ids = Vec::new();
+    for &target in &targets {
+        ids.extend(
+            db.exec(
+                QueryBuilder::search()
+                    .to(target)
+                    .where_()
+                    .edge()
+                    .and()
+                    .distance(CountComparison::Equal(1))
+                    .query(),
+            )?
+            .elements
+            .into_iter()
+            .filter(|edge| edge.from == from_id)
+            .map(|edge| edge.id),
+        );
+    }
+    let edges = if ids.is_empty() {
+        Vec::new()
+    } else {
+        db.exec(QueryBuilder::select().ids(ids).query())?.elements
+    };
+    Ok(EdgesTo {
+        edges,
+        targets: Some(targets),
+    })
+}
+
+/// The node's edge to `target` with its values, as [`select_edges_to`] reads it.
+pub(crate) fn select_edge_to(
+    db: &impl DbAccess,
+    from_id: DbId,
+    target: DbId,
+) -> anyhow::Result<Option<DbElement>> {
+    Ok(select_edges_to(db, from_id, [target])?
+        .edges
+        .into_iter()
+        .find(|edge| edge.to == target))
+}
+
+/// The distinct `targets`, if they all exist and going through their inbound edges costs less
+/// than reading every outgoing edge of `from_id`.
+fn cheaper_targets(
+    db: &impl DbAccess,
+    from_id: DbId,
+    targets: impl IntoIterator<Item = DbId>,
+) -> anyhow::Result<Option<HashSet<DbId>>> {
+    let every_edge = edge_count(db, &[from_id])?.saturating_mul(EDGE_READ_COST);
+    let mut distinct = HashSet::new();
+    let mut cost = 0;
+    for target in targets {
+        if distinct.insert(target) {
+            cost += TARGET_READ_COST;
+            if cost >= every_edge {
+                return Ok(None);
+            }
+        }
+    }
+    cost += match edge_count(db, &distinct.iter().copied().collect::<Vec<_>>()) {
+        Ok(count) => count,
+        Err(error) if error.ty == agdb::DbErrorType::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok((cost < every_edge).then_some(distinct))
+}
+
+/// How many edges the nodes have together, in both directions.
+fn edge_count(db: &impl DbAccess, ids: &[DbId]) -> Result<u64, agdb::DbError> {
+    let counts = db.exec(QueryBuilder::select().edge_count().ids(ids).query())?;
+    Ok(counts.result)
+}
+
 pub fn direct_edge_ids(db: &impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<Vec<DbId>> {
     Ok(direct_edges_from(db, from)?
         .into_iter()
@@ -92,10 +192,10 @@ pub fn remove_edges_between(
     Ok(true)
 }
 
-/// Where a retarget finds the edges its new target already holds: on each owner's side
-/// (a user's favorites or ratings, or a tag's edges), or among the new target's inbound edges.
-/// The target is the cheaper side when it has few inbound edges, like a release, and the owners
-/// when it has many, like an artist with its credits.
+/// Where a retarget finds the edges its new target already holds: for each owner (a user, or a
+/// tag) on its own, or all at once among the new target's inbound edges. The target is the
+/// cheaper place when it has few inbound edges, like a release, and the owners when it has many,
+/// like an artist with its credits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetargetLookup {
     Owners,
@@ -240,6 +340,44 @@ pub(crate) fn user_node(
     kind: &str,
 ) -> anyhow::Result<Option<DbId>> {
     Ok(neighbor_ids(db, user_db_id, kind)?.into_iter().next())
+}
+
+/// The edges to `targets` of the user's `kind` node, with their values.
+pub(crate) fn user_edges_to(
+    db: &impl DbAccess,
+    user_db_id: DbId,
+    kind: &str,
+    targets: &[DbId],
+) -> anyhow::Result<Vec<DbElement>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(node) = user_node(db, user_db_id, kind)? else {
+        return Ok(Vec::new());
+    };
+    let read = select_edges_to(db, node, targets.iter().copied())?;
+    if read.targets.is_some() {
+        return Ok(read.edges);
+    }
+    let requested = targets.iter().copied().collect::<HashSet<_>>();
+    Ok(read
+        .edges
+        .into_iter()
+        .filter(|edge| requested.contains(&edge.to))
+        .collect())
+}
+
+/// The edge to `target` of the user's `kind` node, with its values.
+pub(crate) fn user_edge_to(
+    db: &impl DbAccess,
+    user_db_id: DbId,
+    kind: &str,
+    target: DbId,
+) -> anyhow::Result<Option<DbElement>> {
+    match user_node(db, user_db_id, kind)? {
+        Some(node) => select_edge_to(db, node, target),
+        None => Ok(None),
+    }
 }
 
 pub(crate) fn ensure_user_node(
@@ -643,6 +781,69 @@ mod tests {
     #[derive(agdb::DbType)]
     struct TestNode {
         name: String,
+    }
+
+    #[test]
+    fn edges_to_targets_are_the_same_read_from_either_side() -> anyhow::Result<()> {
+        let mut db = crate::test_db::new_test_db()?;
+        let user = crate::test_db::insert_user(&mut db, "user")?;
+        let other = crate::test_db::insert_user(&mut db, "other")?;
+        let node = ensure_user_node(&mut db, user, "Entries")?;
+        let other_node = ensure_user_node(&mut db, other, "Entries")?;
+        let connect = |db: &mut agdb::DbAny, from: DbId, to: DbId, value: u64| {
+            db.exec_mut(
+                QueryBuilder::insert()
+                    .edges()
+                    .from(from)
+                    .to(to)
+                    .values_uniform([("value", value).into()])
+                    .query(),
+            )
+        };
+        let mut targets = Vec::new();
+        for value in 0..60 {
+            let target = crate::fixtures::insert_track(&mut db, &format!("Track {value}"))?;
+            connect(&mut db, node, target, value)?;
+            connect(&mut db, other_node, target, 1_000)?;
+            targets.push(target);
+        }
+        let unconnected = crate::fixtures::insert_track(&mut db, "Unconnected")?;
+        connect(&mut db, other_node, unconnected, 1_000)?;
+        let deleted = crate::fixtures::insert_track(&mut db, "Deleted")?;
+        db.exec_mut(QueryBuilder::remove().ids(deleted).query())?;
+        let every = select_edges_from(&db, node)?;
+        let edge_to = |target: DbId| every.iter().find(|edge| edge.to == target).cloned();
+
+        let few = [targets[3], unconnected, targets[3]];
+        let read = select_edges_to(&db, node, few)?;
+        assert_eq!(read.targets, Some(HashSet::from(few)));
+        assert_eq!(read.edges, vec![edge_to(targets[3]).expect("edge")]);
+
+        let mut many = targets.clone();
+        many.push(unconnected);
+        let read = select_edges_to(&db, node, many)?;
+        assert_eq!(read.targets, None, "every edge is cheaper to read");
+        assert_eq!(read.edges, every);
+
+        for value in 0..400 {
+            connect(&mut db, other_node, targets[5], value)?;
+        }
+        for (asked, from_targets) in [
+            (vec![targets[4]], true),
+            (vec![targets[4], targets[5]], false),
+            (vec![targets[4], deleted], false),
+        ] {
+            let read = select_edges_to(&db, node, asked.iter().copied())?;
+            assert_eq!(read.targets.is_some(), from_targets, "{asked:?}");
+            let found = user_edges_to(&db, user, "Entries", &asked)?;
+            for target in asked {
+                let found = found.iter().find(|edge| edge.to == target).cloned();
+                assert_eq!(found, edge_to(target));
+                assert_eq!(user_edge_to(&db, user, "Entries", target)?, edge_to(target));
+            }
+            assert!(found.len() <= 2, "only the edges asked for");
+        }
+        Ok(())
     }
 
     #[test]

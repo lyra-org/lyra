@@ -113,11 +113,11 @@ pub fn add(
     now_ms: i64,
 ) -> anyhow::Result<()> {
     let node = super::graph::ensure_user_node(db, user_db_id, NODE_KIND)?;
-    if let Some(edge_id) = find_favorite_edge(db, node, target_db_id)? {
+    if let Some(edge) = super::graph::select_edge_to(db, node, target_db_id)? {
         db.exec_mut(
             QueryBuilder::insert()
                 .values_uniform([(LAST_REFRESHED_KEY, now_ms).into()])
-                .ids(edge_id)
+                .ids(edge.id)
                 .query(),
         )?;
         return Ok(());
@@ -151,20 +151,15 @@ pub fn remove(
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<bool> {
-    let Some(node) = super::graph::user_node(db, user_db_id, NODE_KIND)? else {
+    let Some(edge) = super::graph::user_edge_to(db, user_db_id, NODE_KIND, target_db_id)? else {
         return Ok(false);
     };
-    let Some(edge_id) = find_favorite_edge(db, node, target_db_id)? else {
-        return Ok(false);
-    };
-    db.exec_mut(QueryBuilder::remove().ids(edge_id).query())?;
+    db.exec_mut(QueryBuilder::remove().ids(edge.id).query())?;
     Ok(true)
 }
 
 pub fn has(db: &impl DbAccess, user_db_id: DbId, target_db_id: DbId) -> anyhow::Result<bool> {
-    Ok(read_user_favorite_edges(db, user_db_id)?
-        .iter()
-        .any(|element| element.to == target_db_id))
+    Ok(super::graph::user_edge_to(db, user_db_id, NODE_KIND, target_db_id)?.is_some())
 }
 
 /// The user's favorites of `target_db_ids`, keyed by target; unfavorited targets are absent.
@@ -173,16 +168,13 @@ pub fn for_targets(
     user_db_id: DbId,
     target_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, FavoriteEdge>> {
-    if target_db_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let requested: HashSet<DbId> = target_db_ids.iter().copied().collect();
-    Ok(read_user_favorite_edges(db, user_db_id)?
-        .into_iter()
-        .filter_map(parse_favorite_edge)
-        .filter(|edge| requested.contains(&edge.target_db_id))
-        .map(|edge| (edge.target_db_id, edge))
-        .collect())
+    Ok(
+        super::graph::user_edges_to(db, user_db_id, NODE_KIND, target_db_ids)?
+            .into_iter()
+            .filter_map(parse_favorite_edge)
+            .map(|edge| (edge.target_db_id, edge))
+            .collect(),
+    )
 }
 
 /// Every favorite target DbId for a user+kind. Errs above [`LIST_IDS_CAP`].
@@ -294,7 +286,7 @@ pub fn retarget(
         };
         let existing = match &on_target {
             Some(on_target) => on_target.get(&node).copied(),
-            None => find_favorite_edge(db, node, to)?,
+            None => super::graph::select_edge_to(db, node, to)?.map(|edge| edge.id),
         };
         let (edge, first, last) = match existing {
             Some(existing) => {
@@ -338,22 +330,6 @@ pub fn retarget(
         db.exec_mut(QueryBuilder::remove().ids(edge_id).query())?;
     }
     Ok(())
-}
-
-fn find_favorite_edge(
-    db: &impl DbAccess,
-    node: DbId,
-    target_db_id: DbId,
-) -> anyhow::Result<Option<DbId>> {
-    // Query from the user's side. Avoids an `Id not found` error on a target
-    // that has been deleted since the caller's last observation — in that case
-    // the cascade has already removed the edge and we correctly return `None`.
-    for element in super::graph::select_edges_from(db, node)? {
-        if element.to == target_db_id {
-            return Ok(Some(element.id));
-        }
-    }
-    Ok(None)
 }
 
 fn read_user_favorite_edges(

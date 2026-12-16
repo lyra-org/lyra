@@ -149,14 +149,14 @@ pub fn upsert(
     now_ms: i64,
 ) -> anyhow::Result<()> {
     let node = super::graph::ensure_user_node(db, user_db_id, NODE_KIND)?;
-    if let Some(edge_id) = find_rating_edge(db, node, target_db_id)? {
+    if let Some(edge) = super::graph::select_edge_to(db, node, target_db_id)? {
         db.exec_mut(
             QueryBuilder::insert()
                 .values_uniform([
                     (VALUE_KEY, u64::from(value.get())).into(),
                     (UPDATED_AT_KEY, now_ms).into(),
                 ])
-                .ids(edge_id)
+                .ids(edge.id)
                 .query(),
         )?;
         return Ok(());
@@ -189,12 +189,10 @@ pub fn get(
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<Option<RatingEdge>> {
-    for element in read_user_rating_edges(db, user_db_id)? {
-        if element.to == target_db_id {
-            return Ok(parse_rating_edge(element));
-        }
-    }
-    Ok(None)
+    Ok(
+        super::graph::user_edge_to(db, user_db_id, NODE_KIND, target_db_id)?
+            .and_then(parse_rating_edge),
+    )
 }
 
 pub fn values_for_targets(
@@ -202,16 +200,13 @@ pub fn values_for_targets(
     user_db_id: DbId,
     target_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, RatingEdge>> {
-    if target_db_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let requested: HashSet<DbId> = target_db_ids.iter().copied().collect();
-    Ok(read_user_rating_edges(db, user_db_id)?
-        .into_iter()
-        .filter_map(parse_rating_edge)
-        .filter(|edge| requested.contains(&edge.target_db_id))
-        .map(|edge| (edge.target_db_id, edge))
-        .collect())
+    Ok(
+        super::graph::user_edges_to(db, user_db_id, NODE_KIND, target_db_ids)?
+            .into_iter()
+            .filter_map(parse_rating_edge)
+            .map(|edge| (edge.target_db_id, edge))
+            .collect(),
+    )
 }
 
 /// The mean of every user's rating of each target; unrated targets are absent.
@@ -262,13 +257,10 @@ pub fn remove(
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<bool> {
-    let Some(node) = super::graph::user_node(db, user_db_id, NODE_KIND)? else {
+    let Some(edge) = super::graph::user_edge_to(db, user_db_id, NODE_KIND, target_db_id)? else {
         return Ok(false);
     };
-    let Some(edge_id) = find_rating_edge(db, node, target_db_id)? else {
-        return Ok(false);
-    };
-    db.exec_mut(QueryBuilder::remove().ids(edge_id).query())?;
+    db.exec_mut(QueryBuilder::remove().ids(edge.id).query())?;
     Ok(true)
 }
 
@@ -319,7 +311,7 @@ pub fn retarget(
         };
         let existing = match &on_target {
             Some(on_target) => on_target.get(&node).copied(),
-            None => find_rating_edge(db, node, to)?,
+            None => super::graph::select_edge_to(db, node, to)?.map(|edge| edge.id),
         };
         let (edge, kept) = match existing {
             Some(existing) => (
@@ -358,17 +350,6 @@ pub fn retarget(
         db.exec_mut(QueryBuilder::remove().ids(edge_id).query())?;
     }
     Ok(())
-}
-
-fn find_rating_edge(
-    db: &impl DbAccess,
-    node: DbId,
-    target_db_id: DbId,
-) -> anyhow::Result<Option<DbId>> {
-    Ok(super::graph::select_edges_from(db, node)?
-        .into_iter()
-        .find(|element| element.to == target_db_id)
-        .map(|element| element.id))
 }
 
 fn read_user_rating_edges(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Vec<DbElement>> {

@@ -142,13 +142,12 @@ pub fn set_played_ms(
 /// The user's totals for every track they listened to.
 pub fn totals(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<HashMap<DbId, ListenTotal>> {
     match totals_node(db, user_db_id)? {
-        Some(node) => every_total(db, node),
+        Some(node) => totals_by_track(&super::graph::select_edges_from(db, node)?),
         None => Ok(HashMap::new()),
     }
 }
 
-/// The user's totals for `track_db_ids`, read from whichever side of the totals' edges has fewer
-/// to go through: the tracks', or the user's, which has one for every track they listened to.
+/// The user's totals for `track_db_ids`, without reading the others when that costs less.
 pub fn totals_of(
     db: &impl DbAccess,
     user_db_id: DbId,
@@ -157,65 +156,15 @@ pub fn totals_of(
     let Some(node) = totals_node(db, user_db_id)? else {
         return Ok(ListenTotals::default());
     };
-    match fewer_tracks(db, node, track_db_ids)? {
-        Some(tracks) => Ok(ListenTotals {
-            by_track: totals_by_track(db, node, &tracks)?,
-            tracks: Some(tracks),
-        }),
-        None => Ok(ListenTotals {
-            by_track: every_total(db, node)?,
-            tracks: None,
-        }),
-    }
+    let read = super::graph::select_edges_to(db, node, track_db_ids)?;
+    Ok(ListenTotals {
+        by_track: totals_by_track(&read.edges)?,
+        tracks: read.targets,
+    })
 }
 
-/// What reading one of a totals node's edges with its values costs, in inbound edges of a track
-/// gone through.
-const TOTAL_READ_COST: u64 = 6;
-/// What looking at one track costs before any of its inbound edges, in the same unit.
-const TRACK_READ_COST: u64 = 50;
-
-/// The distinct `track_db_ids`, if going through their inbound edges costs less than reading
-/// every total of `node`.
-fn fewer_tracks(
-    db: &impl DbAccess,
-    node: DbId,
-    track_db_ids: impl IntoIterator<Item = DbId>,
-) -> anyhow::Result<Option<HashSet<DbId>>> {
-    let edges = |ids: &[DbId]| -> anyhow::Result<u64> {
-        Ok(super::graph::edge_count_map(db, ids)?.values().sum())
-    };
-    let every_total = edges(&[node])?.saturating_mul(TOTAL_READ_COST);
-    let mut tracks = HashSet::new();
-    let mut cost = 0;
-    for track in track_db_ids {
-        if tracks.insert(track) {
-            cost += TRACK_READ_COST;
-            if cost >= every_total {
-                return Ok(None);
-            }
-        }
-    }
-    cost += edges(&tracks.iter().copied().collect::<Vec<_>>())?;
-    Ok((cost < every_total).then_some(tracks))
-}
-
-fn totals_by_track(
-    db: &impl DbAccess,
-    node: DbId,
-    tracks: &HashSet<DbId>,
-) -> anyhow::Result<HashMap<DbId, ListenTotal>> {
-    let mut by_track = HashMap::new();
-    for &track in tracks {
-        if let Some(edge) = total_edge(db, node, track)? {
-            by_track.insert(track, read_total(db, edge)?);
-        }
-    }
-    Ok(by_track)
-}
-
-fn every_total(db: &impl DbAccess, node: DbId) -> anyhow::Result<HashMap<DbId, ListenTotal>> {
-    super::graph::select_edges_from(db, node)?
+fn totals_by_track(edges: &[DbElement]) -> anyhow::Result<HashMap<DbId, ListenTotal>> {
+    edges
         .iter()
         .map(|edge| Ok((edge.to, stored_total(edge)?)))
         .collect()
@@ -242,7 +191,7 @@ pub fn listened_track_ids(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Resul
         .collect())
 }
 
-/// The user's total for one track, without reading their other totals.
+/// The user's total for one track.
 pub fn total(
     db: &impl DbAccess,
     user_db_id: DbId,
@@ -251,10 +200,10 @@ pub fn total(
     let Some(node) = totals_node(db, user_db_id)? else {
         return Ok(None);
     };
-    match total_edge(db, node, track_db_id)? {
-        Some(edge) => read_total(db, edge).map(Some),
-        None => Ok(None),
-    }
+    super::graph::select_edge_to(db, node, track_db_id)?
+        .as_ref()
+        .map(stored_total)
+        .transpose()
 }
 
 /// Moves every user's total of `from` onto `to`. A user with a total on both keeps their sum
@@ -328,13 +277,13 @@ fn count(
         last_played_at_ms: started_at_ms,
     };
     let node = super::graph::ensure_user_node(db, user_db_id, TOTALS_KIND)?;
-    let Some(edge) = total_edge(db, node, track_db_id)? else {
+    let Some(edge) = super::graph::select_edge_to(db, node, track_db_id)? else {
         return insert_total(db, node, track_db_id, first);
     };
-    let total = read_total(db, edge)?;
+    let total = stored_total(&edge)?;
     write_total(
         db,
-        edge,
+        edge.id,
         ListenTotal {
             count: total.count.saturating_add(1),
             // Submitted plays arrive out of order.
@@ -345,26 +294,6 @@ fn count(
 
 fn totals_node(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Option<DbId>> {
     super::graph::user_node(db, user_db_id, TOTALS_KIND)
-}
-
-/// The totals node's edge to the track, found among the track's inbound edges, which include
-/// every listen of it. Measured at 3-6 µs for a typical track and about 450 µs at 10,000 plays,
-/// against 0.25-2.2 ms to scan a totals node of 5,000-50,000 edges.
-fn total_edge(db: &impl DbAccess, node: DbId, track_db_id: DbId) -> anyhow::Result<Option<DbId>> {
-    Ok(db
-        .exec(
-            QueryBuilder::search()
-                .to(track_db_id)
-                .where_()
-                .edge()
-                .and()
-                .distance(CountComparison::Equal(1))
-                .query(),
-        )?
-        .elements
-        .into_iter()
-        .find(|edge| edge.from == node)
-        .map(|edge| edge.id))
 }
 
 fn inbound_totals(
@@ -389,14 +318,6 @@ fn inbound_totals(
             Some((edge, total))
         })
         .collect())
-}
-
-fn read_total(db: &impl DbAccess, edge: DbId) -> anyhow::Result<ListenTotal> {
-    let result = db.exec(QueryBuilder::select().ids(edge).query())?;
-    match result.elements.first() {
-        Some(edge) => stored_total(edge),
-        None => anyhow::bail!("listen total {} is missing", edge.0),
-    }
 }
 
 /// The total a totals node's edge holds.
@@ -659,7 +580,9 @@ mod tests {
         let track = insert_track(&mut db, "Track")?;
         insert_listen(&mut db, user, track, 1_000)?;
         let node = totals_node(&db, user)?.expect("totals node");
-        let edge = total_edge(&db, node, track)?.expect("total edge");
+        let edge = crate::graph::select_edge_to(&db, node, track)?
+            .expect("total edge")
+            .id;
         db.exec_mut(
             QueryBuilder::remove()
                 .values([LAST_PLAYED_KEY])
@@ -669,7 +592,6 @@ mod tests {
 
         assert!(totals(&db, user).is_err());
         assert!(total(&db, user, track).is_err());
-        assert!(totals_by_track(&db, node, &HashSet::from([track])).is_err());
         assert!(totals_of(&db, user, [track]).is_err());
         Ok(())
     }

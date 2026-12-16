@@ -63,7 +63,7 @@ pub fn upsert(
         );
     }
     let node = super::graph::ensure_user_node(db, user_db_id, NODE_KIND)?;
-    let (edge_id, created_at_ms) = match find_bookmark_edge(db, node, target_db_id)? {
+    let (edge_id, created_at_ms) = match super::graph::select_edge_to(db, node, target_db_id)? {
         Some(element) => {
             let created_at_ms = parse_bookmark(&element).map_or(now_ms, |b| b.created_at_ms);
             (element.id, created_at_ms)
@@ -125,10 +125,11 @@ pub fn get(
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<Option<Bookmark>> {
-    Ok(read_user_bookmark_edges(db, user_db_id)?
-        .iter()
-        .find(|element| element.to == target_db_id)
-        .and_then(parse_bookmark))
+    Ok(
+        super::graph::user_edge_to(db, user_db_id, NODE_KIND, target_db_id)?
+            .as_ref()
+            .and_then(parse_bookmark),
+    )
 }
 
 /// The user's bookmarks of the targets; targets without one are absent.
@@ -137,15 +138,12 @@ pub fn for_targets(
     user_db_id: DbId,
     target_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Bookmark>> {
-    if target_db_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let requested: HashSet<DbId> = target_db_ids.iter().copied().collect();
-    Ok(read_user_bookmark_edges(db, user_db_id)?
-        .into_iter()
-        .filter(|element| requested.contains(&element.to))
-        .filter_map(|element| Some((element.to, parse_bookmark(&element)?)))
-        .collect())
+    Ok(
+        super::graph::user_edges_to(db, user_db_id, NODE_KIND, target_db_ids)?
+            .into_iter()
+            .filter_map(|element| Some((element.to, parse_bookmark(&element)?)))
+            .collect(),
+    )
 }
 
 /// When the user last changed each of their bookmarks, keyed by target.
@@ -167,13 +165,10 @@ pub fn remove(
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<bool> {
-    let Some(node) = super::graph::user_node(db, user_db_id, NODE_KIND)? else {
+    let Some(edge) = super::graph::user_edge_to(db, user_db_id, NODE_KIND, target_db_id)? else {
         return Ok(false);
     };
-    let Some(element) = find_bookmark_edge(db, node, target_db_id)? else {
-        return Ok(false);
-    };
-    db.exec_mut(QueryBuilder::remove().ids(element.id).query())?;
+    db.exec_mut(QueryBuilder::remove().ids(edge.id).query())?;
     Ok(true)
 }
 
@@ -185,7 +180,7 @@ pub fn retarget(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow::Resu
             continue;
         };
         let node = element.from;
-        let kept = find_bookmark_edge(db, node, to)?;
+        let kept = super::graph::select_edge_to(db, node, to)?;
         db.exec_mut(QueryBuilder::remove().ids(element.id).query())?;
         let (edge_id, bookmark) = match kept {
             Some(kept) => {
@@ -233,16 +228,6 @@ pub(crate) fn remove_inbound_for_target(
         db.exec_mut(QueryBuilder::remove().ids(edge_ids).query())?;
     }
     Ok(())
-}
-
-fn find_bookmark_edge(
-    db: &impl DbAccess,
-    node: DbId,
-    target_db_id: DbId,
-) -> anyhow::Result<Option<DbElement>> {
-    Ok(super::graph::select_edges_from(db, node)?
-        .into_iter()
-        .find(|element| element.to == target_db_id))
 }
 
 fn read_user_bookmark_edges(
