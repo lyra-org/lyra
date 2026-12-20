@@ -361,6 +361,8 @@ apply_release(
 	TITLES
 )
 assert(artist_of("local") == "ritsu", "a character credited with its voice takes the character")
+assert(saved["local"].replace, "the character's own record, read for its relations, replaces its layer")
+assert(not saved["local"].reassign.artist_id, "a record read for relations replaces no artist the local one holds")
 for _, case in
 	{
 		{ local_name = "Ritsu (Band)", credit_name = "Ritsu", artist_type = "Character", why = "another bracket" },
@@ -453,4 +455,5 @@ end)
 local resumed, err = coroutine.resume(thread)
 assert(resumed, tostring(err))
 assert(saved.amy.ids.artist_id == "mb-amy" and saved.amy.reassign.artist_id, "the refreshed artist may move")
+assert(saved.amy.replace, "the artist's own record replaces its layer")
 assert(saved.various == nil, "nothing is saved for a special purpose artist")

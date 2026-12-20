@@ -298,10 +298,12 @@ fn save_provider_custom_fields(
     Ok(())
 }
 
-/// Saves the values a provider supplies for `node_id` into its layer. Returns false when the
-/// entity doesn't take the layer's identity: saving nothing when the layer names the entity as
-/// another by a unique external ID, and only its relations and custom fields when the artist
-/// type it gives conflicts with the scanned one.
+/// Saves the values a provider supplies for `node_id` into its layer: each field, credit role and
+/// relation type supplied replaces the stored one, and those left out stay as stored, where
+/// [`replace_provider_layer`] lets them fall through. Returns false when the entity doesn't take
+/// the layer's identity: saving nothing when the layer names the entity as another by a unique
+/// external ID, and only its relations and custom fields when the artist type it gives conflicts
+/// with the scanned one.
 pub(crate) fn save_provider_layer(
     db: &mut impl DbAccessMut,
     node_id: DbId,
@@ -346,7 +348,8 @@ pub(crate) fn replace_provider_layer(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LayerWrite {
     /// Supplied fields, relation types and credit roles replace the stored
-    /// ones; a save that supplies none leaves the layer as stored.
+    /// ones, and the ones left out stay as stored; a save that supplies none
+    /// leaves the layer as stored.
     Update,
     Replace,
 }
@@ -388,14 +391,21 @@ fn write_provider_layer(
         // A conflicting artist type keeps the source's stored fields, but
         // its relations still save. Layers save while locked; only
         // application is suppressed.
+        let stored_fields = lyra_db::metadata::layers::get_for_entity(db, node_id)?
+            .into_iter()
+            .find(|stored| stored.source_id == provider_id)
+            .map(|stored| stored.fields)
+            .unwrap_or_default();
         let fields = if artist_type_conflict {
-            lyra_db::metadata::layers::get_for_entity(db, node_id)?
-                .into_iter()
-                .find(|stored| stored.source_id == provider_id)
-                .map(|stored| stored.fields)
-                .unwrap_or_default()
+            stored_fields
         } else {
-            resolve_inputs(db, values.fields.clone())?
+            let mut fields = resolve_inputs(db, values.fields.clone())?;
+            if write == LayerWrite::Update {
+                for (field, value) in stored_fields {
+                    fields.entry(field).or_insert(value);
+                }
+            }
+            fields
         };
         let layer = MetadataLayer::new(provider_id, fields, now_ms())
             .with_relations(values.relations.clone())
@@ -803,6 +813,55 @@ mod tests {
         )?;
         assert_eq!(drain_artists(&mut db)?, 1);
         assert!(lyra_db::artists::get_by_id(&db, credited)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordinary_save_keeps_the_fields_it_leaves_out() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        insert_provider(&mut db)?;
+        let release_id = insert_release(&mut db, "Release")?;
+        let values = |fields| ProviderValues {
+            fields: inputs_from_json(fields),
+            ..Default::default()
+        };
+        let dated = |db: &DbAny| -> anyhow::Result<_> {
+            let release = lyra_db::releases::get_by_id(db, release_id)?.expect("release exists");
+            Ok((release.description, release.release_date))
+        };
+        let none = ProviderIds::default();
+        save_provider_layer(
+            &mut db,
+            release_id,
+            "provider",
+            &values(json!({"description": "Described", "release_date": "1999"})),
+            &none,
+            &Default::default(),
+        )?;
+
+        save_provider_layer(
+            &mut db,
+            release_id,
+            "provider",
+            &values(json!({"release_date": "2001"})),
+            &none,
+            &Default::default(),
+        )?;
+        assert_eq!(
+            dated(&db)?,
+            (Some("Described".to_string()), Some("2001".to_string())),
+            "the field the save leaves out stays as stored"
+        );
+
+        replace_provider_layer(
+            &mut db,
+            release_id,
+            "provider",
+            &values(json!({"release_date": "2001"})),
+            &none,
+            &Default::default(),
+        )?;
+        assert_eq!(dated(&db)?, (None, Some("2001".to_string())));
         Ok(())
     }
 

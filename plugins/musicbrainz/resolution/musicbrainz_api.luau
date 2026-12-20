@@ -48,7 +48,8 @@ export type RecordingSearchResult = {
 }
 
 export type RecordingResult = {
-	relations: { Relation },
+	-- Nil when the response has no relations, so they are unknown.
+	relations: { Relation }?,
 }
 
 local compute_track_count = track_helpers.compute_track_count
@@ -406,8 +407,9 @@ local function normalize_release_search_result(raw_data: JsonObject): ReleaseSea
 end
 
 local function normalize_recording_result(raw_data: JsonObject): RecordingResult
+	local raw_relations = json_array_field(raw_data, "relations")
 	return {
-		relations = normalize_relations(json_array_field(raw_data, "relations")),
+		relations = if raw_relations ~= nil then normalize_relations(raw_relations) else nil,
 	}
 end
 

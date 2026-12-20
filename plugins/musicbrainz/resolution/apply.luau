@@ -224,12 +224,15 @@ local function artist_type_for_musicbrainz(mb_artist_type: string?): ArtistType?
 end
 
 -- Local artist `artist_id`'s layer for `mb_artist`, unsaved. With `reassign`,
--- saving it may replace another MusicBrainz artist the local one held.
+-- saving it may replace another MusicBrainz artist the local one held. With
+-- `replace`, the layer is the artist record's whole account, so what it leaves
+-- out falls through to the other sources.
 local function artist_layer_for(
 	artist_id: string?,
 	mb_artist: ReleaseArtist?,
 	relation_sets: { RelationSet }?,
-	reassign: boolean
+	reassign: boolean,
+	replace: boolean
 ): metadata.Layer?
 	local current_provider = provider
 	if
@@ -241,7 +244,7 @@ local function artist_layer_for(
 	then
 		return nil
 	end
-	local artist_layer = current_provider:layer(artist_id)
+	local artist_layer = current_provider:layer(artist_id, { replace = replace })
 	artist_layer:set_field("artist_name", mb_artist.name)
 	if mb_artist["sort-name"] then
 		artist_layer:set_field("sort_name", mb_artist["sort-name"])
@@ -353,14 +356,19 @@ local function artist_relation_attributes_string(attributes: { [string]: string 
 	return table.concat(parts, ", ")
 end
 
--- The relations into the artist a response describes, one whole set per
--- imported type. A forward relation belongs to the related artist's own set,
--- which this response does not describe in full, so only backward ones count.
--- One that resolves to the artist itself is left out, since an artist cannot
--- relate to itself.
-local function artist_relation_sets(artist_id: string, response: JsonObject): { RelationSet }
+-- The relations into the artist a response describes, one set per imported
+-- type it has any of; a type it has none of is left to the other sources. A
+-- forward relation belongs to the related artist's own set, which this
+-- response does not describe in full, so only backward ones count. One that
+-- resolves to the artist itself is left out, since an artist cannot relate to
+-- itself. Nil when the response has no relations, so they are unknown.
+local function artist_relation_sets(artist_id: string, response: JsonObject): { RelationSet }?
+	local raw_relations = json_array_field(response, "relations")
+	if raw_relations == nil then
+		return nil
+	end
 	local pending_by_type: { [string]: { [string]: PendingArtistRelation } } = {}
-	for _, relation in normalize_relations(json_array_field(response, "relations")) do
+	for _, relation in normalize_relations(raw_relations) do
 		if relation["target-type"] ~= "artist" or relation.direction ~= "backward" then
 			continue
 		end
@@ -416,8 +424,11 @@ local function artist_relation_sets(artist_id: string, response: JsonObject): { 
 		if relation_type == nil then
 			continue
 		end
+		local pending_by_artist = pending_by_type[mb_type]
+		if pending_by_artist == nil then
+			continue
+		end
 		local relations: { LayerRelationInput } = {}
-		local pending_by_artist: { [string]: PendingArtistRelation } = pending_by_type[mb_type] or {}
 		for _, pending in pending_by_artist do
 			local relation: LayerRelationInput = {
 				artist_id = pending.artist_id,
@@ -434,14 +445,16 @@ local function artist_relation_sets(artist_id: string, response: JsonObject): { 
 end
 
 -- Local artist `artist_id`'s layer for the artist `response` describes, with
--- its relations, unsaved.
+-- its relations, unsaved: the record's whole account, which replaces the
+-- provider's layer on the artist. A response without relations leaves them
+-- unknown, so its layer states only the record and keeps the rest as stored.
 local function artist_layer_from_response(artist_id: string, response: JsonObject, reassign: boolean): metadata.Layer?
 	local mb_artist = normalize_release_artist(response)
 	if mb_artist == nil or not mb_artist.id or is_special_purpose(mb_artist) then
 		return nil
 	end
 	local relation_sets = artist_relation_sets(artist_id, response)
-	return artist_layer_for(artist_id, mb_artist, relation_sets, reassign)
+	return artist_layer_for(artist_id, mb_artist, relation_sets, reassign, relation_sets ~= nil)
 end
 
 -- Reads the artist the local one holds again. MusicBrainz answers a merged
@@ -553,13 +566,64 @@ local function add_credit(sets: CreditSets, role_name: string, artist_id: string
 	table.insert(credits, credit)
 end
 
--- Sets each role named in `roles` on the layer; one without credits clears.
-local function set_credit_roles(layer: metadata.Layer, sets: CreditSets, roles: { [string]: boolean })
+-- Sets each role with credits on the layer. A role without any is left unset
+-- rather than cleared: MusicBrainz lacking a credit is no evidence that the
+-- role is empty, so the other sources give it.
+local function set_credit_roles(layer: metadata.Layer, sets: CreditSets)
 	for _, role in CREDIT_ROLES do
-		if roles[role] then
-			layer:set_credits(role, sets[role] or {})
+		local credits = sets[role]
+		if credits ~= nil and #credits > 0 then
+			layer:set_credits(role, credits)
 		end
 	end
+end
+
+-- What a match states about one local track.
+type TrackStatement = {
+	fields: { [metadata.MetadataLayerField]: JsonValue },
+	ids: { [string]: string },
+	reassign: { [string]: boolean },
+	credits: CreditSets,
+}
+
+-- Saves `statement` as the track's layer. A replacing save is the provider's
+-- whole account of the track, so what it leaves out, or what an earlier match
+-- gave, falls through to the other sources.
+local function save_track_layer(track_id: string, statement: TrackStatement, replace: boolean)
+	local current_provider = provider
+	if current_provider == nil then
+		return
+	end
+	local layer = current_provider:layer(track_id, { replace = replace })
+	for name, value in statement.fields do
+		layer:set_field(name, value)
+	end
+	for id_type, value in statement.ids do
+		layer:set_id(id_type, value, { reassign = statement.reassign[id_type] == true })
+	end
+	set_credit_roles(layer, statement.credits)
+	layer:save()
+end
+
+-- The roles relations give, some of which artist credits give too.
+local RELATION_ROLES: { [string]: boolean } = {}
+for _, mapping in MB_RELATION_TO_CREDIT do
+	if mapping then
+		RELATION_ROLES[mapping.role] = true
+	end
+end
+
+-- What `statement` states while the track's relations are unknown. The roles
+-- relations give are left as stored, since stating the part artist credits
+-- give would drop the rest.
+local function without_relation_roles(statement: TrackStatement): TrackStatement
+	local credits: CreditSets = {}
+	for role_name, role_credits in statement.credits do
+		if not RELATION_ROLES[role_name] then
+			credits[role_name] = role_credits
+		end
+	end
+	return { fields = statement.fields, ids = statement.ids, reassign = statement.reassign, credits = credits }
 end
 
 -- The artist credits in the provider's order, each artist resolved to its
@@ -793,44 +857,40 @@ local function credited_artist_for(local_artist: LocalArtist, credits: { Release
 end
 
 -- Defers fetching the work a track's recording performs, with the recording's
--- relation credits, ahead of the `credits` already set on `track_layer`.
-local function track_work_enrichment(
-	track_layer: metadata.Layer,
-	recording_id: string,
-	credits: CreditSets,
-	credit_roles: { [string]: boolean }
-): () -> ()
+-- relation credits, ahead of the credits `statement` already holds. Once
+-- fetched, the track's layer is replaced with the whole account; a failed
+-- fetch, or one that leaves the relations unknown, leaves the layer as the
+-- first save left it.
+local function track_work_enrichment(track_id: string, recording_id: string, statement: TrackStatement): () -> ()
 	return function()
 		local result = fetch_recording_result(recording_id)
-		if result == nil then
+		local relations = if result then result.relations else nil
+		if relations == nil then
 			return
 		end
-		local relations = result.relations
 		local work = track_work_from_relations(relations)
+		local ids = table.clone(statement.ids)
 		local track_credits: CreditSets = {}
 		if work and work.id then
-			track_layer:set_id("work_id", work.id)
+			ids.work_id = work.id
 			if work.relations then
 				collect_relation_credits(track_credits, work.relations)
 			end
 		else
-			track_layer:set_id("work_id", "")
+			ids.work_id = ""
 		end
 		collect_relation_credits(track_credits, relations)
-		for role_name, role_credits in credits do
+		for role_name, role_credits in statement.credits do
 			for _, credit in role_credits do
 				add_credit(track_credits, role_name, credit.artist_id, credit.detail)
 			end
 		end
-		local roles = table.clone(credit_roles)
-		-- Fetched relations are the whole picture for the roles they map to.
-		for _, mapping in MB_RELATION_TO_CREDIT do
-			if mapping then
-				roles[mapping.role] = true
-			end
-		end
-		set_credit_roles(track_layer, track_credits, roles)
-		track_layer:save()
+		save_track_layer(track_id, {
+			fields = statement.fields,
+			ids = ids,
+			reassign = statement.reassign,
+			credits = track_credits,
+		}, true)
 	end
 end
 
@@ -997,7 +1057,7 @@ local function process_release(
 		if is_generic_artist(local_name) or is_placeholder_text(local_name) then
 			return false
 		end
-		local layer = artist_layer_for(artist_id, mb_artist, nil, false)
+		local layer = artist_layer_for(artist_id, mb_artist, nil, false, false)
 		if layer == nil then
 			return false
 		end
@@ -1044,7 +1104,7 @@ local function process_release(
 		for _, artist_id in artist_role_credits(artist_credits, tagged_artist_mb_ids, {}, artist_created_at_ms) do
 			add_credit(release_credits, "artist", artist_id, nil)
 		end
-		set_credit_roles(release_layer, release_credits, { artist = release_credits.artist ~= nil })
+		set_credit_roles(release_layer, release_credits)
 	end
 	release_layer:save()
 
@@ -1081,34 +1141,28 @@ local function process_release(
 			local mb_track = assignments[i]
 			local local_track_id = local_track.id
 			if mb_track and local_track_id then
-				local track_layer = current_provider:layer(local_track_id)
-				track_layer:set_field("track_title", mb_track.title)
+				local statement: TrackStatement = { fields = {}, ids = {}, reassign = {}, credits = {} }
+				local fields = statement.fields
+				fields.track_title = mb_track.title
 				if preserve_local_position then
-					if local_track.disc ~= nil then
-						track_layer:set_field("disc", local_track.disc)
-					else
-						track_layer:set_field("disc", mb_track.disc)
-					end
-					if local_track.track ~= nil then
-						track_layer:set_field("track", local_track.track)
-					else
-						track_layer:set_field("track", mb_track.track)
-					end
+					fields.disc = if local_track.disc ~= nil then local_track.disc else mb_track.disc
+					fields.track = if local_track.track ~= nil then local_track.track else mb_track.track
 				else
-					track_layer:set_field("disc", mb_track.disc)
-					track_layer:set_field("track", mb_track.track)
+					fields.disc = mb_track.disc
+					fields.track = mb_track.track
 				end
 				if resolved_disc_total > 0 then
-					track_layer:set_field("disc_total", resolved_disc_total)
+					fields.disc_total = resolved_disc_total
 				end
 				if mb_track.release_track_id then
-					track_layer:set_id("release_track_id", mb_track.release_track_id, { reassign = true })
+					statement.ids.release_track_id = mb_track.release_track_id
+					statement.reassign.release_track_id = true
 				end
-				local track_credits: CreditSets = {}
-				local credit_roles: { [string]: boolean } = {}
+				local track_credits = statement.credits
 				local recording_relations: { Relation }? = nil
 				if mb_track.recording_id then
-					track_layer:set_id("recording_id", mb_track.recording_id, { reassign = true })
+					statement.ids.recording_id = mb_track.recording_id
+					statement.reassign.recording_id = true
 					local inline_relations = mb_track.recording_relations
 					if inline_relations then
 						recording_relations = inline_relations :: { Relation }?
@@ -1117,40 +1171,31 @@ local function process_release(
 					if should_lookup_track_work and work == nil and recording_relations == nil then
 						table.insert(
 							enrichments,
-							track_work_enrichment(track_layer, mb_track.recording_id, track_credits, credit_roles)
+							track_work_enrichment(local_track_id, mb_track.recording_id, statement)
 						)
 					end
 					if work and work.id then
-						track_layer:set_id("work_id", work.id)
+						statement.ids.work_id = work.id
 						if work.relations then
 							collect_relation_credits(track_credits, work.relations)
 						end
 					elseif recording_relations ~= nil then
-						track_layer:set_id("work_id", "")
+						statement.ids.work_id = ""
 					end
 				end
 				if recording_relations then
 					collect_relation_credits(track_credits, recording_relations)
-					-- Fetched relations are the whole picture for the roles they map to.
-					for _, mapping in MB_RELATION_TO_CREDIT do
-						if mapping then
-							credit_roles[mapping.role] = true
-						end
-					end
 				end
 
-				if mb_track.artist_credits and local_track.artists then
+				if mb_track.artist_credits then
 					local mb_credit_list = mb_track.artist_credits
 					local matched_mb_artist_ids: { [string]: boolean } = {}
 					local character_voice_artist_ids = collect_character_voice_credits(track_credits, mb_credit_list)
-					if next(character_voice_artist_ids) ~= nil then
-						credit_roles.vocalist = true
-					end
 					for mb_artist_id in character_voice_artist_ids do
 						matched_mb_artist_ids[mb_artist_id] = true
 					end
 
-					for _, track_artist: LocalArtist in local_track.artists do
+					for _, track_artist: LocalArtist in local_track.artists or {} do
 						local track_artist_id = track_artist.id
 						if track_artist_id ~= nil then
 							local previously_tagged_mb_id = tagged_artist_mb_ids[track_artist_id]
@@ -1179,7 +1224,7 @@ local function process_release(
 
 					local shared_names = artists_sharing_names(mb_credit_list)
 					for _, mb_artist: ReleaseArtist in unmatched_mb_artists do
-						if local_track.id and mb_artist.id and not matched_mb_artist_ids[mb_artist.id] then
+						if mb_artist.id and not matched_mb_artist_ids[mb_artist.id] then
 							local ensured_artist_id = ensure_artist_entity(mb_artist, not shared_names[mb_artist.id])
 							if ensured_artist_id then
 								tagged_artist_ids[ensured_artist_id] = true
@@ -1199,13 +1244,17 @@ local function process_release(
 					do
 						add_credit(track_credits, "artist", artist_id, nil)
 					end
-					credit_roles.artist = track_credits.artist ~= nil
 					if i == 1 then
 						first_track_artist_credits = track_credits.artist
 					end
 				end
-				set_credit_roles(track_layer, track_credits, credit_roles)
-				track_layer:save()
+				-- Only a save knowing the recording's relations is the track's
+				-- whole account.
+				if recording_relations ~= nil then
+					save_track_layer(local_track_id, statement, true)
+				else
+					save_track_layer(local_track_id, without_relation_roles(statement), false)
+				end
 			elseif local_track_id then
 				-- A track the release has no place for doesn't keep a match
 				-- to another release.

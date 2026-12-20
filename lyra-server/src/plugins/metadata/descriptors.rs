@@ -762,7 +762,7 @@ fn layer_class() -> ClassDescriptor {
             )
         },
         MethodDescriptor {
-            description: Some("Replaces this release or track layer's credits in `role`, in credit order. An artist holds a role once per detail. An empty list clears the role. A save replaces only the roles set on it; the provider's other roles stay as stored."),
+            description: Some("Replaces this release or track layer's credits in `role`, in credit order. An artist holds a role once per detail. An empty list states the role as known to be empty, hiding lower-priority sources. A save keeps the provider's roles not set on it as stored, unless the layer was opened with `replace = true`, which lets them fall through to lower-priority sources."),
             ..method(
                 "set_credits",
                 vec![
@@ -773,7 +773,7 @@ fn layer_class() -> ClassDescriptor {
             )
         },
         MethodDescriptor {
-            description: Some("Replaces the artists related to this layer's artist by `relation_type`, such as a character's voice actors or a group's members. An empty list clears the type. A save replaces only the types set on it; the provider's other relation types stay as stored."),
+            description: Some("Replaces the artists related to this layer's artist by `relation_type`, such as a character's voice actors or a group's members. An empty list states the type as known to be empty, hiding lower-priority sources. A save keeps the provider's relation types not set on it as stored, unless the layer was opened with `replace = true`, which lets them fall through to lower-priority sources."),
             ..method(
                 "set_relations",
                 vec![

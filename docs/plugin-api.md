@@ -22,6 +22,16 @@ modules predate some of them.
 - A `require` path names an id as `external_ids.<scheme>`, such as
   `external_ids.musicbrainz:release`.
 
+## Layer Writes
+
+- `Layer:save` states each field, credit role and relation type set on the layer; those not set
+  stay as the provider stored them. A save that is the provider's whole account of the entity,
+  such as one re-reading the entity's own record, comes from a layer opened with
+  `{ replace = true }`, so what the record no longer gives falls through to lower-priority sources.
+- A null field, an empty credit list or an empty relation set states that the value is empty and
+  hides lower-priority sources. A provider sets one only when it knows the value is empty, not
+  when its source has no data for it.
+
 ## Identity
 
 - A value of an ID type a provider declares unique names exactly one entity, so entities sharing

@@ -661,6 +661,25 @@ mod tests {
             )
         }
 
+        fn provider_replace(
+            db: &mut impl DbAccessMut,
+            node_id: DbId,
+            provider_id: &str,
+            fields: serde_json::Value,
+        ) -> anyhow::Result<bool> {
+            crate::services::metadata::layers::replace_provider_layer(
+                db,
+                node_id,
+                provider_id,
+                &crate::services::metadata::layers::ProviderValues {
+                    fields: crate::services::metadata::layers::json::inputs_from_json(fields),
+                    ..Default::default()
+                },
+                &Default::default(),
+                &Default::default(),
+            )
+        }
+
         fn genre_names(db: &impl DbAccess, release_id: DbId) -> anyhow::Result<Vec<String>> {
             Ok(lyra_db::genres::get_for_release(db, release_id)?
                 .into_iter()
@@ -1235,6 +1254,17 @@ mod tests {
             assert_eq!(label_names(&db, release_id)?, vec!["High Label"]);
 
             provider_save(
+                &mut db,
+                release_id,
+                "high",
+                serde_json::json!({"labels": [{"name": "High Label"}]}),
+            )?;
+            assert_eq!(
+                genre_names(&db, release_id)?,
+                vec!["High Genre"],
+                "an ordinary save keeps the genres it leaves out"
+            );
+            provider_replace(
                 &mut db,
                 release_id,
                 "high",

@@ -15,7 +15,8 @@ apply.set_provider(setmetatable({
 	ensure_artist = function(_self: any, request: any): string?
 		return artist_ids[request.id_value]
 	end,
-	layer = function(_self: any, node_id: string): any
+	layer = function(_self: any, node_id: string, options: any): any
+		assert(options ~= nil and options.replace == true, "an artist's own record replaces its layer")
 		local relation_sets: { [any]: { any } } = {}
 		return setmetatable({
 			set_relations = function(_layer: any, relation_type: any, relations: { any })
@@ -78,7 +79,7 @@ local voice_actors = sets["voice_actor"]
 assert(#voice_actors == 2, "each related artist appears once")
 assert(voice_actors[1].artist_id == "a11" and voice_actors[1].attributes == "child, lead")
 assert(voice_actors[2].artist_id == "a12" and voice_actors[2].attributes == nil)
-assert(#sets["member_of"] == 0, "a forward relation belongs to the other artist's set, so this one clears")
+assert(sets["member_of"] == nil, "a forward relation belongs to the other artist's set, so this one clears")
 
 -- A relation that resolves to the artist itself is left out rather than
 -- failing the save.
@@ -97,7 +98,7 @@ assert(#voice_actors == 1 and voice_actors[1].artist_id == "a12", "the self-rela
 
 response = { id = "character", name = "Character", type = "Character", relations = {} }
 apply.refresh_artist_by_id("a10", "character")
-assert(#saved["a10"]["voice_actor"] == 0, "dropped relations clear")
+assert(saved["a10"]["voice_actor"] == nil, "dropped relations clear")
 
 -- Related artists go in the order they were created, then by id; one without
 -- a creation time goes last. Their times are read once per response.
