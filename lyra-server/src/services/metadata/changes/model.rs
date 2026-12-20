@@ -61,6 +61,10 @@ pub(crate) enum MetadataChange {
         id_type: String,
         id_value: String,
     },
+    /// Removes a name an artist kept from a merged duplicate, one of the `scan_aliases` of
+    /// `GET /api/entities/{id}/scan-names` in that exact spelling, so that scans stop crediting
+    /// files tagged with it to the artist and credit an artist of that name instead.
+    RemoveScanAlias { artist_id: String, name: String },
     /// Merges `loser_ids` into `winner_id`, which can't be undone: what is attached to the losers
     /// moves to the winner, and they are deleted. Their public IDs stop resolving, while their
     /// names and differing external IDs keep finding the winner.
@@ -135,6 +139,7 @@ impl MetadataChange {
             | Self::SetExternalId { entity_id, .. }
             | Self::InheritExternalId { entity_id, .. }
             | Self::RemoveExternalIdAlias { entity_id, .. } => vec![entity_id],
+            Self::RemoveScanAlias { artist_id, .. } => vec![artist_id],
             Self::Merge {
                 winner_id,
                 loser_ids,
@@ -293,6 +298,10 @@ pub(crate) enum ChangePreview {
         id_type: String,
         id_value: String,
     },
+    RemoveScanAlias {
+        artist_id: String,
+        name: String,
+    },
     Merge(MergePreview),
     SetPrimarySource {
         track_id: String,
@@ -343,6 +352,10 @@ pub(crate) enum ChangeResult {
         provider_id: String,
         id_type: String,
         id_value: String,
+    },
+    RemoveScanAlias {
+        artist_id: String,
+        name: String,
     },
     Merge(MergeOutcome),
     SetPrimarySource {

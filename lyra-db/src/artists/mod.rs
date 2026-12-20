@@ -521,6 +521,41 @@ pub fn absorb_scan_names(
     Ok(())
 }
 
+/// Removes `artist`'s scan alias spelled exactly `name`, so the name stops resolving to it.
+/// Returns whether it held one.
+pub fn remove_scan_alias(
+    db: &mut impl DbAccessMut,
+    artist: DbId,
+    name: &str,
+) -> anyhow::Result<bool> {
+    let stored = get_by_id(db, artist)?.ok_or_else(|| anyhow!("artist {} missing", artist.0))?;
+    let kept = stored
+        .scan_aliases
+        .iter()
+        .filter(|alias| *alias != name)
+        .cloned()
+        .collect::<Vec<_>>();
+    if kept.len() == stored.scan_aliases.len() {
+        return Ok(false);
+    }
+    let holds_aliases = !kept.is_empty();
+    db.exec_mut(
+        QueryBuilder::insert()
+            .values_uniform([("scan_aliases", kept).into()])
+            .ids(artist)
+            .query(),
+    )?;
+    if !holds_aliases {
+        db.exec_mut(
+            QueryBuilder::remove()
+                .values([DbValue::from(SCAN_ALIAS_HOLDER)])
+                .ids(artist)
+                .query(),
+        )?;
+    }
+    Ok(true)
+}
+
 /// Creates an artist whose scan name is `artist_name`. Nothing references it yet, so it starts
 /// as a candidate for collection.
 pub fn create(
@@ -852,6 +887,59 @@ mod tests {
         assert_eq!(artists[0].db_id.clone().map(DbId::from), Some(winner));
         assert_eq!(find_by_scan_name(&db, "MR CHILDREN")?, Some(winner));
         assert_eq!(find_id_by_scan_name(&db, "mr.children")?, Some(winner));
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_scan_alias_stops_resolving() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let winner = insert_artist(&mut db, "Mr.Children")?;
+        let loser = insert_artist(&mut db, "Mr Children")?;
+        let other = insert_artist(&mut db, "Various Artists")?;
+        merge_scan_names(&mut db, winner, loser)?;
+        merge_scan_names(&mut db, winner, other)?;
+
+        assert!(remove_scan_alias(&mut db, winner, "various artists")?);
+        assert!(!remove_scan_alias(&mut db, winner, "various artists")?);
+
+        assert_eq!(aliases_of(&db, winner)?, ["mr children"]);
+        assert!(with_scan_name(&db, "various artists")?.is_empty());
+        assert_eq!(find_id_by_scan_name(&db, "mr children")?, Some(winner));
+
+        let holders = |db: &agdb::DbAny| -> anyhow::Result<Vec<DbId>> {
+            Ok(db
+                .exec(
+                    QueryBuilder::search()
+                        .index(SCAN_ALIAS_HOLDER)
+                        .value(true)
+                        .query(),
+                )?
+                .ids())
+        };
+        assert_eq!(holders(&db)?, [winner]);
+        assert!(remove_scan_alias(&mut db, winner, "mr children")?);
+        assert!(aliases_of(&db, winner)?.is_empty());
+        assert_eq!(find_id_by_scan_name(&db, "mr children")?, None);
+        assert!(holders(&db)?.is_empty(), "the last alias takes the marker");
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_scan_alias_keeps_its_case_variants() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let winner = create(&mut db, "Winner", None)?;
+        for name in ["ADO", "Ado"] {
+            let loser = create(&mut db, name, None)?;
+            merge_scan_names(&mut db, winner, loser)?;
+        }
+        assert_eq!(aliases_of(&db, winner)?, ["ADO", "Ado"]);
+
+        assert!(remove_scan_alias(&mut db, winner, "ADO")?);
+
+        assert_eq!(aliases_of(&db, winner)?, ["Ado"]);
+        assert_eq!(find_id_by_scan_name(&db, "ADO")?, None);
+        assert_eq!(find_id_by_scan_name(&db, "Ado")?, Some(winner));
+        assert!(!remove_scan_alias(&mut db, winner, "ado")?);
         Ok(())
     }
 

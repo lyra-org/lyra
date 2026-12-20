@@ -129,16 +129,12 @@ pub(crate) async fn update_provider(
         .await
 }
 
-/// The entity `entity_id` names, which `principal` must hold `ManageMetadata` for and reach
-/// through at least one library. A hidden entity reads as a missing one.
 fn managed_entity(
     db: &impl DbAccess,
     principal: &Principal,
     entity_id: &str,
 ) -> Result<DbId, ProviderAdminError> {
-    let current = principal.current_with(db, Permission::ManageMetadata)?;
-    access::reachable_entity(db, &current, entity_id)?
-        .map(|(entity, _)| entity)
+    access::managed_entity(db, principal, entity_id)?
         .ok_or_else(|| ProviderAdminError::EntityNotFound(entity_id.to_string()))
 }
 

@@ -10,7 +10,10 @@ use agdb::DbId;
 use crate::services::SystemContext;
 use lyra_db::libraries::Library;
 
-use super::Principal;
+use super::{
+    Principal,
+    Recheck,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AccessError {
@@ -215,6 +218,19 @@ pub(crate) fn reachable_entity(
     };
     let libraries = affected_libraries(db, entity_id)?;
     Ok(any_library_accessible(principal, &libraries).then_some((entity_id, libraries)))
+}
+
+/// The entity `public_id` names, which `principal` must hold `ManageMetadata` for, as `db` has it
+/// now, and reach through at least one library. Hidden entities read as missing.
+pub(crate) fn managed_entity(
+    db: &impl lyra_db::DbAccess,
+    principal: &Principal,
+    public_id: &str,
+) -> Result<Option<DbId>, Recheck> {
+    let current = principal.current_with(db, lyra_db::Permission::ManageMetadata)?;
+    Ok(reachable_entity(db, &current, public_id)
+        .map_err(Recheck::Internal)?
+        .map(|(entity_id, _)| entity_id))
 }
 
 /// The release, track or artist `public_id` names, when `principal` reaches it. Only these have

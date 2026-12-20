@@ -183,7 +183,7 @@ fn preview_metadata_changes_docs(op: TransformOperation) -> TransformOperation {
 #[cfg(feature = "docgen")]
 fn apply_metadata_changes_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Apply a metadata change set").description(
-        "Applies `changes` in order in one transaction, or none of them, and returns one entry per operation in `results`, as things stood right after that operation. Merges can't be undone. A `merge` of releases folds the tracks both hold at one position, or that share a unique track ID, into one track playing from both files, and moves a disc of other tracks to a disc of its own; a `merge` of tracks makes one track of their copies. `set_primary_source` chooses the copy a track plays first and takes its tags from, `split_source` takes a copy off into a track of its own, and `dismiss_merge_suggestion` keeps releases apart, which `restore_merge_suggestion` withdraws. Each operation resolves what it names and is checked against what the operations before it staged, so one naming an entity an earlier one merged away reads 404, and a rename to a name an earlier one took reads 409.\n\nEach operation but `remove_external_id_alias`, `set_primary_source`, `split_source`, `dismiss_merge_suggestion` and `restore_merge_suggestion` requires `expected`, what preview reported for it: for `edit_metadata` the `diff`, for `set_external_id` and `inherit_external_id` the `current` record (`null` for none), for `merge` the `manual_fills`, and for `rename_genre` the `current_name`. It is compared with the staged state just before the operation runs, ahead of any check of what the operation itself would do, so an operation that an earlier one changes the state of needs that state as its `expected`, not the preview's. A mismatch is a 409 with `code` `metadata_change_stale` and `current`, what a new preview would report in place of `expected`.\n\nThe first failing operation rolls the set back and answers with its own status and a JSON body with its `index` and `message`: 400 for a missing `expected`, an invalid value, an operation with no effect, a merge of an entity into itself or with one of another kind, a source that isn't the track's, or a suggestion naming fewer than two releases; 403 when the caller reaches only some of the libraries a `merge`, `rename_genre`, `remove_external_id_alias`, `set_primary_source`, `split_source`, `dismiss_merge_suggestion` or `restore_merge_suggestion` affects; 404 when the caller reaches an entity through no library, as for an entity that does not exist, or for a missing manual ID or alias; 409 for a stale `expected`, a name another genre goes by, releases or tracks in different libraries, a split of a track's only source, or a sync, refresh or purge running on an affected library. Only a set holding a `merge`, `rename_genre`, `set_primary_source` or `split_source` looks at runs, and then for every operation in it; other sets apply during a run. An empty set, more than 50 operations, or more than 50 losers across the set is a plain 400. Requires ManageMetadata, and access to one library of what `edit_metadata`, `set_external_id` and `inherit_external_id` change, or to every library a `merge`, `rename_genre`, `remove_external_id_alias`, `set_primary_source`, `split_source`, `dismiss_merge_suggestion` or `restore_merge_suggestion` affects.",
+        "Applies `changes` in order in one transaction, or none of them, and returns one entry per operation in `results`, as things stood right after that operation. Merges can't be undone. A `merge` of releases folds the tracks both hold at one position, or that share a unique track ID, into one track playing from both files, and moves a disc of other tracks to a disc of its own; a `merge` of tracks makes one track of their copies. `set_primary_source` chooses the copy a track plays first and takes its tags from, `split_source` takes a copy off into a track of its own, and `dismiss_merge_suggestion` keeps releases apart, which `restore_merge_suggestion` withdraws. `remove_external_id_alias` and `remove_scan_alias` undo what a wrong merge left routing to its winner: a merged duplicate's external ID value, or the name scans credited to the duplicate, which then credit an artist of that name again. `GET /api/entities/{id}/scan-names` lists the names `remove_scan_alias` takes, in the exact spelling it matches. Each operation resolves what it names and is checked against what the operations before it staged, so one naming an entity an earlier one merged away reads 404, and a rename to a name an earlier one took reads 409.\n\nEach operation but `remove_external_id_alias`, `remove_scan_alias`, `set_primary_source`, `split_source`, `dismiss_merge_suggestion` and `restore_merge_suggestion` requires `expected`, what preview reported for it: for `edit_metadata` the `diff`, for `set_external_id` and `inherit_external_id` the `current` record (`null` for none), for `merge` the `manual_fills`, and for `rename_genre` the `current_name`. It is compared with the staged state just before the operation runs, ahead of any check of what the operation itself would do, so an operation that an earlier one changes the state of needs that state as its `expected`, not the preview's. A mismatch is a 409 with `code` `metadata_change_stale` and `current`, what a new preview would report in place of `expected`.\n\nThe first failing operation rolls the set back and answers with its own status and a JSON body with its `index` and `message`: 400 for a missing `expected`, an invalid value, an operation with no effect, a merge of an entity into itself or with one of another kind, a source that isn't the track's, or a suggestion naming fewer than two releases; 403 when the caller reaches only some of the libraries a `merge`, `rename_genre`, `remove_external_id_alias`, `remove_scan_alias`, `set_primary_source`, `split_source`, `dismiss_merge_suggestion` or `restore_merge_suggestion` affects; 404 when the caller reaches an entity through no library, as for an entity that does not exist, or for a missing manual ID or alias, or a scan alias the artist doesn't hold; 409 for a stale `expected`, a name another genre goes by, releases or tracks in different libraries, a split of a track's only source, or a sync, refresh or purge running on an affected library. Only a set holding a `merge`, `rename_genre`, `set_primary_source` or `split_source` looks at runs, and then for every operation in it; other sets apply during a run. An empty set, more than 50 operations, or more than 50 losers across the set is a plain 400. Requires ManageMetadata, and access to one library of what `edit_metadata`, `set_external_id` and `inherit_external_id` change, or to every library a `merge`, `rename_genre`, `remove_external_id_alias`, `remove_scan_alias`, `set_primary_source`, `split_source`, `dismiss_merge_suggestion` or `restore_merge_suggestion` affects.",
     )
     .response::<400, Json<ChangeFailureResponse>>()
     .response::<403, Json<ChangeFailureResponse>>()
@@ -289,7 +289,10 @@ mod tests {
         insert_release,
     };
     use lyra_db::nanoid;
-    use lyra_db::test_db::insert_library;
+    use lyra_db::test_db::{
+        connect_artist,
+        insert_library,
+    };
     use tower::ServiceExt;
 
     use super::*;
@@ -423,6 +426,20 @@ mod tests {
             "id_type": id_type,
             "id_value": value,
         })
+    }
+
+    fn remove_scan_alias(artist: &str, name: &str) -> Value {
+        json!({"action": "remove_scan_alias", "artist_id": artist, "name": name})
+    }
+
+    async fn scan_names(authorization: &str, id: &str) -> anyhow::Result<(StatusCode, String)> {
+        send(
+            authorization,
+            "GET",
+            format!("/entities/{id}/scan-names"),
+            None,
+        )
+        .await
     }
 
     async fn merge_status(
@@ -929,6 +946,128 @@ mod tests {
         })?;
         assert_eq!(removed_owner, None);
         assert_eq!(kept_owner, Some(winner_db_id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_removed_scan_alias_stops_naming_the_merge_winner() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        init_library_test_state(std::path::PathBuf::from(".")).await?;
+        let (admin, winner_id, winner, loser) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let admin = admin_user(db)?;
+                let winner = insert_artist(db, "Winner")?;
+                let loser = lyra_db::artists::create(db, "Various Artists", None)?;
+                Ok((admin, winner, public_id(db, winner), public_id(db, loser)))
+            })
+            .await?;
+        let admin = bearer(admin).await?;
+        let (status, body) = merge_status(&admin, &winner, &[&loser]).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let named = || {
+            STATE
+                .db
+                .read(|db| lyra_db::artists::find_id_by_scan_name(db, "Various Artists"))
+        };
+        let searched = || {
+            STATE.db.read(|db| -> anyhow::Result<bool> {
+                let index = crate::services::catalog::index::snapshot(db)?;
+                let needle = crate::services::search::Needle::parse("various").expect("a query");
+                let slot = index
+                    .artists
+                    .slot(winner_id)
+                    .expect("the winner is indexed");
+                Ok(index.artists.matching(&needle.words()[0]).contains(slot))
+            })
+        };
+        assert!(named()?.is_some(), "the merge keeps the loser's name");
+        assert!(searched()?, "a search finds the winner by the kept name");
+
+        let (status, body) = scan_names(&admin, &winner).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let names: Value = serde_json::from_str(&body)?;
+        assert_eq!(
+            names,
+            json!({"scan_name": "winner", "scan_aliases": ["Various Artists"]})
+        );
+        let (status, _) =
+            preview_one(&admin, remove_scan_alias(&winner, "various artists")).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "another spelling");
+
+        let alias = names["scan_aliases"][0].as_str().expect("an alias");
+        let removal = remove_scan_alias(&winner, alias);
+        let (status, body) = apply_one(&admin, removal.clone()).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, body) = scan_names(&admin, &winner).await?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body)?,
+            json!({"scan_name": "winner", "scan_aliases": []})
+        );
+        assert_eq!(named()?, None);
+        assert!(!searched()?, "the catalog index drops the removed name");
+        let (status, _) = apply_one(&admin, removal).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_names_read_through_one_library_and_change_through_every() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        init_library_test_state(std::path::PathBuf::from(".")).await?;
+        let (admin, manager, listener, [shared, hidden, loser, release]) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let admin = admin_user(db)?;
+                let manager = user_with(db, vec![lyra_db::Permission::ManageMetadata])?;
+                let listener = user_with(db, Vec::new())?;
+                let visible_library = insert_library(db, "Visible", "/scan-names-visible")?;
+                let hidden_library = insert_library(db, "Hidden", "/scan-names-hidden")?;
+                for user in [manager, listener] {
+                    lyra_db::libraries::grant_access(
+                        db,
+                        user,
+                        visible_library,
+                        lyra_db::libraries::AccessKind::ReadWrite,
+                    )?;
+                }
+                let shared = lyra_db::artists::create(db, "Shared", None)?;
+                let hidden = lyra_db::artists::create(db, "Hidden", None)?;
+                let loser = lyra_db::artists::create(db, "Loser", None)?;
+                let visible_release = insert_release(db, "Visible Release")?;
+                let hidden_release = insert_release(db, "Hidden Release")?;
+                lyra_db::graph::ensure_owned_edge(db, visible_library, visible_release)?;
+                lyra_db::graph::ensure_owned_edge(db, hidden_library, hidden_release)?;
+                connect_artist(db, visible_release, shared)?;
+                connect_artist(db, hidden_release, shared)?;
+                connect_artist(db, hidden_release, hidden)?;
+                let ids = [shared, hidden, loser, visible_release].map(|id| public_id(db, id));
+                Ok((admin, manager, listener, ids))
+            })
+            .await?;
+        let admin = bearer(admin).await?;
+        let manager = bearer(manager).await?;
+        let listener = bearer(listener).await?;
+        let (status, body) = merge_status(&admin, &shared, &[&loser]).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = scan_names(&manager, &shared).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body)?,
+            json!({"scan_name": "Shared", "scan_aliases": ["Loser"]})
+        );
+        let (status, body) = apply_one(&manager, remove_scan_alias(&shared, "Loser")).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        for (who, id, expected) in [
+            (&manager, &release, StatusCode::NOT_FOUND),
+            (&manager, &hidden, StatusCode::NOT_FOUND),
+            (&listener, &shared, StatusCode::FORBIDDEN),
+        ] {
+            let (status, body) = scan_names(who, id).await?;
+            assert_eq!(status, expected, "{body}");
+        }
         Ok(())
     }
 

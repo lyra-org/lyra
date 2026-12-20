@@ -12,6 +12,7 @@ use axum::{
     http::HeaderMap,
     routing::get,
 };
+use serde::Serialize;
 
 use crate::routes::request::bearer_credential;
 use crate::{
@@ -56,18 +57,61 @@ fn get_entity_metadata_docs(op: TransformOperation) -> TransformOperation {
     )
 }
 
+#[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+struct ScanNamesResponse {
+    /// The name the artist was created with, from a file's tags or a provider. It never changes
+    /// and can't be removed.
+    scan_name: String,
+    /// The scan names of duplicates merged into the artist, in the order it took them. Each can be
+    /// removed as the `name` of a `remove_scan_alias` change.
+    scan_aliases: Vec<String>,
+}
+
+async fn get_artist_scan_names(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<ScanNamesResponse>, AppError> {
+    let principal = require_manage_metadata(bearer_credential(&headers)).await?;
+    STATE.db.read(|db| -> Result<_, AppError> {
+        let artist = access::managed_entity(db, &principal, &id)?
+            .map(|entity_id| lyra_db::artists::get_by_id(db, entity_id))
+            .transpose()?
+            .flatten()
+            .ok_or_else(|| AppError::not_found(format!("Entity not found: {id}")))?;
+        Ok(Json(ScanNamesResponse {
+            scan_name: artist.scan_name,
+            scan_aliases: artist.scan_aliases,
+        }))
+    })
+}
+
+#[cfg(feature = "docgen")]
+fn get_artist_scan_names_docs(op: TransformOperation) -> TransformOperation {
+    op.summary("Get artist scan names").description(
+        "Returns the names by which library scans credit files to an artist, matched by exact spelling: its own `scan_name`, and the `scan_aliases` it kept from duplicates merged into it, empty when there are none. `scan_name` is the name the artist was created with; it never changes and can't be removed. An alias left by a wrong merge can be, by passing it as returned to the `remove_scan_alias` operation of `POST /api/metadata/changes`, which requires access to every library the artist is in. Responds 404 for an entity that isn't an artist, and when the caller reaches the artist through no library. Requires ManageMetadata.",
+    )
+}
+
 pub(crate) fn entity_metadata_routes() -> Router {
-    Router::new().route("/{id}/metadata", get(get_entity_metadata))
+    Router::new()
+        .route("/{id}/metadata", get(get_entity_metadata))
+        .route("/{id}/scan-names", get(get_artist_scan_names))
 }
 
 #[cfg(feature = "docgen")]
 pub(crate) fn entity_metadata_openapi_routes() -> aide::axum::ApiRouter {
     use aide::axum::routing::get_with;
 
-    aide::axum::ApiRouter::new().api_route(
-        "/{id}/metadata",
-        get_with(get_entity_metadata, get_entity_metadata_docs),
-    )
+    aide::axum::ApiRouter::new()
+        .api_route(
+            "/{id}/metadata",
+            get_with(get_entity_metadata, get_entity_metadata_docs),
+        )
+        .api_route(
+            "/{id}/scan-names",
+            get_with(get_artist_scan_names, get_artist_scan_names_docs),
+        )
 }
 
 #[cfg(test)]

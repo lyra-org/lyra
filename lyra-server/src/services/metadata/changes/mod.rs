@@ -19,6 +19,7 @@ mod merge;
 pub(crate) use merge::merge_into;
 pub(crate) mod model;
 mod rename_genre;
+mod scan_alias;
 
 use std::collections::HashSet;
 
@@ -355,6 +356,13 @@ fn preview_change(
                 id_value: id_value.clone(),
             }
         }
+        MetadataChange::RemoveScanAlias { artist_id, name } => {
+            scan_alias::preview_remove(db, context, artist_id, name)?;
+            ChangePreview::RemoveScanAlias {
+                artist_id: artist_id.clone(),
+                name: name.clone(),
+            }
+        }
         MetadataChange::Merge {
             winner_id,
             loser_ids,
@@ -479,6 +487,13 @@ fn apply_change(
                 provider_id: provider_id.clone(),
                 id_type: id_type.clone(),
                 id_value: id_value.clone(),
+            }
+        }
+        MetadataChange::RemoveScanAlias { artist_id, name } => {
+            scan_alias::apply_remove(t, context, artist_id, name)?;
+            ChangeResult::RemoveScanAlias {
+                artist_id: artist_id.clone(),
+                name: name.clone(),
             }
         }
         MetadataChange::Merge {
