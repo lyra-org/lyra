@@ -1315,7 +1315,7 @@ mod tests {
                 )]),
                 ..Default::default()
             },
-            &HashMap::new(),
+            &Default::default(),
             &Default::default(),
         )?;
 
@@ -1971,7 +1971,7 @@ mod tests {
                     credits: credits.clone(),
                     ..Default::default()
                 },
-                &HashMap::new(),
+                &Default::default(),
                 &Default::default(),
             )?;
         }

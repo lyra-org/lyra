@@ -22,6 +22,23 @@ modules predate some of them.
 - A `require` path names an id as `external_ids.<scheme>`, such as
   `external_ids.musicbrainz:release`.
 
+## Identity
+
+- A value of an ID type a provider declares unique names exactly one entity, so entities sharing
+  one are merged, which can't be undone. A provider sets one only from evidence about that entity
+  itself, such as an artist's own name, never from where it stands among other entities, such as
+  the only artist a release credits.
+- `Layer:save` keeps the unique values that name the entity already: the one in effect, which a
+  user may have set, and those it kept from merged duplicates. A layer whose value is none of them
+  describes another entity, so it saves nothing and `Layer:save` returns false; the provider then
+  credits that other entity through `Provider:ensure_artist` or its own lookup. A provider reading
+  the entity's own record again, which may now name another, passes `{ reassign = true }` to
+  `Layer:set_id`. A layer giving a scanned artist another artist type also returns false: its
+  relations save, but not its fields or IDs.
+- `Provider:ensure_artist` lets an artist going by the requested name take the ID. A provider
+  resolving several of its artists that share a name passes `match_by_name = false` for them, so
+  each gets an artist of its own rather than the first taking the local one.
+
 ## Writes Racing a Merge
 
 - `Layer:save` follows an artist or release id a merge took to the winner, for its target and for

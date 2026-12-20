@@ -23,6 +23,7 @@ export type LocalArtist = {
 	id: string?,
 	artist_name: string?,
 	created_at_ms: number?,
+	external_ids: metadata.ExternalIdsByScheme?,
 }
 
 export type LocalTrack = {

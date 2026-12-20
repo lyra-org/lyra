@@ -678,6 +678,7 @@ fn provider_artist(id_value: &str, name: &str) -> ProviderArtist {
         sort_name: None,
         artist_type: None,
         description: None,
+        match_by_name: true,
     }
 }
 

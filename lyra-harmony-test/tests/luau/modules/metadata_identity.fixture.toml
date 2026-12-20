@@ -1,0 +1,22 @@
+run_as = "owner"
+
+[[users]]
+key = "owner"
+admin = true
+
+[[artists]]
+key = "amy"
+name = "Amy"
+
+[[artists]]
+key = "bea"
+name = "Bea"
+
+[[artists]]
+key = "chara"
+name = "Chara"
+type = "character"
+
+[[artists]]
+key = "cleo"
+name = "Cleo"

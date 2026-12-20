@@ -575,14 +575,16 @@ function handlers.register(provider: Provider)
 		end
 
 		local query = refresh_artist_query(ctx)
-		local artist = matching.refresh_artist(query)
+		local artist, found_by_id = matching.refresh_artist(query)
 		local audiodb_artist_id = json_string_field(artist, "idArtist")
 		if audiodb_artist_id == nil or audiodb_artist_id == query.artist_id then
 			return nil
 		end
 
+		-- A record an id the artist holds finds is its own, which may show the stored id to be
+		-- wrong; a name search hit, which a failed lookup falls through to, can't.
 		local artist_layer = provider:layer(artist_id)
-		artist_layer:set_id("artist_id", audiodb_artist_id)
+		artist_layer:set_id("artist_id", audiodb_artist_id, { reassign = found_by_id })
 		artist_layer:save()
 		return nil
 	end, function(ctx: metadata.ArtistRefreshContext): boolean

@@ -914,7 +914,7 @@ fn a_manually_masked_provider_label_survives_while_its_layer_names_it() -> anyho
             fields: fields.clone(),
             ..Default::default()
         },
-        &HashMap::new(),
+        &Default::default(),
         &Default::default(),
     )?;
     let provider_label_id =
@@ -958,7 +958,7 @@ fn a_manually_masked_provider_label_survives_while_its_layer_names_it() -> anyho
             fields: fields.clone(),
             ..Default::default()
         },
-        &HashMap::new(),
+        &Default::default(),
         &Default::default(),
     )?;
     assert_eq!(
@@ -1340,7 +1340,7 @@ fn relation_edits_replace_the_incoming_relations_and_inherit_restores_them() -> 
             )]),
             ..Default::default()
         },
-        &HashMap::new(),
+        &Default::default(),
         &Default::default(),
     )?;
     let actor = lyra_db::artists::get_by_id(&db, actor_id)?.expect("artist exists");
@@ -1510,7 +1510,7 @@ fn edits_apply_through_a_lock_that_keeps_provider_changes_out() -> anyhow::Resul
             enabled: true,
         },
     )?;
-    let provider_title = |db: &mut DbAny, title: &str| -> anyhow::Result<()> {
+    let provider_title = |db: &mut DbAny, title: &str| -> anyhow::Result<bool> {
         crate::services::metadata::layers::save_provider_layer(
             db,
             track_id,
@@ -1521,7 +1521,7 @@ fn edits_apply_through_a_lock_that_keeps_provider_changes_out() -> anyhow::Resul
                 ),
                 ..Default::default()
             },
-            &HashMap::new(),
+            &Default::default(),
             &Default::default(),
         )
     };

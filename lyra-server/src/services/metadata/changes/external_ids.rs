@@ -189,14 +189,7 @@ pub(super) fn preview_remove_alias(
     id_value: &str,
 ) -> Result<(), ChangeError> {
     let entity = alias_owner(db, context, key.entity_id)?;
-    let held = external_ids::get_aliases_for_entity(db, entity)?
-        .iter()
-        .any(|alias| {
-            alias.provider_id == key.provider_id
-                && alias.id_type == key.id_type
-                && alias.id_value == id_value
-        });
-    if held {
+    if external_ids::has_alias(db, entity, key.provider_id, key.id_type, id_value)? {
         Ok(())
     } else {
         Err(alias_not_found(key, id_value))

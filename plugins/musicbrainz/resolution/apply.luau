@@ -48,6 +48,9 @@ local normalize_relations = musicbrainz_api.normalize_relations
 local normalize_title = text_helpers.normalize_title
 local trim_text = text_helpers.trim_text
 local is_generic_artist = text_helpers.is_generic_artist
+local is_placeholder_text = text_helpers.is_placeholder_text
+local same_artist_name = text_helpers.same_artist_name
+local names_sort_name = text_helpers.names_sort_name
 local compute_track_count = track_helpers.compute_track_count
 local assign_release_tracks = track_helpers.assign_release_tracks
 local should_preserve_local_track_positions = track_helpers.should_preserve_local_track_positions
@@ -55,6 +58,26 @@ local created_before = track_helpers.created_before
 
 local provider: Provider? = nil
 local read_artists: ArtistReader = artists.get
+
+local ARTIST_SCHEME = "musicbrainz:artist"
+
+-- MusicBrainz's special purpose artists, which credit no one in particular: no
+-- artist's identity, and no artist of their own.
+local SPECIAL_PURPOSE_ARTIST_IDS: { [string]: true } = {
+	["89ad4ac3-39f7-470e-963a-56509c546377"] = true, -- Various Artists
+	["125ec42a-7229-4250-afc5-e057484327fe"] = true, -- [unknown]
+	["314e1c25-dde7-4e4d-b2f4-0a7b9f7c56dc"] = true, -- [dialogue]
+	["80a8851f-444c-4539-892b-ad2a49292aa9"] = true, -- [language instruction]
+	["eec63d3c-3b81-4ad4-b1e4-7c147d4d2b61"] = true, -- [no artist]
+	["9be7f096-97ec-4615-8957-8d40b5dcbc41"] = true, -- [traditional]
+	["f731ccc4-e22a-43af-a747-64213329e088"] = true, -- [anonymous]
+	["a0ef7e1d-44ff-4039-9435-7d5fefdeecc9"] = true, -- [theatre]
+}
+
+local function is_special_purpose(mb_artist: ReleaseArtist?): boolean
+	local mb_artist_id = if mb_artist then mb_artist.id else nil
+	return mb_artist_id ~= nil and SPECIAL_PURPOSE_ARTIST_IDS[mb_artist_id] == true
+end
 
 -- MusicBrainz's primary release group types, lowercased as layers spell them.
 local PRIMARY_TYPES: { [string]: true } = {
@@ -200,14 +223,22 @@ local function artist_type_for_musicbrainz(mb_artist_type: string?): ArtistType?
 	return nil
 end
 
--- Local artist `artist_id`'s layer for `mb_artist`, unsaved.
+-- Local artist `artist_id`'s layer for `mb_artist`, unsaved. With `reassign`,
+-- saving it may replace another MusicBrainz artist the local one held.
 local function artist_layer_for(
 	artist_id: string?,
 	mb_artist: ReleaseArtist?,
-	relation_sets: { RelationSet }?
+	relation_sets: { RelationSet }?,
+	reassign: boolean
 ): metadata.Layer?
 	local current_provider = provider
-	if not artist_id or mb_artist == nil or not mb_artist.id or current_provider == nil then
+	if
+		not artist_id
+		or mb_artist == nil
+		or not mb_artist.id
+		or is_special_purpose(mb_artist)
+		or current_provider == nil
+	then
 		return nil
 	end
 	local artist_layer = current_provider:layer(artist_id)
@@ -219,16 +250,18 @@ local function artist_layer_for(
 	if mb_artist_type and artist_type_for_musicbrainz(mb_artist_type) then
 		artist_layer:set_field("artist_type", string.lower(mb_artist_type))
 	end
-	artist_layer:set_id("artist_id", mb_artist.id)
+	artist_layer:set_id("artist_id", mb_artist.id, { reassign = reassign })
 	for _, relation_set in relation_sets or {} do
 		artist_layer:set_relations(relation_set.relation_type, relation_set.relations)
 	end
 	return artist_layer
 end
 
-local function ensure_artist_entity(mb_artist: ReleaseArtist?): string?
+-- The entity of MusicBrainz artist `mb_artist`. Unless `match_by_name` is
+-- false, a local artist going by its name may become it.
+local function ensure_artist_entity(mb_artist: ReleaseArtist?, match_by_name: boolean?): string?
 	local current_provider = provider
-	if mb_artist == nil or not mb_artist.id or current_provider == nil then
+	if mb_artist == nil or not mb_artist.id or is_special_purpose(mb_artist) or current_provider == nil then
 		return nil
 	end
 	local artist_name = trim_text(mb_artist.name)
@@ -247,11 +280,37 @@ local function ensure_artist_entity(mb_artist: ReleaseArtist?): string?
 	if artist_type then
 		request.artist_type = artist_type
 	end
+	if match_by_name == false then
+		request.match_by_name = false
+	end
 	local ok, artist_id = pcall(current_provider.ensure_artist, current_provider, request)
 	if not ok or not artist_id then
 		return nil
 	end
 	return artist_id
+end
+
+-- The MusicBrainz artists among `credits` whose name another of them shares, a
+-- name that can't tell them apart, so none may take a local artist by it.
+local function artists_sharing_names(credits: { ReleaseArtistCredit }): { [string]: boolean }
+	local first_by_name: { [string]: string } = {}
+	local shared: { [string]: boolean } = {}
+	for _, credit: ReleaseArtistCredit in credits do
+		local mb_artist = credit.artist
+		local mb_id = if mb_artist then mb_artist.id else nil
+		if mb_artist == nil or mb_id == nil then
+			continue
+		end
+		local name = string.lower(trim_text(mb_artist.name))
+		local first: string? = first_by_name[name]
+		if first == nil then
+			first_by_name[name] = mb_id
+		elseif first ~= mb_id then
+			shared[first] = true
+			shared[mb_id] = true
+		end
+	end
+	return shared
 end
 
 local MB_ARTIST_RELATION_MAP: { [string]: ArtistRelationType? } = {
@@ -376,14 +435,20 @@ end
 
 -- Local artist `artist_id`'s layer for the artist `response` describes, with
 -- its relations, unsaved.
-local function artist_layer_from_response(artist_id: string, response: JsonObject): metadata.Layer?
+local function artist_layer_from_response(artist_id: string, response: JsonObject, reassign: boolean): metadata.Layer?
+	local mb_artist = normalize_release_artist(response)
+	if mb_artist == nil or not mb_artist.id or is_special_purpose(mb_artist) then
+		return nil
+	end
 	local relation_sets = artist_relation_sets(artist_id, response)
-	return artist_layer_for(artist_id, normalize_release_artist(response), relation_sets)
+	return artist_layer_for(artist_id, mb_artist, relation_sets, reassign)
 end
 
+-- Reads the artist the local one holds again. MusicBrainz answers a merged
+-- artist with the one it was merged into, which the local artist then holds.
 local function refresh_artist_by_id(artist_id: string, mb_artist_id: string): boolean
 	local response = mb_get(`/artist/{mb_artist_id}?inc=artist-rels`)
-	local layer = if response then artist_layer_from_response(artist_id, response) else nil
+	local layer = if response then artist_layer_from_response(artist_id, response, true) else nil
 	if layer == nil then
 		return false
 	end
@@ -535,13 +600,14 @@ local function artist_role_credits(
 		local_ids[mb_id] = chosen
 	end
 	local artist_ids: { string } = {}
+	local shared_names = artists_sharing_names(mb_credits)
 	for _, credit in mb_credits do
 		local mb_artist = credit.artist
 		local mb_id = mb_artist and mb_artist.id
 		if mb_id == nil or skipped_mb_ids[mb_id] then
 			continue
 		end
-		local artist_id = local_ids[mb_id] or ensure_artist_entity(mb_artist)
+		local artist_id = local_ids[mb_id] or ensure_artist_entity(mb_artist, not shared_names[mb_id])
 		if artist_id ~= nil and not table.find(artist_ids, artist_id) then
 			table.insert(artist_ids, artist_id)
 		end
@@ -604,12 +670,13 @@ local function collect_character_voice_credits(
 	credits: { ReleaseArtistCredit }
 ): { [string]: boolean }
 	local linked_mb_artist_ids: { [string]: boolean } = {}
+	local shared_names = artists_sharing_names(credits)
 
 	local in_character_voice_credit = false
 	for _, credit: ReleaseArtistCredit in credits do
 		local artist = credit.artist
 		if in_character_voice_credit and artist and artist.id and artist.name then
-			local artist_id = ensure_artist_entity(artist)
+			local artist_id = ensure_artist_entity(artist, not shared_names[artist.id])
 			if artist_id then
 				add_credit(sets, "vocalist", artist_id, "character voice")
 				linked_mb_artist_ids[artist.id] = true
@@ -627,40 +694,99 @@ local function collect_character_voice_credits(
 	return linked_mb_artist_ids
 end
 
-local function build_credit_lookup(credits: { ReleaseArtistCredit }): { [string]: ReleaseArtist }
-	local by_name: { [string]: ReleaseArtist } = {}
-	for _, credit: ReleaseArtistCredit in credits do
-		local mb_artist = credit.artist
-		if mb_artist and credit.name then
-			by_name[string.lower(credit.name)] = mb_artist
-		end
-	end
-	return by_name
+type CreditMatcher = (local_name: string, credit: ReleaseArtistCredit, mb_artist: ReleaseArtist) -> boolean
+
+local function lower_trimmed(text: string?): string
+	return string.lower(trim_text(text))
 end
 
-local function match_credit(
-	local_name_lower: string,
-	credits: { ReleaseArtistCredit },
-	by_name: { [string]: ReleaseArtist }
-): ReleaseArtist?
-	local exact = by_name[local_name_lower]
-	if exact then
-		return exact
+local function names_credit_exactly(local_name: string, credit: ReleaseArtistCredit, mb_artist: ReleaseArtist): boolean
+	local wanted = lower_trimmed(local_name)
+	return wanted ~= "" and (wanted == lower_trimmed(credit.name) or wanted == lower_trimmed(mb_artist.name))
+end
+
+local function names_credit(local_name: string, credit: ReleaseArtistCredit, mb_artist: ReleaseArtist): boolean
+	return same_artist_name(local_name, credit.name) or same_artist_name(local_name, mb_artist.name)
+end
+
+local function names_credited_sort_name(
+	local_name: string,
+	_credit: ReleaseArtistCredit,
+	mb_artist: ReleaseArtist
+): boolean
+	return names_sort_name(local_name, mb_artist["sort-name"])
+end
+
+-- A character credited with its voice in brackets, which a local artist names
+-- by the character's credited name followed by the same bracket.
+local function names_voiced_character(
+	local_name: string,
+	credit: ReleaseArtistCredit,
+	mb_artist: ReleaseArtist
+): boolean
+	local prefix = lower_trimmed(credit.name)
+	if prefix == "" or mb_artist["type"] ~= "Character" or not joinphrase_opens_character_voice(credit.joinphrase) then
+		return false
+	end
+	local wanted = string.lower(local_name)
+	if string.sub(wanted, 1, #prefix) ~= prefix then
+		return false
+	end
+	return joinphrase_opens_character_voice(string.sub(wanted, #prefix + 1))
+end
+
+-- Strictest first. A matcher naming several MusicBrainz artists settles none.
+local CREDIT_MATCHERS: { CreditMatcher } = {
+	names_credit_exactly,
+	names_credit,
+	names_credited_sort_name,
+	names_voiced_character,
+}
+
+-- The MusicBrainz artist of the credit naming a local artist by its own name:
+-- as credited or as the artist's name, exactly or ignoring spelling, else as
+-- its sort name, else as a character credited with its voice in brackets.
+local function match_credit(local_name: string?, credits: { ReleaseArtistCredit }): ReleaseArtist?
+	if local_name == nil or trim_text(local_name) == "" then
+		return nil
+	end
+	for _, matcher in CREDIT_MATCHERS do
+		local found: ReleaseArtist? = nil
+		for _, credit: ReleaseArtistCredit in credits do
+			local mb_artist = credit.artist
+			if mb_artist == nil or not mb_artist.id or not matcher(local_name, credit, mb_artist) then
+				continue
+			end
+			if found ~= nil and found.id ~= mb_artist.id then
+				return nil
+			end
+			found = mb_artist
+		end
+		if found ~= nil then
+			return found
+		end
+	end
+	return nil
+end
+
+-- The MusicBrainz artist a local artist already holds.
+local function held_artist_id(local_artist: LocalArtist): string?
+	local external_ids = local_artist.external_ids
+	local held = if external_ids then external_ids[ARTIST_SCHEME] else nil
+	return if held ~= nil and held ~= "" then held else nil
+end
+
+-- The MusicBrainz artist among `credits` a local artist is: the one it holds,
+-- if credited, else the one its name names.
+local function credited_artist_for(local_artist: LocalArtist, credits: { ReleaseArtistCredit }): ReleaseArtist?
+	local held = held_artist_id(local_artist)
+	if held == nil then
+		return match_credit(local_artist.artist_name, credits)
 	end
 	for _, credit: ReleaseArtistCredit in credits do
-		if not credit.artist or not credit.name then
-			continue
-		end
-		local jp = credit.joinphrase or ""
-		if not string.find(jp, "(", 1, true) and not string.find(jp, "（", 1, true) then
-			continue
-		end
-		local prefix = string.lower(credit.name)
-		if #local_name_lower > #prefix and string.sub(local_name_lower, 1, #prefix) == prefix then
-			local rest = string.gsub(string.sub(local_name_lower, #prefix + 1), "^%s+", "")
-			if string.sub(rest, 1, 1) == "(" or string.sub(rest, 1, 3) == "（" then
-				return credit.artist
-			end
+		local mb_artist = credit.artist
+		if mb_artist and mb_artist.id == held then
+			return mb_artist
 		end
 	end
 	return nil
@@ -731,7 +857,10 @@ local function process_release(
 	local enrichments: { () -> () } = {}
 
 	local rg_info = release_group_info or release["release-group"]
-	local release_layer = current_provider:layer(release_entity_id)
+	-- The match is the provider's whole account of the release: what it leaves
+	-- out, such as credits naming only special purpose artists, or what an
+	-- earlier match gave, falls through to the other sources.
+	local release_layer = current_provider:layer(release_entity_id, { replace = true })
 	local release_title = release.title
 	local release_track_count = compute_track_count(release)
 
@@ -792,7 +921,8 @@ local function process_release(
 		set_secondary_types(release_layer, secondary_types)
 	end
 
-	release_layer:set_id("release_id", release_id)
+	-- A refresh matches the release itself, so its edition may move.
+	release_layer:set_id("release_id", release_id, { reassign = true })
 	local rg_id = release_group_id or (rg_info and rg_info.id)
 	if rg_id then
 		release_layer:set_id("release_group_id", rg_id)
@@ -843,75 +973,62 @@ local function process_release(
 		end
 		table.insert(enrichments, function()
 			local response = enrichment_get(`/artist/{mb_artist_id}?inc=artist-rels`)
-			local layer = if response then artist_layer_from_response(artist_id, response) else nil
+			local layer = if response then artist_layer_from_response(artist_id, response, false) else nil
 			if layer then
 				layer:save()
 			end
 		end)
 	end
 
-	local function tag_local_artist(artist_id: string?, mb_artist: ReleaseArtist?): boolean
-		if not artist_id or mb_artist == nil or mb_artist.id == nil then
+	-- Gives local artist `local_artist` MusicBrainz artist `mb_artist`, which a
+	-- credit names it by. An artist holding another MusicBrainz artist keeps it,
+	-- and the credit goes to `mb_artist`'s own; a generic name names no one.
+	local function tag_local_artist(local_artist: LocalArtist, mb_artist: ReleaseArtist): boolean
+		local artist_id = local_artist.id
+		local mb_artist_id = mb_artist.id
+		if artist_id == nil or mb_artist_id == nil then
 			return false
 		end
-		ensure_artist_entity(mb_artist)
-		local layer = artist_layer_for(artist_id, mb_artist, nil)
+		local held = held_artist_id(local_artist)
+		if held ~= nil and held ~= mb_artist_id then
+			return false
+		end
+		local local_name = local_artist.artist_name
+		if is_generic_artist(local_name) or is_placeholder_text(local_name) then
+			return false
+		end
+		local layer = artist_layer_for(artist_id, mb_artist, nil, false)
 		if layer == nil then
 			return false
 		end
-		layer:save()
+		-- A save refused for naming another artist than the one stored leaves the
+		-- credit to `mb_artist`'s own entity.
+		if layer:save() == false then
+			return false
+		end
 		maybe_fetch_artist_relations(artist_id, mb_artist)
 		tagged_artist_ids[artist_id] = true
-		tagged_artist_mb_ids[artist_id] = mb_artist.id
+		tagged_artist_mb_ids[artist_id] = mb_artist_id
 		return true
 	end
 
 	if artist_credits and release_context.artists then
 		local matched_release_mb_artist_ids: { [string]: boolean } = {}
-		local mb_release_artists_by_name = build_credit_lookup(artist_credits)
 
 		for _, local_artist: LocalArtist in release_context.artists do
 			if local_artist.id and not tagged_artist_ids[local_artist.id] then
-				local local_name = string.lower(local_artist.artist_name or "")
-				local matched = match_credit(local_name, artist_credits, mb_release_artists_by_name)
-				if matched and matched.id and tag_local_artist(local_artist.id, matched) then
+				local matched = credited_artist_for(local_artist, artist_credits)
+				if matched and matched.id and tag_local_artist(local_artist, matched) then
 					matched_release_mb_artist_ids[matched.id] = true
 				end
 			end
 		end
 
-		local untagged_ids: { [string]: boolean } = {}
-		local untagged_first: LocalArtist? = nil
-		local unique_untagged = 0
-		for _, local_artist: LocalArtist in release_context.artists do
-			local local_artist_id = local_artist.id
-			if local_artist_id and not tagged_artist_ids[local_artist_id] and not untagged_ids[local_artist_id] then
-				untagged_ids[local_artist_id] = true
-				unique_untagged += 1
-				if untagged_first == nil then
-					untagged_first = local_artist
-				end
-			end
-		end
-
-		local first_mb_credit = artist_credits[1]
-		local first_mb_artist = if first_mb_credit then first_mb_credit.artist else nil
-		if
-			unique_untagged == 1
-			and #artist_credits == 1
-			and untagged_first ~= nil
-			and first_mb_artist ~= nil
-			and first_mb_artist.id ~= nil
-			and not matched_release_mb_artist_ids[first_mb_artist.id]
-			and tag_local_artist(untagged_first.id, first_mb_artist)
-		then
-			matched_release_mb_artist_ids[first_mb_artist.id] = true
-		end
-
+		local shared_names = artists_sharing_names(artist_credits)
 		for _, mb_credit: ReleaseArtistCredit in artist_credits do
 			local mb_artist = mb_credit.artist
 			if mb_artist and mb_artist.id and not matched_release_mb_artist_ids[mb_artist.id] then
-				local ensured_artist_id = ensure_artist_entity(mb_artist)
+				local ensured_artist_id = ensure_artist_entity(mb_artist, not shared_names[mb_artist.id])
 				if ensured_artist_id then
 					tagged_artist_ids[ensured_artist_id] = true
 					tagged_artist_mb_ids[ensured_artist_id] = mb_artist.id
@@ -927,7 +1044,6 @@ local function process_release(
 		for _, artist_id in artist_role_credits(artist_credits, tagged_artist_mb_ids, {}, artist_created_at_ms) do
 			add_credit(release_credits, "artist", artist_id, nil)
 		end
-		-- An unresolved list keeps what the release stored rather than clearing it.
 		set_credit_roles(release_layer, release_credits, { artist = release_credits.artist ~= nil })
 	end
 	release_layer:save()
@@ -958,7 +1074,8 @@ local function process_release(
 		local preserve_local_multidisc_position = should_preserve_local_track_positions(local_tracks, release)
 		local preserve_local_position = preserve_single_track_position or preserve_local_multidisc_position
 		local should_lookup_track_work = #local_tracks == 1
-		local track_artist_count = 0
+		-- The artist credits of the first local track, for a release of one.
+		local first_track_artist_credits: { LayerCreditInput }? = nil
 
 		for i: number, local_track: LocalTrack in local_tracks do
 			local mb_track = assignments[i]
@@ -985,13 +1102,13 @@ local function process_release(
 					track_layer:set_field("disc_total", resolved_disc_total)
 				end
 				if mb_track.release_track_id then
-					track_layer:set_id("release_track_id", mb_track.release_track_id)
+					track_layer:set_id("release_track_id", mb_track.release_track_id, { reassign = true })
 				end
 				local track_credits: CreditSets = {}
 				local credit_roles: { [string]: boolean } = {}
 				local recording_relations: { Relation }? = nil
 				if mb_track.recording_id then
-					track_layer:set_id("recording_id", mb_track.recording_id)
+					track_layer:set_id("recording_id", mb_track.recording_id, { reassign = true })
 					local inline_relations = mb_track.recording_relations
 					if inline_relations then
 						recording_relations = inline_relations :: { Relation }?
@@ -1024,7 +1141,6 @@ local function process_release(
 
 				if mb_track.artist_credits and local_track.artists then
 					local mb_credit_list = mb_track.artist_credits
-					local mb_artist_by_name = build_credit_lookup(mb_credit_list)
 					local matched_mb_artist_ids: { [string]: boolean } = {}
 					local character_voice_artist_ids = collect_character_voice_credits(track_credits, mb_credit_list)
 					if next(character_voice_artist_ids) ~= nil then
@@ -1041,13 +1157,13 @@ local function process_release(
 							if previously_tagged_mb_id then
 								matched_mb_artist_ids[previously_tagged_mb_id] = true
 							elseif not tagged_artist_ids[track_artist_id] then
-								local local_name = string.lower(track_artist.artist_name or "")
-								local matched_mb_artist = match_credit(local_name, mb_credit_list, mb_artist_by_name)
-								if matched_mb_artist and matched_mb_artist.id then
+								local matched_mb_artist = credited_artist_for(track_artist, mb_credit_list)
+								if
+									matched_mb_artist
+									and matched_mb_artist.id
+									and tag_local_artist(track_artist, matched_mb_artist)
+								then
 									matched_mb_artist_ids[matched_mb_artist.id] = true
-									if tag_local_artist(track_artist_id, matched_mb_artist) then
-										track_artist_count += 1
-									end
 								end
 							end
 						end
@@ -1061,14 +1177,14 @@ local function process_release(
 						end
 					end
 
+					local shared_names = artists_sharing_names(mb_credit_list)
 					for _, mb_artist: ReleaseArtist in unmatched_mb_artists do
 						if local_track.id and mb_artist.id and not matched_mb_artist_ids[mb_artist.id] then
-							local ensured_artist_id = ensure_artist_entity(mb_artist)
+							local ensured_artist_id = ensure_artist_entity(mb_artist, not shared_names[mb_artist.id])
 							if ensured_artist_id then
 								tagged_artist_ids[ensured_artist_id] = true
 								tagged_artist_mb_ids[ensured_artist_id] = mb_artist.id
 								matched_mb_artist_ids[mb_artist.id] = true
-								track_artist_count += 1
 								maybe_fetch_artist_relations(ensured_artist_id, mb_artist)
 							end
 						end
@@ -1084,6 +1200,9 @@ local function process_release(
 						add_credit(track_credits, "artist", artist_id, nil)
 					end
 					credit_roles.artist = track_credits.artist ~= nil
+					if i == 1 then
+						first_track_artist_credits = track_credits.artist
+					end
 				end
 				set_credit_roles(track_layer, track_credits, credit_roles)
 				track_layer:save()
@@ -1094,39 +1213,18 @@ local function process_release(
 			end
 		end
 
+		-- One track taken from a compilation is credited to its own artists
+		-- rather than to the compilation's.
 		local release_primary = artist_credits and artist_credits[1] and artist_credits[1].artist
-		local should_override_with_track_artist = #local_tracks == 1
+		if
+			#local_tracks == 1
 			and release_track_count > 1
 			and release_primary ~= nil
-			and is_generic_artist(release_primary.name)
-		if should_override_with_track_artist then
-			local assigned = assignments[1]
-			local mb_credit_list = assigned and assigned.artist_credits
-			local mb_track_artist = mb_credit_list and mb_credit_list[1] and mb_credit_list[1].artist
-			if mb_track_artist and mb_track_artist.id then
-				local updated_ids: { [string]: boolean } = {}
-				local function apply_track_artist(entity: LocalArtist)
-					if entity.id == nil or updated_ids[entity.id] then
-						return
-					end
-					updated_ids[entity.id] = true
-					if tag_local_artist(entity.id, mb_track_artist) then
-						track_artist_count += 1
-					end
-				end
-
-				if release_context.artists then
-					for _, artist: LocalArtist in release_context.artists do
-						apply_track_artist(artist)
-					end
-				end
-				local first_track_artists = local_tracks[1].artists
-				if first_track_artists then
-					for _, artist: LocalArtist in first_track_artists do
-						apply_track_artist(artist)
-					end
-				end
-			end
+			and (is_special_purpose(release_primary) or is_generic_artist(release_primary.name))
+			and first_track_artist_credits ~= nil
+		then
+			release_layer:set_credits("artist", first_track_artist_credits)
+			release_layer:save()
 		end
 	end
 

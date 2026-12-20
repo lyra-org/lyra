@@ -678,6 +678,20 @@ impl ProviderRegistry {
         pairs
     }
 
+    /// The ID types `provider_id` declares unique, by the entity type each is declared for.
+    pub(crate) fn unique_id_types(&self, provider_id: &str) -> Vec<(EntityType, String)> {
+        self.state(provider_id)
+            .map(|state| {
+                state
+                    .id_specs
+                    .values()
+                    .filter(|spec| spec.unique)
+                    .map(|spec| (spec.entity, spec.id_type.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub(crate) fn declared_ids(&self, entity: EntityType) -> DeclaredIds {
         DeclaredIds::new(self.unique_id_pairs(entity), self.id_pairs(entity))
     }

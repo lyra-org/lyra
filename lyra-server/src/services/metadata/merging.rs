@@ -647,7 +647,7 @@ mod tests {
             node_id: DbId,
             provider_id: &str,
             fields: serde_json::Value,
-        ) -> anyhow::Result<()> {
+        ) -> anyhow::Result<bool> {
             crate::services::metadata::layers::save_provider_layer(
                 db,
                 node_id,
@@ -656,7 +656,7 @@ mod tests {
                     fields: crate::services::metadata::layers::json::inputs_from_json(fields),
                     ..Default::default()
                 },
-                &HashMap::new(),
+                &Default::default(),
                 &Default::default(),
             )
         }
@@ -701,7 +701,7 @@ mod tests {
             artist_id: DbId,
             provider_id: &str,
             relations: &[(ArtistRelationType, &[DbId])],
-        ) -> anyhow::Result<()> {
+        ) -> anyhow::Result<bool> {
             crate::services::metadata::layers::save_provider_layer(
                 db,
                 artist_id,
@@ -724,7 +724,7 @@ mod tests {
                         .collect(),
                     ..Default::default()
                 },
-                &HashMap::new(),
+                &Default::default(),
                 &Default::default(),
             )
         }
@@ -919,7 +919,7 @@ mod tests {
             owner: DbId,
             provider_id: &str,
             credits: &[(lyra_db::CreditType, &[DbId])],
-        ) -> anyhow::Result<()> {
+        ) -> anyhow::Result<bool> {
             crate::services::metadata::layers::save_provider_layer(
                 db,
                 owner,
@@ -931,7 +931,7 @@ mod tests {
                         .collect(),
                     ..Default::default()
                 },
-                &HashMap::new(),
+                &Default::default(),
                 &Default::default(),
             )
         }

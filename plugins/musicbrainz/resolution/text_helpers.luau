@@ -330,6 +330,30 @@ function module.artist_names_agree(a: string?, b: string?): boolean
 	return tokens_a ~= "" and tokens_a == artist_name_tokens(b)
 end
 
+-- Whether two artist names are one name, ignoring case, dash variants, spacing
+-- and punctuation. Unlike `artist_names_agree`, one name containing the other,
+-- or the same words in another order, is no evidence.
+function module.same_artist_name(a: string?, b: string?): boolean
+	if type(a) ~= "string" or type(b) ~= "string" then
+		return false
+	end
+	local normalized = module.normalize_artist_name_for_lookup(a)
+	return normalized ~= "" and normalized == module.normalize_artist_name_for_lookup(b)
+end
+
+-- Whether `name` names the artist whose sort name is `sort_name`, as written or
+-- turned back from its "Last, First" form, as "Hiroyuki Sawano" does "Sawano, Hiroyuki".
+function module.names_sort_name(name: string?, sort_name: string?): boolean
+	if type(sort_name) ~= "string" then
+		return false
+	end
+	if module.same_artist_name(name, sort_name) then
+		return true
+	end
+	local last, first = string.match(sort_name, "^(.-),%s*(.+)$")
+	return last ~= nil and first ~= nil and module.same_artist_name(name, `{first} {last}`)
+end
+
 -- Characters in UTF-8 `text`: every byte that doesn't continue a character.
 local function character_count(text: string): number
 	local _, continuation_bytes = string.gsub(text, "[\128-\191]", "")

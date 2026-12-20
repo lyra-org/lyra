@@ -706,6 +706,14 @@ fn metadata_interfaces() -> Vec<InterfaceDescriptor> {
             )],
         ),
         interface(
+            "SetIdOptions",
+            vec![described_field(
+                "reassign",
+                opt(boolean()),
+                "Whether the value may replace the ones naming the entity under an ID type the provider declares unique, for a provider reading the entity's own record again, as when the record it names was merged into another. Defaults to false: a save naming none of them stores nothing and returns false.",
+            )],
+        ),
+        interface(
             "EnsureArtistRequest",
             vec![
                 field("id_type", string()),
@@ -714,6 +722,11 @@ fn metadata_interfaces() -> Vec<InterfaceDescriptor> {
                 field("sort_name", opt(string())),
                 field("artist_type", opt(ty("ArtistType"))),
                 field("description", opt(string())),
+                described_field(
+                    "match_by_name",
+                    opt(boolean()),
+                    "Whether an artist going by `artist_name` may take the value when no artist holds it. Defaults to true; false, as for a name several of the provider's artists share where the request arises, gives the value an artist of its own.",
+                ),
             ],
         ),
     ]
@@ -736,11 +749,18 @@ fn layer_class() -> ClassDescriptor {
             ],
             vec![],
         ),
-        method(
-            "set_id",
-            vec![param("id_type", string()), param("id_value", string())],
-            vec![],
-        ),
+        MethodDescriptor {
+            description: Some("Sets the provider's value of `id_type` for this layer's entity; an empty value records that the provider found no match. A value of an ID type the provider declares unique is the entity's identity: when the entity already holds values of that type, the one in effect, which a user may have set, and those it kept from merged duplicates, a value that is none of them describes another entity, so the save stores nothing and returns false, unless `options.reassign` is set."),
+            ..method(
+                "set_id",
+                vec![
+                    param("id_type", string()),
+                    param("id_value", string()),
+                    param("options", opt(ty("SetIdOptions"))),
+                ],
+                vec![],
+            )
+        },
         MethodDescriptor {
             description: Some("Replaces this release or track layer's credits in `role`, in credit order. An artist holds a role once per detail. An empty list clears the role. A save replaces only the roles set on it; the provider's other roles stay as stored."),
             ..method(
@@ -782,7 +802,10 @@ fn layer_class() -> ClassDescriptor {
             vec![param("version", string())],
             vec![],
         ),
-        method("save", vec![], vec![]),
+        MethodDescriptor {
+            description: Some("Saves what was set on the layer. Returns false when the entity doesn't take the identity the layer gives it: when a unique ID set on it names another entity than this one (see `set_id`), nothing is stored; when the artist type set on it conflicts with the scanned artist's, only its relations and custom fields are."),
+            ..method("save", vec![], vec![boolean()])
+        },
     ]);
     class
 }
@@ -860,11 +883,14 @@ fn provider_class() -> ClassDescriptor {
             vec![param("config", ty("OptionConfig"))],
             vec![],
         ),
-        method(
-            "ensure_artist",
-            vec![param("request", ty("EnsureArtistRequest"))],
-            vec![string()],
-        ),
+        MethodDescriptor {
+            description: Some("Returns the public id of the artist holding the request's value, saving the request's fields as the provider's layer on it. Without one, and unless `match_by_name` is false, an artist going by `artist_name`, or the single artist a merge gave that name, takes the value, unless it holds another value of the ID type, kept one from a merged duplicate, or the provider recorded no match for it; without such an artist, a new one is created."),
+            ..method(
+                "ensure_artist",
+                vec![param("request", ty("EnsureArtistRequest"))],
+                vec![string()],
+            )
+        },
         method(
             "mark_unmatched",
             vec![

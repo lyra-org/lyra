@@ -474,6 +474,12 @@ fn ensure_artist_callback(
         sort_name: optional_table_string(&request, "sort_name", "provider:ensure_artist")?,
         artist_type: optional_artist_type(&request, "artist_type")?,
         description: optional_table_string(&request, "description", "provider:ensure_artist")?,
+        match_by_name: crate::plugins::args::optional_bool(
+            &request,
+            "match_by_name",
+            "provider:ensure_artist request",
+        )?
+        .unwrap_or(true),
     };
     let provider_id = provider.provider_id.clone();
     let plugin_id = provider.plugin_id.clone();
@@ -622,6 +628,7 @@ fn layer_callback(
         vm,
         origin,
         db,
+        provider.plugin_id.clone(),
         node_id,
         provider.provider_id.clone(),
         options,

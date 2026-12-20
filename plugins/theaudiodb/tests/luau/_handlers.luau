@@ -16,6 +16,8 @@ end
 
 -- Each saved node's ids, as of its last save.
 module.saved_ids = {} :: { [string]: { [string]: string } }
+-- Each saved node's id types set to replace a value it holds, as of its last save.
+module.saved_reassign = {} :: { [string]: { [string]: boolean } }
 
 -- Each id type's declaration, as the plugin registered it.
 module.declared_ids = {} :: { [string]: { entity: string, unique: boolean? } }
@@ -35,12 +37,15 @@ local provider = setmetatable({
 	end,
 	layer = function(_self: any, node_id: string): any
 		local ids: { [string]: string } = {}
+		local reassign: { [string]: boolean } = {}
 		return setmetatable({
-			set_id = function(_layer: any, id_type: string, value: string)
+			set_id = function(_layer: any, id_type: string, value: string, options: any)
 				ids[id_type] = value
+				reassign[id_type] = options ~= nil and options.reassign == true
 			end,
 			save = function()
 				module.saved_ids[node_id] = table.clone(ids)
+				module.saved_reassign[node_id] = table.clone(reassign)
 			end,
 		}, {
 			__index = function()
@@ -63,6 +68,7 @@ end
 
 local function run(entity_type: any, ctx: any)
 	table.clear(module.saved_ids)
+	table.clear(module.saved_reassign)
 	local handler = refreshes[entity_type]
 	assert(handler, "the refresh handler is registered")
 	local thread = coroutine.create(handler)

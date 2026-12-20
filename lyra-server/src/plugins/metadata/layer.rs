@@ -9,6 +9,7 @@ use std::{
     collections::{
         BTreeMap,
         HashMap,
+        HashSet,
     },
     sync::{
         Arc,
@@ -31,12 +32,17 @@ use crate::plugins::errors::{
     kinded,
 };
 use crate::plugins::ids;
+use crate::plugins::state::VmScope;
+use crate::services::EntityType;
 use crate::services::metadata::layers::json::input_from_json;
 use crate::services::metadata::layers::{
     CustomFieldChanges,
+    ProviderIds,
     ProviderValues,
 };
 use crate::services::metadata::merge_journal::MergeJournal;
+use crate::services::plugin_scope::PluginId;
+use crate::services::providers::ProviderRegistry;
 use lyra_db::ArtistRelationType;
 use lyra_db::CreditType;
 use lyra_db::DbAsync;
@@ -47,6 +53,7 @@ use lyra_db::metadata::layers::LayerCredits;
 use lyra_db::metadata::layers::LayerRelations;
 use lyra_db::metadata::layers::edges::LayerCreditInput;
 use lyra_db::metadata::layers::edges::LayerRelationInput;
+use tokio::sync::RwLock;
 
 /// The `options` argument of `provider:layer`.
 #[derive(serde::Deserialize, Default)]
@@ -63,6 +70,26 @@ impl LayerOptions {
             Some(options) => serde_json::from_value(harmony_serde::luau_to_json(&options)?)
                 .map_err(|error| {
                     crate::plugins::runtime_error(format!("invalid layer options: {error}"))
+                }),
+        }
+    }
+}
+
+/// The `options` argument of `Layer:set_id`.
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SetIdOptions {
+    #[serde(default)]
+    reassign: bool,
+}
+
+impl SetIdOptions {
+    fn from_luau(options: Option<luau::Value>) -> luau::runtime::Result<Self> {
+        match options {
+            None | Some(luau::Value::Nil) => Ok(Self::default()),
+            Some(options) => serde_json::from_value(harmony_serde::luau_to_json(&options)?)
+                .map_err(|error| {
+                    crate::plugins::runtime_error(format!("invalid set_id options: {error}"))
                 }),
         }
     }
@@ -86,6 +113,8 @@ struct RelationEntry {
 #[derive(Clone)]
 pub(super) struct MetadataLayer {
     db: Option<DbAsync>,
+    /// The registry holding the provider's ID declarations, read when the layer is saved.
+    registry: Arc<RwLock<ProviderRegistry>>,
     state: Arc<Mutex<LayerBuilderState>>,
 }
 
@@ -98,23 +127,32 @@ struct LayerBuilderState {
     relations: BTreeMap<ArtistRelationType, Vec<(String, Option<String>)>>,
     credits: BTreeMap<CreditType, Vec<(String, Option<String>)>>,
     external_ids: HashMap<String, String>,
+    reassign_ids: HashSet<String>,
     custom_fields: CustomFieldChanges,
     replace: bool,
 }
 
 #[harmony_macros::userdata_methods]
 impl MetadataLayer {
-    fn set_id(&self, id_type: String, id_value: String) -> luau::runtime::Result<()> {
+    fn set_id(
+        &self,
+        id_type: String,
+        id_value: String,
+        options: Option<luau::Value>,
+    ) -> luau::runtime::Result<()> {
         if id_type.trim().is_empty() {
             return Err(crate::plugins::runtime_error(
                 "metadata layer id key must not be empty",
             ));
         }
-        self.state
-            .lock()
-            .expect("metadata layer mutex poisoned")
-            .external_ids
-            .insert(id_type, id_value);
+        let options = SetIdOptions::from_luau(options)?;
+        let mut state = self.state.lock().expect("metadata layer mutex poisoned");
+        if options.reassign {
+            state.reassign_ids.insert(id_type.clone());
+        } else {
+            state.reassign_ids.remove(&id_type);
+        }
+        state.external_ids.insert(id_type, id_value);
         Ok(())
     }
 
@@ -209,13 +247,16 @@ impl MetadataLayer {
             .lock()
             .expect("metadata layer mutex poisoned")
             .clone();
+        let registry = self.registry.clone();
         Ok(luau::ScheduledFuture::new(async move {
+            let unique_ids = registry.read().await.unique_id_types(&layer.provider_id);
             Ok(db
                 .write(|db| -> anyhow::Result<_> {
                     let generation = crate::services::STATE.generation();
                     let journal = &generation.merge_journal;
                     let target = layer.target(db, journal)?;
                     let node_id = target.db_id;
+                    let entity_type = target.entity_type;
                     let artist_id = |id: &str| {
                         // Not kinded, unlike a missing target: the release is live and partly written,
                         // so its refresh is reported as failed rather than skipped.
@@ -277,7 +318,15 @@ impl MetadataLayer {
                             relations,
                             credits,
                         },
-                        &layer.external_ids,
+                        &ProviderIds {
+                            values: layer.external_ids,
+                            unique: unique_ids
+                                .into_iter()
+                                .filter(|(entity, _)| *entity == entity_type)
+                                .map(|(_, id_type)| id_type)
+                                .collect(),
+                            reassign: layer.reassign_ids,
+                        },
                         &layer.custom_fields,
                     )
                     .map_err(crate::plugins::runtime_error)?)
@@ -366,13 +415,20 @@ pub(super) fn write_target(
     }))
 }
 
+/// The release, track or artist a layer lands on.
+struct LayerTarget {
+    db_id: agdb::DbId,
+    merged: bool,
+    entity_type: EntityType,
+}
+
 impl LayerBuilderState {
     /// The release, track or artist the layer describes, checked against what the layer sets.
     fn target(
         &self,
         db: &impl DbAccess,
         journal: &MergeJournal,
-    ) -> luau::runtime::Result<WriteTarget> {
+    ) -> luau::runtime::Result<LayerTarget> {
         let not_an_entity =
             || format!("node_id {} is not a release, track or artist", self.node_id);
         // The kind is what makes a refresh count as skipped rather than failed.
@@ -394,7 +450,16 @@ impl LayerBuilderState {
                 self.node_id
             )));
         }
-        Ok(target)
+        let entity_type = match kind {
+            MetadataEntityType::Release => EntityType::Release,
+            MetadataEntityType::Track => EntityType::Track,
+            MetadataEntityType::Artist => EntityType::Artist,
+        };
+        Ok(LayerTarget {
+            db_id: target.db_id,
+            merged: target.merged,
+            entity_type,
+        })
     }
 }
 
@@ -403,12 +468,14 @@ impl MetadataLayer {
         vm: &luau::Vm,
         origin: &luau::ChunkOrigin,
         db: Option<DbAsync>,
+        plugin_id: PluginId,
         node_id: String,
         provider_id: String,
         options: LayerOptions,
     ) -> luau::runtime::Result<luau::Value> {
         let layer = Self {
             db,
+            registry: VmScope::of(vm)?.providers_for(&plugin_id),
             state: Arc::new(Mutex::new(LayerBuilderState {
                 node_id,
                 provider_id,
@@ -416,6 +483,7 @@ impl MetadataLayer {
                 relations: BTreeMap::new(),
                 credits: BTreeMap::new(),
                 external_ids: HashMap::new(),
+                reassign_ids: HashSet::new(),
                 custom_fields: CustomFieldChanges::default(),
                 replace: options.replace,
             })),

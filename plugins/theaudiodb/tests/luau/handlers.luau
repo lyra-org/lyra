@@ -136,3 +136,28 @@ handlers.serve({
 cover.cover_options = { bypass_cache = true }
 handlers.artist_cover(cover)
 assert(handlers.cache_ttls()[1] == 0, "a bypassing lookup asks again")
+
+-- A record found by an id the artist holds may replace the stored id; a name search hit, which a
+-- lookup that answers nothing falls through to, may not.
+handlers.serve({
+	{ pattern = "artist.php?i=119641", body = { artists = { NAMESAKE } } },
+	{ pattern = "artist-mb.php?i=" .. LISA_MBID, body = { artists = { LISA } } },
+})
+handlers.refresh_artist({
+	id = "lisa",
+	artist_name = "LiSA",
+	external_ids = { ["theaudiodb:artist"] = "119641", ["musicbrainz:artist"] = LISA_MBID },
+})
+assert(handlers.saved_reassign.lisa.artist_id == true, "the MusicBrainz id's record replaces the stored id")
+handlers.serve({
+	{ pattern = "artist.php?i=119641", body = { artists = nil } },
+	{ pattern = "artist-mb.php?i=" .. LISA_MBID, body = { artists = nil } },
+	{ pattern = "search.php?s=LiSA", body = { artists = { LISA } } },
+})
+handlers.refresh_artist({
+	id = "lisa",
+	artist_name = "LiSA",
+	external_ids = { ["theaudiodb:artist"] = "119641", ["musicbrainz:artist"] = LISA_MBID },
+})
+assert(handlers.saved_ids.lisa.artist_id == "122120", "the search hit is offered")
+assert(handlers.saved_reassign.lisa.artist_id == false, "a search hit replaces no stored id")

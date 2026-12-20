@@ -228,8 +228,6 @@ pub(crate) async fn refresh_entity<S: CallSource>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use lyra_db::fixtures::insert_track;
 
@@ -279,7 +277,7 @@ mod tests {
                         ),
                         ..Default::default()
                     },
-                    &HashMap::new(),
+                    &Default::default(),
                     &Default::default(),
                 )?;
                 assert_eq!(
@@ -338,7 +336,7 @@ mod tests {
                             ),
                             ..Default::default()
                         },
-                        &HashMap::new(),
+                        &Default::default(),
                         &Default::default(),
                     )?;
                 }

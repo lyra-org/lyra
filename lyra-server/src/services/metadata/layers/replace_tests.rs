@@ -97,7 +97,7 @@ fn save(db: &mut impl DbAccessMut, node_id: DbId, provider_id: &str, values: &Pr
         node_id,
         provider_id,
         values,
-        &HashMap::new(),
+        &Default::default(),
         &Default::default(),
     )
     .expect("layer saves");
@@ -109,7 +109,7 @@ fn replace(db: &mut impl DbAccessMut, node_id: DbId, provider_id: &str, values: 
         node_id,
         provider_id,
         values,
-        &HashMap::new(),
+        &Default::default(),
         &Default::default(),
     )
     .expect("layer replaces");
@@ -432,7 +432,7 @@ fn a_replacing_save_keeps_ids_and_custom_fields_as_an_ordinary_save_does() -> an
             release_id,
             "provider",
             &fields(json!({"description": "Text"})),
-            &ids,
+            &ProviderIds::new(ids.clone()),
             &custom,
         )?;
         write(
@@ -440,7 +440,7 @@ fn a_replacing_save_keeps_ids_and_custom_fields_as_an_ordinary_save_does() -> an
             release_id,
             "provider",
             &ProviderValues::default(),
-            &HashMap::new(),
+            &Default::default(),
             &Default::default(),
         )?;
         let id = lyra_db::external_ids::get(&db, release_id, "provider", "album_id")?

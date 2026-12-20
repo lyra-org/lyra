@@ -518,16 +518,30 @@ fn merge_values(
     }))
 }
 
-fn has_alias(
+/// The values `node_id` holds as aliases of its `provider_id` `id_type`.
+pub fn alias_values(
+    db: &impl DbAccess,
+    node_id: DbId,
+    provider_id: &str,
+    id_type: &str,
+) -> anyhow::Result<Vec<String>> {
+    Ok(get_aliases_for_entity(db, node_id)?
+        .into_iter()
+        .filter(|alias| alias.provider_id == provider_id && alias.id_type == id_type)
+        .map(|alias| alias.id_value)
+        .collect())
+}
+
+pub fn has_alias(
     db: &impl DbAccess,
     node_id: DbId,
     provider_id: &str,
     id_type: &str,
     id_value: &str,
 ) -> anyhow::Result<bool> {
-    Ok(get_aliases_for_entity(db, node_id)?.iter().any(|alias| {
-        alias.provider_id == provider_id && alias.id_type == id_type && alias.id_value == id_value
-    }))
+    Ok(alias_values(db, node_id, provider_id, id_type)?
+        .iter()
+        .any(|alias| alias == id_value))
 }
 
 /// Adds `id_value` to `node_id`'s aliases unless it is blank or one already.

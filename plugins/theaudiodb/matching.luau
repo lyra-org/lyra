@@ -88,13 +88,14 @@ end
 -- The artist's record: by its stored id while TheAudioDB has a record for it, unless
 -- `check_stored` and the record names another MusicBrainz artist; then by its MusicBrainz id;
 -- then by a search hit named exactly as one of its names and not naming another MusicBrainz
--- artist. Without a local MusicBrainz id, a namesake can still match.
-local function resolve_artist(query: ArtistQuery, check_stored: boolean): JsonObject?
+-- artist. Without a local MusicBrainz id, a namesake can still match. Also whether an id the
+-- artist holds found it, rather than a name.
+local function resolve_artist(query: ArtistQuery, check_stored: boolean): (JsonObject?, boolean)
 	local artist_id = trim(query.artist_id)
 	if artist_id ~= "" then
 		local artist = api.lookup_artist_by_id(artist_id, query.fresh)
 		if artist ~= nil and not (check_stored and artist_conflicts(artist, query.musicbrainz_id)) then
-			return artist
+			return artist, true
 		end
 	end
 
@@ -102,29 +103,29 @@ local function resolve_artist(query: ArtistQuery, check_stored: boolean): JsonOb
 	if musicbrainz_id ~= "" then
 		local artist = api.lookup_artist_by_musicbrainz_id(musicbrainz_id, query.fresh)
 		if artist ~= nil then
-			return artist
+			return artist, true
 		end
 	end
 
 	for _, name in query.names do
 		for _, artist in api.search_artists(name, query.fresh) do
 			if artist_name_matches(artist, name) and not artist_conflicts(artist, query.musicbrainz_id) then
-				return artist
+				return artist, false
 			end
 		end
 	end
-	return nil
+	return nil, false
 end
 
 -- The artist's record for its cover. The stored id is taken as it is: the refresh that runs
 -- before every cover fetch is what replaces a wrong one.
 function matching.cover_artist(query: ArtistQuery): JsonObject?
-	return resolve_artist(query, false)
+	return (resolve_artist(query, false))
 end
 
 -- The artist's record for a refresh, which passes over a stored id whose record names another
--- MusicBrainz artist.
-function matching.refresh_artist(query: ArtistQuery): JsonObject?
+-- MusicBrainz artist, and whether an id the artist holds found it.
+function matching.refresh_artist(query: ArtistQuery): (JsonObject?, boolean)
 	return resolve_artist(query, true)
 end
 
