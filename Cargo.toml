@@ -90,7 +90,7 @@ symphonia-metadata = { git = "https://github.com/StayBlue/Symphonia", rev = "318
 symphonia-core = { git = "https://github.com/StayBlue/Symphonia", rev = "31805b321efdec01638c578e4d52e3718e7d0b4d" }
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
