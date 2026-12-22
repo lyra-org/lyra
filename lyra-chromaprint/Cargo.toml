@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 lyra-transcode = { path = "../lyra-transcode" }
 base64 = { workspace = true }
+realfft = "3.5.1"
 thiserror = { workspace = true }
 
 [dev-dependencies]
