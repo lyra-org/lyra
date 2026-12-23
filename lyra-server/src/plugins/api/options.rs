@@ -130,6 +130,7 @@ const HLS_FIELDS: &[&str] = &[
     "bitrate_bps",
     "sample_rate_hz",
     "channels",
+    "bit_depth",
     "prefer_vbr",
     "start_offset_ms",
 ];
@@ -229,6 +230,7 @@ pub(crate) fn hls_options(
         bitrate_bps: optional_u32(&table, "bitrate_bps", owner)?,
         sample_rate_hz: optional_u32(&table, "sample_rate_hz", owner)?,
         channels: optional_u32(&table, "channels", owner)?,
+        bit_depth: optional_u32(&table, "bit_depth", owner)?,
         prefer_vbr: args::optional_bool(&table, "prefer_vbr", owner)?,
         start_offset_ms: optional_u64(&table, "start_offset_ms", owner)?,
     })
@@ -440,19 +442,6 @@ fn serve_interface(name: &'static str) -> InterfaceDescriptor {
             "The format to deliver. Defaults to the first preferred codec's format, or else the source's. Not given with a preferred codec that names its format.",
         ),
     );
-    let after_channels = descriptor
-        .fields
-        .iter()
-        .position(|field| field.name == "channels")
-        .map_or(descriptor.fields.len(), |index| index + 1);
-    descriptor.fields.insert(
-        after_channels,
-        option_field(
-            "bit_depth",
-            Option::<u32>::luau_type(),
-            "The most bits per sample of lossless output: 16 or 24. A deeper source is re-encoded, in its own lossless codec when it would otherwise be sent as it is. Ignored for lossy output and when the source is no deeper.",
-        ),
-    );
     descriptor
 }
 
@@ -538,6 +527,11 @@ fn options_interface(
         plain_field("bitrate_bps", Option::<u32>::luau_type()),
         plain_field("sample_rate_hz", Option::<u32>::luau_type()),
         plain_field("channels", Option::<u32>::luau_type()),
+        option_field(
+            "bit_depth",
+            Option::<u32>::luau_type(),
+            "The most bits per sample of lossless output: 16 or 24. A deeper source is re-encoded, in its own lossless codec when it would otherwise be sent as it is. Ignored for lossy output and when the source is no deeper.",
+        ),
         plain_field("prefer_vbr", Option::<bool>::luau_type()),
         plain_field("start_offset_ms", Option::<u64>::luau_type()),
     ]);

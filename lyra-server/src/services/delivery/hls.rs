@@ -16,12 +16,12 @@ use super::{
     apply_request_start_offset,
     apply_transcode_policy,
     decision::{
+        EncoderSettings,
         RateControl,
         SourceAudioChoice,
         TranscodePolicy,
         choose_source_audio,
         delivered_sample_rate,
-        encoder_bitrate_kbps,
     },
     reject_unbound_options,
     source::hls_copy_fits,
@@ -44,6 +44,7 @@ pub(crate) struct HlsPlaylistOptions {
     pub(crate) bitrate_bps: Option<u32>,
     pub(crate) sample_rate_hz: Option<u32>,
     pub(crate) channels: Option<u32>,
+    pub(crate) bit_depth: Option<u32>,
     pub(crate) prefer_vbr: Option<bool>,
     pub(crate) start_offset_ms: Option<u64>,
 }
@@ -63,7 +64,7 @@ impl HlsPlaylistOptions {
             bitrate_bps: self.bitrate_bps,
             sample_rate_hz: self.sample_rate_hz,
             channels: self.channels,
-            bit_depth: None,
+            bit_depth: self.bit_depth,
             prefer_vbr: self.prefer_vbr,
         })?;
         let options = token.options.clone();
@@ -72,6 +73,7 @@ impl HlsPlaylistOptions {
             bitrate_bps: options.bitrate_bps,
             sample_rate_hz: options.sample_rate_hz,
             channels: options.channels,
+            bit_depth: options.bit_depth,
             prefer_vbr: options.prefer_vbr,
             start_offset_ms: self.start_offset_ms,
         })
@@ -97,6 +99,7 @@ pub(crate) async fn resolve_hls(
         bitrate_bps,
         sample_rate_hz,
         channels,
+        bit_depth,
         prefer_vbr,
         start_offset_ms,
     } = options;
@@ -112,7 +115,7 @@ pub(crate) async fn resolve_hls(
         bitrate_bps,
         sample_rate_hz,
         channels,
-        bit_depth: None,
+        bit_depth,
         prefer_vbr,
     };
     let output = resolve_hls_output(&source, &preferred_codecs, knobs).await?;
@@ -188,10 +191,6 @@ fn hls_output(
             "The source's audio can't be decoded, so it is only sent whole and HLS can't segment it",
         ));
     }
-    let knobs = TranscodeKnobs {
-        bit_depth: None,
-        ..knobs
-    };
     let bad_request = |err: HlsError| DeliveryError::bad_request(err.to_string());
     let converted = |profile: HlsCodecProfile| {
         let policy = apply_transcode_policy(knobs, profile.codec, source.into())?;
@@ -227,11 +226,8 @@ fn hls_output(
         SourceAudioChoice::Copy => {
             match first_encoded(preferred_codecs).filter(|profile| profile.codec != source_codec) {
                 Some(profile) => converted(profile),
-                None => Ok(HlsOutputConfig::new(
+                None => Ok(HlsOutputConfig::copy(
                     HlsCodecProfile::for_copy_source(source_codec).map_err(bad_request)?,
-                    None,
-                    None,
-                    None,
                 )),
             }
         }
@@ -262,7 +258,7 @@ pub(crate) struct HlsDeliveryDescription {
     pub(crate) vbr_quality: Option<u8>,
     pub(crate) sample_rate_hz: Option<u32>,
     pub(crate) channels: Option<u32>,
-    /// The bits per sample of lossless audio segmented as it is; absent otherwise.
+    /// The bits per sample of lossless audio; absent for lossy audio and when unknown.
     pub(crate) bit_depth: Option<u32>,
     pub(crate) source: SourceDescription,
 }
@@ -291,7 +287,7 @@ pub(crate) fn describe_hls_output(
             source: SourceDescription::from(format),
         }
     } else {
-        let (bitrate_bps, vbr_quality) = RateControl::described(output.rate_control);
+        let (bitrate_bps, vbr_quality) = RateControl::described(output.encoder.rate_control);
         HlsDeliveryDescription {
             transcode: true,
             segment_container,
@@ -300,11 +296,11 @@ pub(crate) fn describe_hls_output(
             vbr_quality,
             sample_rate_hz: delivered_sample_rate(
                 profile.codec,
-                output.sample_rate_hz,
+                output.encoder.sample_rate_hz,
                 format.sample_rate_hz,
             ),
-            channels: output.channels.or(format.channel_count),
-            bit_depth: None,
+            channels: output.encoder.channels.or(format.channel_count),
+            bit_depth: output.encoder.bit_depth,
             source: SourceDescription::from(format),
         }
     };
@@ -313,26 +309,10 @@ pub(crate) fn describe_hls_output(
 
 /// The output encoding with `profile` under `policy`.
 fn encoded(profile: HlsCodecProfile, policy: &TranscodePolicy) -> HlsOutputConfig {
-    HlsOutputConfig::new(
+    HlsOutputConfig {
         profile,
-        hls_rate_control(profile, policy),
-        policy.sample_rate_hz,
-        policy.channels,
-    )
-}
-
-/// The rate control of an encode with `profile` under `policy`. The encoder-side bitrate, not the
-/// constraining cap: a cap dropped for asking at or above the source still targets the source
-/// rather than the codec's default.
-fn hls_rate_control(profile: HlsCodecProfile, policy: &TranscodePolicy) -> Option<RateControl> {
-    (!profile.is_copy && !profile.codec.is_lossless()).then(|| {
-        RateControl::resolve(
-            profile.codec,
-            encoder_bitrate_kbps(profile.codec, policy.encoder_bitrate_bps),
-            policy.encoder_channels.or(policy.channels),
-            policy.prefer_vbr,
-        )
-    })
+        encoder: EncoderSettings::resolve(profile.codec, policy),
+    }
 }
 
 #[cfg(test)]
@@ -364,19 +344,15 @@ mod tests {
         .expect("policy");
         assert_eq!(policy.bitrate_bps, None);
         assert_eq!(
-            hls_rate_control(profile, &policy),
+            encoded(profile, &policy).encoder.rate_control,
             Some(RateControl::TargetBitrate { bitrate_kbps: 96 }),
         );
-
-        // A stream-copy profile still carries no bitrate.
-        let copy = HlsCodecProfile::for_copy_source(AudioCodec::Aac).expect("copy");
-        assert_eq!(hls_rate_control(copy, &policy), None);
 
         // With no cap at all the default still applies.
         let policy = apply_transcode_policy(TranscodeKnobs::default(), profile.codec, source)
             .expect("policy");
         assert_eq!(
-            hls_rate_control(profile, &policy),
+            encoded(profile, &policy).encoder.rate_control,
             Some(RateControl::TargetBitrate {
                 bitrate_kbps: default_lossy_bitrate_kbps(AudioCodec::Aac)
             }),
@@ -420,7 +396,7 @@ mod tests {
 
     /// The bitrate `output` targets, when it targets one.
     fn kbps(output: &HlsOutputConfig) -> Option<u32> {
-        match output.rate_control? {
+        match output.encoder.rate_control? {
             RateControl::TargetBitrate { bitrate_kbps } | RateControl::Abr { bitrate_kbps } => {
                 Some(bitrate_kbps)
             }
@@ -510,11 +486,11 @@ mod tests {
         };
         let next = output_with(&source(AudioCodec::Mp3, Some(1_000)), "mp3,aac", downmix);
         assert_eq!(next.profile.codec, AudioCodec::Aac);
-        assert_eq!(next.channels, Some(1));
+        assert_eq!(next.encoder.channels, Some(1));
 
         let named = output_with(&source(AudioCodec::Mp3, Some(1_000)), "mp3", downmix);
         assert_eq!(named.profile.codec, AudioCodec::Mp3);
-        assert_eq!(named.channels, Some(1));
+        assert_eq!(named.encoder.channels, Some(1));
 
         let err = hls_output(
             &source(AudioCodec::Mp3, Some(1_000)),
@@ -559,21 +535,43 @@ mod tests {
             },
         );
         assert!(unchanged_rate.profile.is_copy);
+    }
 
-        let mut deep = source(AudioCodec::Flac, None);
-        deep.format.bit_depth = Some(24);
-        let capped_depth = output_with(
-            &deep,
-            "copy",
-            TranscodeKnobs {
-                bit_depth: Some(16),
-                ..TranscodeKnobs::default()
-            },
+    #[test]
+    fn hls_caps_the_bit_depth_of_lossless_output() {
+        let to_16 = TranscodeKnobs {
+            bit_depth: Some(16),
+            ..TranscodeKnobs::default()
+        };
+        let flac = |bit_depth| {
+            let mut flac = source(AudioCodec::Flac, None);
+            flac.format.bit_depth = bit_depth;
+            flac
+        };
+
+        for codec in ["copy", "flac", "flac,aac"] {
+            // A source of unknown depth may be deeper than the cap.
+            for bit_depth in [Some(24), None] {
+                let capped = output_with(&flac(bit_depth), codec, to_16);
+                assert!(!capped.profile.is_copy, "{codec} {bit_depth:?}");
+                assert_eq!(capped.profile.codec, AudioCodec::Flac, "{codec}");
+                assert_eq!(capped.encoder.bit_depth, Some(16), "{codec} {bit_depth:?}");
+            }
+            let within = output_with(&flac(Some(16)), codec, to_16);
+            assert!(within.profile.is_copy, "{codec}");
+        }
+
+        let lossy = output_with(&flac(Some(24)), "aac", to_16);
+        assert_eq!(lossy, output(&flac(Some(24)), "aac"));
+        assert_eq!(lossy.encoder.bit_depth, None);
+
+        // Each depth is a job of its own.
+        let encoded = |knobs| output_with(&flac(Some(24)), "alac", knobs);
+        assert_eq!(
+            encoded(TranscodeKnobs::default()).encoder.bit_depth,
+            Some(24)
         );
-        assert!(
-            capped_depth.profile.is_copy,
-            "HLS ignores bit_depth, so minting with one decides as the playlist does"
-        );
+        assert_ne!(encoded(to_16), encoded(TranscodeKnobs::default()));
     }
 
     #[test]
@@ -597,13 +595,13 @@ mod tests {
         mono.format.channel_count = Some(1);
         mono.format.bitrate_bps = Some(96_000);
         let config = output_with(&mono, "copy", vbr);
-        assert_eq!(config.channels, None);
-        assert_eq!(config.rate_control, Some(RateControl::Quality(75)));
+        assert_eq!(config.encoder.channels, None);
+        assert_eq!(config.encoder.rate_control, Some(RateControl::Quality(75)));
 
         let mut stereo = source(AudioCodec::Mp3, Some(1_000));
         stereo.format.bitrate_bps = Some(96_000);
         assert_eq!(
-            output_with(&stereo, "copy", vbr).rate_control,
+            output_with(&stereo, "copy", vbr).encoder.rate_control,
             Some(RateControl::Abr { bitrate_kbps: 96 })
         );
     }
@@ -669,7 +667,7 @@ mod tests {
         assert_eq!(next.profile.codec, AudioCodec::Mp3);
         let named = output_with(&he_aac_source(None, 48_000), "he_aac", downmix);
         assert_eq!(named.profile.codec, AudioCodec::HeAac);
-        assert_eq!(named.channels, Some(1));
+        assert_eq!(named.encoder.channels, Some(1));
     }
 
     #[test]
@@ -687,7 +685,7 @@ mod tests {
             },
         );
         assert_eq!(
-            vbr.rate_control,
+            vbr.encoder.rate_control,
             Some(RateControl::Abr { bitrate_kbps: 64 })
         );
     }
@@ -705,7 +703,7 @@ mod tests {
             let mut mp3 = source(AudioCodec::Mp3, Some(1_000));
             mp3.format.bitrate_bps = Some(bitrate_bps);
             assert_eq!(
-                output_with(&mp3, "copy", vbr).rate_control,
+                output_with(&mp3, "copy", vbr).encoder.rate_control,
                 Some(rate_control),
                 "{bitrate_bps}"
             );

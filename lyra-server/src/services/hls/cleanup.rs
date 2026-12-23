@@ -424,18 +424,11 @@ pub(crate) async fn ensure_hls_cleanup_worker_started() {
 
 #[cfg(test)]
 mod tests {
-    use super::super::codec::{
-        HlsCodecProfile,
-        HlsOutputConfig,
-    };
     use super::super::state::{
         HLS_SESSIONS,
-        HlsJobKey,
         test_helpers::*,
     };
     use super::*;
-    use crate::services::delivery::decision::RateControl;
-    use lyra_transcode::AudioCodec;
     use std::time::{
         Duration,
         Instant,
@@ -445,44 +438,9 @@ mod tests {
 
     #[test]
     fn pick_jobs_to_evict_for_budget_prefers_oldest_inactive_jobs() {
-        let profile = HlsCodecProfile::from_requested(Some(AudioCodec::Aac)).expect("aac profile");
-
-        let oldest_key = HlsJobKey::new(
-            "track-pub-1".to_string(),
-            crate::services::playback_sources::SourceVersion::fixed("source-pub-1001"),
-            None,
-            None,
-            HlsOutputConfig::new(
-                profile,
-                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
-                None,
-                None,
-            ),
-        );
-        let middle_key = HlsJobKey::new(
-            "track-pub-2".to_string(),
-            crate::services::playback_sources::SourceVersion::fixed("source-pub-1002"),
-            None,
-            None,
-            HlsOutputConfig::new(
-                profile,
-                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
-                None,
-                None,
-            ),
-        );
-        let newest_key = HlsJobKey::new(
-            "track-pub-3".to_string(),
-            crate::services::playback_sources::SourceVersion::fixed("source-pub-1003"),
-            None,
-            None,
-            HlsOutputConfig::new(
-                profile,
-                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
-                None,
-                None,
-            ),
-        );
+        let oldest_key = aac_job_key("track-pub-1", "source-pub-1001");
+        let middle_key = aac_job_key("track-pub-2", "source-pub-1002");
+        let newest_key = aac_job_key("track-pub-3", "source-pub-1003");
 
         let now = Instant::now();
         let selected = pick_jobs_to_evict_for_budget(
@@ -528,19 +486,7 @@ mod tests {
             .await
             .expect("test dir created");
 
-        let profile = HlsCodecProfile::from_requested(Some(AudioCodec::Aac)).expect("aac profile");
-        let job_key = HlsJobKey::new(
-            track_public_id.clone(),
-            crate::services::playback_sources::SourceVersion::fixed("source-pub-3331"),
-            None,
-            None,
-            HlsOutputConfig::new(
-                profile,
-                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
-                None,
-                None,
-            ),
-        );
+        let job_key = aac_job_key(&track_public_id, "source-pub-3331");
         let mut job = build_test_job(test_dir.clone());
         job.session_ids.insert(session_id.clone());
         {
@@ -593,14 +539,7 @@ mod tests {
         tokio::fs::write(test_dir.join("segment-00000.ts"), vec![0u8; 64])
             .await
             .expect("segment written");
-        let profile = HlsCodecProfile::from_requested(Some(AudioCodec::Aac)).expect("aac profile");
-        let job_key = HlsJobKey::new(
-            "track-pub-334".to_string(),
-            crate::services::playback_sources::SourceVersion::fixed("source-pub-3341"),
-            None,
-            None,
-            HlsOutputConfig::new(profile, None, None, None),
-        );
+        let job_key = aac_job_key("track-pub-334", "source-pub-3341");
         let mut job = build_test_job(test_dir.clone());
         job.session_ids.insert("waiting-session".to_string());
         HLS_JOBS.write().await.insert(job_key.clone(), job);
@@ -656,31 +595,8 @@ mod tests {
             .await
             .expect("newer file written");
 
-        let profile = HlsCodecProfile::from_requested(Some(AudioCodec::Aac)).expect("aac profile");
-        let older_key = HlsJobKey::new(
-            "track-pub-901".to_string(),
-            crate::services::playback_sources::SourceVersion::fixed("source-pub-9011"),
-            None,
-            None,
-            HlsOutputConfig::new(
-                profile,
-                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
-                None,
-                None,
-            ),
-        );
-        let newer_key = HlsJobKey::new(
-            "track-pub-902".to_string(),
-            crate::services::playback_sources::SourceVersion::fixed("source-pub-9021"),
-            None,
-            None,
-            HlsOutputConfig::new(
-                profile,
-                Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
-                None,
-                None,
-            ),
-        );
+        let older_key = aac_job_key("track-pub-901", "source-pub-9011");
+        let newer_key = aac_job_key("track-pub-902", "source-pub-9021");
 
         let mut older_job = build_test_job(older_dir.clone());
         older_job.idle_since = Some(Instant::now() - Duration::from_secs(50));

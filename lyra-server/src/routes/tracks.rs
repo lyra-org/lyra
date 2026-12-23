@@ -569,7 +569,6 @@ fn hls_delivery_options(query: &PlaybackUrlQuery) -> DeliveryOptions {
         format: None,
         codec: non_empty(query.hls_codec.as_ref()),
         copy_profiles: None,
-        bit_depth: None,
         ..file_delivery_options(query)
     }
 }
@@ -855,7 +854,7 @@ struct PlaybackUrlQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
-            description = "Bit depth cap for lossless output of `stream_url` and `download_url`: 16 or 24. A deeper source is re-encoded, in its own lossless codec where its audio would otherwise be kept, in its file or copied into another container; ignored for lossy output and when the source is no deeper. `hls_url` ignores it."
+            description = "Bit depth cap for lossless output: 16 or 24. A deeper source is re-encoded, in its own lossless codec where its audio would otherwise be kept, in its file, copied into another container or segmented as it is; ignored for lossy output and when the source is no deeper."
         )
     )]
     bit_depth: Option<u32>,

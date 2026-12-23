@@ -1926,6 +1926,7 @@ pub(crate) mod tests {
                     bitrate_bps: None,
                     sample_rate_hz: None,
                     channels: None,
+                    bit_depth: None,
                     prefer_vbr: None,
                     start_offset_ms: None,
                 },
@@ -2709,17 +2710,37 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn playback_url_describes_what_its_hls_url_delivers() -> anyhow::Result<()> {
+    /// The rendition the playlist at the `hls_url` of `urls` resolves.
+    async fn minted_hls_rendition(
+        urls: &serde_json::Value,
+        track_id: &str,
+    ) -> anyhow::Result<crate::services::delivery::HlsRendition> {
         use crate::services::{
             auth::media_tokens::validate_media_token,
             delivery::{
                 HlsPlaylistOptions,
                 TrackAccess,
-                describe_hls_output,
                 resolve_hls,
             },
         };
+
+        let token = urls["hls_url"]
+            .as_str()
+            .and_then(|url| url.split_once("?media_token="))
+            .map(|(_, token)| token)
+            .ok_or_else(|| anyhow::anyhow!("hls_url has no token"))?;
+        let access = TrackAccess::MediaToken(Box::new(validate_media_token(
+            token,
+            TrackPurpose::HlsPlaylist,
+            track_id,
+        )?));
+        let options = HlsPlaylistOptions::default().bound_to(&access)?;
+        Ok(resolve_hls(track_id, &access, options).await?)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playback_url_describes_what_its_hls_url_delivers() -> anyhow::Result<()> {
+        use crate::services::delivery::describe_hls_output;
 
         let _guard = runtime_test_lock().await;
         let test_dir = initialize_test_runtime().await?;
@@ -2777,20 +2798,7 @@ pub(crate) mod tests {
                 .and_then(|url| url.split_once('?'))
                 .map(|(_, query)| query.to_string())
                 .ok_or_else(|| anyhow::anyhow!("hls_url has no query"))?;
-            let token = query
-                .strip_prefix("media_token=")
-                .ok_or_else(|| anyhow::anyhow!("hls_url has no token"))?;
-            let access = TrackAccess::MediaToken(Box::new(validate_media_token(
-                token,
-                TrackPurpose::HlsPlaylist,
-                &track_id,
-            )?));
-            let rendition = resolve_hls(
-                &track_id,
-                &access,
-                HlsPlaylistOptions::default().bound_to(&access)?,
-            )
-            .await?;
+            let rendition = minted_hls_rendition(&urls, &track_id).await?;
             assert_eq!(
                 described,
                 &serde_json::to_value(describe_hls_output(&rendition.output, &rendition.source)?)?,
@@ -2819,15 +2827,6 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn playback_url_and_playlist_reencode_flac_and_alac_of_long_packets() -> anyhow::Result<()>
     {
-        use crate::services::{
-            auth::media_tokens::validate_media_token,
-            delivery::{
-                HlsPlaylistOptions,
-                TrackAccess,
-                resolve_hls,
-            },
-        };
-
         let _guard = runtime_test_lock().await;
         for (name, codec) in [("flac-long-blocks.flac", "flac"), ("alac-8k.m4a", "alac")] {
             let test_dir = initialize_test_runtime().await?;
@@ -2844,26 +2843,62 @@ pub(crate) mod tests {
             assert_eq!(described["transcode"], true, "{name}");
             assert_eq!(described["codec"], codec, "{name}");
 
-            let token = urls["hls_url"]
-                .as_str()
-                .and_then(|url| url.split_once("?media_token="))
-                .map(|(_, token)| token.to_string())
-                .ok_or_else(|| anyhow::anyhow!("hls_url has no token"))?;
-            let access = TrackAccess::MediaToken(Box::new(validate_media_token(
-                &token,
-                TrackPurpose::HlsPlaylist,
-                &track_id,
-            )?));
-            let rendition = resolve_hls(
-                &track_id,
-                &access,
-                HlsPlaylistOptions::default().bound_to(&access)?,
-            )
-            .await?;
+            let rendition = minted_hls_rendition(&urls, &track_id).await?;
             assert!(!rendition.output.profile.is_copy, "{name}");
             assert_eq!(rendition.output.profile.codec.as_str(), codec, "{name}");
             let _ = std::fs::remove_dir_all(test_dir);
         }
+        Ok(())
+    }
+
+    /// A bit depth cap decides an `hls_url` as it decides the playlist it leads to, and the
+    /// token fixes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playback_url_and_playlist_cap_the_bit_depth_alike() -> anyhow::Result<()> {
+        use crate::services::delivery::describe_hls_output;
+        use lofty::{
+            config::WriteOptions,
+            prelude::*,
+        };
+
+        let _guard = runtime_test_lock().await;
+        let test_dir = initialize_test_runtime().await?;
+        let path = test_dir.join("flac-24-96k.flac");
+        std::fs::copy(
+            crate::services::transcoding::testing::assets().join("flac-24-96k.flac"),
+            &path,
+        )?;
+        let mut comments = lofty::ogg::tag::VorbisComments::new();
+        comments.set_title("Deep".to_string());
+        comments.set_artist("Artist".to_string());
+        comments.set_album("Album".to_string());
+        comments.save_to_path(&path, WriteOptions::default())?;
+        let track_id = prepare_track_from(&test_dir, path.clone(), path).await?;
+        let headers = create_user_with_permissions("depth-capping-listener", vec![]).await?;
+
+        for (options, transcode, bit_depth) in [
+            ("hls_codec=copy", false, 24),
+            ("hls_codec=copy&bit_depth=16", true, 16),
+        ] {
+            let urls = playback_urls(&track_id, &headers, options).await?;
+            let described = &urls["hls_delivery"];
+            assert_eq!(described["transcode"], transcode, "{options}");
+            assert_eq!(described["codec"], "flac", "{options}");
+            assert_eq!(described["bit_depth"], bit_depth, "{options}");
+
+            let rendition = minted_hls_rendition(&urls, &track_id).await?;
+            assert_eq!(
+                described,
+                &serde_json::to_value(describe_hls_output(&rendition.output, &rendition.source)?)?,
+                "{options}: the playlist resolves what was described"
+            );
+            let url = urls["hls_url"].as_str().unwrap_or_default();
+            let path = url.trim_start_matches("/api/stream");
+            let (status, _, _) = send(Method::GET, format!("{path}&bit_depth=24")).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{options}");
+        }
+
+        let _ = std::fs::remove_dir_all(test_dir);
         Ok(())
     }
 
@@ -3040,6 +3075,7 @@ pub(crate) mod tests {
             bitrate_bps: None,
             sample_rate_hz: None,
             channels: None,
+            bit_depth: None,
             prefer_vbr: None,
             start_offset_ms: None,
         }
@@ -3240,6 +3276,7 @@ pub(crate) mod tests {
                 bitrate_bps: None,
                 sample_rate_hz: None,
                 channels: None,
+                bit_depth: None,
                 prefer_vbr: None,
                 start_offset_ms: None,
             },

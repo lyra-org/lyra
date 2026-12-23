@@ -756,6 +756,37 @@ async fn flac_segments_in_fragmented_mp4_decode_as_the_track() -> anyhow::Result
     check_rendition(LONG, FLAC).await
 }
 
+/// Renditions of one 24-bit source that differ only in their depth cap are encoded apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn lossless_segments_keep_the_source_depth_or_its_cap() -> anyhow::Result<()> {
+    let track = whole("flac-24-96k.flac");
+    let library = Library::of(&[track]).await?;
+    let checked = async {
+        for (codec, bit_depth, bits, fidelity) in [
+            ("alac", None, 24, Fidelity::Exact(24)),
+            ("alac", Some(16), 16, Fidelity::Rounded(16)),
+            ("flac", Some(16), 16, Fidelity::Rounded(16)),
+        ] {
+            let options = HlsPlaylistOptions {
+                bit_depth,
+                ..in_codec(codec)
+            };
+            let rendition = library.rendition_of(library.id(track), options).await?;
+            let delivered = library.delivered(
+                format!("{codec} capped to {bit_depth:?}"),
+                rendition.media_type(),
+                rendition.joined(rendition.init().await?),
+            );
+            delivered.assert_bits(bits);
+            delivered.assert_audio(track, Length::Exact, fidelity);
+        }
+        Ok(())
+    }
+    .await;
+    reset_hls_state_for_test().await;
+    checked
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn segments_of_an_ape_decode_as_the_track() -> anyhow::Result<()> {
     check_rendition(whole("ape-long.ape"), FLAC).await

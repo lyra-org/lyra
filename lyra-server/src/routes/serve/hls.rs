@@ -104,6 +104,13 @@ struct HlsQuery {
     #[cfg_attr(
         feature = "docgen",
         schemars(
+            description = "Bit depth cap for lossless output: 16 or 24. A deeper source is re-encoded, in its own lossless codec where its audio would otherwise be segmented as it is; ignored for lossy output and when the source is no deeper."
+        )
+    )]
+    bit_depth: Option<u32>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
             description = "Prefer VBR for lossy HLS transcodes when the selected encoder supports it."
         )
     )]
@@ -225,6 +232,7 @@ async fn get_hls_playlist(
         bitrate_bps: query.bitrate_bps,
         sample_rate_hz: query.sample_rate_hz,
         channels: query.channels,
+        bit_depth: query.bit_depth,
         prefer_vbr: query.prefer_vbr,
         start_offset_ms: query.start_offset_ms,
     }
@@ -284,9 +292,10 @@ pub(crate) async fn serve_hls_playlist_for_track(
         %session_id,
         codec = ?profile.codec,
         copy = profile.is_copy,
-        rate_control = ?output.rate_control,
-        sample_rate_hz = output.sample_rate_hz,
-        channels = output.channels,
+        rate_control = ?output.encoder.rate_control,
+        sample_rate_hz = output.encoder.sample_rate_hz,
+        channels = output.encoder.channels,
+        bit_depth = output.encoder.bit_depth,
         duration_ms,
         playlist_segment_count,
         startup_latency_ms,
@@ -472,6 +481,7 @@ pub(crate) fn hls_openapi_routes() -> aide::axum::ApiRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::delivery::decision::EncoderSettings;
     use crate::services::hls::{
         codec::{
             HLS_SEGMENT_TIME_SECONDS,
@@ -621,7 +631,10 @@ mod tests {
             crate::services::playback_sources::SourceVersion::fixed("source-pub-9993"),
             None,
             None,
-            HlsOutputConfig::new(profile, None, None, None),
+            HlsOutputConfig {
+                profile,
+                encoder: EncoderSettings::default(),
+            },
         )
     }
 

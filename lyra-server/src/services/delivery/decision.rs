@@ -918,7 +918,7 @@ impl RateControl {
 
 /// Encoder settings as they are actually handed to the encoder, after the lossy
 /// rate-control defaults and the VBR gate have been applied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) struct EncoderSettings {
     /// `None` when the codec carries no rate control (copy or lossless).
     pub(crate) rate_control: Option<RateControl>,
@@ -930,7 +930,7 @@ pub(crate) struct EncoderSettings {
 }
 
 impl EncoderSettings {
-    fn resolve(codec: AudioCodec, policy: &TranscodePolicy) -> Self {
+    pub(super) fn resolve(codec: AudioCodec, policy: &TranscodePolicy) -> Self {
         let rate_controlled = !matches!(codec, AudioCodec::Copy) && !codec.is_lossless();
         let rate_control = rate_controlled.then(|| {
             RateControl::resolve(
@@ -949,6 +949,23 @@ impl EncoderSettings {
                 .encoder_bit_depth
                 .and_then(|bits| codec.encoded_bit_depth(bits)),
         }
+    }
+
+    /// `output` encoding with these settings.
+    pub(crate) fn apply(self, mut output: Output) -> Output {
+        if let Some(rate_control) = self.rate_control {
+            output = rate_control.apply(output);
+        }
+        if let Some(hz) = self.sample_rate_hz {
+            output = output.sample_rate_hz(hz);
+        }
+        if let Some(ch) = self.channels {
+            output = output.channels(ch);
+        }
+        if let Some(bits) = self.bit_depth {
+            output = output.bit_depth(bits);
+        }
+        output
     }
 }
 
@@ -1014,19 +1031,7 @@ impl DeliveryDecision {
         if let FileFormat::Written(format) = self.output_format {
             output = output.audio_format(format);
         }
-        if let Some(rate_control) = self.encoder.rate_control {
-            output = rate_control.apply(output);
-        }
-        if let Some(hz) = self.encoder.sample_rate_hz {
-            output = output.sample_rate_hz(hz);
-        }
-        if let Some(ch) = self.encoder.channels {
-            output = output.channels(ch);
-        }
-        if let Some(bits) = self.encoder.bit_depth {
-            output = output.bit_depth(bits);
-        }
-        output
+        self.encoder.apply(output)
     }
 }
 
@@ -1198,7 +1203,7 @@ fn own_encode(
 
 /// The kilobits per second a `codec` encoder targets for `bitrate_bps`, rounded up, or the
 /// codec's default without one.
-pub(crate) fn encoder_bitrate_kbps(codec: AudioCodec, bitrate_bps: Option<u32>) -> u32 {
+fn encoder_bitrate_kbps(codec: AudioCodec, bitrate_bps: Option<u32>) -> u32 {
     bitrate_bps
         .map(|bps| bps.saturating_add(999) / 1000)
         .filter(|kbps| *kbps > 0)

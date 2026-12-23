@@ -30,8 +30,8 @@ refuses("stream metadata", "unknown field 'metadata'", function()
 	return api.response.stream_track("track", { metadata = "track" } :: any)
 end)
 
-local hls = api.response.hls_playlist("track", { preferred_codecs = { "opus" }, channels = 2 })
-assert(hls.kind == "hls_playlist" and hls.options.preferred_codecs[1] == "opus")
+local hls = api.response.hls_playlist("track", { preferred_codecs = { "opus" }, channels = 2, bit_depth = 16 })
+assert(hls.kind == "hls_playlist" and hls.options.preferred_codecs[1] == "opus" and hls.options.bit_depth == 16)
 
 local in_format = api.response.stream_track("track", { preferred_codecs = { "copy", "m4a/opus" } })
 assert(in_format.options.preferred_codecs[2] == "m4a/opus", "a codec in a format")

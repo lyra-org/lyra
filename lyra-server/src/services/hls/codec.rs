@@ -14,7 +14,7 @@ use std::path::Path as FsPath;
 use super::HlsError;
 use crate::services::delivery::{
     ValidatedTrackSource,
-    decision::RateControl,
+    decision::EncoderSettings,
 };
 
 pub(crate) const HLS_SEGMENT_TIME_SECONDS: u32 = 6;
@@ -47,24 +47,16 @@ pub(crate) struct HlsCodecProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct HlsOutputConfig {
     pub(crate) profile: HlsCodecProfile,
-    /// `None` for a copy and for lossless codecs.
-    pub(crate) rate_control: Option<RateControl>,
-    pub(crate) sample_rate_hz: Option<u32>,
-    pub(crate) channels: Option<u32>,
+    /// What the encoder is given; nothing for a copy.
+    pub(crate) encoder: EncoderSettings,
 }
 
 impl HlsOutputConfig {
-    pub(crate) fn new(
-        profile: HlsCodecProfile,
-        rate_control: Option<RateControl>,
-        sample_rate_hz: Option<u32>,
-        channels: Option<u32>,
-    ) -> Self {
+    /// The output of a copy with `profile`, one of [`HlsCodecProfile::for_copy_source`].
+    pub(crate) fn copy(profile: HlsCodecProfile) -> Self {
         Self {
             profile,
-            rate_control,
-            sample_rate_hz,
-            channels,
+            encoder: EncoderSettings::default(),
         }
     }
 }
@@ -161,24 +153,9 @@ pub(crate) fn build_hls_output(dir: &FsPath, config: HlsOutputConfig) -> Output 
     } else {
         config.profile.codec
     };
-    let mut output =
-        Output::hls(dir, config.profile.segment_type, HLS_SEGMENT_TIME_SECONDS).codec(output_codec);
-
-    if !config.profile.is_copy
-        && let Some(rate_control) = config.rate_control
-    {
-        output = rate_control.apply(output);
-    }
-
-    if let Some(sample_rate_hz) = config.sample_rate_hz {
-        output = output.sample_rate_hz(sample_rate_hz);
-    }
-
-    if let Some(channels) = config.channels {
-        output = output.channels(channels);
-    }
-
-    output
+    config.encoder.apply(
+        Output::hls(dir, config.profile.segment_type, HLS_SEGMENT_TIME_SECONDS).codec(output_codec),
+    )
 }
 
 /// The segments of an HLS rendition of `source` encoded as `config` asks, as its playlist lists
@@ -214,6 +191,7 @@ pub(crate) fn hls_media_content_type(segment_path: &FsPath) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::delivery::decision::RateControl;
     use lyra_transcode::AudioCodec;
 
     #[test]
@@ -271,12 +249,13 @@ mod tests {
             let profile = HlsCodecProfile::from_requested(Some(codec)).expect("hls profile");
             let output = build_hls_output(
                 dir.path(),
-                HlsOutputConfig::new(
+                HlsOutputConfig {
                     profile,
-                    Some(RateControl::TargetBitrate { bitrate_kbps: 128 }),
-                    None,
-                    None,
-                ),
+                    encoder: EncoderSettings {
+                        rate_control: Some(RateControl::TargetBitrate { bitrate_kbps: 128 }),
+                        ..EncoderSettings::default()
+                    },
+                },
             );
             lyra_transcode::Transcode::new(input, output)
                 .start()
@@ -325,12 +304,15 @@ mod tests {
             HlsCodecProfile::from_requested_codecs(&[AudioCodec::Aac]).expect("aac profile");
         let output = build_hls_output(
             std::path::Path::new("hls"),
-            HlsOutputConfig::new(
+            HlsOutputConfig {
                 profile,
-                Some(RateControl::TargetBitrate { bitrate_kbps: 96 }),
-                Some(44_100),
-                Some(2),
-            ),
+                encoder: EncoderSettings {
+                    rate_control: Some(RateControl::TargetBitrate { bitrate_kbps: 96 }),
+                    sample_rate_hz: Some(44_100),
+                    channels: Some(2),
+                    ..EncoderSettings::default()
+                },
+            },
         );
 
         assert_eq!(output.configured_audio_bitrate_kbps(), Some(96));
@@ -360,12 +342,14 @@ mod tests {
             HlsCodecProfile::from_requested_codecs(&[AudioCodec::Aac]).expect("aac profile");
         let output = build_hls_output(
             std::path::Path::new("hls"),
-            HlsOutputConfig::new(
+            HlsOutputConfig {
                 profile,
-                Some(RateControl::resolve(AudioCodec::Aac, 128, Some(2), true)),
-                None,
-                Some(2),
-            ),
+                encoder: EncoderSettings {
+                    rate_control: Some(RateControl::resolve(AudioCodec::Aac, 128, Some(2), true)),
+                    channels: Some(2),
+                    ..EncoderSettings::default()
+                },
+            },
         );
 
         assert_eq!(output.configured_audio_quality(), Some(50));

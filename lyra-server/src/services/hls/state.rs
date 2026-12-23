@@ -721,6 +721,10 @@ pub(crate) async fn detach_stale_hls_sessions(now: Instant, ttl: Duration) {
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use super::*;
+    use crate::services::delivery::decision::{
+        EncoderSettings,
+        RateControl,
+    };
     use std::{
         path::PathBuf,
         time::{
@@ -835,16 +839,13 @@ pub(crate) mod test_helpers {
             crate::services::playback_sources::SourceVersion::fixed(source_public_id),
             None,
             None,
-            HlsOutputConfig::new(
+            HlsOutputConfig {
                 profile,
-                Some(
-                    crate::services::delivery::decision::RateControl::TargetBitrate {
-                        bitrate_kbps: 192,
-                    },
-                ),
-                None,
-                None,
-            ),
+                encoder: EncoderSettings {
+                    rate_control: Some(RateControl::TargetBitrate { bitrate_kbps: 192 }),
+                    ..EncoderSettings::default()
+                },
+            },
         )
     }
 
