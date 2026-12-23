@@ -235,7 +235,7 @@ function module.handle_universal_route(ctx: ApiContext): ApiResponse
 	local raw_max_bitrate = requests.parse_query_string(query, { "MaxStreamingBitrate", "maxStreamingBitrate" }, nil)
 	local raw_audio_bitrate =
 		requests.parse_query_string(query, { "audioBitRate", "AudioBitRate", "AudioBitrate" }, nil)
-	local raw_sample_rate = requests.parse_query_string(query, { "audioSampleRate", "AudioSampleRate" }, nil)
+	local raw_sample_rate = requests.parse_query_string(query, { "maxAudioSampleRate", "MaxAudioSampleRate" }, nil)
 	local raw_bit_depth = requests.parse_query_string(query, { "maxAudioBitDepth", "MaxAudioBitDepth" }, nil)
 	local raw_channels = requests.parse_query_string(query, { "maxAudioChannels", "MaxAudioChannels" }, nil)
 	local raw_auto_copy = requests.parse_query_string(query, { "enableAutoStreamCopy", "EnableAutoStreamCopy" }, nil)
@@ -261,7 +261,7 @@ function module.handle_universal_route(ctx: ApiContext): ApiResponse
 
 	local sample_rate_hz, sample_rate_err = extract_integer_param(raw_sample_rate)
 	if sample_rate_err then
-		return responses.bad_request(`audioSampleRate {sample_rate_err}`)
+		return responses.bad_request(`maxAudioSampleRate {sample_rate_err}`)
 	end
 	local bit_depth, bit_depth_err = extract_integer_param(raw_bit_depth)
 	if bit_depth_err then

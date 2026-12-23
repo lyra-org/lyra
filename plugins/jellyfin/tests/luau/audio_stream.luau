@@ -66,6 +66,16 @@ end
 assert(universal_direct({ container = "ogg", maxStreamingBitrate = "50000000" }), "the client plays ogg")
 assert(not universal_direct({ container = "mp3", maxStreamingBitrate = "50000000" }), "the client plays mp3")
 
+-- `maxAudioSampleRate` limits direct play and the encode in its place.
+assert(universal_direct({ container = "ogg", maxAudioSampleRate = "48000" }), "within the sample rate")
+local resampled = request(
+	audio.handle_universal_route,
+	ids.song,
+	fixture.api_keys.desk,
+	{ container = "ogg", maxAudioSampleRate = "44100" }
+)
+assert(resampled.options and resampled.options.sample_rate_hz == 44100, "over the sample rate")
+
 -- Only the maximum streaming bitrate, or upstream's 8 Mbps default, limits direct play. The
 -- fixture's file runs at 3 kbps.
 assert(universal_direct({ container = "ogg", audioBitRate = "1000", maxStreamingBitrate = "3000" }), "audio bitrate")
