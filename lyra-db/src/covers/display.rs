@@ -853,26 +853,38 @@ pub fn playlist_cover_sources(
     let Some(playlist) = playlists::get_by_id(db, playlist_db_id)? else {
         return Ok(Vec::new());
     };
+    let track_db_ids = playlists::get_tracks(db, playlist_db_id)?
+        .into_iter()
+        .map(|entry| entry.track_db_id)
+        .collect::<Vec<_>>();
+    covered_releases(db, &playlist.id, &track_db_ids)
+}
+
+/// The releases holding any of the tracks that currently have a cover, scored for the playlist
+/// and ordered as [`playlist_cover_sources`] orders them.
+fn covered_releases(
+    db: &impl DbAccess,
+    playlist_public_id: &str,
+    track_db_ids: &[DbId],
+) -> anyhow::Result<Vec<(u64, DbId)>> {
     let mut sources = Vec::new();
     let mut seen = HashSet::new();
-    for entry in playlists::get_tracks(db, playlist_db_id)? {
-        for release in releases::get_by_track(db, entry.track_db_id)? {
-            let Some(release_db_id) = release.db_id.clone().map(DbId::from) else {
-                continue;
-            };
-            if !seen.insert(release_db_id) {
-                continue;
-            }
-            if super::get(db, release_db_id)?.is_none() {
-                continue;
-            }
-            let random_score = deterministic_random_score(
-                DisplayCoverTargetKind::Playlist,
-                &playlist.id,
-                &release.id,
-            );
-            sources.push((random_score, release.id, release_db_id));
+    for release in releases::get_by_tracks(db, track_db_ids)?
+        .into_values()
+        .flatten()
+    {
+        let Some(release_db_id) = release.db_id.clone().map(DbId::from) else {
+            continue;
+        };
+        if !seen.insert(release_db_id) || super::get(db, release_db_id)?.is_none() {
+            continue;
         }
+        let random_score = deterministic_random_score(
+            DisplayCoverTargetKind::Playlist,
+            playlist_public_id,
+            &release.id,
+        );
+        sources.push((random_score, release.id, release_db_id));
     }
     sources.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
     Ok(sources
@@ -1029,19 +1041,56 @@ pub(crate) fn offer_playlist_cover_candidate(
     Ok(())
 }
 
-/// A track joined a playlist: offer each of its releases as a cover candidate.
-pub fn offer_track_to_playlist_cover(
+/// Tracks joined a playlist: offer the best of their releases as its cover, without rescanning the
+/// entries it already held.
+pub fn offer_tracks_to_playlist_cover(
     db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
-    track_db_id: DbId,
+    track_db_ids: &[DbId],
 ) -> anyhow::Result<()> {
-    for release in releases::get_by_track(db, track_db_id)? {
-        let Some(release_db_id) = release.db_id.clone().map(DbId::from) else {
-            continue;
-        };
-        offer_playlist_cover_candidate(db, playlist_db_id, release_db_id)?;
+    let Some(playlist) = playlists::get_by_id(db, playlist_db_id)? else {
+        return Ok(());
+    };
+    match covered_releases(db, &playlist.id, track_db_ids)?.first() {
+        Some(&(_, release_db_id)) => {
+            offer_playlist_cover_candidate(db, playlist_db_id, release_db_id)
+        }
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Entries of these tracks left a playlist: recompute its cover if it may have come from one of
+/// them. The winner has the lowest score of all, so it stands while its own tracks do.
+pub fn withdraw_tracks_from_playlist_cover(
+    db: &mut impl OutsideCatalogMut,
+    playlist_db_id: DbId,
+    track_db_ids: &[DbId],
+) -> anyhow::Result<()> {
+    let Some(playlist) = playlists::get_by_id(db, playlist_db_id)? else {
+        return Ok(());
+    };
+    let profile = get_profile(
+        db,
+        DisplayCoverScope::Instance,
+        DisplayCoverTargetKind::Playlist,
+        None,
+        &playlist.id,
+    )?;
+    if let Some((_, profile)) = profile
+        && profile_is_clean(&profile)
+    {
+        let Some(winner) = get_winner(db, &profile, DisplayCoverWinnerKind::Random)? else {
+            return Ok(());
+        };
+        let won_through_removed = releases::get_by_tracks(db, track_db_ids)?
+            .into_values()
+            .flatten()
+            .any(|release| release.db_id.map(DbId::from) == Some(winner.release_db_id));
+        if !won_through_removed {
+            return Ok(());
+        }
+    }
+    sync_playlist_cover(db, playlist_db_id)
 }
 
 /// Playlists holding at least one track of `release_db_id`.
@@ -1694,6 +1743,68 @@ mod tests {
             "winner should be cleared once the playlist holds no covered release"
         );
 
+        Ok(())
+    }
+
+    /// Adds and removals compare only what changed, and end on the cover a full rescan picks.
+    #[test]
+    fn playlist_cover_follows_entries_without_rescans() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let user_db_id = users::create(&mut db, &test_user("playlist-increments")?)?;
+        let (playlist_db_id, playlist_public_id) = insert_playlist(&mut db, user_db_id)?;
+        let mut tracks = Vec::new();
+        for index in 0..8 {
+            let release = insert_release(&mut db, &format!("Release {index}"))?;
+            let track = insert_track(&mut db, &format!("Track {index}"))?;
+            link_track(&mut db, release, track)?;
+            if index != 3 {
+                insert_cover(&mut db, release, &format!("cover-{index}"))?;
+            }
+            tracks.push(track);
+        }
+        let shown = |db: &agdb::DbAny| -> anyhow::Result<Option<DbId>> {
+            let Some((_, profile)) = get_profile(
+                db,
+                DisplayCoverScope::Instance,
+                DisplayCoverTargetKind::Playlist,
+                None,
+                &playlist_public_id,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(get_winner(db, &profile, DisplayCoverWinnerKind::Random)?
+                .map(|winner| winner.release_db_id))
+        };
+        let rescanned = |db: &agdb::DbAny| -> anyhow::Result<Option<DbId>> {
+            Ok(playlist_cover_sources(db, playlist_db_id)?
+                .first()
+                .map(|(_, release)| *release))
+        };
+
+        reset_playlist_cover_sync_count();
+        for added in [&tracks[3..4], &tracks[..3], &tracks[4..], &tracks[..1]] {
+            crate::playlists::add_tracks(&mut db, playlist_db_id, added, None)?;
+            offer_tracks_to_playlist_cover(&mut db, playlist_db_id, added)?;
+            assert_eq!(shown(&db)?, rescanned(&db)?);
+        }
+        assert_eq!(playlist_cover_sync_count(), 0, "an add rescans nothing");
+
+        loop {
+            let entries = crate::playlists::get_tracks(&db, playlist_db_id)?;
+            let Some(entry) = entries.first() else {
+                break;
+            };
+            let from_winner = releases::get_by_track(&db, entry.track_db_id)?
+                .into_iter()
+                .any(|release| release.db_id.map(DbId::from) == shown(&db).ok().flatten());
+            reset_playlist_cover_sync_count();
+            crate::playlists::remove_tracks(&mut db, playlist_db_id, &[entry.edge_id])?;
+            withdraw_tracks_from_playlist_cover(&mut db, playlist_db_id, &[entry.track_db_id])?;
+            assert_eq!(shown(&db)?, rescanned(&db)?);
+            assert_eq!(playlist_cover_sync_count(), usize::from(from_winner));
+        }
+        assert_eq!(shown(&db)?, None);
         Ok(())
     }
 

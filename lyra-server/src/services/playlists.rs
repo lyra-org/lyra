@@ -740,7 +740,7 @@ pub(crate) fn add_track(
     let playlist_db_id = resolve_id(db, playlist_id)?;
     let track_db_id = resolve_id(db, track_db_id)?;
     let added = lyra_db::playlists::add_track(db, playlist_db_id, track_db_id)?;
-    lyra_db::covers::display::offer_track_to_playlist_cover(db, playlist_db_id, track_db_id)?;
+    lyra_db::covers::display::offer_tracks_to_playlist_cover(db, playlist_db_id, &[track_db_id])?;
     Ok(added)
 }
 
@@ -836,7 +836,7 @@ fn insert_tracks(
         )?,
         None => lyra_db::playlists::add_tracks(db, playlist_db_id, track_db_ids, request_id)?,
     };
-    lyra_db::covers::display::sync_playlist_cover(db, playlist_db_id)?;
+    lyra_db::covers::display::offer_tracks_to_playlist_cover(db, playlist_db_id, track_db_ids)?;
     Ok(links(added))
 }
 
@@ -892,8 +892,16 @@ pub(crate) fn remove_tracks(
         .iter()
         .map(|track| track.entry_db_id)
         .collect::<Vec<_>>();
+    let track_db_ids = removed
+        .iter()
+        .map(|track| track.track_db_id)
+        .collect::<Vec<_>>();
     lyra_db::playlists::remove_tracks(db, playlist_db_id, &edge_ids)?;
-    lyra_db::covers::display::sync_playlist_cover(db, playlist_db_id)?;
+    lyra_db::covers::display::withdraw_tracks_from_playlist_cover(
+        db,
+        playlist_db_id,
+        &track_db_ids,
+    )?;
 
     Ok(removed)
 }
