@@ -25,8 +25,8 @@
 ## Build, Test, and Development Commands
 ```sh
 cargo build
-cargo test
-cargo test -p lyra-server
+cargo test --locked -p lyra-server -p lyra-db --features docgen
+cargo test --locked -p lyra-server -p lyra-db --features docgen <filter>
 cargo run -p lyra -- serve
 ```
 ```sh

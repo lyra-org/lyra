@@ -9,19 +9,18 @@ Plugin test traces are stored with [Git LFS](https://git-lfs.com/). Run `git lfs
 before cloning, or `git lfs pull` in a checkout made without it; otherwise the traces are pointer
 files and the plugin scenarios fail.
 
-Before submitting changes, run the lint checks used by CI and the server tests:
+Before submitting changes, run the lint checks used by CI and the server and database tests:
 
 ```bash
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked -p lyra-server -- -D warnings
-cargo test --locked -p lyra-server
-cargo test --locked -p lyra-server --features docgen
+cargo test --locked -p lyra-server -p lyra-db --features docgen
 ```
 
-The second Clippy run lints the server without its `testing` feature, which
-`lyra-harmony-test` turns on in the workspace run. The `docgen` run adds the tests
-that check routes against the generated OpenAPI document, such as the reserved
-plugin ids.
+The second Clippy run lints the server without its `testing` and `docgen` features, which
+other members turn on in the workspace run. The tests run with `docgen` because it adds those
+that check routes against the generated OpenAPI document, such as the reserved plugin ids, and
+leaves none out.
 
 The transcoding tests read the audio they are served back with Symphonia, aac-decoder and ropus.
 Their `ffmpeg` feature reads it with FFmpeg's `ffprobe` and `ffmpeg` programs instead, and checks
