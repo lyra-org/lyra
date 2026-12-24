@@ -49,6 +49,9 @@ rustup toolchain install nightly --component rustfmt
 cargo +nightly fmt
 ```
 
+Development builds carry only the debug information backtraces need. For a debugging session, set
+`CARGO_PROFILE_DEV_DEBUG=full` to have a debugger show variables too.
+
 When updating `rust-toolchain.toml`, resolve new lint and test failures in the same change.
 
 See [testing](testing.md) for plugin scenarios and Luau tests, and [commit conventions](commits.md) when preparing changes.
