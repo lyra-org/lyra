@@ -34,6 +34,12 @@ luau-lsp analyze --no-flags-enabled --flag=LuauSolverV2=true --platform standard
 ```
 Run `cargo run -p lyra-docgen -- setup` before Luau analysis after changing Rust-defined Luau module surfaces or generated Luau definitions.
 
+Builds are heavy, and several agents may share one machine:
+- While working, run only the tests an edit affects, with a filter. For the server and database, keep the packages and features above so the build is reused; for any other crate, use `cargo test -p <crate>`. Run the pre-submit list in `docs/development.md` once, at the end.
+- Write a full run's output to a file and read the result from there; don't rerun it because a pipe hid the result.
+- Compiling the server's tests peaks at 4 to 6 GB of memory whatever `-j` says, so run one such build at a time.
+- Keep build output and large scratch files on disk, not in a `/tmp` that may be held in memory, and delete throwaway target directories when done.
+
 ## Coding Style & Naming Conventions
 - Format Rust code with `cargo +nightly fmt` and Luau scripts with `stylua`.
 - Keep comments minimal and purposeful; prefer clear code over commentary.
