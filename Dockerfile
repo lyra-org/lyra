@@ -90,7 +90,7 @@ RUN find harmony-* lyra-* -name '*.rs' -exec touch {} +
 ARG LYRA_GIT_HASH=unknown
 RUN cargo build --release --locked -p lyra
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim AS image
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -124,3 +124,10 @@ EXPOSE 4746
 
 ENTRYPOINT ["lyra"]
 CMD ["serve"]
+
+# The same image, built only if Clippy passes; CI publishes this one.
+FROM image AS checked
+
+RUN --mount=type=bind,from=clippy,target=/mnt true
+
+FROM image
