@@ -557,31 +557,48 @@ pub(crate) fn snr_db(actual: &[f64], reference: &[f64]) -> f64 {
     10.0 * (signal / error.max(f64::MIN_POSITIVE)).log10()
 }
 
+/// The sum of the products of `a` and `b`, unrolled so that an unoptimized build runs it quickly.
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let mut sum = 0.0;
+    for (a, b) in a.iter().zip(b) {
+        sum += a[0] * b[0]
+            + a[1] * b[1]
+            + a[2] * b[2]
+            + a[3] * b[3]
+            + a[4] * b[4]
+            + a[5] * b[5]
+            + a[6] * b[6]
+            + a[7] * b[7];
+    }
+    for (a, b) in a_rest.iter().zip(b_rest) {
+        sum += a * b;
+    }
+    sum
+}
+
+/// The offset, of `offsets`, at which `samples` best correlates with `pattern`.
+pub(crate) fn best_match(
+    samples: &[f64],
+    pattern: &[f64],
+    offsets: std::ops::RangeInclusive<usize>,
+) -> usize {
+    offsets
+        .filter(|offset| offset + pattern.len() <= samples.len())
+        .map(|offset| (offset, dot(&samples[offset..][..pattern.len()], pattern)))
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .expect("some offset fits")
+        .0
+}
+
 /// How many samples later than `reference` its content sits in `actual`, within `max_lag`: the
 /// shift that best correlates the two over a window from the middle of `reference`.
 pub(crate) fn lag(actual: &[f64], reference: &[f64], max_lag: usize) -> isize {
     const WINDOW: usize = 4_096;
     let window = WINDOW.min(reference.len() / 2);
     let start = (reference.len() - window) / 2;
-    let reference = &reference[start..start + window];
-    let max_lag = max_lag as isize;
-    (-max_lag..=max_lag)
-        .filter(|shift| {
-            let from = start as isize + shift;
-            from >= 0 && from as usize + window <= actual.len()
-        })
-        .max_by(|a, b| {
-            let score = |shift: isize| {
-                let from = (start as isize + shift) as usize;
-                actual[from..from + window]
-                    .iter()
-                    .zip(reference)
-                    .map(|(a, b)| a * b)
-                    .sum::<f64>()
-            };
-            score(*a).total_cmp(&score(*b))
-        })
-        .expect("some shift fits")
+    let offsets = start.saturating_sub(max_lag)..=start + max_lag;
+    best_match(actual, &reference[start..start + window], offsets) as isize - start as isize
 }
 
 /// How decoded audio's length relates to the part of an input it was made from. Audio that

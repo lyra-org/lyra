@@ -55,6 +55,7 @@ use crate::{
             Profile,
             assert_audio,
             assets,
+            best_match,
             decode,
             find_input,
             packets,

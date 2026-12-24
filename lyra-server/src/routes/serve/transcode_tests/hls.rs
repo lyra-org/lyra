@@ -612,8 +612,8 @@ fn band_power(samples: &[f64], rate: u32, low: f64, high: f64) -> f64 {
                 .iter()
                 .enumerate()
                 .fold((0.0, 0.0), |(re, im), (i, sample)| {
-                    let phase = TAU * (k * i) as f64 / n;
-                    (re + sample * phase.cos(), im - sample * phase.sin())
+                    let (sin, cos) = (TAU * (k * i) as f64 / n).sin_cos();
+                    (re + sample * cos, im - sample * sin)
                 });
             re * re + im * im
         })
@@ -624,20 +624,7 @@ fn band_power(samples: &[f64], rate: u32, low: f64, high: f64) -> f64 {
 fn locate(part: &[f64], whole: &[f64], from: usize, to: usize) -> usize {
     const SKIP: usize = 8_192;
     const WINDOW: usize = 4_096;
-    let part = &part[SKIP..SKIP + WINDOW];
-    (from..=to)
-        .filter(|offset| offset + SKIP + WINDOW <= whole.len())
-        .max_by(|a, b| {
-            let score = |offset: usize| {
-                whole[offset + SKIP..][..WINDOW]
-                    .iter()
-                    .zip(part)
-                    .map(|(a, b)| a * b)
-                    .sum::<f64>()
-            };
-            score(*a).total_cmp(&score(*b))
-        })
-        .expect("the segment lies in the rendition")
+    best_match(&whole[SKIP..], &part[SKIP..SKIP + WINDOW], from..=to)
 }
 
 /// Each HE-AAC segment after the first decodes on its own with its high band, which spectral
