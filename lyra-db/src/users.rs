@@ -362,12 +362,13 @@ pub fn revoke_all_sessions_for_user(
 pub fn delete_user(db: &mut impl super::DbAccessMut, user_db_id: DbId) -> anyhow::Result<()> {
     super::lyrics::delete_personal_for_owner(db, user_db_id)?;
     revoke_all_sessions_for_user(db, user_db_id)?;
-    super::playbacks::delete_for_user(db, user_db_id)?;
+    super::playbacks::remove_for_user(db, user_db_id)?;
     super::settings::plugins::remove_all_for_user(db, user_db_id)?;
     super::favorites::remove_for_user(db, user_db_id)?;
     super::ratings::remove_for_user(db, user_db_id)?;
     super::bookmarks::remove_for_user(db, user_db_id)?;
-    super::tags::remove_outbound_for_user(db, user_db_id)?;
+    super::tags::remove_for_user(db, user_db_id)?;
+    super::playlists::release_for_user(db, user_db_id)?;
     super::libraries::remove_access_edges_for_user(db, user_db_id)?;
     super::listens::remove_totals_for_user(db, user_db_id)?;
     let listens = super::listens::ids_for_user(db, user_db_id)?;
@@ -400,6 +401,48 @@ mod tests {
     use crate::test_db::new_test_db;
     use crate::test_db::test_session;
     use anyhow::anyhow;
+
+    #[test]
+    fn what_a_user_owns_never_reaches_the_user() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let user = create(&mut db, &test_user("owner")?)?;
+        let inbound = |db: &agdb::DbAny| -> anyhow::Result<u64> {
+            Ok(db
+                .exec(QueryBuilder::select().edge_count_to().ids(user).query())?
+                .result)
+        };
+        let before = inbound(&db)?;
+
+        let playlist = crate::Playlist {
+            db_id: None,
+            id: nanoid(),
+            name: "Playlist".to_string(),
+            description: None,
+            is_public: Some(false),
+            created_at_ms: None,
+            updated_at_ms: None,
+            revision: 1,
+            created_request_id: None,
+        };
+        let playlist = crate::playlists::create(&mut db, &playlist, user, &[])?;
+        let key = crate::api_keys::create(&mut db, user, "laptop", "hash", 1)?;
+        crate::settings::plugins::get_or_create_user(&mut db, user, "plugin")?;
+
+        assert_eq!(
+            inbound(&db)?,
+            before,
+            "listens share the user's inbound edges"
+        );
+        assert_eq!(crate::playlists::get_owner(&db, playlist)?, Some(user));
+        assert_eq!(crate::api_keys::get_owner_id(&db, key)?, Some(user));
+
+        assert_eq!(crate::api_keys::delete_all_for_user(&mut db, user)?, [key]);
+        delete_user(&mut db, user)?;
+        assert!(crate::playlists::get_by_id(&db, playlist)?.is_some());
+        assert_eq!(crate::playlists::get_owner(&db, playlist)?, None);
+        assert!(crate::graph::inbound_neighbor_ids(&db, playlist, "Playlists")?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn ensure_default_user_is_idempotent() -> anyhow::Result<()> {

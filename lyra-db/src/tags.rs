@@ -38,9 +38,9 @@ pub(crate) const GET_TAGGED_CAP: usize = 10_000;
 
 const TAG_EDGE_KEY: &str = "tag_edge";
 
-/// Tag→owner edge marker. Distinct from playlists' `("owner", 1)` so user-delete cascades
-/// can't wipe playlists as collateral damage.
-const TAG_OWNER_KEY: &str = "tag_owner";
+/// The node a user's tags hang from, apart from the user's own inbound edges, which include one
+/// for every listen they ever made.
+const NODE_KIND: &str = "Tags";
 
 /// Composite `(owner public id, name)` key indexed in bootstrap for O(log N) tag lookup. Keyed
 /// on the public id because agdb recycles the owner's `DbId` once the owner is deleted.
@@ -157,21 +157,8 @@ pub fn create(
                 .ids(tag_id)
                 .query(),
         )?;
-        let owner_edge = db
-            .exec_outside(
-                QueryBuilder::insert()
-                    .edges()
-                    .from(tag_id)
-                    .to(owner_db_id)
-                    .query(),
-            )?
-            .ids()[0];
-        db.exec_outside(
-            QueryBuilder::insert()
-                .values_uniform([(TAG_OWNER_KEY, 1_i64).into()])
-                .ids(owner_edge)
-                .query(),
-        )?;
+        let node = super::graph::ensure_user_node(db, owner_db_id, NODE_KIND)?;
+        db.exec_outside(QueryBuilder::insert().edges().from(node).to(tag_id).query())?;
         (tag_id, CreateOutcome::Created)
     };
 
@@ -210,10 +197,7 @@ pub fn update(
 ) -> anyhow::Result<Result<Tag, RenameConflict>> {
     let owner_name_key = if let Some(new_name) = normalized_name {
         let owner = get_owner(db, tag_id)?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "tag {} has no owner edge; schema invariant violated",
-                tag_id.0
-            )
+            anyhow::anyhow!("tag {} has no owner; schema invariant violated", tag_id.0)
         })?;
         let key = require_tag_owner_name_key(db, owner, new_name)?;
         if let Some(colliding) = find_tag_id_by_owner_name_key(db, &key)?
@@ -298,53 +282,16 @@ fn find_tag_id_by_owner_name_key(db: &impl DbAccess, key: &str) -> anyhow::Resul
         .next())
 }
 
+/// The user's tags, newest first.
 pub(crate) fn owner_tag_ids(db: &impl DbAccess, owner_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
-    let result = db.exec(
-        QueryBuilder::select()
-            .search()
-            .to(owner_db_id)
-            .where_()
-            .edge()
-            .and()
-            .distance(CountComparison::Equal(1))
-            .and()
-            .key(TAG_OWNER_KEY)
-            .value(DbValue::I64(1))
-            .end_where()
-            .query(),
-    )?;
-    let mut ids = Vec::new();
-    for element in result.elements {
-        let from_id = element.from;
-        if from_id.0 != 0 && from_id.0 > 0 {
-            ids.push(from_id);
-        }
+    match super::graph::user_node(db, owner_db_id, NODE_KIND)? {
+        Some(node) => super::graph::neighbor_ids(db, node, "Tag"),
+        None => Ok(Vec::new()),
     }
-    Ok(ids)
 }
 
 pub fn get_owner(db: &impl DbAccess, tag_id: DbId) -> anyhow::Result<Option<DbId>> {
-    let result = db.exec(
-        QueryBuilder::select()
-            .search()
-            .from(tag_id)
-            .where_()
-            .edge()
-            .and()
-            .distance(CountComparison::Equal(1))
-            .and()
-            .key(TAG_OWNER_KEY)
-            .value(DbValue::I64(1))
-            .end_where()
-            .query(),
-    )?;
-    for element in result.elements {
-        let to_id = element.to;
-        if to_id.0 != 0 && to_id.0 > 0 {
-            return Ok(Some(to_id));
-        }
-    }
-    Ok(None)
+    super::graph::node_user_id(db, tag_id, NODE_KIND)
 }
 
 pub(crate) fn get_targets(db: &impl DbAccess, tag_id: DbId) -> anyhow::Result<Vec<DbId>> {
@@ -646,15 +593,13 @@ pub fn list_targets(db: &impl DbAccess, tag_id: DbId) -> anyhow::Result<Vec<TagT
     Ok(targets)
 }
 
-pub(crate) fn remove_outbound_for_user(
-    db: &mut impl DbAccessMut,
-    owner_db_id: DbId,
-) -> anyhow::Result<()> {
+/// Removes the user's tags with the node they hang from.
+pub(crate) fn remove_for_user(db: &mut impl DbAccessMut, owner_db_id: DbId) -> anyhow::Result<()> {
     let tag_ids = owner_tag_ids(db, owner_db_id)?;
     if !tag_ids.is_empty() {
         db.exec_mut(QueryBuilder::remove().ids(tag_ids).query())?;
     }
-    Ok(())
+    super::graph::remove_user_node(db, owner_db_id, NODE_KIND)
 }
 
 fn inbound_tag_edges(db: &impl DbAccess, target_db_id: DbId) -> anyhow::Result<Vec<DbElement>> {
@@ -1042,8 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_outbound_for_user_does_not_touch_playlists() -> anyhow::Result<()> {
-        // Regression: tag cascade must not touch playlists even though both carry an "owner" edge.
+    fn remove_for_user_does_not_touch_playlists() -> anyhow::Result<()> {
         use crate::nanoid;
         let mut db = new_test_db()?;
         let user = create_test_user(&mut db)?;
@@ -1066,7 +1010,7 @@ mod tests {
         let ids = owner_tag_ids(&db, user)?;
         assert!(!ids.contains(&playlist_db_id));
 
-        remove_outbound_for_user(&mut db, user)?;
+        remove_for_user(&mut db, user)?;
 
         assert!(crate::playlists::get_by_id(&db, playlist_db_id)?.is_some());
 
@@ -1074,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_outbound_for_user_removes_all_user_tags() -> anyhow::Result<()> {
+    fn remove_for_user_removes_all_user_tags() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let alice = create_test_user(&mut db)?;
         let bob = create_test_user(&mut db)?;
@@ -1083,7 +1027,8 @@ mod tests {
         let (alice_tag_id, _) = create(&mut db, alice, track, "Alice's Tag", "blue", 1)?;
         create(&mut db, bob, track, "Bob's Tag", "red", 2)?;
 
-        remove_outbound_for_user(&mut db, alice)?;
+        remove_for_user(&mut db, alice)?;
+        assert!(crate::graph::user_node(&db, alice, NODE_KIND)?.is_none());
 
         assert!(
             get_by_id(&db, alice_tag_id)?.is_none(),
@@ -1095,6 +1040,31 @@ mod tests {
             "other users' tags must survive",
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn tags_hang_from_a_node_of_their_owner_and_never_reach_the_user() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let user = create_test_user(&mut db)?;
+        let track = create_test_track(&mut db)?;
+        let inbound = |db: &agdb::DbAny| -> anyhow::Result<u64> {
+            Ok(db
+                .exec(QueryBuilder::select().edge_count_to().ids(user).query())?
+                .result)
+        };
+        let before = inbound(&db)?;
+
+        let (first, _) = create(&mut db, user, track, "First", "blue", 1)?;
+        let (second, _) = create(&mut db, user, track, "Second", "blue", 2)?;
+
+        assert_eq!(
+            inbound(&db)?,
+            before,
+            "listens share the user's inbound edges"
+        );
+        assert_eq!(owner_tag_ids(&db, user)?, [second, first]);
+        assert_eq!(get_owner(&db, first)?, Some(user));
         Ok(())
     }
 

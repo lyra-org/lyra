@@ -62,6 +62,10 @@ pub struct PlaylistTrack {
     pub position: u64,
 }
 
+/// The node a user's playlists hang from, apart from the user's own inbound edges, which include one
+/// for every listen they ever made.
+const NODE_KIND: &str = "Playlists";
+
 /// The entries an add with a `request_id` made that the playlist still holds.
 #[derive(Debug, Clone)]
 pub struct AddedByRequest {
@@ -103,20 +107,12 @@ pub fn create(
             .query(),
     )?;
 
-    // Ownership edge from playlist to user, tagged with ("owner", 1)
-    let owner_edge = t
-        .exec_outside(
-            QueryBuilder::insert()
-                .edges()
-                .from(playlist_db_id)
-                .to(owner_db_id)
-                .query(),
-        )?
-        .ids()[0];
+    let node = super::graph::ensure_user_node(t, owner_db_id, NODE_KIND)?;
     t.exec_outside(
         QueryBuilder::insert()
-            .values_uniform([("owner", 1).into()])
-            .ids(owner_edge)
+            .edges()
+            .from(node)
+            .to(playlist_db_id)
             .query(),
     )?;
     insert_entries(t, playlist_db_id, track_db_ids, 0, None)?;
@@ -150,29 +146,17 @@ pub fn get_by_user(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Vec<P
     Ok(playlists)
 }
 
-/// The playlists the user owns, read from the owner edges reaching the user without hydrating
-/// the playlists. Other kinds own their nodes through the same edge key, so only the playlists
-/// among the owned nodes count.
+/// The playlists the user owns, newest first.
 pub fn owned_ids(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
-    let owned = db
-        .exec(
-            QueryBuilder::select()
-                .search()
-                .to(user_db_id)
-                .where_()
-                .edge()
-                .and()
-                .distance(CountComparison::Equal(1))
-                .and()
-                .keys("owner")
-                .end_where()
-                .query(),
-        )?
-        .elements
-        .iter()
-        .map(|element| element.from)
-        .collect::<Vec<_>>();
-    super::graph::existing_ids(db, &owned, "Playlist")
+    match super::graph::user_node(db, user_db_id, NODE_KIND)? {
+        Some(node) => super::graph::neighbor_ids(db, node, "Playlist"),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Leaves the user's playlists without an owner.
+pub(crate) fn release_for_user(db: &mut impl DbAccessMut, user_db_id: DbId) -> anyhow::Result<()> {
+    super::graph::remove_user_node(db, user_db_id, NODE_KIND)
 }
 
 /// The user's playlist a create with `request_id` made.
@@ -320,32 +304,7 @@ pub fn delete(db: &mut impl OutsideCatalogMut, playlist_db_id: DbId) -> anyhow::
 }
 
 pub fn get_owner(db: &impl super::DbAccess, playlist_db_id: DbId) -> anyhow::Result<Option<DbId>> {
-    let result = db.exec(
-        QueryBuilder::select()
-            .search()
-            .from(playlist_db_id)
-            .where_()
-            .edge()
-            .and()
-            .distance(CountComparison::Equal(1))
-            .and()
-            .key("owner")
-            .value(agdb::DbValue::I64(1))
-            .end_where()
-            .query(),
-    )?;
-
-    for element in &result.elements {
-        let to_id = element.to;
-        if to_id.0 == 0 {
-            continue;
-        }
-        if to_id.0 > 0 {
-            return Ok(Some(to_id));
-        }
-    }
-
-    Ok(None)
+    super::graph::node_user_id(db, playlist_db_id, NODE_KIND)
 }
 
 pub fn add_track(
@@ -885,25 +844,7 @@ mod tests {
             super::super::favorites::FavoriteKind::Playlist,
             1,
         )?;
-        // Other kinds own their nodes through the same edge key, whatever its value's type.
-        for owner in [agdb::DbValue::U64(1), agdb::DbValue::I64(1)] {
-            let owned = db
-                .exec_mut(
-                    QueryBuilder::insert()
-                        .nodes()
-                        .values([[("db_element_id", "Playback").into()]])
-                        .query(),
-                )?
-                .ids()[0];
-            db.exec_mut(
-                QueryBuilder::insert()
-                    .edges()
-                    .from(owned)
-                    .to(alice)
-                    .values_uniform([("owner", owner).into()])
-                    .query(),
-            )?;
-        }
+        assert_eq!(get_owner(&db, alices)?, Some(alice), "not who favorited it");
         assert_eq!(owned_ids(&db, alice)?, [alices]);
 
         let names: Vec<String> = get_by_user(&db, alice)?
@@ -1314,22 +1255,23 @@ mod tests {
     fn remove_tracks_refuses_edges_that_are_not_entries() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let (playlist_db_id, _) = playlist_of(&mut db, &["A"])?;
-        let owner_edge = db
+        let inbound = db
             .exec(
                 QueryBuilder::search()
-                    .from(playlist_db_id)
+                    .to(playlist_db_id)
                     .where_()
                     .edge()
                     .and()
                     .distance(CountComparison::Equal(1))
-                    .and()
-                    .keys("owner")
                     .query(),
             )?
             .ids();
         let entry = get_tracks(&db, playlist_db_id)?[0].edge_id;
 
-        assert!(remove_tracks(&mut db, playlist_db_id, &[entry, owner_edge[0]]).is_err());
+        assert_eq!(inbound.len(), 2, "the root's and the owner's");
+        for edge in inbound {
+            assert!(remove_tracks(&mut db, playlist_db_id, &[entry, edge]).is_err());
+        }
         assert!(
             get_owner(&db, playlist_db_id)?.is_some(),
             "the owner edge stays"

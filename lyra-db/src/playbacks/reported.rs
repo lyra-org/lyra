@@ -11,6 +11,7 @@ use crate::{
 use agdb::{
     DbId,
     QueryBuilder,
+    QueryId,
 };
 
 use super::{
@@ -19,11 +20,13 @@ use super::{
     Playback,
     PlaybackSource,
     count_for_user_up_to_limit,
+    count_holding_key,
     delete,
     get_by_id,
     get_current_session_id,
     get_owner_id,
     insert,
+    user_playbacks,
 };
 use crate::playback_sessions::{
     PlaybackSessionListProjection,
@@ -161,22 +164,12 @@ pub fn insert_reported(
         get_reported(db, user_db_id, plugin_id, session_key, now_ms)?.is_none(),
         "reported playback binding already exists"
     );
-    let reported_count = db
-        .exec(
-            QueryBuilder::search()
-                .to(user_db_id)
-                .limit(MAX_REPORTED_PLAYBACKS_PER_USER as u64)
-                .where_()
-                .neighbor()
-                .and()
-                .key("db_element_id")
-                .value("Playback")
-                .and()
-                .keys("reported_session_key")
-                .query(),
-        )?
-        .elements
-        .len();
+    let reported_count = count_holding_key(
+        db,
+        user_db_id,
+        "reported_session_key",
+        MAX_REPORTED_PLAYBACKS_PER_USER,
+    )?;
     if reported_count >= MAX_REPORTED_PLAYBACKS_PER_USER
         || count_for_user_up_to_limit(db, user_db_id)? >= MAX_PLAYBACKS_PER_USER
     {
@@ -213,42 +206,33 @@ pub fn expire_reported_for_user(
     user_db_id: DbId,
     now_ms: u64,
 ) -> anyhow::Result<Vec<ExpiredReported>> {
-    let cutoff = now_ms.saturating_sub(REPORTED_PLAYBACK_RETENTION_MS);
-    let candidates = db
-        .exec(
-            QueryBuilder::search()
-                .to(user_db_id)
-                .limit(MAX_PLAYBACKS_PER_USER as u64)
-                .where_()
-                .neighbor()
-                .and()
-                .key("db_element_id")
-                .value("Playback")
-                .and()
-                .keys("reported_session_key")
-                .and()
-                .key("updated_at_ms")
-                .less_than(cutoff)
-                .query(),
-        )?
-        .ids();
-    remove_expired(db, candidates, now_ms)
+    match user_playbacks(db, user_db_id)? {
+        Some(node) => expire_reported_from(db, node, now_ms),
+        None => Ok(Vec::new()),
+    }
 }
 
 pub fn expire_reported(
     db: &mut impl OutsideCatalogMut,
     now_ms: u64,
 ) -> anyhow::Result<Vec<ExpiredReported>> {
+    expire_reported_from(db, "playbacks", now_ms)
+}
+
+/// Expires the lapsed reported playbacks one edge from `from`: the root of every playback or a
+/// user's node.
+fn expire_reported_from(
+    db: &mut impl OutsideCatalogMut,
+    from: impl Into<QueryId>,
+    now_ms: u64,
+) -> anyhow::Result<Vec<ExpiredReported>> {
     let cutoff = now_ms.saturating_sub(REPORTED_PLAYBACK_RETENTION_MS);
     let candidates = db
         .exec(
             QueryBuilder::search()
-                .from("playbacks")
+                .from(from)
                 .where_()
                 .neighbor()
-                .and()
-                .key("db_element_id")
-                .value("Playback")
                 .and()
                 .keys("reported_session_key")
                 .and()

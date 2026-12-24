@@ -10,7 +10,6 @@ use crate::{
 
 use crate::nanoid;
 use agdb::{
-    CountComparison,
     DbElement,
     DbId,
     QueryBuilder,
@@ -22,6 +21,10 @@ use crate::{
     DbAccess,
     NodeId,
 };
+
+/// The node a user's plugin settings hang from, apart from the user's own inbound edges, which
+/// include one for every listen they ever made.
+const USER_NODE_KIND: &str = "UserPlugins";
 
 #[derive(DbElement, Serialize, Clone, Debug)]
 pub struct PluginSettings {
@@ -131,23 +134,20 @@ pub fn find_user<A: DbAccess>(
     user_db_id: DbId,
     plugin_id: &str,
 ) -> anyhow::Result<Option<UserPluginSettings>> {
+    let Some(node) = crate::graph::user_node(db, user_db_id, USER_NODE_KIND)? else {
+        return Ok(None);
+    };
     let mut results: Vec<UserPluginSettings> = db
         .exec(
             QueryBuilder::select()
                 .elements::<UserPluginSettings>()
                 .search()
-                .to(user_db_id)
+                .from(node)
                 .where_()
-                .distance(CountComparison::Equal(2))
-                .and()
-                .node()
-                .and()
-                .key("db_element_id")
-                .value("UserPluginSettings")
+                .neighbor()
                 .and()
                 .key("plugin_id")
                 .value(plugin_id)
-                .end_where()
                 .query(),
         )?
         .try_into()?;
@@ -175,11 +175,12 @@ fn insert_user<A: OutsideCatalogMut>(
     };
     let result = db.exec_outside(QueryBuilder::insert().element(&node).query())?;
     let result_id = result.ids()[0];
+    let user_node = crate::graph::ensure_user_node(db, user_db_id, USER_NODE_KIND)?;
     db.exec_outside(
         QueryBuilder::insert()
             .edges()
-            .from(result_id)
-            .to(user_db_id)
+            .from(user_node)
+            .to(result_id)
             .query(),
     )?;
 
@@ -242,29 +243,10 @@ pub(crate) fn remove_all_for_user<A: OutsideCatalogMut>(
     db: &mut A,
     user_db_id: DbId,
 ) -> anyhow::Result<()> {
-    let nodes: Vec<UserPluginSettings> = db
-        .exec(
-            QueryBuilder::select()
-                .elements::<UserPluginSettings>()
-                .search()
-                .to(user_db_id)
-                .where_()
-                .distance(CountComparison::Equal(2))
-                .and()
-                .node()
-                .and()
-                .key("db_element_id")
-                .value("UserPluginSettings")
-                .end_where()
-                .query(),
-        )?
-        .try_into()?;
-
-    for node in nodes {
-        let Some(node_id) = node.db_id.map(DbId::from) else {
-            continue;
-        };
-
+    let Some(user_node) = crate::graph::user_node(db, user_db_id, USER_NODE_KIND)? else {
+        return Ok(());
+    };
+    for node_id in crate::graph::neighbor_ids(db, user_node, "UserPluginSettings")? {
         let entry_ids: Vec<DbId> = super::find_setting_entries(db, node_id, None)?
             .into_iter()
             .filter_map(|entry| entry.db_id.map(DbId::from))
@@ -276,8 +258,7 @@ pub(crate) fn remove_all_for_user<A: OutsideCatalogMut>(
 
         db.exec_outside(QueryBuilder::remove().ids(node_id).query())?;
     }
-
-    Ok(())
+    crate::graph::remove_user_node(db, user_db_id, USER_NODE_KIND)
 }
 
 #[cfg(test)]

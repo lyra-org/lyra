@@ -224,6 +224,14 @@ mod tests {
         let track = insert_track(db, "Track")?;
         let session = crate::playback_sessions::create(db, &session(), track, user)?;
         let playback = playbacks::create(db, &playback(source), user, session)?;
+        db.exec_mut(
+            QueryBuilder::insert()
+                .edges()
+                .from(playback)
+                .to(user)
+                .values_uniform([("owner", 1_u64).into()])
+                .query(),
+        )?;
         db.exec_mut(QueryBuilder::insert().aliases(alias).ids(playback).query())?;
         Ok(playback)
     }

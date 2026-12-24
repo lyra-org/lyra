@@ -46,7 +46,9 @@ pub use saved::{
     unclaim as unclaim_saved,
 };
 
-const OWNER_EDGE_KEY: &str = "owner";
+/// The node a user's playbacks hang from. The user's own inbound edges include one for every listen
+/// they ever made, so nothing looks for playbacks among those.
+const NODE_KIND: &str = "Playbacks";
 const CURRENT_SESSION_EDGE_KEY: &str = "current_session";
 const PREVIOUS_SESSION_EDGE_KEY: &str = "previous_session";
 const UNSHUFFLED_TRACK_IDS_KEY: &str = "queue_unshuffled_track_ids";
@@ -470,7 +472,14 @@ pub fn insert(
             .query(),
     )?;
 
-    insert_tagged_edge(db, playback_db_id, owner_db_id, OWNER_EDGE_KEY)?;
+    let node = super::graph::ensure_user_node(db, owner_db_id, NODE_KIND)?;
+    db.exec_outside(
+        QueryBuilder::insert()
+            .edges()
+            .from(node)
+            .to(playback_db_id)
+            .query(),
+    )?;
     insert_tagged_edge(
         db,
         playback_db_id,
@@ -544,7 +553,12 @@ pub fn find_created_by_play_id(
     user_db_id: DbId,
     play_id: &str,
 ) -> anyhow::Result<Option<DbId>> {
-    super::graph::find_owned_by_index(db, "play_id", play_id, "Playback", user_db_id)
+    for candidate in super::graph::ids_by_index(db, "play_id", play_id, "Playback")? {
+        if get_owner_id(db, candidate)? == Some(user_db_id) {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
 }
 
 pub fn get_by_id(db: &impl DbAccess, playback_db_id: DbId) -> anyhow::Result<Option<Playback>> {
@@ -616,10 +630,25 @@ pub fn count_sources_naming(db: &impl DbAccess, entity_db_id: DbId) -> Result<u6
         .result)
 }
 
+fn user_playbacks(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Option<DbId>> {
+    super::graph::user_node(db, user_db_id, NODE_KIND)
+}
+
+/// The user's playbacks, newest first.
+fn ids_for_user(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
+    match user_playbacks(db, user_db_id)? {
+        Some(node) => super::graph::neighbor_ids(db, node, "Playback"),
+        None => Ok(Vec::new()),
+    }
+}
+
 pub fn list_projections_for_user(
     db: &impl DbAccess,
     user_db_id: DbId,
 ) -> anyhow::Result<Vec<PlaybackListProjection>> {
+    let Some(node) = user_playbacks(db, user_db_id)? else {
+        return Ok(Vec::new());
+    };
     let keys = [
         "db_element_id",
         "id",
@@ -634,15 +663,10 @@ pub fn list_projections_for_user(
         QueryBuilder::select()
             .values(keys)
             .search()
-            .to(user_db_id)
+            .from(node)
             .limit((MAX_PLAYBACKS_PER_USER + 1) as u64)
             .where_()
-            .distance(CountComparison::Equal(2))
-            .and()
-            .node()
-            .and()
-            .key("db_element_id")
-            .value("Playback")
+            .neighbor()
             .end_where()
             .query(),
     )?;
@@ -676,21 +700,7 @@ pub fn list_live(
     };
     let mut current = Vec::new();
     for &owner_db_id in owners {
-        let playback_db_ids = db
-            .exec(
-                QueryBuilder::search()
-                    .to(owner_db_id)
-                    .limit((MAX_PLAYBACKS_PER_USER + 1) as u64)
-                    .where_()
-                    .distance(CountComparison::Equal(2))
-                    .and()
-                    .node()
-                    .and()
-                    .key("db_element_id")
-                    .value("Playback")
-                    .query(),
-            )?
-            .ids();
+        let playback_db_ids = ids_for_user(db, owner_db_id)?;
         let mut current_session_ids = Vec::with_capacity(playback_db_ids.len());
         for playback_db_id in playback_db_ids {
             if let Some(session_db_id) = get_current_session_id(db, playback_db_id)? {
@@ -798,23 +808,20 @@ fn current_playback(
 }
 
 pub fn count_for_user_up_to_limit(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<usize> {
-    let result = db.exec(
-        QueryBuilder::select()
-            .values(vec![DbValue::from("db_element_id")])
-            .search()
-            .to(user_db_id)
-            .limit(MAX_PLAYBACKS_PER_USER as u64)
-            .where_()
-            .distance(CountComparison::Equal(2))
-            .and()
-            .node()
-            .and()
-            .key("db_element_id")
-            .value("Playback")
-            .end_where()
-            .query(),
-    )?;
-    Ok(result.elements.len())
+    let Some(node) = user_playbacks(db, user_db_id)? else {
+        return Ok(0);
+    };
+    Ok(db
+        .exec(
+            QueryBuilder::search()
+                .from(node)
+                .limit(MAX_PLAYBACKS_PER_USER as u64)
+                .where_()
+                .neighbor()
+                .query(),
+        )?
+        .elements
+        .len())
 }
 
 /// How many queue-backed playbacks the user has, counting at most `limit`.
@@ -823,20 +830,28 @@ pub fn count_queue_for_user_up_to(
     user_db_id: DbId,
     limit: usize,
 ) -> anyhow::Result<usize> {
+    count_holding_key(db, user_db_id, "queue_revision", limit)
+}
+
+/// How many of the user's playbacks hold `key`, counting at most `limit`.
+fn count_holding_key(
+    db: &impl DbAccess,
+    user_db_id: DbId,
+    key: &str,
+    limit: usize,
+) -> anyhow::Result<usize> {
+    let Some(node) = user_playbacks(db, user_db_id)? else {
+        return Ok(0);
+    };
     Ok(db
         .exec(
             QueryBuilder::search()
-                .to(user_db_id)
+                .from(node)
                 .limit(limit as u64)
                 .where_()
-                .distance(CountComparison::Equal(2))
+                .neighbor()
                 .and()
-                .node()
-                .and()
-                .key("db_element_id")
-                .value("Playback")
-                .and()
-                .keys("queue_revision")
+                .keys(key)
                 .query(),
         )?
         .elements
@@ -970,8 +985,8 @@ fn tagged_targets(
         .collect())
 }
 
-pub fn get_owner_id(db: &impl DbAccess, playback_db_id: DbId) -> Result<Option<DbId>, DbError> {
-    Ok(tagged_edge(db, playback_db_id, OWNER_EDGE_KEY)?.map(|(_, target)| target))
+pub fn get_owner_id(db: &impl DbAccess, playback_db_id: DbId) -> anyhow::Result<Option<DbId>> {
+    super::graph::node_user_id(db, playback_db_id, NODE_KIND)
 }
 
 pub fn get_current_session_id(
@@ -1289,34 +1304,15 @@ pub fn delete(db: &mut impl OutsideCatalogMut, playback_db_id: DbId) -> anyhow::
     Ok(())
 }
 
-pub(crate) fn delete_for_user(
+pub(crate) fn remove_for_user(
     db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
-) -> anyhow::Result<u64> {
-    let mut count = 0_u64;
-    loop {
-        let playback_ids = db
-            .exec(
-                QueryBuilder::search()
-                    .to(user_db_id)
-                    .limit(MAX_PLAYBACKS_PER_USER as u64)
-                    .where_()
-                    .neighbor()
-                    .and()
-                    .key("db_element_id")
-                    .value("Playback")
-                    .query(),
-            )?
-            .ids();
-        if playback_ids.is_empty() {
-            break;
-        }
-        count = count.saturating_add(playback_ids.len() as u64);
-        for id in playback_ids {
-            delete(db, id)?;
-        }
+) -> anyhow::Result<()> {
+    let playbacks = ids_for_user(db, user_db_id)?;
+    if !playbacks.is_empty() {
+        db.exec_outside(QueryBuilder::remove().ids(playbacks).query())?;
     }
-    Ok(count)
+    super::graph::remove_user_node(db, user_db_id, NODE_KIND)
 }
 
 #[cfg(test)]
@@ -1738,11 +1734,8 @@ mod tests {
                     .query(),
             )?
             .elements;
-        let mut targets = outgoing.iter().map(|edge| edge.to).collect::<Vec<_>>();
-        targets.sort();
-        let mut expected = vec![user_id, session_id];
-        expected.sort();
-        assert_eq!(targets, expected);
+        let targets = outgoing.iter().map(|edge| edge.to).collect::<Vec<_>>();
+        assert_eq!(targets, [session_id]);
         assert_eq!(
             list_projections_for_user(&db, user_id)?[0].queue_revision,
             Some(1)
@@ -2364,8 +2357,41 @@ mod tests {
         let playbacks = list_projections_for_user(&db, user_id)?;
         assert_eq!(playbacks.len(), 1);
         assert_eq!(playbacks[0].db_id, playback_id);
-        assert_eq!(delete_for_user(&mut db, user_id)?, 1);
+        db.transaction_mut(|t| remove_for_user(t, user_id))?;
+        assert!(get_by_id(&db, playback_id)?.is_none());
+        assert!(user_playbacks(&db, user_id)?.is_none());
         assert!(crate::playlists::get_by_id(&db, playlist_id)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn playbacks_hang_from_a_node_of_their_owner_and_never_reach_the_user() -> anyhow::Result<()> {
+        let (mut db, user_id, session_id) = setup()?;
+        let inbound = |db: &DbAny| -> anyhow::Result<u64> {
+            Ok(db
+                .exec(QueryBuilder::select().edge_count_to().ids(user_id).query())?
+                .result)
+        };
+        let before = inbound(&db)?;
+        let first = create(&mut db, &playback(), user_id, session_id)?;
+        let second = create(&mut db, &playback(), user_id, session_id)?;
+
+        assert_eq!(
+            inbound(&db)?,
+            before,
+            "listens share the user's inbound edges"
+        );
+        assert_eq!(ids_for_user(&db, user_id)?, [second, first]);
+        assert_eq!(get_owner_id(&db, first)?, Some(user_id));
+
+        let kept = crate::users::create(&mut db, &test_user("kept")?)?;
+        let kept_session = insert_session(&mut db, kept)?;
+        let kept_playback = create(&mut db, &playback(), kept, kept_session)?;
+        crate::users::delete_user(&mut db, user_id)?;
+        assert!(get_by_id(&db, first)?.is_none());
+        assert!(get_by_id(&db, second)?.is_none());
+        assert_eq!(ids_for_user(&db, kept)?, [kept_playback]);
+        assert_eq!(get_owner_id(&db, kept_playback)?, Some(kept));
         Ok(())
     }
 }

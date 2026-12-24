@@ -10,7 +10,6 @@ use crate::{
 
 use crate::nanoid;
 use agdb::{
-    CountComparison,
     DbElement,
     DbId,
     QueryBuilder,
@@ -20,6 +19,10 @@ use serde::Serialize;
 use super::NodeId;
 
 pub const MAX_NAME_LEN: usize = 128;
+
+/// The node a user's API keys hang from, apart from the user's own inbound edges, which include one
+/// for every listen they ever made.
+const NODE_KIND: &str = "ApiKeys";
 
 #[cfg_attr(feature = "docgen", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, DbElement, Serialize)]
@@ -64,11 +67,12 @@ pub fn create(
         .exec_outside(QueryBuilder::insert().element(&api_key).query())?
         .ids()[0];
 
+    let node = super::graph::ensure_user_node(db, user_db_id, NODE_KIND)?;
     db.exec_outside(
         QueryBuilder::insert()
             .edges()
-            .from(api_key_db_id)
-            .to(user_db_id)
+            .from(node)
+            .to(api_key_db_id)
             .query(),
     )?;
 
@@ -91,20 +95,17 @@ pub fn find_by_key_hash(
 }
 
 pub fn list_for_user(db: &impl super::DbAccess, user_db_id: DbId) -> anyhow::Result<Vec<ApiKey>> {
+    let Some(node) = super::graph::user_node(db, user_db_id, NODE_KIND)? else {
+        return Ok(Vec::new());
+    };
     let mut api_keys: Vec<ApiKey> = db
         .exec(
             QueryBuilder::select()
                 .elements::<ApiKey>()
                 .search()
-                .to(user_db_id)
+                .from(node)
                 .where_()
-                .distance(CountComparison::Equal(2))
-                .and()
-                .node()
-                .and()
-                .key("db_element_id")
-                .value("ApiKey")
-                .end_where()
+                .neighbor()
                 .query(),
         )?
         .try_into()?;
@@ -119,42 +120,21 @@ pub fn list_for_user(db: &impl super::DbAccess, user_db_id: DbId) -> anyhow::Res
 }
 
 pub fn count_for_user(db: &impl super::DbAccess, user_db_id: DbId) -> anyhow::Result<usize> {
-    let result = db.exec(
-        QueryBuilder::search()
-            .to(user_db_id)
-            .where_()
-            .distance(CountComparison::Equal(2))
-            .and()
-            .node()
-            .and()
-            .key("db_element_id")
-            .value("ApiKey")
-            .end_where()
-            .query(),
-    )?;
-    Ok(result.elements.iter().filter(|el| el.id.0 > 0).count())
+    Ok(ids_for_user(db, user_db_id)?.len())
+}
+
+fn ids_for_user(db: &impl super::DbAccess, user_db_id: DbId) -> anyhow::Result<Vec<DbId>> {
+    match super::graph::user_node(db, user_db_id, NODE_KIND)? {
+        Some(node) => super::graph::neighbor_ids(db, node, "ApiKey"),
+        None => Ok(Vec::new()),
+    }
 }
 
 pub fn get_owner_id(
     db: &impl super::DbAccess,
     api_key_db_id: DbId,
 ) -> anyhow::Result<Option<DbId>> {
-    let result = db.exec(
-        QueryBuilder::select()
-            .search()
-            .from(api_key_db_id)
-            .where_()
-            .edge()
-            .and()
-            .distance(CountComparison::Equal(1))
-            .end_where()
-            .query(),
-    )?;
-
-    Ok(result
-        .elements
-        .into_iter()
-        .find_map(|element| (element.to.0 > 0).then_some(element.to)))
+    super::graph::node_user_id(db, api_key_db_id, NODE_KIND)
 }
 
 pub fn delete_by_id(db: &mut impl OutsideCatalogMut, api_key_db_id: DbId) -> anyhow::Result<bool> {
@@ -184,15 +164,11 @@ pub fn delete_all_for_user(
     db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
 ) -> anyhow::Result<Vec<DbId>> {
-    let api_keys = list_for_user(db, user_db_id)?;
-    let ids: Vec<DbId> = api_keys
-        .into_iter()
-        .filter_map(|api_key| api_key.db_id.map(Into::into))
-        .collect();
-
+    let ids = ids_for_user(db, user_db_id)?;
     if !ids.is_empty() {
         db.exec_outside(QueryBuilder::remove().ids(ids.clone()).query())?;
     }
+    super::graph::remove_user_node(db, user_db_id, NODE_KIND)?;
 
     Ok(ids)
 }

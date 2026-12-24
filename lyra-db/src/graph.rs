@@ -406,6 +406,22 @@ pub(crate) fn ensure_user_node(
     Ok(node)
 }
 
+/// The user whose `kind` node, as [`ensure_user_node`] keeps it, has an edge to `id`.
+pub(crate) fn node_user_id(
+    db: &impl DbAccess,
+    id: DbId,
+    kind: &str,
+) -> anyhow::Result<Option<DbId>> {
+    let Some(node) = inbound_neighbor_ids(db, id, kind)?.into_iter().next() else {
+        return Ok(None);
+    };
+    Ok(db
+        .exec(QueryBuilder::search().to(node).where_().neighbor().query())?
+        .ids()
+        .into_iter()
+        .next())
+}
+
 /// Removes the user's `kind` node with its edges.
 pub(crate) fn remove_user_node(
     db: &mut impl OutsideCatalogMut,
@@ -679,16 +695,14 @@ fn select_typed_by_index(
         .elements)
 }
 
-/// The node of the expected `DbElement` discriminator type whose `index` key holds `value` and that
-/// links directly to `owner`.
-pub(crate) fn find_owned_by_index(
+/// The nodes of the expected `DbElement` discriminator type whose `index` key holds `value`.
+pub(crate) fn ids_by_index(
     db: &impl DbAccess,
     index: &str,
     value: &str,
     discriminator: &str,
-    owner: DbId,
-) -> anyhow::Result<Option<DbId>> {
-    let candidates = db
+) -> anyhow::Result<Vec<DbId>> {
+    Ok(db
         .exec(
             QueryBuilder::search()
                 .index(index)
@@ -700,8 +714,19 @@ pub(crate) fn find_owned_by_index(
                 .value(discriminator)
                 .query(),
         )?
-        .ids();
-    for candidate in candidates {
+        .ids())
+}
+
+/// The node of the expected `DbElement` discriminator type whose `index` key holds `value` and that
+/// links directly to `owner`.
+pub(crate) fn find_owned_by_index(
+    db: &impl DbAccess,
+    index: &str,
+    value: &str,
+    discriminator: &str,
+    owner: DbId,
+) -> anyhow::Result<Option<DbId>> {
+    for candidate in ids_by_index(db, index, value, discriminator)? {
         if edge_exists(db, candidate, owner)? {
             return Ok(Some(candidate));
         }
