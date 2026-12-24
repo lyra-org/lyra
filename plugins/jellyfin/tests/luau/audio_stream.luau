@@ -5,10 +5,13 @@ local item_ids = require("../../protocol/items/identifiers")
 
 local ids = fixture.ids
 
-local function request(handler, id: string, api_key: string?, query: { [string]: string }?, method: string?)
+-- A list in `query` is a repeated parameter.
+type Query = { [string]: string | { string } }
+
+local function request(handler, id: string, api_key: string?, query: Query?, method: string?)
 	local params = { api_key = if api_key then { api_key } else nil }
 	for key, value in query or {} do
-		params[key] = { value }
+		params[key] = if type(value) == "table" then value else { value }
 	end
 	return handler({
 		plugin_id = "jellyfin",
@@ -58,13 +61,15 @@ assert(owner_universal.kind == "stream_track", `owner universal kind {owner_univ
 assert(owner_universal.options == nil or owner_universal.options.public == nil, "owner universal is not public")
 
 -- A client that plays the source gets the file; the fixture's unknown bitrate counts as 40 Mbps.
-local function universal_direct(query: { [string]: string }): boolean
+local function universal_direct(query: Query): boolean
 	local response = request(audio.handle_universal_route, ids.song, fixture.api_keys.desk, query)
 	assert(response.kind == "stream_track", `universal kind {response.kind} status {response.status}`)
 	return response.options == nil
 end
 assert(universal_direct({ container = "ogg", maxStreamingBitrate = "50000000" }), "the client plays ogg")
 assert(not universal_direct({ container = "mp3", maxStreamingBitrate = "50000000" }), "the client plays mp3")
+assert(universal_direct({ container = { "mp3", "ogg|opus" } }), "the client plays ogg, in a repeated parameter")
+assert(not universal_direct({ container = "|opus" }), "an entry with an empty container")
 
 -- `maxAudioSampleRate` limits direct play and the encode in its place.
 assert(universal_direct({ container = "ogg", maxAudioSampleRate = "48000" }), "within the sample rate")

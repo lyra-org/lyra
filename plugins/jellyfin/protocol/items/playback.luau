@@ -309,36 +309,6 @@ local function media_source_respects_audio_limits(media_source: MediaSource, lim
 	return true
 end
 
-local function supports_audio_direct_play_from_container_csv(
-	media_source: MediaSource,
-	direct_play_csv: string?
-): boolean
-	local trimmed_csv = module.trim(direct_play_csv)
-	if trimmed_csv == nil then
-		return false
-	end
-
-	local source_container = media_source.Container
-	local source_codec = media_source_audio_codec(media_source)
-	for raw_token in string.gmatch(trimmed_csv, "[^,]+") do
-		local token = module.trim(raw_token)
-		if token then
-			local delimiter_index = string.find(token, "|", 1, true)
-			local container = if delimiter_index then string.sub(token, 1, delimiter_index - 1) else token
-			local codec_tail = if delimiter_index then string.sub(token, delimiter_index + 1) else nil
-			local codec_csv = if codec_tail then (string.gsub(codec_tail, "|", ",")) else nil
-			if
-				device_profiles.contains_container(container, source_container)
-				and device_profiles.contains_container(codec_csv, source_codec)
-			then
-				return true
-			end
-		end
-	end
-
-	return false
-end
-
 local function is_audio_streaming_profile(profile: JsonObject): boolean
 	return device_profiles.is_audio_profile(profile) and device_profiles.is_streaming_profile(profile)
 end
@@ -383,6 +353,25 @@ local function audio_direct_play_profile(media_source: MediaSource, device_profi
 		end
 	end
 	return nil
+end
+
+-- The device profile upstream's `GetDeviceProfile` reads a `/universal` request's containers as: a
+-- direct play profile for each, naming the codecs that follow it after `|`. Upstream fails on an
+-- entry without a container; it is skipped here.
+local function universal_device_profile(containers: { string }): JsonObject
+	local profiles: { ApiJsonValue } = {}
+	for _, entry in containers do
+		local parts = requests.split_pipes(entry)
+		if #parts > 0 then
+			local profile: JsonObject = {
+				Type = "Audio",
+				Container = parts[1],
+				AudioCodec = if #parts > 1 then table.concat(parts, ",", 2) else nil,
+			}
+			table.insert(profiles, profile)
+		end
+	end
+	return { DirectPlayProfiles = profiles }
 end
 
 -- Upstream's `IsAudioDirectStreamSupported`: a profile the source's container isn't in, naming the
@@ -839,9 +828,9 @@ function module.build_audio_media_source(item_id: string?, track: Track?, public
 	return media_sources[1]
 end
 
-function module.audio_supports_direct_play_from_container_csv(
+function module.audio_supports_direct_play(
 	media_source: MediaSource?,
-	direct_play_csv: string?,
+	containers: { string },
 	max_bitrate_bps: number?,
 	max_sample_rate_hz: number?,
 	max_bit_depth: number?,
@@ -864,7 +853,7 @@ function module.audio_supports_direct_play_from_container_csv(
 		max_bit_depth = max_bit_depth,
 		max_channels = max_channels,
 	}
-	return supports_audio_direct_play_from_container_csv(media_source, direct_play_csv)
+	return audio_direct_play_profile(media_source, universal_device_profile(containers)) ~= nil
 		and media_source_respects_audio_limits(media_source, limits)
 end
 

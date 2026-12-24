@@ -95,20 +95,6 @@ local function lower_or_empty(value: string?): string
 	return string.lower(value)
 end
 
-local function split_csv(raw: string?): { string }
-	local values: { string } = {}
-	if type(raw) ~= "string" then
-		return values
-	end
-	for _, part in requests.split_csv_preserving_quotes(raw) do
-		local item = requests.trim(requests.unquote(part))
-		if item then
-			table.insert(values, item)
-		end
-	end
-	return values
-end
-
 local function parse_bool(query: ApiQueryParams?, keys: { string }, default_value: boolean?): boolean?
 	local value = requests.query_lookup(query, keys)
 	if value == nil then
@@ -124,68 +110,11 @@ local function parse_bool(query: ApiQueryParams?, keys: { string }, default_valu
 	return default_value
 end
 
-local function split_pipes(raw: string?): { string }
-	local values: { string } = {}
-	if type(raw) ~= "string" then
-		return values
-	end
-	for _, part in string.split(raw, "|") do
-		local item = requests.trim(part)
-		if item then
-			table.insert(values, item)
-		end
-	end
-	return values
-end
-
--- The values of the first of `keys` present, in any case, each split by `split`.
-local function parse_delimited(query: ApiQueryParams?, keys: { string }, split: (string?) -> { string }): { string }
-	local results: { string } = {}
-	if type(query) ~= "table" then
-		return results
-	end
-
-	local seen_keys: { [string]: boolean } = {}
-	local normalized_keys: { [string]: boolean } = {}
-	for _, key in keys do
-		normalized_keys[string.lower(key)] = true
-	end
-	local function consume(key: string, values: { string })
-		if seen_keys[key] then
-			return
-		end
-		seen_keys[key] = true
-		for _, raw in values do
-			for _, item in split(raw) do
-				table.insert(results, item)
-			end
-		end
-	end
-
-	for _, key in keys do
-		local values = query[key]
-		if values ~= nil then
-			consume(key, values)
-		end
-	end
-	for query_key, values in query do
-		local key = tostring(query_key)
-		if normalized_keys[string.lower(key)] then
-			consume(key, values)
-		end
-	end
-	return results
-end
-
-local function parse_csv(query: ApiQueryParams?, keys: { string }): { string }
-	return parse_delimited(query, keys, split_csv)
-end
-
 -- Well-formed item ids, lowercased and without dashes, each once.
 local function parse_item_ids(query: ApiQueryParams?, keys: { string }): { string }
 	local ids: { string } = {}
 	local seen: { [string]: boolean } = {}
-	for _, raw_id in parse_csv(query, keys) do
+	for _, raw_id in requests.parse_csv(query, keys) do
 		local normalized = item_ids.normalize_guid(raw_id)
 		if normalized and not seen[normalized] then
 			seen[normalized] = true
@@ -211,7 +140,7 @@ end
 
 local function parse_years(query: ApiQueryParams?): { number }
 	local years: { number } = {}
-	for _, raw_year in parse_csv(query, { "Years" }) do
+	for _, raw_year in requests.parse_csv(query, { "Years" }) do
 		local year = tonumber(raw_year)
 		if year ~= nil and year == math.floor(year) then
 			table.insert(years, year)
@@ -230,15 +159,15 @@ local function requests_field(fields: { string }, name: string): boolean
 end
 
 function module.parse(query: ApiQueryParams?): ItemsQueryOptions
-	local fields = parse_csv(query, { "Fields" })
+	local fields = requests.parse_csv(query, { "Fields" })
 	if #fields == 0 then
 		fields = DEFAULT_ITEMS_FIELDS
 	end
 	return {
-		include_item_types = parse_csv(query, { "IncludeItemTypes" }),
-		exclude_item_types = parse_csv(query, { "ExcludeItemTypes" }),
-		media_types = parse_csv(query, { "MediaTypes" }),
-		ids = parse_csv(query, { "Ids" }),
+		include_item_types = requests.parse_csv(query, { "IncludeItemTypes" }),
+		exclude_item_types = requests.parse_csv(query, { "ExcludeItemTypes" }),
+		media_types = requests.parse_csv(query, { "MediaTypes" }),
+		ids = requests.parse_csv(query, { "Ids" }),
 		exclude_item_ids = parse_item_ids(query, { "ExcludeItemIds" }),
 		exclude_artist_ids = parse_item_ids(query, { "ExcludeArtistIds" }),
 		studio_ids = parse_item_ids(query, { "StudioIds" }),
@@ -248,8 +177,8 @@ function module.parse(query: ApiQueryParams?): ItemsQueryOptions
 		contributing_artist_ids = parse_item_ids(query, { "ContributingArtistIds" }),
 		album_ids = parse_item_ids(query, { "AlbumIds" }),
 		genre_ids = parse_item_ids(query, { "GenreIds" }),
-		filters = parse_csv(query, { "Filters" }),
-		tags = parse_delimited(query, { "Tags" }, split_pipes),
+		filters = requests.parse_csv(query, { "Filters" }),
+		tags = requests.parse_delimited(query, { "Tags" }, requests.split_pipes),
 		is_favorite = parse_bool(query, { "IsFavorite" }, nil),
 		is_played = parse_bool(query, { "IsPlayed" }, nil),
 		years = parse_years(query),
@@ -259,15 +188,15 @@ function module.parse(query: ApiQueryParams?): ItemsQueryOptions
 		requires_rating = requests.query_lookup(query, { "MinCommunityRating" }) ~= nil
 			or requests.query_lookup(query, { "MinCriticRating" }) ~= nil,
 		appears_in_item_id = requests.parse_query_string(query, { "AppearsInItemId" }, nil),
-		person_types = parse_csv(query, { "PersonTypes" }),
-		exclude_person_types = parse_csv(query, { "ExcludePersonTypes" }),
+		person_types = requests.parse_csv(query, { "PersonTypes" }),
+		exclude_person_types = requests.parse_csv(query, { "ExcludePersonTypes" }),
 		parent_id = requests.parse_query_string(query, { "ParentId" }, nil),
 		start_index = requests.parse_query_int(query, { "StartIndex" }, 0, 0, nil) or 0,
 		limit = requests.parse_query_int(query, { "Limit" }, nil, 0, nil),
 		recursive = parse_bool(query, { "Recursive" }, false),
 		recursive_given = requests.query_lookup(query, { "Recursive" }) ~= nil,
 		enable_total_record_count = parse_bool(query, { "EnableTotalRecordCount" }, true) ~= false,
-		sort_by = parse_csv(query, { "SortBy" }),
+		sort_by = requests.parse_csv(query, { "SortBy" }),
 		sort_order = requests.parse_query_string(query, { "SortOrder" }, nil),
 		fields = fields,
 		search_term = requests.parse_query_string(query, { "SearchTerm" }, nil),

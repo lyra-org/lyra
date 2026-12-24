@@ -250,7 +250,7 @@ local cued_transcode = media_source({ DeviceProfile = { DirectPlayProfiles = ogg
 assert(not cued_transcode.SupportsDirectPlay, "the client could play the file, not the track")
 contains(cued_transcode.TranscodingUrl, `/audio/{cued_transcode.Id}/stream.opus?`)
 local universal_source = playback.build_audio_media_source(cued.id, cued, false)
-assert(not playback.audio_supports_direct_play_from_container_csv(universal_source, "ogg"), "universal transcodes too")
+assert(not playback.audio_supports_direct_play(universal_source, { "ogg" }), "universal transcodes too")
 assert(media_source(nil).Size ~= nil, "an uncut track has its file's size")
 
 -- Audio Lyra can't decode, as WavPack, is only sent as it is: a client that can't play it is

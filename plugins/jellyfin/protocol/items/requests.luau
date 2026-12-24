@@ -141,6 +141,83 @@ function module.is_local_network_request(ctx: api.ApiContext?): boolean
 	return false
 end
 
+local function split_csv(raw: string?): { string }
+	local values: { string } = {}
+	if type(raw) ~= "string" then
+		return values
+	end
+	for _, part in module.split_csv_preserving_quotes(raw) do
+		local item = module.trim(module.unquote(part))
+		if item then
+			table.insert(values, item)
+		end
+	end
+	return values
+end
+
+-- The non-empty parts of `raw` between its pipes.
+function module.split_pipes(raw: string?): { string }
+	local values: { string } = {}
+	if type(raw) ~= "string" then
+		return values
+	end
+	for _, part in string.split(raw, "|") do
+		local item = module.trim(part)
+		if item then
+			table.insert(values, item)
+		end
+	end
+	return values
+end
+
+-- The values of the first of `keys` present, in any case, each split by `split`.
+function module.parse_delimited(
+	query: api.ApiQueryParams?,
+	keys: { string },
+	split: (string?) -> { string }
+): { string }
+	local results: { string } = {}
+	if type(query) ~= "table" then
+		return results
+	end
+
+	local seen_keys: { [string]: boolean } = {}
+	local normalized_keys: { [string]: boolean } = {}
+	for _, key in keys do
+		normalized_keys[string.lower(key)] = true
+	end
+	local function consume(key: string, values: { string })
+		if seen_keys[key] then
+			return
+		end
+		seen_keys[key] = true
+		for _, raw in values do
+			for _, item in split(raw) do
+				table.insert(results, item)
+			end
+		end
+	end
+
+	for _, key in keys do
+		local values = query[key]
+		if values ~= nil then
+			consume(key, values)
+		end
+	end
+	for query_key, values in query do
+		local key = tostring(query_key)
+		if normalized_keys[string.lower(key)] then
+			consume(key, values)
+		end
+	end
+	return results
+end
+
+-- The values of the first of `keys` present, in any case, each split at its commas outside quotes.
+function module.parse_csv(query: api.ApiQueryParams?, keys: { string }): { string }
+	return module.parse_delimited(query, keys, split_csv)
+end
+
 local function query_lookup(query: api.ApiQueryParams?, keys: { string }): string?
 	if type(query) ~= "table" then
 		return nil

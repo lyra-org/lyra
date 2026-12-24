@@ -226,7 +226,7 @@ function module.handle_universal_route(ctx: ApiContext): ApiResponse
 	local query = if ctx and ctx.request then ctx.request.query else nil
 	local request = if ctx then ctx.request else nil
 	local raw_static = requests.parse_query_string(query, { "static", "Static" }, nil)
-	local raw_container = requests.parse_query_string(query, { "container", "Container" }, nil)
+	local containers = requests.parse_csv(query, { "container" })
 	local static_direct_copy = jellyfin_boolean(raw_static) == true
 
 	local raw_codec = requests.parse_query_string(query, { "audioCodec", "AudioCodec" }, nil)
@@ -309,9 +309,9 @@ function module.handle_universal_route(ctx: ApiContext): ApiResponse
 	-- play; the audio bitrate only sets the encode's.
 	local media_source = playback.build_audio_media_source(track.id, track, false)
 	if
-		playback.audio_supports_direct_play_from_container_csv(
+		playback.audio_supports_direct_play(
 			media_source,
-			raw_container,
+			containers,
 			max_bitrate_value or playback.DEFAULT_MAX_STREAMING_BITRATE,
 			sample_rate_hz,
 			bit_depth,
