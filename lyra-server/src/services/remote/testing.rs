@@ -161,7 +161,7 @@ pub(crate) async fn drive_new_playback(
             },
         )?)
     })?;
-    let update = report.finish(&mut writer);
+    let update = report.finish(&writer);
     Ok((update.playback.id, update.session.playback_session_id))
 }
 
@@ -246,5 +246,5 @@ async fn report(
             },
         )?)
     })?;
-    Ok(report.finish(&mut writer).session.playback_session_id)
+    Ok(report.finish(&writer).session.playback_session_id)
 }

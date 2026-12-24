@@ -758,7 +758,7 @@ mod tests {
             db.exec_mut(agdb::QueryBuilder::remove().ids(missing_db_id).query())?;
             Ok((report, play_id, kept))
         })?;
-        Ok((report.finish(&mut writer).playback.id, play_id, kept))
+        Ok((report.finish(&writer).playback.id, play_id, kept))
     }
 
     /// The stored queue's revision and tracks.

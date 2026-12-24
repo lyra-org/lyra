@@ -217,7 +217,6 @@ pub(crate) struct PlaybackUpdate {
     /// The previous play's session, paused because a new play replaced it.
     pub(crate) displaced_session: Option<DetachedSession>,
     pub(crate) event: String,
-    pub(crate) evicted_playbacks: Vec<playback_sessions::EvictedPlaybackRecord>,
 }
 
 /// The connection of Lyra's own client that reports a playback, which then drives it.
@@ -1500,11 +1499,11 @@ mod tests {
         pub(super) fn write_then<T, U>(
             &self,
             write: impl FnOnce(&mut lyra_db::DbWrite<'_, '_>) -> Result<T, PlaybackError>,
-            finish: impl FnOnce(T, &mut Writer) -> U,
+            finish: impl FnOnce(T, &Writer) -> U,
         ) -> Result<U, PlaybackError> {
             let mut writer = self.writer();
             let written = writer.write(write)?;
-            Ok(finish(written, &mut writer))
+            Ok(finish(written, &writer))
         }
     }
 

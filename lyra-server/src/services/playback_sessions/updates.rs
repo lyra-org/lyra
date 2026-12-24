@@ -115,17 +115,9 @@ pub(crate) fn dispatch_playback_update_for_caller(
 }
 
 pub(crate) fn dispatch_evicted_updates(evicted_playbacks: Vec<playbacks::EvictedPlaybackRecord>) {
-    dispatch_evicted_updates_for_caller(DEFAULT_DISPATCH_CALLER, evicted_playbacks);
-}
-
-pub(crate) fn dispatch_evicted_updates_for_caller(
-    caller: impl Into<String>,
-    evicted_playbacks: Vec<playbacks::EvictedPlaybackRecord>,
-) {
-    let caller = caller.into();
     for evicted in evicted_playbacks {
         let playback: playbacks::PlaybackRecord = evicted.into();
-        dispatch_playback_update_for_caller(caller.clone(), &playback, String::from("evicted"));
+        dispatch_playback_update(&playback, String::from("evicted"));
     }
 }
 

@@ -109,8 +109,7 @@ async fn pause_playback_of_disconnected_connection(closed: &ClosedConnection) {
     );
 
     match update {
-        Ok((paused_playbacks, evicted_playbacks)) => {
-            playbacks::dispatch_evicted_updates(evicted_playbacks);
+        Ok(paused_playbacks) => {
             for playback in paused_playbacks {
                 playbacks::dispatch_playback_update(&playback, "progress".to_string());
             }
@@ -262,7 +261,7 @@ mod tests {
                 },
             )?)
         })?;
-        let bob_playback = report.finish(&mut writer).session;
+        let bob_playback = report.finish(&writer).session;
         drop(writer);
 
         let closed = close(alice_connection.connection_id)
@@ -339,7 +338,7 @@ mod tests {
                     },
                 )?)
             })?;
-            Ok(report.finish(&mut writer).session)
+            Ok(report.finish(&writer).session)
         }
         let now_ms = playbacks::now_ms()?;
         play(alice_db_id, &alice_public_id, now_ms).await?;

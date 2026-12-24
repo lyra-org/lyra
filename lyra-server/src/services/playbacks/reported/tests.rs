@@ -54,7 +54,7 @@ fn report_playback_session_with_cleanup(
         ReportOutcome::Applied(update) => Reported {
             playback: Some(update.session),
         },
-        ReportOutcome::Ignored(_) => Reported { playback: None },
+        ReportOutcome::Ignored => Reported { playback: None },
     })
 }
 
@@ -1593,7 +1593,7 @@ fn close_socket(
     db: &mut SharedTestDb,
     socket: socket_claims::SocketId,
     now_ms: u64,
-) -> Result<(Vec<PlaybackRecord>, Vec<EvictedPlaybackRecord>), PlaybackError> {
+) -> Result<Vec<PlaybackRecord>, PlaybackError> {
     pause_released_sessions(
         &mut db.writer(),
         socket_claims::release_socket(socket, || {}),
@@ -1612,9 +1612,8 @@ async fn a_close_pauses_the_current_session_after_a_replacement_paused_the_previ
     let started_a = report_for(&mut db, "demo", user, a, 10_000, 1_000)?;
     let started_b = report_for(&mut db, "demo", user, b, 20_000, 2_000)?;
 
-    let (paused, evicted) = close_socket(&mut db, socket, 5_000)?;
+    let paused = close_socket(&mut db, socket, 5_000)?;
 
-    assert!(evicted.is_empty());
     let state = |session: &lyra_db::PlaybackSession| {
         (
             session.state,
@@ -1702,7 +1701,7 @@ async fn a_close_pauses_a_buffering_session_where_it_stalled() -> anyhow::Result
     )?
     .expect("the player buffers");
 
-    let (paused, _) = close_socket(&mut db, socket, 5_000)?;
+    let paused = close_socket(&mut db, socket, 5_000)?;
 
     assert_eq!(paused.len(), 1, "the buffering session pauses");
     let session = stored(&db, &buffering)?;
@@ -1748,7 +1747,7 @@ async fn a_player_reconnecting_soon_after_a_close_resumes_its_play() -> anyhow::
         .expect("the start is applied");
 
     // Six minutes in, past the context's retention since its only observation.
-    let (paused, _) = close_socket(&mut db, socket, T0 + 6 * 60_000)?;
+    let paused = close_socket(&mut db, socket, T0 + 6 * 60_000)?;
     assert_eq!(paused.len(), 1);
 
     let resumed = report(
@@ -1774,7 +1773,7 @@ async fn a_close_leaves_other_reporters_of_the_session_key_playing() -> anyhow::
     let other_user_session = report_for(&mut db, "demo", other_user, track, 0, 1_000)?;
     let socket = claim_device(&db, "demo", user);
 
-    let (paused, _) = close_socket(&mut db, socket, 2_000)?;
+    let paused = close_socket(&mut db, socket, 2_000)?;
 
     assert_eq!(
         paused
@@ -1789,7 +1788,7 @@ async fn a_close_leaves_other_reporters_of_the_session_key_playing() -> anyhow::
         assert_eq!(session.state, PlaybackState::Playing);
     }
     let socket = claim_device(&db, "demo", user);
-    let (paused, _) = close_socket(&mut db, socket, 3_000)?;
+    let paused = close_socket(&mut db, socket, 3_000)?;
     assert!(paused.is_empty(), "a paused session stays paused");
     Ok(())
 }
@@ -1806,7 +1805,7 @@ async fn a_close_leaves_a_playback_a_later_report_changed() -> anyhow::Result<()
     // The replacement lands in the same millisecond, so only the report count tells them apart.
     let replacement = report_for(&mut db, "demo", user, b, 0, 1_000)?;
 
-    let (paused, _) = pause_released_sessions(&mut db.writer(), released, 1_000)?;
+    let paused = pause_released_sessions(&mut db.writer(), released, 1_000)?;
 
     assert!(
         paused.is_empty(),
@@ -1848,7 +1847,7 @@ async fn a_close_leaves_a_resume_in_the_same_millisecond_playing() -> anyhow::Re
     let released = socket_claims::release_socket(socket, || {});
     progress(&mut db, PlaybackState::Playing)?.expect("the resume is accepted");
 
-    let (paused, _) = pause_released_sessions(&mut db.writer(), released, 2_000)?;
+    let paused = pause_released_sessions(&mut db.writer(), released, 2_000)?;
 
     assert!(paused.is_empty(), "the resume came after the socket closed");
     let session = lyra_db::playback_sessions::get_by_id(&db, started.playback_session_id)?.unwrap();
@@ -2789,7 +2788,7 @@ fn report_uncounted(
 fn applied(outcome: Result<ReportOutcome, PlaybackError>) -> anyhow::Result<PlaybackRecord> {
     match outcome? {
         ReportOutcome::Applied(update) => Ok(update.session),
-        ReportOutcome::Ignored(_) => anyhow::bail!("the report applies"),
+        ReportOutcome::Ignored => anyhow::bail!("the report applies"),
     }
 }
 

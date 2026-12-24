@@ -54,7 +54,6 @@ use crate::{
         playback_sessions::{
             self as sessions,
             PlaybackMutation,
-            dispatch_evicted_updates,
             dispatch_playback_update,
         },
         playbacks::{
@@ -533,7 +532,7 @@ async fn create_playback(
         )
         .map_err(map_playback_error)
     })?;
-    let update = report.finish(&mut writer);
+    let update = report.finish(&writer);
     drop(writer);
     let response = playback_to_response(
         &update.playback,
@@ -545,7 +544,6 @@ async fn create_playback(
         &[],
     );
     dispatch_playback_update(&update.session, update.event);
-    dispatch_evicted_updates(update.evicted_playbacks);
     Ok((StatusCode::CREATED, Json(response)))
 }
 

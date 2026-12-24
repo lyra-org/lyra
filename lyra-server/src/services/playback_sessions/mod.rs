@@ -43,7 +43,6 @@ pub(crate) use updates::{
     PlaybackDispatchBuckets,
     PlaybackUpdatePayload,
     dispatch_evicted_updates,
-    dispatch_evicted_updates_for_caller,
     dispatch_playback_update,
     dispatch_playback_update_for_caller,
 };

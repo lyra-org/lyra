@@ -158,7 +158,7 @@ pub(super) async fn report_progress(
             )
             .map_err(map_playback_error)
         })
-        .map(|report| report.finish(&mut writer));
+        .map(|report| report.finish(&writer));
     drop(writer);
     let update = match update {
         Ok(update) => update,
@@ -194,7 +194,6 @@ pub(super) async fn report_progress(
     {
         dispatch_playback_update(&displaced.playback, displaced.event);
     }
-    sessions::dispatch_evicted_updates(update.evicted_playbacks);
     if let Some(committed_progress) = committed_progress
         && !committed_progress.finish().await
     {

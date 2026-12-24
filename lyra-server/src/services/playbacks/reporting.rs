@@ -60,9 +60,9 @@ impl WrittenReport {
 
     /// Finishes the committed report while still holding the turn that wrote it: announces the
     /// listens it recorded, moves the live window of the connections bound to its play, binds the
-    /// reporting connection, unbinds the sessions it ended or displaced, and then evicts stale
-    /// sessions with the turn.
-    pub(crate) fn finish(self, writer: &mut Writer) -> PlaybackUpdate {
+    /// reporting connection and unbinds the sessions it ended or displaced. Stale sessions are left
+    /// to the maintenance sweep: looking for them goes through every session on the server.
+    pub(crate) fn finish(self, _turn: &Writer) -> PlaybackUpdate {
         let Self {
             transition:
                 Transition {
@@ -103,13 +103,12 @@ impl WrittenReport {
                 &displaced.playback_session_public_id,
             );
         }
-        let evicted_playbacks = cleanup_after_commit(writer, now_ms);
+        bindings::cleanup_stale(now_ms);
         PlaybackUpdate {
             playback,
             event: session.event,
             session: session.playback,
             displaced_session,
-            evicted_playbacks,
         }
     }
 }
@@ -130,15 +129,6 @@ pub(crate) fn cleanup_evicted_playbacks(
     })?;
     bindings::clear_sessions(&evicted);
     Ok(records)
-}
-
-/// [`cleanup_evicted_playbacks`] after a mutation already committed: a failure is logged and only
-/// delays eviction to the next cleanup, rather than failing the committed mutation.
-pub(crate) fn cleanup_after_commit(writer: &mut Writer, now_ms: u64) -> Vec<EvictedPlaybackRecord> {
-    cleanup_evicted_playbacks(writer, now_ms).unwrap_or_else(|error| {
-        tracing::error!(%error, "playback cleanup failed after durable mutation committed");
-        Vec::new()
-    })
 }
 
 /// The stored session and its track, while the track still exists.
@@ -183,7 +173,7 @@ pub(crate) fn pause_disconnected_connection(
     binding_epoch_at_close: Option<u64>,
     open_session_keys: &HashSet<String>,
     now_ms: u64,
-) -> Result<(Vec<PlaybackRecord>, Vec<EvictedPlaybackRecord>), PlaybackError> {
+) -> Result<Vec<PlaybackRecord>, PlaybackError> {
     let key = ConnectionKey::new(user_public_id, session_key);
     // `None` once the user is gone, and `Some(None)` once a report rebound the key.
     let paused = writer.write_outside_catalog(|db| {
@@ -221,13 +211,13 @@ pub(crate) fn pause_disconnected_connection(
         Ok::<_, PlaybackError>(Some(Some(pause_left_sessions(db, user_db_id, left)?)))
     })?;
     let Some(paused) = paused else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     };
     if paused.is_some() {
         bindings::clear(&key);
     }
-    let evicted_playbacks = cleanup_after_commit(writer, now_ms);
-    Ok((paused.unwrap_or_default(), evicted_playbacks))
+    bindings::cleanup_stale(now_ms);
+    Ok(paused.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -355,7 +345,7 @@ mod tests {
         let native = drive(&mut db, user_db_id, "device:1", 20_000, 2_000)?;
         let epoch = binding_epoch(&user_public_id, "device:1");
 
-        let (paused, evicted) = pause_disconnected_connection(
+        let paused = pause_disconnected_connection(
             &mut db.writer(),
             &user_public_id,
             "device:1",
@@ -364,7 +354,6 @@ mod tests {
             4_000,
         )?;
 
-        assert!(evicted.is_empty());
         assert_eq!(paused.len(), 1);
         assert_eq!(paused[0].playback_session_id, native.playback_session_id);
         assert_eq!(paused[0].playback.state, PlaybackState::Paused);
@@ -446,7 +435,7 @@ mod tests {
         let session_id = drive_from_two_keys(&mut db, &user_public_id, user_db_id)?;
 
         let epoch = binding_epoch(&user_public_id, "device:1");
-        let (paused, _) = pause_disconnected_connection(
+        let paused = pause_disconnected_connection(
             &mut db.writer(),
             &user_public_id,
             "device:1",
@@ -461,7 +450,7 @@ mod tests {
         assert!(bindings::get(&ConnectionKey::new(&user_public_id, "device:1")).is_none());
 
         let epoch = binding_epoch(&user_public_id, "device:2");
-        let (paused, _) = pause_disconnected_connection(
+        let paused = pause_disconnected_connection(
             &mut db.writer(),
             &user_public_id,
             "device:2",
@@ -485,7 +474,7 @@ mod tests {
         let session_id = drive_from_two_keys(&mut db, &user_public_id, user_db_id)?;
 
         let epoch = binding_epoch(&user_public_id, "device:1");
-        let (paused, _) = pause_disconnected_connection(
+        let paused = pause_disconnected_connection(
             &mut db.writer(),
             &user_public_id,
             "device:1",
@@ -515,7 +504,7 @@ mod tests {
         let second = drive(&mut db, user_db_id, "device:1", 20_000, 2_000)?;
         let epoch = binding_epoch(&user_public_id, "device:1");
 
-        let (paused, _) = pause_disconnected_connection(
+        let paused = pause_disconnected_connection(
             &mut db.writer(),
             &user_public_id,
             "device:1",
@@ -596,7 +585,7 @@ mod tests {
         assert_eq!(active(&db, 3_000)?, 1);
         let epoch = binding_epoch(&user_public_id, "device:1");
 
-        let (paused, _) = pause_disconnected_connection(
+        let paused = pause_disconnected_connection(
             &mut db.writer(),
             &user_public_id,
             "device:1",
@@ -698,7 +687,7 @@ mod tests {
         let epoch = binding_epoch(&user_public_id, "device:1");
         assert!(epoch.is_some(), "the binding follows the play's window");
 
-        let (paused, _) = pause_disconnected_connection(
+        let paused = pause_disconnected_connection(
             &mut db.writer(),
             &user_public_id,
             "device:1",
@@ -708,6 +697,51 @@ mod tests {
         )?;
         assert_eq!(paused.len(), 1, "the closed connection pauses its play");
         assert_eq!(paused[0].playback.state, PlaybackState::Paused);
+        Ok(())
+    }
+
+    /// Going through every session on the server costs far more than a report does.
+    #[test]
+    fn a_report_leaves_stale_sessions_to_the_cleanup() -> anyhow::Result<()> {
+        let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
+        crate::services::testing::init_default_test_state()?;
+        let mut db = SharedTestDb::new()?;
+        let user = test_user("alice")?;
+        let user_public_id = user.id.clone();
+        let user_db_id = lyra_db::users::create(&mut db, &user)?;
+        let replaced = drive(&mut db, user_db_id, "device:1", 0, 1_000)?;
+        let kept = drive(&mut db, user_db_id, "device:2", 0, 1_000)?;
+        let held = lyra_db::playbacks::list_projections_for_user(&db, user_db_id)?;
+        let left = held
+            .iter()
+            .find(|playback| {
+                lyra_db::playbacks::get_current_session_id(&db, playback.db_id)
+                    .is_ok_and(|session| session == Some(replaced.playback_session_id))
+            })
+            .expect("the first playback");
+        db.writer()
+            .write_outside_catalog(|db| lyra_db::playbacks::delete(db, left.db_id))?;
+        let exists = |db: &SharedTestDb, session: DbId| {
+            lyra_db::playback_sessions::get_by_id(db, session).map(|found| found.is_some())
+        };
+
+        let long_after = 24 * 60 * 60 * 1_000;
+        let reported = drive(&mut db, user_db_id, "device:3", 0, long_after)?;
+        assert!(exists(&db, replaced.playback_session_id)?);
+        assert!(
+            binding_epoch(&user_public_id, "device:1").is_none(),
+            "a report still drops the bindings of ended plays"
+        );
+
+        let evicted = cleanup_evicted_playbacks(&mut db.writer(), long_after)?;
+        assert_eq!(evicted.len(), 1);
+        assert!(!exists(&db, replaced.playback_session_id)?);
+        for held in [kept, reported] {
+            assert!(
+                exists(&db, held.playback_session_id)?,
+                "a playback holds it"
+            );
+        }
         Ok(())
     }
 }

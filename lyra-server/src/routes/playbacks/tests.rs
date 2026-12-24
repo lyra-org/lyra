@@ -71,7 +71,7 @@ async fn reported_reads_share_the_supplied_expiry_cutoff() -> anyhow::Result<()>
             },
         )?)
     })?;
-    report.finish(&mut writer);
+    report.finish(&writer);
     drop(writer);
     STATE.db.read(|db| -> anyhow::Result<_> {
         let playback = lyra_db::playbacks::get_reported(
@@ -1405,7 +1405,7 @@ async fn queue_replacement_cannot_overtake_committed_handoff_finish() -> anyhow:
                 },
             )
         })?;
-        let update = report.finish(&mut writer);
+        let update = report.finish(&writer);
         drop(writer);
         claim.commit(handoffs::AppliedProgress {
             user_public_id: fixture.user_public_id.clone(),
@@ -1559,7 +1559,7 @@ async fn a_listen_is_announced_even_when_its_handoff_then_fails() -> anyhow::Res
                 },
             )
         })?;
-        let update = report.finish(&mut writer);
+        let update = report.finish(&writer);
         drop(writer);
         claim.commit(handoffs::AppliedProgress {
             user_public_id: fixture.user_public_id.clone(),
@@ -1691,7 +1691,7 @@ async fn reported_playback_shares_collection_and_rejects_queue_operations() -> a
             },
         )?)
     })?;
-    report.finish(&mut writer);
+    report.finish(&writer);
     drop(writer);
     let Json(page) = list_playbacks(
         fixture.headers.clone(),
@@ -1824,7 +1824,7 @@ async fn reported_playback_shares_collection_and_rejects_queue_operations() -> a
             },
         )?)
     })?;
-    report.finish(&mut writer);
+    report.finish(&writer);
     drop(writer);
     let Json(active) = list_playbacks(
         fixture.headers.clone(),

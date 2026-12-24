@@ -354,7 +354,7 @@ impl PlaybackSessionsModule {
             )?)
         });
         let outcome = match outcome.map_err(anyhow::Error::downcast) {
-            Ok(report) => report.finish(&mut writer),
+            Ok(report) => report.finish(&writer),
             Err(Ok(crate::services::playbacks::PlaybackError::Session(
                 playbacks::PlaybackServiceError::BadRequest(message),
             ))) => {
@@ -370,15 +370,8 @@ impl PlaybackSessionsModule {
         let dispatch_caller = format!("plugin:{plugin_id}");
         let update = match outcome {
             crate::services::playbacks::ReportOutcome::Applied(update) => *update,
-            crate::services::playbacks::ReportOutcome::Ignored(evicted_playbacks) => {
-                playbacks::dispatch_evicted_updates_for_caller(dispatch_caller, evicted_playbacks);
-                return Ok((None, None));
-            }
+            crate::services::playbacks::ReportOutcome::Ignored => return Ok((None, None)),
         };
-        playbacks::dispatch_evicted_updates_for_caller(
-            dispatch_caller.clone(),
-            update.evicted_playbacks,
-        );
         playbacks::dispatch_playback_update_for_caller(
             dispatch_caller,
             &update.session,

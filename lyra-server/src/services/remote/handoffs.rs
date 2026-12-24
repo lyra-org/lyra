@@ -502,12 +502,11 @@ async fn finish_committed_progress_observed(
                     Ok(None) => Ok(None),
                     Err(error) => Err(error),
                 })
-                .map(|report| report.map(|report| report.finish(&mut writer)));
+                .map(|report| report.map(|report| report.finish(&writer)));
             drop(writer);
             match update {
                 Ok(Some(update)) => {
                     playback_sessions::dispatch_playback_update(&update.session, update.event);
-                    playback_sessions::dispatch_evicted_updates(update.evicted_playbacks);
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -682,7 +681,7 @@ mod tests {
             )?;
             Ok((user_public_id, report))
         })?;
-        let update = report.finish(&mut writer);
+        let update = report.finish(&writer);
         drop(writer);
         let queue_revision = update.playback.queue().unwrap().revision;
         Ok(AppliedProgress {

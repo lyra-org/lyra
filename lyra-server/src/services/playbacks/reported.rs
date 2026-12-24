@@ -22,6 +22,7 @@ use lyra_db::{
 
 use super::{
     PlaybackError,
+    bindings,
     reporting::{
         self,
         Transition,
@@ -35,7 +36,6 @@ use super::{
 use crate::services::playback_sessions::{
     self,
     ActiveEvent,
-    EvictedPlaybackRecord,
     PREVIOUS_PLAYBACK_GRACE_MS,
     PlaybackMutation,
     PlaybackRecord,
@@ -61,8 +61,8 @@ pub(crate) struct ReportedPlaybackRequest<'a> {
 
 pub(crate) enum ReportOutcome {
     Applied(Box<super::PlaybackUpdate>),
-    /// The report changed no track session; cleanup may still have evicted stale ones.
-    Ignored(Vec<EvictedPlaybackRecord>),
+    /// The report changed no track session.
+    Ignored,
 }
 
 /// A plugin's report written in its caller's transaction, finished once that commits.
@@ -84,8 +84,8 @@ struct AppliedReport {
 impl WrittenReportedPlayback {
     /// Finishes the committed report while still holding the turn that wrote it: announces the
     /// listens of the plays it left, counts it for the sessions sockets claim and finishes it as
-    /// [`WrittenReport::finish`] does, or else only evicts stale sessions with the turn.
-    pub(crate) fn finish(self, writer: &mut Writer) -> ReportOutcome {
+    /// [`WrittenReport::finish`] does.
+    pub(crate) fn finish(self, turn: &Writer) -> ReportOutcome {
         for update in &self.left {
             update.announce_recorded_listen();
         }
@@ -104,9 +104,12 @@ impl WrittenReportedPlayback {
                         "failed to count a report for the sessions sockets claim"
                     );
                 }
-                ReportOutcome::Applied(Box::new(report.finish(writer)))
+                ReportOutcome::Applied(Box::new(report.finish(turn)))
             }
-            None => ReportOutcome::Ignored(reporting::cleanup_after_commit(writer, self.now_ms)),
+            None => {
+                bindings::cleanup_stale(self.now_ms);
+                ReportOutcome::Ignored
+            }
         }
     }
 }
@@ -141,7 +144,7 @@ fn pause_released_sessions(
     writer: &mut Writer,
     releases: Vec<socket_claims::ReleasedClaim>,
     now_ms: u64,
-) -> Result<(Vec<PlaybackRecord>, Vec<EvictedPlaybackRecord>), PlaybackError> {
+) -> Result<Vec<PlaybackRecord>, PlaybackError> {
     let unclaimed = releases
         .into_iter()
         .filter_map(socket_claims::ReleasedClaim::settle)
@@ -169,7 +172,8 @@ fn pause_released_sessions(
         }
         Ok::<_, PlaybackError>(paused)
     })?;
-    Ok((paused, reporting::cleanup_after_commit(writer, now_ms)))
+    bindings::cleanup_stale(now_ms);
+    Ok(paused)
 }
 
 /// Pauses what the sessions a closed plugin socket claimed left playing, as
@@ -187,8 +191,7 @@ pub(crate) async fn pause_after_socket_close(releases: Vec<socket_claims::Releas
         Err(error) => Err(error.into()),
     };
     match result {
-        Ok((paused, evicted)) => {
-            playback_sessions::dispatch_evicted_updates(evicted);
+        Ok(paused) => {
             for record in paused {
                 let event = "progress".to_string();
                 match &record.playback.plugin_id {
