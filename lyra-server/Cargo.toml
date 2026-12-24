@@ -5,6 +5,9 @@ edition = "2024"
 license-file = "../LICENSE"
 publish = false
 
+[lib]
+doctest = false
+
 [features]
 # Enables code paths that require a nightly compiler, such as libtest benchmarks.
 nightly = ["lyra-db/nightly"]
