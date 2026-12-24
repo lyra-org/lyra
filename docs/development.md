@@ -75,7 +75,8 @@ declares the same `lyra` version. Tests check that they match.
 
 Images of tagged versions ship the [lyra-web](https://github.com/lyra-org/lyra-web) commit in
 [`web.rev`](../web.rev); other images ship lyra-web's `main` at build time. Every image records its
-lyra-web commit in the `pub.lyra.web.revision` label.
+lyra-web commit in the `pub.lyra.web.revision` label. Images of tagged versions are built with the
+release profile's fat LTO, other images with thin LTO.
 
 Plugins reach servers only through the releases in `versions.json`, which on `main` are offered to
 the development version. When a batch of changes is ready for testers, such as a settled database

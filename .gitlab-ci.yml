@@ -74,7 +74,12 @@ docker:
       for TAG in $TAGS; do
         NAMES="$NAMES,$IMAGE:$TAG"
       done
-      buildctl-daemonless.sh build \
+      # Versions keep the release profile; other images trade some speed and size for build time.
+      set --
+      if [ -z "${CI_COMMIT_TAG:-}" ]; then
+        set -- --opt build-arg:CARGO_PROFILE_RELEASE_LTO=thin
+      fi
+      buildctl-daemonless.sh build "$@" \
         --frontend dockerfile.v0 \
         --local context=. \
         --local dockerfile=. \
@@ -103,9 +108,10 @@ image-channels:
         printf '%s\n' "$CI_REGISTRY_PASSWORD" |
           skopeo login --tls-verify=false -u "$CI_REGISTRY_USER" --password-stdin "$INTERNAL_REGISTRY"
       fi
+      # Not `sha-<commit>`, which a pipeline of `main` at this commit replaces with its own image.
       for CHANNEL in $CHANNELS; do
         skopeo copy --all --preserve-digests --src-tls-verify=false --dest-tls-verify=false \
-          "docker://$IMAGE:sha-$CI_COMMIT_SHA" "docker://$IMAGE:$CHANNEL"
+          "docker://$IMAGE:${CI_COMMIT_TAG#v}" "docker://$IMAGE:$CHANNEL"
       done
   rules:
     - if: $CI_COMMIT_TAG =~ /^v/

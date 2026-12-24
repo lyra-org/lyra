@@ -37,6 +37,8 @@ RUN --mount=type=bind,from=source,target=/source \
 
 FROM toolchain AS builder
 
+# Replaces the release profile's `lto` when set.
+ARG CARGO_PROFILE_RELEASE_LTO
 RUN --mount=type=bind,from=source,target=/source \
     --mount=type=cache,id=lyra-release,target=/build,sharing=locked \
     rsync --recursive --links --checksum --delete --exclude=/target /source/ ./ \
