@@ -50,7 +50,8 @@ FROM build-env AS clippy
 RUN cargo clippy --locked --workspace --all-targets || true
 RUN cargo clippy --locked -p lyra-server || true
 
-COPY . .
+# Only what Cargo reads, so changes to other files reuse the finished build.
+COPY --parents Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml repository.json harmony-* lyra-* ./
 RUN find harmony-* lyra-* -name '*.rs' -exec touch {} +
 RUN cargo clippy --locked --workspace --all-targets -- -D warnings
 RUN cargo clippy --locked -p lyra-server -- -D warnings
@@ -82,7 +83,7 @@ RUN npm install --global "$(node -p 'require("./package.json").packageManager')"
 
 FROM deps AS builder
 
-COPY . .
+COPY --parents Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml repository.json harmony-* lyra-* ./
 
 RUN find harmony-* lyra-* -name '*.rs' -exec touch {} +
 
