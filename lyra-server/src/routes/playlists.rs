@@ -60,6 +60,7 @@ use crate::{
         double_option,
     },
     services::STATE,
+    services::catalog::Availability,
     services::{
         auth::{
             Principal,
@@ -476,7 +477,16 @@ fn playlist_error(
             },
         )),
         playlists::PlaylistError::AlreadyAdded { revision, entries } => {
-            match entry_responses(db, principal, entries, PlaylistInc::TRACKS_ONLY) {
+            let items = Availability::of(db).and_then(|availability| {
+                entry_responses(
+                    db,
+                    principal,
+                    entries,
+                    PlaylistInc::TRACKS_ONLY,
+                    availability,
+                )
+            });
+            match items {
                 Ok(entries) => json_conflict(AddConflict::TracksAlreadyAdded(TracksAlreadyAdded {
                     revision,
                     entries,
@@ -602,20 +612,20 @@ fn require_deletable_playlist(
     Ok(playlist_db_id)
 }
 
-fn build_track_response_unchecked(
+fn build_track_response(
     db: &impl DbAccess,
     track: TrackResponse,
     track_db_id: DbId,
     entry_id: String,
     position: u64,
     inc: PlaylistInc,
+    availability: &Availability,
 ) -> anyhow::Result<PlaylistTrackResponse> {
-    let availability = crate::services::catalog::Availability::of(db)?;
     let artists: Option<Vec<ArtistResponse>> = if inc.artists {
         Some(
             resolve_track_artists(db, track_db_id)?
                 .into_iter()
-                .map(|artist| ArtistResponse::new(artist, &availability))
+                .map(|artist| ArtistResponse::new(artist, availability))
                 .collect(),
         )
     } else {
@@ -625,7 +635,7 @@ fn build_track_response_unchecked(
         lyra_db::releases::get_by_track(db, track_db_id)?
             .into_iter()
             .next()
-            .map(|release| ReleaseResponse::new(release, &availability))
+            .map(|release| ReleaseResponse::new(release, availability))
     } else {
         None
     };
@@ -638,29 +648,22 @@ fn build_track_response_unchecked(
     })
 }
 
-fn build_track_response(
-    db: &impl DbAccess,
-    principal: &Principal,
-    track: TrackResponse,
-    track_db_id: DbId,
+fn unavailable_track_response(
     entry_id: String,
     position: u64,
     inc: PlaylistInc,
-) -> anyhow::Result<PlaylistTrackResponse> {
-    if !crate::services::auth::access::entity_accessible(db, principal, track_db_id)? {
-        return Ok(PlaylistTrackResponse {
-            entry_id,
-            track: TrackResponse::unavailable(String::new()),
-            artists: inc
-                .artists
-                .then(|| vec![ArtistResponse::unavailable(String::new())]),
-            release: inc
-                .releases
-                .then(|| ReleaseResponse::unavailable(String::new())),
-            position,
-        });
+) -> PlaylistTrackResponse {
+    PlaylistTrackResponse {
+        entry_id,
+        track: TrackResponse::unavailable(String::new()),
+        artists: inc
+            .artists
+            .then(|| vec![ArtistResponse::unavailable(String::new())]),
+        release: inc
+            .releases
+            .then(|| ReleaseResponse::unavailable(String::new())),
+        position,
     }
-    build_track_response_unchecked(db, track, track_db_id, entry_id, position, inc)
 }
 
 fn build_tracks(
@@ -674,7 +677,14 @@ fn build_tracks(
         principal,
         playlists::get_tracks(db, QueryId::Id(playlist_db_id))?,
         inc,
+        Availability::of(db)?,
     )
+}
+
+/// What a write's response says can play. Read before the write takes its turn, so building an
+/// index the last commit made stale holds up no other write.
+fn availability_before_write() -> anyhow::Result<Availability> {
+    STATE.db.read(|db| Availability::of(db))
 }
 
 /// The entries a write left, with the playlist's revision after it.
@@ -683,10 +693,17 @@ fn entries_response(
     principal: &Principal,
     playlist_db_id: DbId,
     entries: Vec<playlists::PlaylistTrackLink>,
+    availability: Availability,
 ) -> Result<Json<PlaylistEntriesResponse>, AppError> {
     Ok(Json(PlaylistEntriesResponse {
         revision: lyra_db::playlists::revision(db, playlist_db_id)?,
-        items: entry_responses(db, principal, entries, PlaylistInc::TRACKS_ONLY)?,
+        items: entry_responses(
+            db,
+            principal,
+            entries,
+            PlaylistInc::TRACKS_ONLY,
+            availability,
+        )?,
     }))
 }
 
@@ -697,27 +714,34 @@ fn entry_responses(
     principal: &Principal,
     entries: Vec<playlists::PlaylistTrackLink>,
     inc: PlaylistInc,
+    availability: Availability,
 ) -> anyhow::Result<Vec<PlaylistTrackResponse>> {
-    let mut playlist_tracks = Vec::new();
-    let mut tracks = Vec::new();
-    for playlist_track in entries {
-        if let Some(track) = lyra_db::tracks::get_by_id(db, playlist_track.track_db_id)? {
-            playlist_tracks.push(playlist_track);
-            tracks.push(track);
-        }
-    }
-    let responses = TrackChains::responses(db, tracks)?;
-    let mut items = Vec::with_capacity(responses.len());
-    for (playlist_track, track) in playlist_tracks.into_iter().zip(responses) {
-        items.push(build_track_response(
-            db,
-            principal,
-            track,
-            playlist_track.track_db_id,
-            playlist_track.entry_id,
-            playlist_track.position,
-            inc,
-        )?);
+    let track_db_ids = entries
+        .iter()
+        .map(|entry| entry.track_db_id)
+        .collect::<Vec<_>>();
+    let tracks = lyra_db::tracks::get_by_ids(db, &track_db_ids)?;
+    let accessible =
+        crate::services::catalog::sight::accessible_entities(db, principal, &track_db_ids)?;
+    let chains = TrackChains::with_availability(db, tracks.values(), availability)?;
+    let mut items = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(track) = tracks.get(&entry.track_db_id) else {
+            continue;
+        };
+        items.push(if accessible.contains(&entry.track_db_id) {
+            build_track_response(
+                db,
+                chains.response(track.clone()),
+                entry.track_db_id,
+                entry.entry_id,
+                entry.position,
+                inc,
+                chains.availability(),
+            )?
+        } else {
+            unavailable_track_response(entry.entry_id, entry.position, inc)
+        });
     }
     Ok(items)
 }
@@ -739,7 +763,7 @@ async fn create_playlist(
     let now = now_ms();
     let created = STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let user_db_id = principal.require(db)?;
             let (_, created) = playlists::create(
                 db,
@@ -934,7 +958,7 @@ async fn update_playlist(
 
     let (playlist, summary) = STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let playlist_db_id = require_owned_playlist(db, &principal, &id)?;
             let playlist = playlists::update(
                 db,
@@ -970,7 +994,7 @@ async fn delete_playlist(
 
     STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let playlist_db_id = require_deletable_playlist(db, &principal, &id)?;
             playlists::delete(db, QueryId::Id(playlist_db_id), query.expected_revision)
                 .map_err(|err| playlist_error(db, &principal, err))?
@@ -993,10 +1017,11 @@ async fn add_playlist_tracks(
         .map(playlists::RequestId::parse)
         .transpose()?;
     playlists::check_added_track_count(request.track_ids.len())?;
+    let availability = availability_before_write()?;
 
     STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let playlist_db_id = require_owned_playlist(db, &principal, &id)?;
             let added = playlists::add_tracks_for_principal(
                 db,
@@ -1008,7 +1033,7 @@ async fn add_playlist_tracks(
             )
             .map_err(|err| playlist_error(db, &principal, err))?;
 
-            entries_response(db, &principal, playlist_db_id, added)
+            entries_response(db, &principal, playlist_db_id, added, availability)
         })
         .await
 }
@@ -1024,10 +1049,11 @@ async fn remove_playlist_entries(
         return Err(AppError::bad_request("entry_ids cannot be empty"));
     }
     playlists::check_id_count("entry ids", entry_ids.len())?;
+    let availability = availability_before_write()?;
 
     STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let playlist_db_id = require_owned_playlist(db, &principal, &id)?;
 
             let removed_tracks =
@@ -1040,41 +1066,9 @@ async fn remove_playlist_entries(
                     }
                 })?;
 
-            let mut tracks = Vec::with_capacity(removed_tracks.len());
-            for playlist_track in &removed_tracks {
-                tracks.push(
-                    lyra_db::tracks::get_by_id(db, playlist_track.track_db_id)?.ok_or_else(
-                        || {
-                            AppError::from(anyhow::anyhow!(
-                                "removed playlist entry '{}' references missing track {}",
-                                playlist_track.entry_id,
-                                playlist_track.track_db_id.0
-                            ))
-                        },
-                    )?,
-                );
-            }
-            let responses = TrackChains::responses(db, tracks)?;
-            let mut removed = Vec::with_capacity(responses.len());
-            for (playlist_track, track) in removed_tracks.into_iter().zip(responses) {
-                removed.push(build_track_response(
-                    db,
-                    &principal,
-                    track,
-                    playlist_track.track_db_id,
-                    playlist_track.entry_id,
-                    playlist_track.position,
-                    PlaylistInc::TRACKS_ONLY,
-                )?);
-            }
-
-            Ok(PlaylistEntriesResponse {
-                revision: lyra_db::playlists::revision(db, playlist_db_id)?,
-                items: removed,
-            })
+            entries_response(db, &principal, playlist_db_id, removed_tracks, availability)
         })
         .await
-        .map(Json)
 }
 
 async fn remove_playlist_tracks(
@@ -1098,10 +1092,11 @@ async fn move_playlist_track(
     Json(request): Json<MovePlaylistTrackRequest>,
 ) -> Result<Json<PlaylistEntriesResponse>, AppError> {
     let principal = require_principal(bearer_credential(&headers)).await?;
+    let availability = availability_before_write()?;
 
     STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let playlist_db_id = require_owned_playlist(db, &principal, &id)?;
             playlists::move_track(db, playlist_db_id, &entry_id, request.position).map_err(
                 |err| {
@@ -1115,7 +1110,7 @@ async fn move_playlist_track(
             )?;
 
             let entries = playlists::get_tracks(db, QueryId::Id(playlist_db_id))?;
-            entries_response(db, &principal, playlist_db_id, entries)
+            entries_response(db, &principal, playlist_db_id, entries, availability)
         })
         .await
 }
@@ -1797,7 +1792,7 @@ mod tests {
             .ok_or_else(|| anyhow!("track missing after insert"))?;
         let chains = TrackChains::of(&db, [&track])?;
 
-        let response = build_track_response_unchecked(
+        let response = build_track_response(
             &db,
             chains.response(track),
             track_db_id,
@@ -1807,6 +1802,7 @@ mod tests {
                 artists: true,
                 ..PlaylistInc::TRACKS_ONLY
             },
+            chains.availability(),
         )?;
 
         let artists = response
@@ -2108,6 +2104,83 @@ mod tests {
         Ok(())
     }
 
+    /// An index build costs the whole catalog, so a playlist write must neither need one nor leave
+    /// one to the next reader.
+    #[tokio::test]
+    async fn playlist_writes_keep_the_catalog_index() -> anyhow::Result<()> {
+        use crate::services::catalog::index;
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let world = RequestWorld::new().await?;
+        let mut track_ids = Vec::new();
+        for track in world.visible {
+            track_ids.push(world.public_id(track).await?);
+        }
+        let kept = STATE.db.read(|db| index::snapshot(db))?;
+        let assert_kept = |write: &str| {
+            let current = STATE.db.read(|db| index::current(db));
+            assert!(
+                current.is_some_and(|current| std::sync::Arc::ptr_eq(&current, &kept)),
+                "{write} made the index stale"
+            );
+        };
+
+        let (playlist, _) = world.create(None).await?;
+        assert_kept("create");
+        let tracks_uri = format!("/{playlist}/tracks");
+        let (status, added) = world
+            .send(
+                "POST",
+                &tracks_uri,
+                serde_json::json!({ "track_ids": track_ids }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_kept("add");
+        let entries = entry_ids_of(&added["items"]);
+        for (item, track_id) in added["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .zip(&track_ids)
+        {
+            assert_eq!(item["track"]["id"], track_id.as_str());
+            assert_eq!(item["track"]["available"], true);
+        }
+
+        for (method, uri, body, write) in [
+            (
+                "PATCH",
+                format!("{tracks_uri}/{}", entries[0]),
+                serde_json::json!({ "position": 2 }),
+                "move",
+            ),
+            (
+                "POST",
+                format!("{tracks_uri}/remove"),
+                serde_json::json!({ "entry_ids": [entries[1]] }),
+                "remove",
+            ),
+            (
+                "PATCH",
+                format!("/{playlist}"),
+                serde_json::json!({ "name": "Renamed" }),
+                "update",
+            ),
+            (
+                "DELETE",
+                format!("/{playlist}"),
+                serde_json::Value::Null,
+                "delete",
+            ),
+        ] {
+            let (status, body) = world.send(method, &uri, body).await?;
+            assert!(status.is_success(), "{write}: {status} {body}");
+            assert_kept(write);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_repeated_create_request_names_the_playlist_it_created() -> anyhow::Result<()> {
         let _guard = crate::services::testing::runtime_test_lock().await;
@@ -2194,6 +2267,37 @@ mod tests {
                 )
                 .await?;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{request_id}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_add_does_not_tell_a_hidden_track_from_a_missing_one() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let world = RequestWorld::new().await?;
+        let visible = world.public_id(world.visible[0]).await?;
+        let hidden = world.public_id(world.hidden).await?;
+        let (_, playlist) = world.create(None).await?;
+
+        let libraries =
+            std::collections::HashSet::from([world.public_id(world.visible_library).await?]);
+        let gone = lyra_db::nanoid();
+        for candidate in [hidden, lyra_db::nanoid()] {
+            let track_ids = [visible.clone(), candidate.clone(), gone.clone()];
+            let added = STATE
+                .db
+                .write(|db| {
+                    let viewer =
+                        Principal::for_user(db, world.viewer, Vec::new(), libraries.clone());
+                    anyhow::Ok(playlists::add_tracks_for_principal(
+                        db, &viewer, playlist, &track_ids, None, None,
+                    ))
+                })
+                .await?;
+            let Err(playlists::PlaylistError::TrackNotFound(named)) = added else {
+                panic!("the add must be refused");
+            };
+            assert_eq!(named, candidate, "a later id tells nothing of this one");
         }
         Ok(())
     }

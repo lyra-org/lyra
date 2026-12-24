@@ -3,7 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use crate::DbAccessMut;
+use crate::{
+    DbAccessMut,
+    ExecOutside,
+    OutsideCatalogMut,
+};
 
 pub mod discards;
 pub mod display;
@@ -436,7 +440,7 @@ fn cover_gained(
 
 /// The owner lost a cover; `last` is whether it has none left.
 fn cover_lost(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     owner_db_id: DbId,
     kind: OwnerKind,
     last: bool,
@@ -475,7 +479,7 @@ pub fn remove(
 }
 
 fn detach(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     owner_db_id: DbId,
     kind: OwnerKind,
     source: CoverSource,
@@ -487,10 +491,10 @@ fn detach(
     let Some(cover) = cover_by_db_id(db, edge.cover_db_id)? else {
         return Ok(None);
     };
-    db.exec_mut(QueryBuilder::remove().ids(edge.edge_id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(edge.edge_id).query())?;
     let orphaned = owner_count(db, edge.cover_db_id)? == 0;
     if orphaned {
-        db.exec_mut(QueryBuilder::remove().ids(edge.cover_db_id).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(edge.cover_db_id).query())?;
         discards::enlist(db, &cover)?;
     }
     cover_lost(db, owner_db_id, kind, edges.len() == 1)?;
@@ -498,7 +502,7 @@ fn detach(
 }
 
 /// Detaches every cover of the owner, as when the owner is deleted.
-pub fn remove_all(db: &mut impl DbAccessMut, owner_db_id: DbId) -> anyhow::Result<()> {
+pub fn remove_all(db: &mut impl OutsideCatalogMut, owner_db_id: DbId) -> anyhow::Result<()> {
     let kind = match OwnerKind::of(db, owner_db_id)? {
         // A playlist going with its covers needs no new revision.
         OwnerKind::Playlist => OwnerKind::Other,

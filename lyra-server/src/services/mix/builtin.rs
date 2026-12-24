@@ -180,18 +180,16 @@ fn builtin_from_playlist(
     viewer: &MixViewer,
     limit: usize,
 ) -> anyhow::Result<Vec<Track>> {
-    let edge_ids: Vec<DbId> = lyra_db::playlists::get_tracks(db, playlist_db_id)?
+    let track_ids: Vec<DbId> = lyra_db::playlists::get_tracks(db, playlist_db_id)?
         .iter()
-        .map(|t| t.edge_id)
+        .map(|entry| entry.track_db_id)
         .collect();
-    if edge_ids.is_empty() {
+    if track_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let seed_edge_ids = evenly_spaced(&edge_ids, PLAYLIST_SEED_COUNT);
-    let seed_track_ids = lyra_db::playlists::resolve_edge_targets(db, &seed_edge_ids)?;
+    let seed_track_ids = evenly_spaced(&track_ids, PLAYLIST_SEED_COUNT);
     let seed_genres = collect_genres_from_track_ids(db, &seed_track_ids)?;
     if seed_genres.is_empty() {
-        let track_ids = lyra_db::playlists::resolve_edge_targets(db, &edge_ids)?;
         return fallback_from_seed_track_ids(db, &track_ids, viewer, limit);
     }
     let weighted = expand_and_weight(db, &seed_genres)?;

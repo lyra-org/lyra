@@ -853,15 +853,10 @@ pub fn playlist_cover_sources(
     let Some(playlist) = playlists::get_by_id(db, playlist_db_id)? else {
         return Ok(Vec::new());
     };
-    let entries = playlists::get_tracks(db, playlist_db_id)?;
-    let edge_ids = entries
-        .iter()
-        .map(|entry| entry.edge_id)
-        .collect::<Vec<_>>();
     let mut sources = Vec::new();
     let mut seen = HashSet::new();
-    for track_db_id in playlists::resolve_edge_targets(db, &edge_ids)? {
-        for release in releases::get_by_track(db, track_db_id)? {
+    for entry in playlists::get_tracks(db, playlist_db_id)? {
+        for release in releases::get_by_track(db, entry.track_db_id)? {
             let Some(release_db_id) = release.db_id.clone().map(DbId::from) else {
                 continue;
             };

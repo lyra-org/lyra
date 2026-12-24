@@ -3,7 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use crate::DbAccessMut;
+use crate::{
+    DbAccessMut,
+    ExecOutside,
+    OutsideCatalogMut,
+};
 
 use std::collections::{
     HashMap,
@@ -244,7 +248,7 @@ pub(crate) fn remove_for_user(db: &mut impl DbAccessMut, user_db_id: DbId) -> an
 }
 
 pub(crate) fn remove_inbound_for_target(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     target_db_id: DbId,
 ) -> anyhow::Result<()> {
     let edge_ids: Vec<DbId> = read_inbound_favorite_edges(db, target_db_id)?
@@ -252,7 +256,7 @@ pub(crate) fn remove_inbound_for_target(
         .map(|element| element.id)
         .collect();
     if !edge_ids.is_empty() {
-        db.exec_mut(QueryBuilder::remove().ids(edge_ids).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(edge_ids).query())?;
     }
     Ok(())
 }

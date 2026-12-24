@@ -554,6 +554,14 @@ impl TrackChains {
         db: &impl DbAccess,
         tracks: impl IntoIterator<Item = &'a lyra_db::Track>,
     ) -> anyhow::Result<Self> {
+        Self::with_availability(db, tracks, Availability::of(db)?)
+    }
+
+    pub(crate) fn with_availability<'a>(
+        db: &impl DbAccess,
+        tracks: impl IntoIterator<Item = &'a lyra_db::Track>,
+        availability: Availability,
+    ) -> anyhow::Result<Self> {
         let track_db_ids = tracks
             .into_iter()
             .filter_map(|track| track.db_id.clone().map(DbId::from))
@@ -571,7 +579,7 @@ impl TrackChains {
                     )
                 })
                 .collect(),
-            availability: crate::services::catalog::Availability::of(db)?,
+            availability,
         })
     }
 

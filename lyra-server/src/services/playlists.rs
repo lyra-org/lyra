@@ -5,7 +5,7 @@
 
 use lyra_db::{
     DbAccess,
-    DbAccessMut,
+    OutsideCatalogMut,
 };
 
 use std::{
@@ -256,36 +256,30 @@ pub(crate) fn get_tracks(
     playlist_id: QueryId,
 ) -> anyhow::Result<Vec<PlaylistTrackLink>> {
     let playlist_db_id = resolve_id(db, playlist_id)?;
-    links(db, lyra_db::playlists::get_tracks(db, playlist_db_id)?)
+    Ok(links(lyra_db::playlists::get_tracks(db, playlist_db_id)?))
 }
 
 /// The entries with the tracks they reach.
-fn links(
-    db: &impl DbAccess,
-    entries: Vec<lyra_db::playlists::PlaylistTrack>,
-) -> anyhow::Result<Vec<PlaylistTrackLink>> {
-    let edge_ids: Vec<DbId> = entries.iter().map(|entry| entry.edge_id).collect();
-    let track_ids = lyra_db::playlists::resolve_edge_targets(db, &edge_ids)?;
-    Ok(entries
+fn links(entries: Vec<lyra_db::playlists::PlaylistTrack>) -> Vec<PlaylistTrackLink> {
+    entries
         .into_iter()
-        .zip(track_ids)
-        .map(|(entry, track_db_id)| PlaylistTrackLink {
+        .map(|entry| PlaylistTrackLink {
             entry_db_id: entry.edge_id,
             entry_id: entry.entry_id,
-            track_db_id,
+            track_db_id: entry.track_db_id,
             position: entry.position,
         })
-        .collect())
+        .collect()
 }
 
 pub(crate) fn get_tracks_many(
     db: &impl DbAccess,
     playlist_db_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, Vec<PlaylistTrackLink>>> {
-    lyra_db::playlists::get_tracks_many(db, playlist_db_ids)?
+    Ok(lyra_db::playlists::get_tracks_many(db, playlist_db_ids)?
         .into_iter()
-        .map(|(playlist_db_id, entries)| Ok((playlist_db_id, links(db, entries)?)))
-        .collect()
+        .map(|(playlist_db_id, entries)| (playlist_db_id, links(entries)))
+        .collect())
 }
 
 /// The public ids of the principal's own playlists holding each track, sorted, by track. Tracks
@@ -605,7 +599,7 @@ pub(crate) fn list_visible(
 /// create with the same `request_id` made gets [`PlaylistError::AlreadyCreated`], before the
 /// tracks are checked.
 pub(crate) fn create(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     request: &CreatePlaylistRequest,
 ) -> Result<(DbId, Playlist), PlaylistError> {
     check_id_count("track ids", request.track_db_ids.len())?;
@@ -659,7 +653,7 @@ fn require_tracks(db: &impl DbAccess, track_db_ids: &[DbId]) -> Result<(), Playl
 
 /// Deletes the playlist, if it is at `expected_revision` when one is given, and returns it.
 pub(crate) fn delete(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_id: QueryId,
     expected_revision: Option<u64>,
 ) -> Result<Option<Playlist>, PlaylistError> {
@@ -684,7 +678,7 @@ pub(crate) fn delete(
 }
 
 pub(crate) fn update(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     request: &UpdatePlaylistRequest,
 ) -> anyhow::Result<Option<Playlist>> {
     let Some(playlist_db_id) = resolve_optional_id(db, request.playlist_id.clone())? else {
@@ -718,7 +712,7 @@ fn apply_update(playlist: &mut Playlist, request: &UpdatePlaylistRequest) -> any
 /// Applies `request` and makes `track_db_ids` the playlist's entries, in order and with
 /// repeats, as one transaction and one revision.
 pub(crate) fn replace(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     request: &UpdatePlaylistRequest,
     track_db_ids: &[DbId],
 ) -> anyhow::Result<Option<Playlist>> {
@@ -739,7 +733,7 @@ pub(crate) fn replace(
 
 #[cfg(test)]
 pub(crate) fn add_track(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_id: QueryId,
     track_db_id: QueryId,
 ) -> anyhow::Result<lyra_db::playlists::PlaylistTrack> {
@@ -753,7 +747,7 @@ pub(crate) fn add_track(
 /// Adds `track_ids` in order: at the 0-based `position` when given, clamped to the playlist's
 /// length, and at the end otherwise.
 pub(crate) fn add_tracks(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_id: QueryId,
     track_ids: &[QueryId],
     position: Option<u64>,
@@ -777,7 +771,7 @@ pub(crate) fn add_tracks(
 /// tracks are looked up. A track missing or hidden from the principal fails with
 /// [`PlaylistError::TrackNotFound`].
 pub(crate) fn add_tracks_for_principal(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     principal: &Principal,
     playlist_db_id: DbId,
     track_ids: &[String],
@@ -791,21 +785,31 @@ pub(crate) fn add_tracks_for_principal(
     {
         return Err(PlaylistError::AlreadyAdded {
             revision: added.revision,
-            entries: links(db, added.entries)?,
+            entries: links(added.entries),
         });
     }
-    let mut track_db_ids = Vec::with_capacity(track_ids.len());
+    let mut found = Vec::with_capacity(track_ids.len());
     for track_id in track_ids {
-        match lyra_db::lookup::find_node_id_by_id(db, track_id)? {
-            Some(track_db_id)
-                if lyra_db::graph::is_kind(db, track_db_id, "Track")?
-                    && access::entity_accessible(db, principal, track_db_id)? =>
-            {
-                track_db_ids.push(track_db_id);
+        found.push(match lyra_db::lookup::find_node_id_by_id(db, track_id)? {
+            Some(track_db_id) if lyra_db::graph::is_kind(db, track_db_id, "Track")? => {
+                Some(track_db_id)
             }
-            _ => return Err(PlaylistError::TrackNotFound(track_id.clone())),
-        }
+            _ => None,
+        });
     }
+    let existing = found.iter().copied().flatten().collect::<Vec<_>>();
+    let accessible =
+        crate::services::catalog::sight::accessible_entities(db, principal, &existing)?;
+    // The first of either sort: naming a later missing track would tell that a hidden one exists.
+    let track_db_ids = track_ids
+        .iter()
+        .zip(found)
+        .map(|(track_id, track_db_id)| {
+            track_db_id
+                .filter(|track_db_id| accessible.contains(track_db_id))
+                .ok_or_else(|| PlaylistError::TrackNotFound(track_id.clone()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     insert_tracks(
         db,
         playlist_db_id,
@@ -816,7 +820,7 @@ pub(crate) fn add_tracks_for_principal(
 }
 
 fn insert_tracks(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     track_db_ids: &[DbId],
     position: Option<u64>,
@@ -833,16 +837,7 @@ fn insert_tracks(
         None => lyra_db::playlists::add_tracks(db, playlist_db_id, track_db_ids, request_id)?,
     };
     lyra_db::covers::display::sync_playlist_cover(db, playlist_db_id)?;
-    Ok(added
-        .into_iter()
-        .zip(track_db_ids)
-        .map(|(entry, &track_db_id)| PlaylistTrackLink {
-            entry_db_id: entry.edge_id,
-            entry_id: entry.entry_id,
-            track_db_id,
-            position: entry.position,
-        })
-        .collect())
+    Ok(links(added))
 }
 
 /// The playlist's entry with public id `entry_id`, looked up in the caller's read or write.
@@ -868,7 +863,7 @@ fn require_entry(
 /// Removes the playlist's entries named by public id, failing before any removal when one is
 /// not in the playlist or is named twice.
 pub(crate) fn remove_tracks(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     entry_ids: &[String],
 ) -> anyhow::Result<Vec<PlaylistTrackLink>> {
@@ -904,7 +899,7 @@ pub(crate) fn remove_tracks(
 }
 
 pub(crate) fn move_track(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     entry_id: &str,
     new_position: u64,
@@ -915,6 +910,8 @@ pub(crate) fn move_track(
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccessMut;
+
     use super::*;
     use agdb::DbAny;
     use lyra_db::fixtures::{

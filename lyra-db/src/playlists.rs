@@ -3,7 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use crate::DbAccessMut;
+use crate::{
+    DbAccessMut,
+    ExecOutside,
+    OutsideCatalogMut,
+};
 
 use std::collections::HashMap;
 
@@ -54,6 +58,7 @@ const REQUEST_REVISION_KEY: &str = "request_revision";
 pub struct PlaylistTrack {
     pub edge_id: DbId,
     pub entry_id: String,
+    pub track_db_id: DbId,
     pub position: u64,
 }
 
@@ -75,7 +80,7 @@ struct EntryRequest<'a> {
 /// Creates the playlist at [`FIRST_REVISION`], whatever `playlist` holds, with `track_db_ids` as
 /// its entries.
 pub fn create(
-    t: &mut impl DbAccessMut,
+    t: &mut impl OutsideCatalogMut,
     playlist: &Playlist,
     owner_db_id: DbId,
     track_db_ids: &[DbId],
@@ -86,11 +91,11 @@ pub fn create(
         ..playlist.clone()
     };
     let playlist_db_id = t
-        .exec_mut(QueryBuilder::insert().element(&playlist).query())?
+        .exec_outside(QueryBuilder::insert().element(&playlist).query())?
         .ids()[0];
 
     // Edge from "playlists" collection to this playlist node
-    t.exec_mut(
+    t.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from("playlists")
@@ -100,7 +105,7 @@ pub fn create(
 
     // Ownership edge from playlist to user, tagged with ("owner", 1)
     let owner_edge = t
-        .exec_mut(
+        .exec_outside(
             QueryBuilder::insert()
                 .edges()
                 .from(playlist_db_id)
@@ -108,7 +113,7 @@ pub fn create(
                 .query(),
         )?
         .ids()[0];
-    t.exec_mut(
+    t.exec_outside(
         QueryBuilder::insert()
             .values_uniform([("owner", 1).into()])
             .ids(owner_edge)
@@ -195,7 +200,7 @@ pub fn get_by_id(
 
 /// Atomically aligns the stored row to `playlist`, raising the stored revision, and returns the
 /// new revision. `playlist.revision` is ignored.
-pub fn update(db: &mut impl DbAccessMut, playlist: &Playlist) -> anyhow::Result<u64> {
+pub fn update(db: &mut impl OutsideCatalogMut, playlist: &Playlist) -> anyhow::Result<u64> {
     let playlist_db_id = playlist
         .db_id
         .clone()
@@ -212,7 +217,7 @@ pub fn update(db: &mut impl DbAccessMut, playlist: &Playlist) -> anyhow::Result<
 /// Makes `playlist` the stored row, its fields as given and `track_db_ids` its entries, in order
 /// and with repeats, as one change, and returns the new revision. `playlist.revision` is ignored.
 pub fn replace(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist: &Playlist,
     track_db_ids: &[DbId],
 ) -> anyhow::Result<u64> {
@@ -262,11 +267,11 @@ fn next_revision(db: &impl DbAccess, playlist_db_id: DbId) -> anyhow::Result<u64
 
 /// Raises the playlist's revision by one, saturating, and returns the new revision.
 pub(crate) fn bump_revision(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
 ) -> anyhow::Result<u64> {
     let revision = next_revision(db, playlist_db_id)?;
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .values_uniform([(REVISION_KEY, revision).into()])
             .ids(playlist_db_id)
@@ -276,7 +281,7 @@ pub(crate) fn bump_revision(
 }
 
 /// Raises by one the revision of each of these that is a playlist, however often it is listed.
-pub(crate) fn bump_revisions(db: &mut impl DbAccessMut, ids: &[DbId]) -> anyhow::Result<()> {
+pub(crate) fn bump_revisions(db: &mut impl OutsideCatalogMut, ids: &[DbId]) -> anyhow::Result<()> {
     for playlist_db_id in
         super::graph::existing_ids(db, &super::dedup_positive_ids(ids), "Playlist")?
     {
@@ -286,7 +291,7 @@ pub(crate) fn bump_revisions(db: &mut impl DbAccessMut, ids: &[DbId]) -> anyhow:
 }
 
 fn write_fields(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     playlist: &Playlist,
 ) -> anyhow::Result<()> {
@@ -306,11 +311,11 @@ fn write_fields(
 
 /// Deletes the playlist and detaches its covers, listing the files of those no other owner
 /// shares for discarding.
-pub fn delete(db: &mut impl DbAccessMut, playlist_db_id: DbId) -> anyhow::Result<()> {
+pub fn delete(db: &mut impl OutsideCatalogMut, playlist_db_id: DbId) -> anyhow::Result<()> {
     super::favorites::remove_inbound_for_target(db, playlist_db_id)?;
     super::covers::display::remove_playlist_cover_profile(db, playlist_db_id)?;
     super::covers::remove_all(db, playlist_db_id)?;
-    db.exec_mut(QueryBuilder::remove().ids(playlist_db_id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(playlist_db_id).query())?;
     Ok(())
 }
 
@@ -344,7 +349,7 @@ pub fn get_owner(db: &impl super::DbAccess, playlist_db_id: DbId) -> anyhow::Res
 }
 
 pub fn add_track(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     track_db_id: DbId,
 ) -> anyhow::Result<PlaylistTrack> {
@@ -356,7 +361,7 @@ pub fn add_track(
 /// Add multiple tracks, returning a `PlaylistTrack` per track, and raises the revision unless
 /// there are none. Each entry keeps `request_id`, which [`added_by_request`] finds it by.
 pub fn add_tracks(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     track_db_ids: &[DbId],
     request_id: Option<&str>,
@@ -384,7 +389,7 @@ pub fn add_tracks(
 /// raises the revision unless there are none. Each entry keeps `request_id`, as [`add_tracks`]
 /// does.
 pub fn insert_tracks(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     track_db_ids: &[DbId],
     position: u64,
@@ -410,7 +415,7 @@ pub fn insert_tracks(
 
 /// Raises the revision for an add, pairing it with the add's `request_id`.
 fn entry_request<'a>(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     request_id: Option<&'a str>,
 ) -> anyhow::Result<Option<EntryRequest<'a>>> {
@@ -422,7 +427,7 @@ fn entry_request<'a>(
 }
 
 fn insert_entries(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     track_db_ids: &[DbId],
     first_position: u64,
@@ -451,7 +456,7 @@ fn insert_entries(
         .collect::<Vec<_>>();
     // One pairwise insert for every entry: an insert per entry costs a write each.
     let edge_ids = db
-        .exec_mut(
+        .exec_outside(
             QueryBuilder::insert()
                 .edges()
                 .from(vec![playlist_db_id; track_db_ids.len()])
@@ -469,25 +474,29 @@ fn insert_entries(
     Ok(edge_ids
         .into_iter()
         .zip(entries)
-        .map(|(edge_id, (position, entry_id))| PlaylistTrack {
-            edge_id,
-            entry_id,
-            position,
-        })
+        .zip(track_db_ids)
+        .map(
+            |((edge_id, (position, entry_id)), &track_db_id)| PlaylistTrack {
+                edge_id,
+                entry_id,
+                track_db_id,
+                position,
+            },
+        )
         .collect())
 }
 
 /// Removes one entry edge without renumbering the rest, for tests that need a gap.
 #[cfg(test)]
-pub fn remove_track(db: &mut impl DbAccessMut, edge_id: DbId) -> anyhow::Result<()> {
-    db.exec_mut(QueryBuilder::remove().ids(edge_id).query())?;
+pub fn remove_track(db: &mut impl OutsideCatalogMut, edge_id: DbId) -> anyhow::Result<()> {
+    db.exec_outside(QueryBuilder::remove().ids(edge_id).query())?;
     Ok(())
 }
 
 /// Removes these entry edges of the playlist in one query, raising the revision unless there
 /// are none.
 pub fn remove_tracks(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     edge_ids: &[DbId],
 ) -> anyhow::Result<()> {
@@ -505,7 +514,7 @@ pub fn remove_tracks(
 /// from the head to its predecessor, so the edges go in list order: removing a whole playlist
 /// is then linear rather than quadratic.
 fn remove_entries(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     edge_ids: &[DbId],
 ) -> anyhow::Result<()> {
@@ -538,13 +547,13 @@ fn remove_entries(
         ordered.len() == removing.len(),
         "a playlist entry to remove is not in the playlist"
     );
-    db.exec_mut(QueryBuilder::remove().ids(ordered).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(ordered).query())?;
     renumber(db, playlist_db_id)
 }
 
 /// Numbers the playlist's entries densely from 0 in order, writing only from the first one out
 /// of place.
-fn renumber(db: &mut impl DbAccessMut, playlist_db_id: DbId) -> anyhow::Result<()> {
+fn renumber(db: &mut impl OutsideCatalogMut, playlist_db_id: DbId) -> anyhow::Result<()> {
     let entries = stored_entries(db, playlist_db_id)?;
     let Some(first) = entries
         .iter()
@@ -647,6 +656,7 @@ fn stored_entries(db: &impl DbAccess, playlist_db_id: DbId) -> anyhow::Result<Ve
         tracks.push(PlaylistTrack {
             edge_id: element.id,
             entry_id,
+            track_db_id: element.to,
             position,
         });
     }
@@ -684,7 +694,7 @@ pub fn get_tracks_many(
 /// Moves the entry to the 0-based `new_position`, clamped to the playlist's length, raising the
 /// revision unless the entry is already there.
 pub fn move_track(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     playlist_db_id: DbId,
     edge_id: DbId,
     new_position: u64,
@@ -728,7 +738,7 @@ pub fn retarget_track(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow
 
 /// Numbers `edge_ids` in order from `first`, in one query.
 fn set_positions(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     edge_ids: impl IntoIterator<Item = DbId>,
     first: u64,
 ) -> anyhow::Result<()> {
@@ -740,20 +750,8 @@ fn set_positions(
     if ids.is_empty() {
         return Ok(());
     }
-    db.exec_mut(QueryBuilder::insert().values(values).ids(ids).query())?;
+    db.exec_outside(QueryBuilder::insert().values(values).ids(ids).query())?;
     Ok(())
-}
-
-pub fn resolve_edge_targets(db: &impl DbAccess, edge_ids: &[DbId]) -> anyhow::Result<Vec<DbId>> {
-    if edge_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let result = db.exec(QueryBuilder::select().ids(edge_ids).query())?;
-    Ok(result
-        .elements
-        .iter()
-        .filter_map(|e| (e.id.0 < 0 && e.to.0 != 0).then_some(e.to))
-        .collect())
 }
 
 /// Return the playlists holding at least one entry for `track_db_id`.
@@ -1050,9 +1048,8 @@ mod tests {
             tracks.iter().map(|t| t.position).collect::<Vec<_>>(),
             [0, 1, 2, 3, 4]
         );
-        let edge_ids = tracks.iter().map(|t| t.edge_id).collect::<Vec<_>>();
         assert_eq!(
-            resolve_edge_targets(&db, &edge_ids)?,
+            tracks.iter().map(|t| t.track_db_id).collect::<Vec<_>>(),
             [track_a, track_c, track_b, track_a, track_c]
         );
 
@@ -1203,8 +1200,7 @@ mod tests {
 
         let tracks = get_tracks(&db, playlist_db_id)?;
         assert_eq!(tracks.len(), 1);
-        let track_ids = resolve_edge_targets(&db, &[tracks[0].edge_id])?;
-        assert_eq!(track_ids, [track]);
+        assert_eq!(tracks[0].track_db_id, track);
 
         Ok(())
     }
@@ -1241,8 +1237,7 @@ mod tests {
         for (index, track) in (0u64..).zip(&tracks) {
             assert_eq!(track.position, index, "positions read as indexes");
         }
-        let edge_ids = tracks.iter().map(|t| t.edge_id).collect::<Vec<_>>();
-        resolve_edge_targets(db, &edge_ids)
+        Ok(tracks.iter().map(|t| t.track_db_id).collect())
     }
 
     fn stored(db: &impl DbAccess, playlist_db_id: DbId) -> anyhow::Result<Vec<u64>> {
@@ -1491,8 +1486,13 @@ mod tests {
             [0, 2],
             "positions read as indexes"
         );
-        let edge_ids = found.iter().map(|entry| entry.edge_id).collect::<Vec<_>>();
-        assert_eq!(resolve_edge_targets(&db, &edge_ids)?, [c, merged]);
+        assert_eq!(
+            found
+                .iter()
+                .map(|entry| entry.track_db_id)
+                .collect::<Vec<_>>(),
+            [c, merged]
+        );
 
         let edge_ids = found.iter().map(|entry| entry.edge_id).collect::<Vec<_>>();
         remove_tracks(&mut db, playlist_db_id, &edge_ids)?;
@@ -1556,13 +1556,10 @@ mod tests {
             "a replace is one change"
         );
         assert_eq!(
-            resolve_edge_targets(
-                &db,
-                &get_tracks(&db, playlist_db_id)?
-                    .iter()
-                    .map(|entry| entry.edge_id)
-                    .collect::<Vec<_>>()
-            )?,
+            get_tracks(&db, playlist_db_id)?
+                .iter()
+                .map(|entry| entry.track_db_id)
+                .collect::<Vec<_>>(),
             [b, b, a]
         );
         retarget_track(&mut db, a, b)?;

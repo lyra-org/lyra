@@ -511,15 +511,12 @@ mod tests {
             lyra_db::playlists::added_by_request(&copies.db, playlist, "merge-request-0001")?
                 .expect("the request's entries");
         assert_eq!(added.revision, 2);
-        let edges = added
+        let tracks = added
             .entries
             .iter()
-            .map(|entry| entry.edge_id)
+            .map(|entry| entry.track_db_id)
             .collect::<Vec<_>>();
-        assert_eq!(
-            lyra_db::playlists::resolve_edge_targets(&copies.db, &edges)?,
-            [kept, kept]
-        );
+        assert_eq!(tracks, [kept, kept]);
         Ok(())
     }
 

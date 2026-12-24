@@ -4009,14 +4009,11 @@ FILE "../Two/two.flac" WAVE
         assert!(track_plays(track).await?);
         STATE.db.read(|db| -> anyhow::Result<()> {
             assert!(lyra_db::favorites::has(db, user, track)?);
-            let entries = lyra_db::playlists::get_tracks(db, playlist)?
+            let tracks = lyra_db::playlists::get_tracks(db, playlist)?
                 .into_iter()
-                .map(|entry| entry.edge_id)
+                .map(|entry| entry.track_db_id)
                 .collect::<Vec<_>>();
-            assert_eq!(
-                lyra_db::playlists::resolve_edge_targets(db, &entries)?,
-                vec![track]
-            );
+            assert_eq!(tracks, [track]);
             Ok(())
         })?;
         let _ = std::fs::remove_dir_all(root);

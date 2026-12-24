@@ -462,7 +462,7 @@ impl PlaylistsModule {
     ) -> luau::runtime::Result<luau::Value> {
         check_id_count("track ids", request.track_ids.len())?;
         Ok(db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let user_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
                 let track_db_ids = accessible_tracks(db, &principal, &request.track_ids)?;
                 let (_, playlist) = playlist_service::create(
@@ -495,7 +495,7 @@ impl PlaylistsModule {
         #[context] principal: Principal,
     ) -> luau::runtime::Result<luau::Value> {
         Ok(db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let Some(playlist_db_id) = owned_playlist(db, &principal, &playlist_id)? else {
                     return Ok(luau::Value::Nil);
                 };
@@ -522,7 +522,7 @@ impl PlaylistsModule {
     ) -> luau::runtime::Result<luau::Value> {
         check_id_count("track ids", request.track_ids.len())?;
         Ok(db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let Some(playlist_db_id) = owned_playlist(db, &principal, &playlist_id)? else {
                     return Ok(luau::Value::Nil);
                 };
@@ -554,7 +554,7 @@ impl PlaylistsModule {
         let position = options.and_then(|options| options.position);
         check_id_count("track ids", track_ids.0.len())?;
         Ok(db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let Some(playlist_db_id) = owned_playlist(db, &principal, &playlist_id)? else {
                     return Ok(luau::Value::Nil);
                 };
@@ -589,7 +589,7 @@ impl PlaylistsModule {
         let entry_ids = entry_ids.0;
         check_id_count("entry ids", entry_ids.len())?;
         Ok(db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let Some(playlist_db_id) = owned_playlist(db, &principal, &playlist_id)? else {
                     return Ok(false);
                 };
@@ -618,7 +618,7 @@ impl PlaylistsModule {
         #[context] principal: Principal,
     ) -> luau::runtime::Result<bool> {
         Ok(db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let Some(playlist_db_id) = owned_playlist(db, &principal, &playlist_id)? else {
                     return Ok(false);
                 };
@@ -640,7 +640,7 @@ impl PlaylistsModule {
         #[context] principal: Principal,
     ) -> luau::runtime::Result<bool> {
         Ok(db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let user_db_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
                 let Some(playlist_db_id) = crate::plugins::ids::db_id(db, &playlist_id)? else {
                     return Ok(false);
