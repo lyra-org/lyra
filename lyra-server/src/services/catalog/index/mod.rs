@@ -1682,6 +1682,15 @@ pub(crate) fn snapshot(db: &impl DbAccess) -> anyhow::Result<Arc<Snapshot>> {
     if let Some(snapshot) = cache.at(stamp) {
         return Ok(snapshot);
     }
+    off_the_workers(|| build_at(db, cache, stamp))
+}
+
+/// The snapshot at `stamp`, built unless another query built it while this one waited its turn.
+fn build_at(
+    db: &impl DbAccess,
+    cache: &IndexCache,
+    stamp: lyra_db::CatalogStamp,
+) -> anyhow::Result<Arc<Snapshot>> {
     let _building = cache.building.lock().expect("index build poisoned");
     if let Some(snapshot) = cache.at(stamp) {
         return Ok(snapshot);
@@ -1703,6 +1712,20 @@ pub(crate) fn snapshot(db: &impl DbAccess) -> anyhow::Result<Arc<Snapshot>> {
         cache.current.replace(Some(Arc::clone(&snapshot)));
     }
     Ok(snapshot)
+}
+
+/// Runs `f` while the other async tasks of its worker go on elsewhere.
+fn off_the_workers<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{
+        Handle,
+        RuntimeFlavor,
+    };
+
+    // Only the multi-thread runtime can hand a worker's tasks over; the other one panics.
+    match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
 }
 
 #[cfg(test)]
@@ -1826,6 +1849,38 @@ mod tests {
             .into_iter()
             .map(|release| release.item.release_title)
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_build_leaves_the_worker_to_other_tasks() -> anyhow::Result<()> {
+        use std::sync::mpsc;
+
+        use anyhow::Context;
+
+        let _guard = runtime_test_lock().await;
+        init_default_test_state()?;
+        assert!(STATE.db.read(|db| current(db)).is_none());
+        let (reading, read) = mpsc::channel();
+        let (answering, answered) = mpsc::channel();
+        let reader = {
+            let state = STATE.get().context("the server state is set")?;
+            let generation = state.generation();
+            let _building = generation.catalog_index.building.lock().unwrap();
+            let reader = tokio::spawn(async move {
+                reading.send(())?;
+                STATE.db.read(|db| snapshot(db).map(drop))
+            });
+            read.recv()?;
+            // The only worker is now at, or about to be at, the turn held here.
+            tokio::spawn(async move { answering.send(()) });
+            answered
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .context("another task runs while a query waits for the index")?;
+            reader
+        };
+        reader.await??;
+        assert!(STATE.db.read(|db| current(db)).is_some());
+        Ok(())
     }
 
     #[tokio::test]
