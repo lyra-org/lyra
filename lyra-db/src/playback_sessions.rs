@@ -10,15 +10,11 @@ use crate::{
 };
 
 use std::{
-    collections::{
-        HashMap,
-        HashSet,
-    },
+    collections::HashMap,
     fmt,
 };
 
 use agdb::{
-    CountComparison,
     DbElement,
     DbError,
     DbId,
@@ -334,81 +330,19 @@ pub fn get_list_projections_by_ids(
     Ok(projections)
 }
 
+/// The track of each of the sessions whose track still exists.
 pub fn track_ids_for_sessions(
     db: &impl super::DbAccess,
     playback_session_ids: &[DbId],
 ) -> anyhow::Result<HashMap<DbId, DbId>> {
-    if playback_session_ids.is_empty() {
-        return Ok(HashMap::new());
+    let mut tracks = HashMap::with_capacity(playback_session_ids.len());
+    for &session_db_id in playback_session_ids {
+        let track = super::graph::neighbor_ids(db, session_db_id, "Track")?;
+        if let Some(track_db_id) = track.into_iter().next() {
+            tracks.insert(session_db_id, track_db_id);
+        }
     }
-    let session_ids = playback_session_ids.iter().copied().collect::<HashSet<_>>();
-    let edges = db.exec(
-        QueryBuilder::select()
-            .search()
-            .from("playback_sessions")
-            .where_()
-            .edge()
-            .and()
-            .distance(CountComparison::Equal(3))
-            .and()
-            .not_beyond()
-            .where_()
-            .key("db_element_id")
-            .value("PlaybackSession")
-            .and()
-            .not()
-            .ids(playback_session_ids.to_vec())
-            .end_where()
-            .and()
-            .not_beyond()
-            .distance(CountComparison::Equal(3))
-            .query(),
-    )?;
-    let candidates = edges
-        .elements
-        .into_iter()
-        .filter_map(|edge| {
-            (edge.id.0 < 0 && session_ids.contains(&edge.from) && edge.to.0 > 0)
-                .then_some((edge.from, edge.to))
-        })
-        .collect::<Vec<_>>();
-    let target_ids = candidates
-        .iter()
-        .map(|(_, target)| *target)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let typed = if target_ids.is_empty() {
-        Vec::new()
-    } else {
-        db.exec(
-            QueryBuilder::select()
-                .values(vec![DbValue::from("db_element_id")])
-                .ids(target_ids)
-                .query(),
-        )?
-        .elements
-    };
-    let track_ids = typed
-        .into_iter()
-        .filter_map(|element| {
-            element
-                .values
-                .iter()
-                .any(|kv| {
-                    kv.key == DbValue::from("db_element_id") && kv.value == DbValue::from("Track")
-                })
-                .then_some(element.id)
-        })
-        .collect::<HashSet<_>>();
-    Ok(candidates
-        .into_iter()
-        .filter_map(|(session_id, target_id)| {
-            track_ids
-                .contains(&target_id)
-                .then_some((session_id, target_id))
-        })
-        .collect())
+    Ok(tracks)
 }
 
 pub fn get(db: &impl DbAccess) -> anyhow::Result<Vec<PlaybackSession>> {

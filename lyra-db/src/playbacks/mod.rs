@@ -932,57 +932,18 @@ pub fn get_projection_by_id(
     projection_from_element(&element)
 }
 
+/// The current session of each of the playbacks that has one.
 pub fn current_session_ids(
     db: &impl DbAccess,
     playback_ids: &[DbId],
 ) -> anyhow::Result<std::collections::HashMap<DbId, DbId>> {
-    tagged_targets(db, playback_ids, CURRENT_SESSION_EDGE_KEY)
-}
-
-fn tagged_targets(
-    db: &impl DbAccess,
-    playback_ids: &[DbId],
-    key: &str,
-) -> anyhow::Result<std::collections::HashMap<DbId, DbId>> {
-    if playback_ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
+    let mut current = std::collections::HashMap::with_capacity(playback_ids.len());
+    for &playback_db_id in playback_ids {
+        if let Some(session_db_id) = get_current_session_id(db, playback_db_id)? {
+            current.insert(playback_db_id, session_db_id);
+        }
     }
-    let playback_ids = playback_ids
-        .iter()
-        .copied()
-        .collect::<std::collections::HashSet<_>>();
-    let result = db.exec(
-        QueryBuilder::select()
-            .search()
-            .from("playbacks")
-            .where_()
-            .edge()
-            .and()
-            .distance(CountComparison::Equal(3))
-            .and()
-            .keys(key)
-            .and()
-            .not_beyond()
-            .where_()
-            .key("db_element_id")
-            .value("Playback")
-            .and()
-            .not()
-            .ids(playback_ids.iter().copied().collect::<Vec<_>>())
-            .end_where()
-            .and()
-            .not_beyond()
-            .distance(CountComparison::Equal(3))
-            .query(),
-    )?;
-    Ok(result
-        .elements
-        .into_iter()
-        .filter_map(|element| {
-            (element.id.0 < 0 && playback_ids.contains(&element.from) && element.to.0 > 0)
-                .then_some((element.from, element.to))
-        })
-        .collect())
+    Ok(current)
 }
 
 pub fn get_owner_id(db: &impl DbAccess, playback_db_id: DbId) -> anyhow::Result<Option<DbId>> {
