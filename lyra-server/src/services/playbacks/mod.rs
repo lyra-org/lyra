@@ -24,6 +24,7 @@ use crate::services::{
         Principal,
         access,
     },
+    catalog::sight,
     playback_sessions,
 };
 
@@ -914,42 +915,41 @@ pub(crate) fn validate_queue(
         source::validate(db, principal, source)?;
     }
 
-    let mut current_track_db_id = None;
-    let mut validated_tracks = HashMap::new();
-    for (index, public_id) in snapshot.track_ids.iter().enumerate() {
-        if public_id.trim().is_empty() {
-            return Err(PlaybackError::InvalidQueue(format!(
-                "track_ids[{index}] cannot be blank"
-            )));
-        }
-        let track_db_id = match validated_tracks.get(public_id.as_str()) {
-            Some(track_db_id) => *track_db_id,
-            None => {
-                let track_db_id =
-                    lyra_db::lookup::find_node_id_by_id(db, public_id)?.ok_or_else(|| {
-                        PlaybackError::InvalidQueue(format!("track not found: {public_id}"))
-                    })?;
-                if lyra_db::tracks::get_by_id(db, track_db_id)?.is_none() {
-                    return Err(PlaybackError::InvalidQueue(format!(
-                        "track not found: {public_id}"
-                    )));
-                }
-                access::require_entity_accessible(db, principal, track_db_id, || {
-                    PlaybackError::InvalidQueue(format!("track not found: {public_id}"))
-                })?;
-                validated_tracks.insert(public_id.as_str(), track_db_id);
-                track_db_id
-            }
-        };
-        if index == current_index {
-            current_track_db_id = Some(track_db_id);
+    if let Some(index) = snapshot
+        .track_ids
+        .iter()
+        .position(|public_id| public_id.trim().is_empty())
+    {
+        return Err(PlaybackError::InvalidQueue(format!(
+            "track_ids[{index}] cannot be blank"
+        )));
+    }
+    let mut tracks = HashMap::new();
+    for public_id in &snapshot.track_ids {
+        if !tracks.contains_key(public_id.as_str())
+            && let Some(track_db_id) = existing_track_db_id(db, public_id)?
+        {
+            tracks.insert(public_id.as_str(), track_db_id);
         }
     }
+    let track_db_ids = tracks.values().copied().collect::<Vec<_>>();
+    let visible = sight::accessible_entities(db, principal, &track_db_ids)?;
+    // The first of either sort: naming a later missing track would tell that a hidden one exists.
+    tracks.retain(|_, track_db_id| visible.contains(track_db_id));
+    if let Some(public_id) = snapshot
+        .track_ids
+        .iter()
+        .find(|public_id| !tracks.contains_key(public_id.as_str()))
+    {
+        return Err(PlaybackError::InvalidQueue(format!(
+            "track not found: {public_id}"
+        )));
+    }
 
+    let current_track_db_id = tracks[snapshot.track_ids[current_index].as_str()];
     Ok(ValidatedQueue {
         snapshot,
-        current_track_db_id: current_track_db_id
-            .ok_or_else(|| anyhow::anyhow!("validated queue missing current track"))?,
+        current_track_db_id,
     })
 }
 
@@ -1722,6 +1722,62 @@ mod tests {
             single_db.reads(),
             "duplicate public IDs must reuse their validated track"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_queue_with_a_hidden_track_is_refused_as_if_the_track_were_missing() -> anyhow::Result<()> {
+        let listener = scoped_listener()?;
+        let principal = Principal::from_parts(
+            listener.user_db_id,
+            "listener".to_string(),
+            "listener".to_string(),
+            Vec::new(),
+            None,
+            HashSet::from([listener.visible_library_id.clone()]),
+        );
+        let [(_, first), (second_db_id, second)] = &listener.tracks;
+        let validate = |track_ids: &[&String]| {
+            validate_queue(
+                &listener.db,
+                &principal,
+                QueueSnapshot {
+                    track_ids: track_ids.iter().map(ToString::to_string).collect(),
+                    current_index: 1,
+                    repeat_mode: RepeatMode::None,
+                    unshuffled_track_ids: None,
+                    source: None,
+                },
+            )
+        };
+
+        assert_eq!(
+            validate(&[first, second])?.current_track_db_id,
+            *second_db_id
+        );
+        for missing in [&listener.hidden.1, &lyra_db::nanoid()] {
+            let Err(PlaybackError::InvalidQueue(message)) = validate(&[first, second, missing])
+            else {
+                panic!("the queue must be refused");
+            };
+            assert_eq!(message, format!("track not found: {missing}"));
+        }
+
+        let gone = lyra_db::nanoid();
+        let blank = String::new();
+        for candidate in [&listener.hidden.1, &lyra_db::nanoid()] {
+            for (later, expected) in [
+                (&gone, format!("track not found: {candidate}")),
+                (&blank, "track_ids[2] cannot be blank".to_string()),
+            ] {
+                let Err(PlaybackError::InvalidQueue(message)) =
+                    validate(&[first, candidate, later])
+                else {
+                    panic!("the queue must be refused");
+                };
+                assert_eq!(message, expected, "a later id tells nothing of this one");
+            }
+        }
         Ok(())
     }
 
