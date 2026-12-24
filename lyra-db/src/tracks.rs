@@ -205,64 +205,31 @@ pub fn get_by_artist(db: &impl super::DbAccess, artist_db_id: DbId) -> anyhow::R
 
 const ARTIST_CREDIT_CANDIDATE_PAGE_SIZE: usize = 200;
 
-/// Returns at most `limit` track-credit owners in stable newest-credit-first order,
-/// continuing past tracks outside `accessible_library_ids` when visibility is provided.
+/// Returns at most `limit` track-credit owners in stable newest-credit-first order, continuing
+/// past those `visible` leaves out of a page it is given.
 pub fn get_bounded_ids_by_artist(
     db: &impl super::DbAccess,
     artist_db_id: DbId,
-    accessible_library_ids: Option<&HashSet<String>>,
     limit: usize,
+    visible: impl Fn(&[DbId]) -> anyhow::Result<HashSet<DbId>>,
 ) -> anyhow::Result<Vec<DbId>> {
-    if limit == 0 || accessible_library_ids.is_some_and(HashSet::is_empty) {
-        return Ok(Vec::new());
-    }
-
-    let accessible_library_db_ids = if let Some(library_ids) = accessible_library_ids {
-        Some(super::libraries::db_ids_for_public_ids(db, library_ids)?)
-    } else {
-        None
-    };
-    if accessible_library_db_ids
-        .as_ref()
-        .is_some_and(Vec::is_empty)
-    {
-        return Ok(Vec::new());
-    }
     let mut result = Vec::with_capacity(limit);
     let mut offset = 0;
-    loop {
-        let page_limit = if accessible_library_ids.is_some() {
-            ARTIST_CREDIT_CANDIDATE_PAGE_SIZE
-        } else {
-            limit
-        };
-        let candidates =
-            super::credits::owner_ids_by_artist::<Track>(db, artist_db_id, offset, page_limit)?;
-        if candidates.is_empty() {
-            break;
-        }
-        let accessible = accessible_library_db_ids
-            .as_deref()
-            .map(|library_ids| {
-                super::libraries::accessible_track_ids_for_library_db_ids(
-                    db,
-                    library_ids,
-                    &candidates,
-                )
-            })
-            .transpose()?;
-
-        result.extend(candidates.iter().copied().filter(|track_db_id| {
-            accessible
-                .as_ref()
-                .is_none_or(|ids| ids.contains(track_db_id))
-        }));
-        result.truncate(limit);
-        if result.len() == limit || candidates.len() < page_limit {
+    while result.len() < limit {
+        let candidates = super::credits::owner_ids_by_artist::<Track>(
+            db,
+            artist_db_id,
+            offset,
+            ARTIST_CREDIT_CANDIDATE_PAGE_SIZE,
+        )?;
+        let visible = visible(&candidates)?;
+        result.extend(candidates.iter().filter(|id| visible.contains(id)));
+        if candidates.len() < ARTIST_CREDIT_CANDIDATE_PAGE_SIZE {
             break;
         }
         offset += candidates.len();
     }
+    result.truncate(limit);
 
     Ok(result)
 }
@@ -387,8 +354,10 @@ mod tests {
         connect_artist(&mut db, second, artist_db_id)?;
         connect_artist(&mut db, third, artist_db_id)?;
 
-        let first_read = get_bounded_ids_by_artist(&db, artist_db_id, None, 2)?;
-        let second_read = get_bounded_ids_by_artist(&db, artist_db_id, None, 2)?;
+        let all = |ids: &[DbId]| Ok(ids.iter().copied().collect());
+
+        let first_read = get_bounded_ids_by_artist(&db, artist_db_id, 2, all)?;
+        let second_read = get_bounded_ids_by_artist(&db, artist_db_id, 2, all)?;
 
         assert_eq!(first_read, vec![third, second]);
         assert_eq!(second_read, first_read);

@@ -3,7 +3,10 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use std::collections::HashMap;
+use std::collections::{
+    HashMap,
+    HashSet,
+};
 
 use agdb::DbId;
 
@@ -86,9 +89,18 @@ pub(crate) fn entity_accessible(
     if principal.permissions.contains(&lyra_db::Permission::Admin) {
         return Ok(true);
     }
+    entity_in_libraries(db, &principal.accessible_library_ids, entity_db_id)
+}
+
+/// Whether any of `libraries`, given by public id, holds the entity.
+pub(crate) fn entity_in_libraries(
+    db: &impl lyra_db::DbAccess,
+    libraries: &HashSet<String>,
+    entity_db_id: DbId,
+) -> anyhow::Result<bool> {
     Ok(lyra_db::libraries::get_for_entity(db, entity_db_id)?
-        .into_iter()
-        .any(|library| principal_can_access_library(principal, &library)))
+        .iter()
+        .any(|library| libraries.contains(&library.id)))
 }
 
 pub(crate) fn artist_accessible(

@@ -25,6 +25,7 @@ use super::{
     MixViewer,
     filter_tracks_by_library_visibility,
     request::ResolvedSeeds,
+    visible_track_ids,
 };
 use crate::services::auth::Principal;
 
@@ -150,13 +151,22 @@ fn builtin_from_artist_track_credits(
     viewer: &MixViewer,
     limit: usize,
 ) -> anyhow::Result<Vec<Track>> {
-    let track_ids = lyra_db::tracks::get_bounded_ids_by_artist(
+    let track_ids = track_credit_seeds(db, artist_db_id, viewer)?;
+    builtin_from_seed_track_ids(db, &track_ids, viewer, limit)
+}
+
+/// The artist's latest credited tracks the viewer can see.
+fn track_credit_seeds(
+    db: &impl DbAccess,
+    artist_db_id: DbId,
+    viewer: &MixViewer,
+) -> anyhow::Result<Vec<DbId>> {
+    lyra_db::tracks::get_bounded_ids_by_artist(
         db,
         artist_db_id,
-        viewer.accessible_library_ids.as_ref(),
         TRACK_CREDIT_SEED_COUNT,
-    )?;
-    builtin_from_seed_track_ids(db, &track_ids, viewer, limit)
+        |track_ids| visible_track_ids(db, track_ids, viewer.accessible_library_ids.as_ref()),
+    )
 }
 
 fn builtin_from_genre(
@@ -238,12 +248,11 @@ pub(super) fn recent_listen_tracks(
         .into_iter()
         .map(|(_, track)| track)
         .collect::<Vec<_>>();
+    let visible = visible_track_ids(db, &recent, accessible_library_ids)?;
     let mut public_ids = lyra_db::lookup::find_ids_by_db_ids(db, &recent)?;
     let mut tracks = Vec::new();
     for track_db_id in recent {
-        if let Some(accessible_library_ids) = accessible_library_ids
-            && !track_accessible_to_library_set(db, track_db_id, accessible_library_ids)?
-        {
+        if !visible.contains(&track_db_id) {
             continue;
         }
         if let Some(public_id) = public_ids.remove(&track_db_id) {
@@ -252,16 +261,6 @@ pub(super) fn recent_listen_tracks(
     }
 
     Ok(tracks)
-}
-
-fn track_accessible_to_library_set(
-    db: &impl DbAccess,
-    track_db_id: DbId,
-    accessible_library_ids: &HashSet<String>,
-) -> anyhow::Result<bool> {
-    Ok(lyra_db::libraries::get_for_entity(db, track_db_id)?
-        .into_iter()
-        .any(|library| accessible_library_ids.contains(&library.id)))
 }
 
 /// Genres of the distinct releases containing `track_ids`. Seed genres come from every release,
@@ -779,18 +778,8 @@ mod tests {
             .rev()
             .take(TRACK_CREDIT_SEED_COUNT)
             .collect::<Vec<_>>();
-        let first_seed_ids = lyra_db::tracks::get_bounded_ids_by_artist(
-            &db,
-            artist,
-            viewer.accessible_library_ids.as_ref(),
-            TRACK_CREDIT_SEED_COUNT,
-        )?;
-        let second_seed_ids = lyra_db::tracks::get_bounded_ids_by_artist(
-            &db,
-            artist,
-            viewer.accessible_library_ids.as_ref(),
-            TRACK_CREDIT_SEED_COUNT,
-        )?;
+        let first_seed_ids = track_credit_seeds(&db, artist, &viewer)?;
+        let second_seed_ids = track_credit_seeds(&db, artist, &viewer)?;
         assert_eq!(first_seed_ids, expected_seed_ids);
         assert_eq!(second_seed_ids, expected_seed_ids);
 

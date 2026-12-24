@@ -1612,9 +1612,9 @@ mod tests {
             [seeded.libraries["shared"].clone()].into_iter().collect()
         );
         assert_eq!(
-            lyra_db::libraries::accessible_track_ids(
+            services::catalog::sight::accessible_entities(
                 &db,
-                viewer,
+                &principal,
                 &[id("open_song"), id("closed_song")]
             )?,
             [id("open_song")].into_iter().collect()

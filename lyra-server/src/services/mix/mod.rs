@@ -177,6 +177,8 @@ pub(crate) async fn mix_on<S: CallSource>(
     .await?;
     STATE.db.read(|db| {
         resolved.verify(db, request, viewer)?;
+        // Read first, so the visibility checks below find the catalog index current.
+        let availability = crate::services::catalog::Availability::of(db)?;
         let limit = request.limit.unwrap_or(DEFAULT_LIMIT);
         let (tracks, scores) = match dispatched {
             Some(dispatched) => (
@@ -215,7 +217,6 @@ pub(crate) async fn mix_on<S: CallSource>(
                 None => keep_chains_together(tracks, &links),
             }
         };
-        let availability = crate::services::catalog::Availability::of(db)?;
         Ok(with_scores(tracks, &scores, &availability))
     })
 }
@@ -289,27 +290,36 @@ fn filter_tracks_by_library_visibility(
     mut tracks: Vec<Track>,
     accessible_library_ids: Option<&HashSet<String>>,
 ) -> anyhow::Result<Vec<Track>> {
-    let Some(accessible_library_ids) = accessible_library_ids else {
+    if accessible_library_ids.is_none() {
         return Ok(tracks);
-    };
+    }
     let track_ids = tracks
         .iter()
         .filter_map(|track| track.db_id.clone().map(DbId::from))
         .collect::<Vec<_>>();
-    let library_db_ids = lyra_db::libraries::db_ids_for_public_ids(db, accessible_library_ids)?;
-    let accessible_track_ids = lyra_db::libraries::accessible_track_ids_for_library_db_ids(
-        db,
-        &library_db_ids,
-        &track_ids,
-    )?;
+    let visible = visible_track_ids(db, &track_ids, accessible_library_ids)?;
     tracks.retain(|track| {
         track
             .db_id
             .clone()
             .map(DbId::from)
-            .is_some_and(|id| accessible_track_ids.contains(&id))
+            .is_some_and(|id| visible.contains(&id))
     });
     Ok(tracks)
+}
+
+/// The tracks among `track_ids` in the libraries, or all of them without a limit to some.
+fn visible_track_ids(
+    db: &impl DbAccess,
+    track_ids: &[DbId],
+    accessible_library_ids: Option<&HashSet<String>>,
+) -> anyhow::Result<HashSet<DbId>> {
+    match accessible_library_ids {
+        Some(libraries) => {
+            crate::services::catalog::sight::entities_in_libraries(db, libraries, track_ids)
+        }
+        None => Ok(track_ids.iter().copied().collect()),
+    }
 }
 
 /// The chain place of each chained track among `tracks` and `extra`.
@@ -495,6 +505,73 @@ mod tests {
             Ok(())
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn a_built_in_blend_holds_the_genres_tracks_the_viewer_sees() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (user, genre, library_ids) = STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user = lyra_db::test_db::insert_user(db, "blend-viewer")?;
+                let first = insert_library(db, "First", "/tmp/lyra-blend-first")?;
+                let second = insert_library(db, "Second", "/tmp/lyra-blend-second")?;
+                let rock = genres::resolve_by_name(db, "Rock")?;
+                let mut place = |libraries: &[DbId], titles: &[&str]| -> anyhow::Result<()> {
+                    let release = insert_release(db, "Release")?;
+                    for &library in libraries {
+                        connect(db, library, release)?;
+                    }
+                    genres::link_to_release(db, rock, release)?;
+                    for title in titles {
+                        let track = insert_track(db, title)?;
+                        lyra_db::fixtures::link_track(db, release, track)?;
+                    }
+                    Ok(())
+                };
+                place(&[first], &["First 1", "First 2"])?;
+                place(&[second], &["Second"])?;
+                place(&[first, second], &["Shared"])?;
+                place(&[], &["In no library"])?;
+                let id = |db_id| -> anyhow::Result<String> {
+                    Ok(lyra_db::lookup::find_id_by_db_id(db, db_id)?.expect("public id"))
+                };
+                Ok((user, id(rock)?, [id(first)?, id(second)?]))
+            })
+            .await?;
+        let [first, second] = library_ids;
+        for (permissions, libraries, expected) in [
+            (vec![], vec![], vec![]),
+            (
+                vec![],
+                vec![first.clone()],
+                vec!["First 1", "First 2", "Shared"],
+            ),
+            (vec![], vec![second.clone()], vec!["Second", "Shared"]),
+            (
+                vec![],
+                vec![first, second],
+                vec!["First 1", "First 2", "Second", "Shared"],
+            ),
+            (
+                vec![Permission::Admin],
+                vec![],
+                vec!["First 1", "First 2", "In no library", "Second", "Shared"],
+            ),
+        ] {
+            let viewer = STATE.db.read(|db| {
+                Principal::for_user(db, user, permissions, HashSet::from_iter(libraries))
+            });
+            let mixed = mix(&blend_of(genre.clone()), &MixViewer::for_principal(&viewer)).await?;
+            let mut titles = mixed
+                .iter()
+                .map(|mixed| mixed.track.track_title.as_str())
+                .collect::<Vec<_>>();
+            titles.sort_unstable();
+            assert_eq!(titles, expected);
+        }
+        Ok(())
     }
 
     // --- pin_seed_and_truncate ---

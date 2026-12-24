@@ -37,15 +37,15 @@ pub(crate) struct Sight<'a, D> {
     indexed: Option<Indexed>,
 }
 
-/// What an index shows of the libraries a principal was granted.
+/// What an index shows of some libraries.
 struct Indexed {
     index: Arc<Snapshot>,
     scope: Arc<Scope>,
 }
 
 impl Indexed {
-    fn new(index: Arc<Snapshot>, principal: &Principal) -> Self {
-        let scope = index.scope_with(Some(&principal.accessible_library_ids), None);
+    fn new(index: Arc<Snapshot>, libraries: &HashSet<String>) -> Self {
+        let scope = index.scope_with(Some(libraries), None);
         Self { index, scope }
     }
 
@@ -74,29 +74,47 @@ pub(crate) fn accessible_entities(
     principal: &Principal,
     entity_db_ids: &[DbId],
 ) -> anyhow::Result<HashSet<DbId>> {
-    let ids = lyra_db::dedup_positive_ids(entity_db_ids);
     if principal.permissions.contains(&lyra_db::Permission::Admin) {
-        return Ok(ids.into_iter().collect());
+        return Ok(lyra_db::dedup_positive_ids(entity_db_ids)
+            .into_iter()
+            .collect());
     }
-    let indexed = index::current(db).map(|index| Indexed::new(index, principal));
-    let mut accessible = HashSet::new();
+    entities_in_libraries(db, &principal.accessible_library_ids, entity_db_ids)
+}
+
+/// The releases and tracks among `entity_db_ids` that any of `libraries`, given by public id,
+/// holds, looked up as a [`Sight`] does.
+pub(crate) fn entities_in_libraries(
+    db: &impl DbAccess,
+    libraries: &HashSet<String>,
+    entity_db_ids: &[DbId],
+) -> anyhow::Result<HashSet<DbId>> {
+    let ids = lyra_db::dedup_positive_ids(entity_db_ids);
+    if ids.is_empty() || libraries.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let indexed = index::current(db).map(|index| Indexed::new(index, libraries));
+    let mut held = HashSet::new();
     for id in ids {
         let seen = match indexed.as_ref().and_then(|indexed| indexed.entity(id)) {
             Some(seen) => seen,
-            None => access::entity_accessible(db, principal, id)?,
+            None => access::entity_in_libraries(db, libraries, id)?,
         };
         if seen {
-            accessible.insert(id);
+            held.insert(id);
         }
     }
-    Ok(accessible)
+    Ok(held)
 }
 
 impl Viewer {
     pub(crate) fn sight<'a, D: DbAccess>(&'a self, db: &'a D) -> Sight<'a, D> {
-        let indexed = self
-            .restricted()
-            .and_then(|principal| Some(Indexed::new(index::current(db)?, principal)));
+        let indexed = self.restricted().and_then(|principal| {
+            Some(Indexed::new(
+                index::current(db)?,
+                &principal.accessible_library_ids,
+            ))
+        });
         Sight {
             db,
             viewer: self,
@@ -108,10 +126,9 @@ impl Viewer {
 impl<'a> Context<'a> {
     /// The viewer's sight through the index the context reads.
     pub(crate) fn sight(&self) -> Sight<'_, &'a dyn DbAccess> {
-        let indexed = self
-            .viewer
-            .restricted()
-            .map(|principal| Indexed::new(Arc::clone(&self.index), principal));
+        let indexed = self.viewer.restricted().map(|principal| {
+            Indexed::new(Arc::clone(&self.index), &principal.accessible_library_ids)
+        });
         Sight {
             db: &self.db,
             viewer: self.viewer,
@@ -202,6 +219,11 @@ fn seen_in(table: &Table, seen: &Bits, id: DbId) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{
+        AtomicUsize,
+        Ordering,
+    };
+
     use lyra_db::{
         CreditType,
         artists::relations::{
@@ -405,6 +427,58 @@ mod tests {
         STATE.db.read(|db| -> anyhow::Result<()> {
             index::snapshot(db)?;
             assert_sees_as_the_graph_tells(db, &seeded, true)
+        })
+    }
+
+    /// Counts the queries of what reads through it.
+    struct Counted<'a, D> {
+        db: &'a D,
+        queries: AtomicUsize,
+    }
+
+    impl<D: DbAccess> DbAccess for Counted<'_, D> {
+        fn exec_wrapped(
+            &self,
+            query: &mut dyn lyra_db::WrappedQuery,
+        ) -> Result<agdb::QueryResult, agdb::DbError> {
+            self.queries.fetch_add(1, Ordering::Relaxed);
+            self.db.exec_wrapped(query)
+        }
+
+        fn catalog_stamp(&self) -> Option<lyra_db::CatalogStamp> {
+            self.db.catalog_stamp()
+        }
+
+        fn shared_serial(&self) -> Option<u64> {
+            self.db.shared_serial()
+        }
+    }
+
+    #[tokio::test]
+    async fn checking_entities_queries_each_once_or_not_at_all() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        init_default_test_state()?;
+        let seeded = STATE.db.write(|db| seed(db)).await?;
+        let principal = seeded
+            .viewers
+            .last()
+            .and_then(Viewer::restricted)
+            .expect("a viewer of both libraries");
+        let checked = [seeded.entities.clone(), seeded.entities.clone()].concat();
+        let queries = |db: &dyn DbAccess| -> anyhow::Result<usize> {
+            let counted = Counted {
+                db: &db,
+                queries: AtomicUsize::new(0),
+            };
+            accessible_entities(&counted, principal, &checked)?;
+            Ok(counted.queries.into_inner())
+        };
+
+        STATE.db.read(|db| -> anyhow::Result<()> {
+            assert_eq!(queries(db)?, seeded.entities.len());
+            index::snapshot(db)?;
+            assert_eq!(queries(db)?, 0, "the index answers");
+            Ok(())
         })
     }
 

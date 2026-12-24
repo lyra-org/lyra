@@ -829,7 +829,8 @@ pub(crate) fn list_projections_with_current(
         HashSet::new()
     } else {
         let current_track_ids = track_ids.values().copied().collect::<Vec<_>>();
-        lyra_db::libraries::accessible_track_ids(db, viewer_db_id, &current_track_ids)?
+        let libraries = lyra_db::libraries::accessible_library_ids(db, viewer_db_id)?;
+        crate::services::catalog::sight::entities_in_libraries(db, &libraries, &current_track_ids)?
     };
     let mut visible = Vec::with_capacity(projections.len());
     for projection in projections {
@@ -2338,6 +2339,82 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].0.db_id, playback_db_id);
         assert_eq!(listed[0].1, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_revoked_library_hides_the_current_track_from_the_next_listing() -> anyhow::Result<()>
+    {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let (user_db_id, libraries, playback_db_id) = crate::services::STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let user = lyra_db::test_db::insert_user(db, "listener")?;
+                let track = lyra_db::fixtures::insert_track(db, "Shared")?;
+                let mut libraries = Vec::new();
+                for name in ["First", "Second"] {
+                    let library =
+                        lyra_db::test_db::insert_library(db, name, &format!("/revoked/{name}"))?;
+                    lyra_db::fixtures::place_track(db, library, track)?;
+                    libraries.push(library);
+                }
+                let id = lyra_db::lookup::find_id_by_db_id(db, track)?.expect("track id");
+                let playback = store_queue_playback(
+                    db,
+                    user,
+                    &[&id],
+                    0,
+                    track,
+                    lyra_db::PlaybackState::Paused,
+                    0,
+                )?;
+                Ok((user, libraries, playback.db_id.expect("stored playback")))
+            })
+            .await?;
+        let current_shown = |indexed: bool| {
+            crate::services::STATE.db.read(|db| -> anyhow::Result<_> {
+                if indexed {
+                    crate::services::catalog::Availability::of(db)?;
+                }
+                let listed = list_projections_with_current(db, user_db_id, user_db_id, false, 10)?;
+                assert_eq!(listed.len(), 1);
+                assert_eq!(listed[0].0.db_id, playback_db_id);
+                Ok(listed[0].1.is_some())
+            })
+        };
+        let set_access = async |library, granted| {
+            crate::services::STATE
+                .db
+                .write(|db| -> anyhow::Result<()> {
+                    if granted {
+                        lyra_db::libraries::grant_access(
+                            db,
+                            user_db_id,
+                            library,
+                            lyra_db::libraries::AccessKind::ReadWrite,
+                        )
+                    } else {
+                        lyra_db::libraries::revoke_access(db, user_db_id, library).map(drop)
+                    }
+                })
+                .await
+        };
+
+        // Each without a current catalog index, as right after the write, and then with one.
+        for (library, granted, shown) in [
+            (None, false, false),
+            (Some(libraries[0]), true, true),
+            (Some(libraries[1]), true, true),
+            (Some(libraries[0]), false, true),
+            (Some(libraries[1]), false, false),
+        ] {
+            if let Some(library) = library {
+                set_access(library, granted).await?;
+            }
+            assert_eq!(current_shown(false)?, shown);
+            assert_eq!(current_shown(true)?, shown);
+        }
         Ok(())
     }
 
