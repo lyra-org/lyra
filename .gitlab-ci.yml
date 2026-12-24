@@ -39,8 +39,8 @@ web-revision:
     name: moby/buildkit:v0.34.2-rootless
     entrypoint: [""]
   variables:
-    BUILDCACHE: gitlab:5380/$CI_PROJECT_PATH/cache
-    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox --config=/tmp/buildkitd.toml
+    # /cache is a volume the runner keeps between jobs.
+    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox --config=/tmp/buildkitd.toml --root=/cache/buildkit
   before_script:
     - mkdir -p "$HOME/.docker"
     - |
@@ -55,6 +55,10 @@ web-revision:
       cat > /tmp/buildkitd.toml <<EOF
       [registry."$INTERNAL_REGISTRY"]
         http = true
+      [worker.oci]
+        gc = true
+        reservedSpace = "20GB"
+        maxUsedSpace = "60GB"
       EOF
 
 release-checks:
@@ -82,10 +86,7 @@ clippy:
         --frontend dockerfile.v0 \
         --local context=. \
         --local dockerfile=. \
-        --opt target=clippy \
-        --import-cache "type=registry,ref=$BUILDCACHE:docker" \
-        --import-cache "type=registry,ref=$BUILDCACHE:clippy" \
-        --export-cache "type=registry,ref=$BUILDCACHE:clippy,mode=max"
+        --opt target=clippy
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
 
@@ -108,9 +109,7 @@ docker:
         --opt target=checked \
         --opt "build-arg:LYRA_GIT_HASH=$CI_COMMIT_SHA" \
         --opt "build-arg:LYRA_WEB_GIT_HASH=$LYRA_WEB_GIT_HASH" \
-        --output "type=image,\"name=${NAMES#,}\",push=true" \
-        --import-cache "type=registry,ref=$BUILDCACHE:docker" \
-        --export-cache "type=registry,ref=$BUILDCACHE:docker,mode=max"
+        --output "type=image,\"name=${NAMES#,}\",push=true"
   rules: *docker_rules
 
 image-channels:

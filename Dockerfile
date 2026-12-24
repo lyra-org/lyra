@@ -1,10 +1,11 @@
-FROM debian:trixie-slim AS build-env
+FROM debian:trixie-slim AS toolchain
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     build-essential \
     git \
     ca-certificates \
+    rsync \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
@@ -12,54 +13,35 @@ ENV PATH="/root/.cargo/bin:${PATH}"
 
 WORKDIR /build
 
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
-COPY harmony-core/Cargo.toml harmony-core/Cargo.toml
-COPY harmony-crypt/Cargo.toml harmony-crypt/Cargo.toml
-COPY harmony-globals/Cargo.toml harmony-globals/Cargo.toml
-COPY harmony-http/Cargo.toml harmony-http/Cargo.toml
-COPY harmony-serde/Cargo.toml harmony-serde/Cargo.toml
-COPY harmony-luau/Cargo.toml harmony-luau/Cargo.toml
-COPY harmony-macros/Cargo.toml harmony-macros/Cargo.toml
-COPY harmony-net/Cargo.toml harmony-net/Cargo.toml
-COPY harmony-repository/Cargo.toml harmony-repository/Cargo.toml
-COPY harmony-task/Cargo.toml harmony-task/Cargo.toml
-COPY lyra-chromaprint/Cargo.toml lyra-chromaprint/Cargo.toml
-COPY lyra-cli/Cargo.toml lyra-cli/Cargo.toml
-COPY lyra-db/Cargo.toml lyra-db/Cargo.toml
-COPY lyra-docgen/Cargo.toml lyra-docgen/Cargo.toml
-COPY lyra-metadata/Cargo.toml lyra-metadata/Cargo.toml
-COPY lyra-transcode/Cargo.toml lyra-transcode/Cargo.toml
-COPY lyra-server/Cargo.toml lyra-server/Cargo.toml
-COPY lyra-harmony-test/Cargo.toml lyra-harmony-test/Cargo.toml
+COPY rust-toolchain.toml ./
+RUN rustup toolchain install
 
-# Stub source files for dependency caching layer.
-RUN for dir in harmony-core harmony-crypt harmony-globals harmony-http harmony-serde harmony-luau harmony-macros harmony-net harmony-repository harmony-task lyra-chromaprint lyra-db lyra-metadata lyra-transcode lyra-harmony-test; do \
-      mkdir -p "$dir/src" && echo '' > "$dir/src/lib.rs"; \
-    done && \
-    mkdir -p lyra-docgen/src && echo 'fn main() {}' > lyra-docgen/src/main.rs && \
-    mkdir -p lyra-cli/src && echo 'fn main() {}' > lyra-cli/src/main.rs && \
-    mkdir -p lyra-server/src && echo '' > lyra-server/src/lib.rs && \
-    echo 'fn main() {}' > lyra-harmony-test/src/main.rs
-
-# Fetch all dependencies (fails fast on resolution/network errors).
-RUN cargo fetch --locked
-
-FROM build-env AS clippy
-
-# Pre-check dependencies. Stubs may fail; that's expected.
-RUN cargo clippy --locked --workspace --all-targets || true
-RUN cargo clippy --locked -p lyra-server || true
+# Kept with each stage's build directory, since its locks do not reach the other stage.
+ENV CARGO_HOME=/build/target/cargo-home
 
 # Only what Cargo reads, so changes to other files reuse the finished build.
-COPY --parents Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml repository.json harmony-* lyra-* ./
-RUN find harmony-* lyra-* -name '*.rs' -exec touch {} +
-RUN cargo clippy --locked --workspace --all-targets -- -D warnings
-RUN cargo clippy --locked -p lyra-server -- -D warnings
+FROM scratch AS source
 
-FROM build-env AS deps
+COPY --parents Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml repository.json harmony-* lyra-* /
 
-# Pre-compile dependencies. Stubs cause final link to fail — that's expected.
-RUN cargo build --release -p lyra || true
+FROM toolchain AS clippy
+
+# /build is kept between builds, so Cargo rebuilds only what changed. Cargo goes by modification
+# times, so rsync compares contents and gives only the changed files a new one.
+RUN --mount=type=bind,from=source,target=/source \
+    --mount=type=cache,id=lyra-clippy,target=/build,sharing=locked \
+    rsync --recursive --links --checksum --delete --exclude=/target /source/ ./ \
+    && cargo clippy --locked --workspace --all-targets -- -D warnings \
+    && cargo clippy --locked -p lyra-server -- -D warnings
+
+FROM toolchain AS builder
+
+ARG LYRA_GIT_HASH=unknown
+RUN --mount=type=bind,from=source,target=/source \
+    --mount=type=cache,id=lyra-release,target=/build,sharing=locked \
+    rsync --recursive --links --checksum --delete --exclude=/target /source/ ./ \
+    && cargo build --release --locked -p lyra \
+    && cp target/release/lyra /usr/local/bin/lyra
 
 FROM node:24-bookworm-slim AS web
 
@@ -81,15 +63,6 @@ RUN npm install --global "$(node -p 'require("./package.json").packageManager')"
     && pnpm run check \
     && pnpm run build
 
-FROM deps AS builder
-
-COPY --parents Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml repository.json harmony-* lyra-* ./
-
-RUN find harmony-* lyra-* -name '*.rs' -exec touch {} +
-
-ARG LYRA_GIT_HASH=unknown
-RUN cargo build --release --locked -p lyra
-
 FROM debian:trixie-slim AS image
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -101,7 +74,7 @@ RUN groupadd -g 1000 lyra \
 
 WORKDIR /
 
-COPY --from=builder /build/target/release/lyra /usr/local/bin/lyra
+COPY --from=builder /usr/local/bin/lyra /usr/local/bin/lyra
 COPY --from=web /web/dist/ /usr/share/lyra/web/
 
 ARG LYRA_GIT_HASH=unknown

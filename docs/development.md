@@ -195,3 +195,8 @@ docker build \
 
 To build with lyra-web's current `main` instead, as CI does for other pipelines, pass
 `LYRA_WEB_GIT_HASH=$(git ls-remote https://github.com/lyra-org/lyra-web.git refs/heads/main | cut -f1)`.
+
+BuildKit keeps Cargo's build directories between builds, so a build compiles only what changed. CI
+keeps BuildKit's state in the runner's `/cache` volume; the pipeline after that volume is removed
+builds from nothing. GitLab gives protected branches and tags a separate volume from the others, so
+version tags reuse what `main` built only while `v*` is a protected tag.
