@@ -2046,7 +2046,6 @@ pub(crate) const RESERVED_PLUGIN_IDS: &[&str] = &[
 pub fn plugin_routes() -> Router {
     Router::new()
         .route("/", get(list_plugins))
-        .route("/settings", get(list_all_settings))
         .route("/resolve", post(resolve_repository))
         .route("/install", post(install_plugins))
         .route("/update", post(update_installed_plugins))
@@ -2069,9 +2068,18 @@ pub fn plugin_routes() -> Router {
         )
         .route("/{plugin_id}", delete(uninstall_installed_plugin))
         .route("/{plugin_id}/restart", post(restart_plugin))
-        .route("/{plugin_id}/settings", get(get_settings))
-        .route("/{plugin_id}/settings", patch(update_settings))
-        .route("/{plugin_id}/settings", delete(delete_settings))
+        .merge(secret_routes(
+            Router::new()
+                .route("/settings", get(list_all_settings))
+                .route("/{plugin_id}/settings", get(get_settings))
+                .route("/{plugin_id}/settings", patch(update_settings))
+                .route("/{plugin_id}/settings", delete(delete_settings)),
+        ))
+}
+
+/// `settings_routes`, whose answers carry the credentials plugins are configured with.
+fn secret_routes(settings_routes: Router) -> Router {
+    settings_routes.layer(axum::middleware::map_response(super::compression::no_store))
 }
 
 #[cfg(feature = "docgen")]
@@ -2153,11 +2161,13 @@ pub(crate) fn plugin_openapi_routes() -> aide::axum::ApiRouter {
 }
 
 pub(super) fn me_plugin_settings_routes() -> Router {
-    Router::new()
-        .route("/settings", get(list_all_user_settings))
-        .route("/{plugin_id}/settings", get(get_user_settings))
-        .route("/{plugin_id}/settings", patch(update_user_settings))
-        .route("/{plugin_id}/settings", delete(delete_user_settings))
+    secret_routes(
+        Router::new()
+            .route("/settings", get(list_all_user_settings))
+            .route("/{plugin_id}/settings", get(get_user_settings))
+            .route("/{plugin_id}/settings", patch(update_user_settings))
+            .route("/{plugin_id}/settings", delete(delete_user_settings)),
+    )
 }
 
 #[cfg(feature = "docgen")]

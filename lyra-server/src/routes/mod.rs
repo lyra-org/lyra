@@ -10,6 +10,7 @@ mod artists;
 mod bookmarks;
 #[cfg(test)]
 mod catalog_index_tests;
+mod compression;
 mod connections;
 mod cors;
 mod covers;

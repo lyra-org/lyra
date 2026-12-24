@@ -87,6 +87,13 @@ A paged list endpoint takes `offset` and `limit` beside its filters and sort, an
   place of its name. A library scan takes them from the files' sort tags, such as `ARTISTSORT`,
   each applying only to the name it sorts.
 
+## Secrets in Responses
+
+An endpoint that creates a secret, such as a token, is not a `GET`, and a `GET` that returns one
+answers `Cache-Control: no-store`. Responses that clients may keep are compressed, so this also
+keeps secrets out of compressed bodies, whose size would help someone watching the network guess
+them (`routes/compression.rs`). It holds for plugin routes too.
+
 ## Previews
 
 A preview is a POST to `<mutation path>/preview`. It takes the mutation's input, changes

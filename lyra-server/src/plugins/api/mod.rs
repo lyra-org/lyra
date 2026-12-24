@@ -380,7 +380,7 @@ impl ApiModule {
 
     #[harmony(
         name = "response.json",
-        description = "Builds a JSON response.",
+        description = "Builds a JSON response. One that carries a secret, such as a token, from a `GET` handler sets `cache-control` to `no-store`, which also keeps Lyra from compressing it; Lyra compresses the answer to another method only if it sets a `cache-control` without `no-store`.",
         args(status: u16, body: JsonValue, headers: Option<ApiHeaders>),
         returns(ApiResponse)
     )]
