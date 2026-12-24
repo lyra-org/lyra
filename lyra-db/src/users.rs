@@ -3,7 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use crate::DbAccessMut;
+use crate::{
+    DbAccessMut,
+    ExecOutside,
+    OutsideCatalogMut,
+};
 
 use crate::nanoid;
 use agdb::{
@@ -179,7 +183,7 @@ pub fn create(db: &mut impl DbAccessMut, user: &User) -> anyhow::Result<DbId> {
 }
 
 pub fn login(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     session: &Session,
 ) -> anyhow::Result<DbId> {
@@ -188,9 +192,9 @@ pub fn login(
         "session owner {user_db_id:?} is not a user"
     );
     let session_id = db
-        .exec_mut(QueryBuilder::insert().element(session).query())?
+        .exec_outside(QueryBuilder::insert().element(session).query())?
         .ids()[0];
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from(session_id)
@@ -201,21 +205,23 @@ pub fn login(
     Ok(session_id)
 }
 
-pub fn revoke_session_by_id(db: &mut impl DbAccessMut, session_id: DbId) -> anyhow::Result<bool> {
+pub fn revoke_session_by_id(
+    db: &mut impl OutsideCatalogMut,
+    session_id: DbId,
+) -> anyhow::Result<bool> {
     if find_session_by_id(db, session_id)?.is_none() {
         return Ok(false);
     }
-    db.exec_mut(QueryBuilder::remove().ids(session_id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(session_id).query())?;
     Ok(true)
 }
 
 pub fn update_session_last_seen(
-    db: &mut impl super::OutsideCatalogMut,
+    db: &mut impl OutsideCatalogMut,
     session_id: DbId,
     last_seen_at_ms: i64,
 ) -> anyhow::Result<()> {
-    super::ExecOutside::exec_outside(
-        db,
+    db.exec_outside(
         QueryBuilder::insert()
             .values_uniform([("last_seen_at_ms", last_seen_at_ms).into()])
             .ids(session_id)
@@ -240,7 +246,7 @@ pub fn session_plugin_data(
 }
 
 pub fn set_session_plugin_data(
-    db: &mut impl super::DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     session_id: DbId,
     plugin_id: &str,
     value: Option<&str>,
@@ -248,7 +254,7 @@ pub fn set_session_plugin_data(
     let key = format!("plugin_session_data:{plugin_id}");
     match value {
         Some(value) => {
-            db.exec_mut(
+            db.exec_outside(
                 QueryBuilder::insert()
                     .values_uniform([(key, value).into()])
                     .ids(session_id)
@@ -256,21 +262,21 @@ pub fn set_session_plugin_data(
             )?;
         }
         None => {
-            db.exec_mut(QueryBuilder::remove().values([key]).ids(session_id).query())?;
+            db.exec_outside(QueryBuilder::remove().values([key]).ids(session_id).query())?;
         }
     }
     Ok(())
 }
 
 pub fn revoke_session_by_token_hash(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     token_hash: &str,
 ) -> anyhow::Result<bool> {
     let Some((_, _, session_id)) = find_by_session_token_hash(db, token_hash)? else {
         return Ok(false);
     };
 
-    db.exec_mut(QueryBuilder::remove().ids(session_id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(session_id).query())?;
     Ok(true)
 }
 
@@ -324,7 +330,7 @@ pub fn sessions_for_user(
 }
 
 pub fn revoke_sessions_for_user_except(
-    db: &mut impl super::DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     keep_public_id: &str,
 ) -> anyhow::Result<u64> {
@@ -336,19 +342,19 @@ pub fn revoke_sessions_for_user_except(
     }
     let count = session_ids.len() as u64;
     if !session_ids.is_empty() {
-        db.exec_mut(QueryBuilder::remove().ids(session_ids).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(session_ids).query())?;
     }
     Ok(count)
 }
 
 pub fn revoke_all_sessions_for_user(
-    db: &mut impl super::DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
 ) -> anyhow::Result<u64> {
     let session_ids = find_sessions_for_user(db, user_db_id)?;
     let count = session_ids.len() as u64;
     if !session_ids.is_empty() {
-        db.exec_mut(QueryBuilder::remove().ids(session_ids).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(session_ids).query())?;
     }
     Ok(count)
 }
@@ -373,11 +379,11 @@ pub fn delete_user(db: &mut impl super::DbAccessMut, user_db_id: DbId) -> anyhow
 }
 
 pub fn update_user_password(
-    db: &mut impl super::DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     password_hash: &str,
 ) -> anyhow::Result<()> {
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .values(vec![vec![("password", password_hash).into()]])
             .ids(user_db_id)

@@ -3,7 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use crate::DbAccessMut;
+use crate::{
+    DbAccessMut,
+    ExecOutside,
+    OutsideCatalogMut,
+};
 
 use std::collections::{
     HashMap,
@@ -49,7 +53,7 @@ pub struct Bookmark {
 /// Sets the user's bookmark of the target, keeping when it was first created, and returns it as
 /// stored. An empty comment is stored as none.
 pub fn upsert(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     target_db_id: DbId,
     position_ms: u64,
@@ -69,7 +73,7 @@ pub fn upsert(
             (element.id, created_at_ms)
         }
         None => (
-            db.exec_mut(
+            db.exec_outside(
                 QueryBuilder::insert()
                     .edges()
                     .from(node)
@@ -91,7 +95,7 @@ pub fn upsert(
 }
 
 fn write_values(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     edge_id: DbId,
     bookmark: &Bookmark,
 ) -> anyhow::Result<()> {
@@ -103,7 +107,7 @@ fn write_values(
     match &bookmark.comment {
         Some(comment) => values.push((COMMENT_KEY, comment.as_str()).into()),
         None => {
-            db.exec_mut(
+            db.exec_outside(
                 QueryBuilder::remove()
                     .values([COMMENT_KEY])
                     .ids(edge_id)
@@ -111,7 +115,7 @@ fn write_values(
             )?;
         }
     }
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .values_uniform(values)
             .ids(edge_id)
@@ -161,14 +165,14 @@ pub fn target_ids(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<HashSe
 
 /// Idempotent.
 pub fn remove(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<bool> {
     let Some(edge) = super::graph::user_edge_to(db, user_db_id, NODE_KIND, target_db_id)? else {
         return Ok(false);
     };
-    db.exec_mut(QueryBuilder::remove().ids(edge.id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(edge.id).query())?;
     Ok(true)
 }
 

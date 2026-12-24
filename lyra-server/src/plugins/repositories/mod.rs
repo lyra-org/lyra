@@ -3,7 +3,10 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use lyra_db::DbAccessMut;
+use lyra_db::{
+    DbAccessMut,
+    OutsideCatalogMut,
+};
 
 use std::{
     collections::{
@@ -603,7 +606,7 @@ fn is_same_origin(left: &str, right: &str) -> bool {
 /// Stores a fresh listing on the matching subscription, so update status
 /// reflects the forge without a separate refresh.
 fn record_listed(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     origin: &str,
     git_ref: Option<&str>,
     listed: &StoredListing,
@@ -620,7 +623,7 @@ fn record_listed(
 /// refreshed now, and returns the subscription as stored; `None`, storing
 /// nothing, when it was removed since it was read.
 fn store_listed(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     mut repository: repo_db::PluginRepository,
     listed: &StoredListing,
 ) -> Result<Option<repo_db::PluginRepository>, PluginRepoError> {
@@ -1783,7 +1786,7 @@ async fn update_plugins_in(
     if listed.values().any(Result::is_ok) {
         STATE
             .db
-            .write(|db| -> Result<(), PluginRepoError> {
+            .write_outside_catalog(|db| -> Result<(), PluginRepoError> {
                 for ((origin, git_ref), source) in &listed {
                     if let Ok(source) = source {
                         record_listed(
@@ -2053,7 +2056,7 @@ pub(crate) async fn add_repository(
 
     let db_id = STATE
         .db
-        .write(|db| -> Result<_, PluginRepoError> {
+        .write_outside_catalog(|db| -> Result<_, PluginRepoError> {
             ensure_not_subscribed(db, &listing.spec)?;
             repo_db::create(db, &record, &listed.entries).map_err(PluginRepoError::Internal)
         })
@@ -2154,7 +2157,7 @@ pub(crate) async fn refresh_repository(
     let listed = StoredListing::of(&listing);
     let repository = STATE
         .db
-        .write(|db| store_listed(db, repository, &listed))
+        .write_outside_catalog(|db| store_listed(db, repository, &listed))
         .await?
         .ok_or_else(|| {
             PluginRepoError::NotFound(format!("repository not found: {repository_id}"))
@@ -2227,7 +2230,9 @@ pub(crate) async fn refresh_repositories() -> Result<RefreshReport, PluginRepoEr
             Ok(listing) => {
                 STATE
                     .db
-                    .write(|db| store_listed(db, repository, &StoredListing::of(&listing)))
+                    .write_outside_catalog(|db| {
+                        store_listed(db, repository, &StoredListing::of(&listing))
+                    })
                     .await?;
             }
             Err(error) => failed.push(FailedRefresh {
@@ -2247,7 +2252,7 @@ pub(crate) async fn refresh_repositories() -> Result<RefreshReport, PluginRepoEr
 pub(crate) async fn remove_repository(repository_id: &str) -> Result<(), PluginRepoError> {
     STATE
         .db
-        .write(|db| -> Result<(), PluginRepoError> {
+        .write_outside_catalog(|db| -> Result<(), PluginRepoError> {
             let record = repo_db::get_by_id(db, repository_id)
                 .map_err(PluginRepoError::Internal)?
                 .ok_or_else(|| {
@@ -5537,6 +5542,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn refreshing_every_repository_stores_listings_and_spares_rate_limited_hosts()
     -> anyhow::Result<()> {
+        use lyra_db::DbAccess;
+
         let _guard = crate::services::testing::runtime_test_lock().await;
         crate::plugins::testing::init_default_test_state()?;
         let seeded = STATE.db.read(|db| repo_db::list(db))?;
@@ -5593,7 +5600,13 @@ mod tests {
                 .await?;
         }
 
+        let stamp = STATE.db.read(|db| db.catalog_stamp());
         let report = refresh_repositories().await?;
+        assert_eq!(
+            STATE.db.read(|db| db.catalog_stamp()),
+            stamp,
+            "the catalog index holds no plugin listings, so a refresh must not make it stale"
+        );
 
         let wait = "rate limiting requests. Try again in 30 seconds.";
         let failed: Vec<_> = report

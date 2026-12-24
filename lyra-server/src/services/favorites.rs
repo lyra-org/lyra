@@ -5,7 +5,7 @@
 
 use lyra_db::{
     DbAccess,
-    DbAccessMut,
+    OutsideCatalogMut,
 };
 
 use std::collections::HashMap;
@@ -109,7 +109,7 @@ pub(crate) enum MutationOutcome {
 /// Add or refresh a favorite, to announce either to plugins. Atomic over whitelist + visibility +
 /// write.
 pub(crate) fn add_for_principal(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     principal: &Principal,
     target_db_id: DbId,
 ) -> anyhow::Result<Written> {
@@ -133,7 +133,7 @@ pub(crate) fn add_for_principal(
 /// reappears if it becomes visible again. A hidden target still answers `NotTargetable`, so
 /// removal does not reveal that it exists. A favorite that was removed is to announce to plugins.
 pub(crate) fn remove_for_principal(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     principal: &Principal,
     target_db_id: DbId,
 ) -> anyhow::Result<Written> {
@@ -281,6 +281,8 @@ fn now_ms() -> anyhow::Result<i64> {
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccessMut;
+
     use super::*;
     use lyra_db::roots::{
         self,

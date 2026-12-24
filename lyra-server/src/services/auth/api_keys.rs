@@ -151,7 +151,7 @@ pub(crate) async fn create_api_key(
 
     let api_key = STATE
         .db
-        .write(|db| -> ApiKeyResult<_> {
+        .write_outside_catalog(|db| -> ApiKeyResult<_> {
             let user_db_id = principal.require(db).map_err(anyhow::Error::from)?;
             if lyra_db::api_keys::count_for_user(db, user_db_id)? >= MAX_API_KEYS_PER_USER {
                 return Err(ApiKeyServiceError::BadRequest(format!(
@@ -194,7 +194,7 @@ pub(crate) async fn revoke_api_key_for_user(
 ) -> anyhow::Result<bool> {
     let deleted = STATE
         .db
-        .write(|db| -> anyhow::Result<_> {
+        .write_outside_catalog(|db| -> anyhow::Result<_> {
             let user_db_id = principal.require(db)?;
             let Some(api_key) = lyra_db::api_keys::get_by_public_id(db, id)? else {
                 return Ok(None);

@@ -8,6 +8,8 @@ use lyra_db::DbAccess;
 mod app;
 mod artists;
 mod bookmarks;
+#[cfg(test)]
+mod catalog_index_tests;
 mod connections;
 mod cors;
 mod covers;

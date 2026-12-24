@@ -360,7 +360,9 @@ pub(super) async fn check_subscription(
     let [Subscription { repository, .. }] = subscribed;
     if STATE
         .db
-        .write(|db| store_listed(db, repository, &StoredListing::of(&listed.listing)))
+        .write_outside_catalog(|db| {
+            store_listed(db, repository, &StoredListing::of(&listed.listing))
+        })
         .await?
         .is_none()
     {

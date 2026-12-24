@@ -188,7 +188,7 @@ async fn set_rating(
 
     let outcome = STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let target_db_id = resolve_target(db, &target_id, || target_not_found(&target_id))?;
             Ok(rating_service::set_for_principal(
                 db,
@@ -227,7 +227,7 @@ async fn delete_rating(
 
     let outcome = STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             principal.require(db)?;
             let target_db_id = resolve_target(db, &target_id, || target_not_found(&target_id))?;
             Ok(rating_service::remove_for_principal(

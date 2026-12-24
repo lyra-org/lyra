@@ -3,7 +3,10 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use crate::DbAccessMut;
+use crate::{
+    ExecOutside,
+    OutsideCatalogMut,
+};
 
 use crate::nanoid;
 use agdb::{
@@ -31,7 +34,7 @@ pub struct ApiKey {
 }
 
 pub fn create(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     name: &str,
     key_hash: &str,
@@ -58,10 +61,10 @@ pub fn create(
     };
 
     let api_key_db_id = db
-        .exec_mut(QueryBuilder::insert().element(&api_key).query())?
+        .exec_outside(QueryBuilder::insert().element(&api_key).query())?
         .ids()[0];
 
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from(api_key_db_id)
@@ -154,22 +157,21 @@ pub fn get_owner_id(
         .find_map(|element| (element.to.0 > 0).then_some(element.to)))
 }
 
-pub fn delete_by_id(db: &mut impl super::DbAccessMut, api_key_db_id: DbId) -> anyhow::Result<bool> {
+pub fn delete_by_id(db: &mut impl OutsideCatalogMut, api_key_db_id: DbId) -> anyhow::Result<bool> {
     if get_by_id(db, api_key_db_id)?.is_none() {
         return Ok(false);
     }
 
-    db.exec_mut(QueryBuilder::remove().ids(api_key_db_id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(api_key_db_id).query())?;
     Ok(true)
 }
 
 pub fn update_last_used_at(
-    db: &mut impl super::OutsideCatalogMut,
+    db: &mut impl OutsideCatalogMut,
     api_key_db_id: DbId,
     last_used_at_ms: i64,
 ) -> anyhow::Result<()> {
-    super::ExecOutside::exec_outside(
-        db,
+    db.exec_outside(
         QueryBuilder::insert()
             .values_uniform([("last_used_at_ms", last_used_at_ms).into()])
             .ids(api_key_db_id)
@@ -179,7 +181,7 @@ pub fn update_last_used_at(
 }
 
 pub fn delete_all_for_user(
-    db: &mut impl super::DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
 ) -> anyhow::Result<Vec<DbId>> {
     let api_keys = list_for_user(db, user_db_id)?;
@@ -189,7 +191,7 @@ pub fn delete_all_for_user(
         .collect();
 
     if !ids.is_empty() {
-        db.exec_mut(QueryBuilder::remove().ids(ids.clone()).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(ids.clone()).query())?;
     }
 
     Ok(ids)
@@ -197,6 +199,8 @@ pub fn delete_all_for_user(
 
 #[cfg(test)]
 mod tests {
+    use crate::DbAccessMut;
+
     use anyhow::anyhow;
 
     use super::*;

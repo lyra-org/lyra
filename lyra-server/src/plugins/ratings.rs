@@ -122,7 +122,7 @@ impl RatingsModule {
                 ))
             })?;
         let outcome = db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let viewer = ids::viewer_of(db, &principal)?;
                 let Some(target) = ids::visible_db_id(db, &viewer, &target_id)? else {
                     return Ok(None);
@@ -145,7 +145,7 @@ impl RatingsModule {
         #[context] principal: Principal,
     ) -> luau::runtime::Result<bool> {
         let outcome = db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 crate::plugins::auth::require_user_db_id(&principal, db)?;
                 let Some(target) = ids::db_id(db, &target_id)? else {
                     return Ok(None);

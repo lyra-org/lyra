@@ -3,7 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use crate::DbAccessMut;
+use crate::{
+    DbAccessMut,
+    ExecOutside,
+    OutsideCatalogMut,
+};
 
 use std::collections::{
     HashMap,
@@ -142,7 +146,7 @@ pub struct RatingEdge {
 }
 
 pub fn upsert(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     target_db_id: DbId,
     value: RatingValue,
@@ -150,7 +154,7 @@ pub fn upsert(
 ) -> anyhow::Result<()> {
     let node = super::graph::ensure_user_node(db, user_db_id, NODE_KIND)?;
     if let Some(edge) = super::graph::select_edge_to(db, node, target_db_id)? {
-        db.exec_mut(
+        db.exec_outside(
             QueryBuilder::insert()
                 .values_uniform([
                     (VALUE_KEY, u64::from(value.get())).into(),
@@ -163,7 +167,7 @@ pub fn upsert(
     }
 
     let edge_id = db
-        .exec_mut(
+        .exec_outside(
             QueryBuilder::insert()
                 .edges()
                 .from(node)
@@ -171,7 +175,7 @@ pub fn upsert(
                 .query(),
         )?
         .ids()[0];
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .values_uniform([
                 (VALUE_KEY, u64::from(value.get())).into(),
@@ -253,14 +257,14 @@ fn list(db: &impl DbAccess, user_db_id: DbId) -> anyhow::Result<Vec<RatingEdge>>
 
 /// Idempotent.
 pub fn remove(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<bool> {
     let Some(edge) = super::graph::user_edge_to(db, user_db_id, NODE_KIND, target_db_id)? else {
         return Ok(false);
     };
-    db.exec_mut(QueryBuilder::remove().ids(edge.id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(edge.id).query())?;
     Ok(true)
 }
 

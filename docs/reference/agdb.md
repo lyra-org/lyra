@@ -58,10 +58,12 @@ What trips up code using agdb in Lyra. For the API, read the
 - The first write through a `DbWrite` (from `write`) counts a change of the catalog in the
   database stamp, which keys the catalog index. `write_outside_catalog` hands out an
   `OutsideCatalogWrite`, which counts nothing and can only call the lyra-db functions that take
-  `OutsideCatalogMut` (playbacks, track sessions, listens, playlists, settings, datastores, sync
-  runs, cover discards and display covers, session and API key times). A lyra-db function writes the catalog
-  through `DbAccessMut`; one that only writes outside it takes `OutsideCatalogMut` and writes
-  with the crate's `exec_outside`.
+  `OutsideCatalogMut` (playbacks, track sessions, listens, favorites, ratings, bookmarks, tags,
+  playlists, lyrics, sessions, API keys, passwords, settings, datastores, plugin repositories, sync
+  runs, cover discards and display covers). A lyra-db function writes the catalog through
+  `DbAccessMut`; one that only writes outside it takes `OutsideCatalogMut` and writes with the
+  crate's `exec_outside`. Accounts, roles and library access count as catalog writes, although the
+  index keeps no viewer's access.
 - A database is poisoned when restoring it after a failed transaction fails; queries then fail
   with `Poisoned`, and Lyra stops the server so it restarts against a reopened database.
 

@@ -177,7 +177,7 @@ pub(crate) async fn set_password(
 
     let revoked_api_key_ids = STATE
         .db
-        .write(|db| -> AccountResult<Vec<DbId>> {
+        .write_outside_catalog(|db| -> AccountResult<Vec<DbId>> {
             let user_db_id = authorize_set_password(db, principal, user_public_id)?;
             lyra_db::users::update_user_password(db, user_db_id, &password_hash)?;
             lyra_db::users::revoke_all_sessions_for_user(db, user_db_id)?;
@@ -216,7 +216,7 @@ pub(crate) async fn change_own_password(
 
     let revoked_api_key_ids = STATE
         .db
-        .write(|db| -> AccountResult<Vec<DbId>> {
+        .write_outside_catalog(|db| -> AccountResult<Vec<DbId>> {
             let user_db_id = principal.require(db)?;
             let user = lyra_db::users::get_by_id(db, user_db_id)?
                 .ok_or_else(|| AuthError::NotFound("user not found".to_string()))?;

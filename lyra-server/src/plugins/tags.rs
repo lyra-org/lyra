@@ -63,7 +63,7 @@ impl TagsModule {
         #[context] principal: Principal,
     ) -> luau::runtime::Result<Option<String>> {
         Ok(db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let user_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
                 let tag = tag_service::NewTag::parse(&tag, &color)
                     .map_err(crate::plugins::runtime_error)?;
@@ -88,7 +88,7 @@ impl TagsModule {
         #[context] principal: Principal,
     ) -> luau::runtime::Result<()> {
         Ok(db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let user_id = crate::plugins::auth::require_user_db_id(&principal, db)?;
                 let Some(target) = ids::db_id(db, &target_id)? else {
                     return Ok(());

@@ -179,7 +179,7 @@ async fn create_tag(
 
     let outcome = STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let user_db_id = principal.require(db)?;
             let tag = NewTag::parse(&request.tag, request.color.as_str())?;
             let target_db_id = resolve_target(db, &request.target_id, || {
@@ -276,7 +276,7 @@ async fn update_tag(
 
     let tag = STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let user_db_id = principal.require(db)?;
             let tag_db_id = tag_service::resolve_owned_tag_id(db, user_db_id, &id)?;
             Ok(tag_service::update(
@@ -299,7 +299,7 @@ async fn delete_tag(headers: HeaderMap, Path(id): Path<String>) -> Result<Status
 
     STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let user_db_id = principal.require(db)?;
             let tag_db_id = tag_service::resolve_owned_tag_id(db, user_db_id, &id)?;
             Ok(tag_service::delete(db, user_db_id, tag_db_id)?)
@@ -320,7 +320,7 @@ async fn delete_tag_target(
 
     STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let user_db_id = principal.require(db)?;
             let tag = tag_service::get_by_public_id(db, user_db_id, &id)?;
             let target_db_id =

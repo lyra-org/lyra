@@ -120,7 +120,7 @@ async fn set_bookmark(
 
     let outcome = STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let track_db_id = resolve_target(db, &track_id, || track_not_found(&track_id))?;
             Ok(bookmark_service::set_for_principal(
                 db,
@@ -158,7 +158,7 @@ async fn delete_bookmark(
 
     let outcome = STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             principal.require(db)?;
             let track_db_id = resolve_target(db, &track_id, || track_not_found(&track_id))?;
             Ok(bookmark_service::remove_for_principal(

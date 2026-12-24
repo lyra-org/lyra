@@ -511,7 +511,7 @@ async fn record_hit(
 
     STATE
         .db
-        .write(|db| {
+        .write_outside_catalog(|db| {
             let current_track = lyra_db::tracks::get_by_id(db, track_db_id)?;
             if current_track
                 .as_ref()
@@ -1025,8 +1025,14 @@ mod tests {
             STATE.db.get().try_writer().is_some(),
             "handler must run with no write holding its turn"
         );
+        let stamp = STATE.db.read(|db| db.catalog_stamp());
         release.add_permits(1);
         running.await??;
+        assert_eq!(
+            STATE.db.read(|db| db.catalog_stamp()),
+            stamp,
+            "the catalog index holds no lyrics, so a hit must not make it stale"
+        );
 
         let lyrics = STATE
             .db

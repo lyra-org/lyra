@@ -5,7 +5,7 @@
 
 use lyra_db::{
     DbAccess,
-    DbAccessMut,
+    OutsideCatalogMut,
 };
 
 use std::{
@@ -160,7 +160,7 @@ impl BookmarkInput {
 /// Sets the caller's bookmark of a track it can see, clamping the position to the track's
 /// duration when that is known, to announce.
 pub(crate) fn set_for_principal(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     principal: &Principal,
     track_db_id: DbId,
     input: &BookmarkInput,
@@ -198,7 +198,7 @@ pub(crate) fn set_for_principal(
 /// not reveal that it exists. A bookmark that was cleared is to announce to plugins, and to the
 /// user's sockets only when the caller still sees the track.
 pub(crate) fn remove_for_principal(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     principal: &Principal,
     track_db_id: DbId,
 ) -> anyhow::Result<Written> {

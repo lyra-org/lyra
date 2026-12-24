@@ -5,7 +5,7 @@
 
 use lyra_db::{
     DbAccess,
-    DbAccessMut,
+    OutsideCatalogMut,
 };
 
 use std::{
@@ -114,7 +114,7 @@ pub(crate) enum MutationOutcome {
 
 /// Sets the caller's rating of a target it can see, to announce to plugins.
 pub(crate) fn set_for_principal(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     principal: &Principal,
     target_db_id: DbId,
     value: RatingValue,
@@ -138,7 +138,7 @@ pub(crate) fn set_for_principal(
 /// removed after access changes. A hidden target still answers `NotTargetable`, so removal does
 /// not reveal that it exists. A rating that was cleared is to announce to plugins.
 pub(crate) fn remove_for_principal(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     principal: &Principal,
     target_db_id: DbId,
 ) -> anyhow::Result<Written> {

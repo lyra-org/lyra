@@ -5,7 +5,7 @@
 
 use lyra_db::{
     DbAccess,
-    DbAccessMut,
+    OutsideCatalogMut,
 };
 
 use std::collections::HashMap;
@@ -88,7 +88,7 @@ impl NewTag {
 /// Create or reuse a tag, then attach the target. Whitelists + writes atomically. Color is
 /// ignored on reuse.
 pub(crate) fn create(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     owner_db_id: DbId,
     target_db_id: DbId,
     tag: &NewTag,
@@ -109,7 +109,7 @@ pub(crate) fn create(
 
 /// Detach a target from the caller's named tag. No visibility gate.
 pub(crate) fn remove_target(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     owner_db_id: DbId,
     target_db_id: DbId,
     raw_tag_name: &str,
@@ -230,7 +230,7 @@ fn ensure_owner(
 
 /// Update a tag's name and/or color. Empty patch → `EmptyPatch`; collision → `RenameConflict`.
 pub(crate) fn update(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     owner_db_id: DbId,
     tag_db_id: DbId,
     raw_new_name: Option<&str>,
@@ -260,7 +260,7 @@ pub(crate) fn update(
 }
 
 pub(crate) fn delete(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     owner_db_id: DbId,
     tag_db_id: DbId,
 ) -> Result<(), TagServiceError> {
@@ -393,6 +393,8 @@ fn now_ms() -> anyhow::Result<i64> {
 
 #[cfg(test)]
 mod tests {
+    use lyra_db::DbAccessMut;
+
     use super::*;
     use agdb::QueryBuilder;
     use lyra_db::fixtures::test_user;

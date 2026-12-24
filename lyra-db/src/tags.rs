@@ -3,7 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use crate::DbAccessMut;
+use crate::{
+    DbAccessMut,
+    ExecOutside,
+    OutsideCatalogMut,
+};
 
 use std::collections::{
     HashMap,
@@ -122,7 +126,7 @@ pub enum CreateOutcome {
 /// Insert or reuse a tag under `owner_db_id`, then attach `target_db_id`. On reuse, the
 /// existing tag (including its color) is returned as-is; re-attach is a no-op.
 pub fn create(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     owner_db_id: DbId,
     target_db_id: DbId,
     normalized_name: &str,
@@ -141,20 +145,20 @@ pub fn create(
             color: color.to_string(),
             created_at_ms: now_ms,
         };
-        let insert_result = db.exec_mut(QueryBuilder::insert().element(&tag_node).query())?;
+        let insert_result = db.exec_outside(QueryBuilder::insert().element(&tag_node).query())?;
         let tag_id = insert_result
             .ids()
             .first()
             .copied()
             .ok_or_else(|| anyhow::anyhow!("tag creation missing id"))?;
-        db.exec_mut(
+        db.exec_outside(
             QueryBuilder::insert()
                 .values_uniform([(TAG_OWNER_NAME_KEY, owner_name_key.as_str()).into()])
                 .ids(tag_id)
                 .query(),
         )?;
         let owner_edge = db
-            .exec_mut(
+            .exec_outside(
                 QueryBuilder::insert()
                     .edges()
                     .from(tag_id)
@@ -162,7 +166,7 @@ pub fn create(
                     .query(),
             )?
             .ids()[0];
-        db.exec_mut(
+        db.exec_outside(
             QueryBuilder::insert()
                 .values_uniform([(TAG_OWNER_KEY, 1_i64).into()])
                 .ids(owner_edge)
@@ -173,7 +177,7 @@ pub fn create(
 
     if !has_target_edge(db, tag_id, target_db_id)? {
         let edge_id = db
-            .exec_mut(
+            .exec_outside(
                 QueryBuilder::insert()
                     .edges()
                     .from(tag_id)
@@ -181,7 +185,7 @@ pub fn create(
                     .query(),
             )?
             .ids()[0];
-        db.exec_mut(
+        db.exec_outside(
             QueryBuilder::insert()
                 .values_uniform([(TAG_EDGE_KEY, 1_i64).into()])
                 .ids(edge_id)
@@ -199,7 +203,7 @@ pub struct RenameConflict(pub String);
 /// Update a tag's name and/or color. Rename onto an existing `(owner, name)` returns
 /// [`RenameConflict`] instead of merging.
 pub fn update(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     tag_id: DbId,
     normalized_name: Option<&str>,
     color: Option<&str>,
@@ -244,7 +248,7 @@ pub fn update(
     }
 
     if !values.is_empty() {
-        db.exec_mut(
+        db.exec_outside(
             QueryBuilder::insert()
                 .values_uniform(values)
                 .ids(tag_id)
@@ -261,8 +265,8 @@ pub fn update(
     Ok(Ok(tag))
 }
 
-pub fn delete(db: &mut impl DbAccessMut, tag_id: DbId) -> anyhow::Result<()> {
-    db.exec_mut(QueryBuilder::remove().ids(tag_id).query())?;
+pub fn delete(db: &mut impl OutsideCatalogMut, tag_id: DbId) -> anyhow::Result<()> {
+    db.exec_outside(QueryBuilder::remove().ids(tag_id).query())?;
     Ok(())
 }
 
@@ -588,7 +592,7 @@ pub fn with_targets(
 
 /// Detach a target from a named tag while preserving the tag node.
 pub fn remove_target(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     owner_db_id: DbId,
     target_db_id: DbId,
     normalized_name: &str,
@@ -605,7 +609,7 @@ pub fn remove_target(
         return Ok(false);
     };
 
-    db.exec_mut(QueryBuilder::remove().ids(edge_id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(edge_id).query())?;
     Ok(true)
 }
 

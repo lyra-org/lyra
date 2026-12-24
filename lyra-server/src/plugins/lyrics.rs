@@ -390,7 +390,7 @@ impl LyricsModule {
                 .map_err(crate::plugins::runtime_error)?;
 
         Ok(db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let Some(track_db_id) = ids::visible_to(db, &principal, &track_id, "Track")? else {
                     return Ok(luau::Value::Nil);
                 };
@@ -423,7 +423,7 @@ impl LyricsModule {
         #[context] principal: Principal,
     ) -> luau::runtime::Result<bool> {
         Ok(db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let Some(track_db_id) = ids::db_id(db, &track_id)? else {
                     return Ok(false);
                 };
@@ -450,7 +450,7 @@ impl LyricsModule {
         crate::services::auth::require_permission(&principal, lyra_db::Permission::ManageMetadata)
             .map_err(crate::plugins::errors::auth_error)?;
         Ok(db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let Some(track_db_id) = ids::visible_to(db, &principal, &track_id, "Track")? else {
                     return Ok(false);
                 };

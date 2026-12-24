@@ -110,7 +110,7 @@ pub fn target_kind(db: &impl DbAccess, target_db_id: DbId) -> anyhow::Result<Opt
 /// Insert a favorite edge, or refresh `last_refreshed_at_ms` on an existing one.
 /// `first_favorited_at_ms` is immutable for pagination stability.
 pub fn add(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     target_db_id: DbId,
     kind: FavoriteKind,
@@ -118,7 +118,7 @@ pub fn add(
 ) -> anyhow::Result<()> {
     let node = super::graph::ensure_user_node(db, user_db_id, NODE_KIND)?;
     if let Some(edge) = super::graph::select_edge_to(db, node, target_db_id)? {
-        db.exec_mut(
+        db.exec_outside(
             QueryBuilder::insert()
                 .values_uniform([(LAST_REFRESHED_KEY, now_ms).into()])
                 .ids(edge.id)
@@ -128,7 +128,7 @@ pub fn add(
     }
 
     let edge_id = db
-        .exec_mut(
+        .exec_outside(
             QueryBuilder::insert()
                 .edges()
                 .from(node)
@@ -136,7 +136,7 @@ pub fn add(
                 .query(),
         )?
         .ids()[0];
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .values_uniform([
                 (KIND_KEY, kind.as_str()).into(),
@@ -151,14 +151,14 @@ pub fn add(
 
 /// Idempotent.
 pub fn remove(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     user_db_id: DbId,
     target_db_id: DbId,
 ) -> anyhow::Result<bool> {
     let Some(edge) = super::graph::user_edge_to(db, user_db_id, NODE_KIND, target_db_id)? else {
         return Ok(false);
     };
-    db.exec_mut(QueryBuilder::remove().ids(edge.id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(edge.id).query())?;
     Ok(true)
 }
 

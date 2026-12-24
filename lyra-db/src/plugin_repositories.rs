@@ -6,6 +6,8 @@
 use crate::{
     DbAccess,
     DbAccessMut,
+    ExecOutside,
+    OutsideCatalogMut,
 };
 
 use agdb::{
@@ -138,7 +140,7 @@ pub fn seed_default(db: &mut impl DbAccessMut, default: &PluginRepository) -> an
 /// Stores a new subscription with its plugin entries. Atomic when `db` is
 /// a transaction.
 pub fn create(
-    db: &mut impl super::DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     record: &PluginRepository,
     entries: &[PluginRepositoryEntry],
 ) -> anyhow::Result<DbId> {
@@ -146,13 +148,13 @@ pub fn create(
         anyhow::bail!("repository already added: {}", record.origin);
     }
 
-    let result = db.exec_mut(QueryBuilder::insert().element(record).query())?;
+    let result = db.exec_outside(QueryBuilder::insert().element(record).query())?;
     let repo_db_id = result
         .ids()
         .first()
         .copied()
         .ok_or_else(|| anyhow::anyhow!("plugin repository insert returned no id"))?;
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from("plugin_repositories")
@@ -168,7 +170,7 @@ pub fn create(
 /// subscription `record` was read from is gone, so its `db_id` may name
 /// another element now.
 pub fn update(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     record: &PluginRepository,
     entries: &[PluginRepositoryEntry],
 ) -> anyhow::Result<bool> {
@@ -207,7 +209,7 @@ pub fn entries(
 }
 
 fn insert_entries(
-    db: &mut impl super::DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     repo_db_id: DbId,
     entries: &[PluginRepositoryEntry],
 ) -> anyhow::Result<()> {
@@ -224,9 +226,9 @@ fn insert_entries(
         })
         .collect();
     let entry_ids = db
-        .exec_mut(QueryBuilder::insert().elements(&entries).query())?
+        .exec_outside(QueryBuilder::insert().elements(&entries).query())?
         .ids();
-    db.exec_mut(
+    db.exec_outside(
         QueryBuilder::insert()
             .edges()
             .from(repo_db_id)
@@ -236,8 +238,8 @@ fn insert_entries(
     Ok(())
 }
 
-fn remove_entries(db: &mut impl super::DbAccessMut, repo_db_id: DbId) -> anyhow::Result<()> {
-    db.exec_mut(
+fn remove_entries(db: &mut impl OutsideCatalogMut, repo_db_id: DbId) -> anyhow::Result<()> {
+    db.exec_outside(
         QueryBuilder::remove()
             .search()
             .from(repo_db_id)
@@ -253,7 +255,7 @@ fn remove_entries(db: &mut impl super::DbAccessMut, repo_db_id: DbId) -> anyhow:
 }
 
 pub(crate) fn update_row(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     record: &PluginRepository,
 ) -> anyhow::Result<()> {
     let repo_db_id = record
@@ -330,9 +332,9 @@ pub fn get_by_origin(
 }
 
 /// Removes a subscription and its plugin entries.
-pub fn remove(db: &mut impl DbAccessMut, db_id: DbId) -> anyhow::Result<()> {
+pub fn remove(db: &mut impl OutsideCatalogMut, db_id: DbId) -> anyhow::Result<()> {
     remove_entries(db, db_id)?;
-    db.exec_mut(QueryBuilder::remove().ids(db_id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(db_id).query())?;
     Ok(())
 }
 

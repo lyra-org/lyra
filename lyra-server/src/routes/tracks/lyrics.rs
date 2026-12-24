@@ -233,7 +233,7 @@ async fn put_personal_track_lyrics(
 
     STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
                 .ok_or_else(|| AppError::not_found(format!("Track not found: {id}")))?;
             crate::services::auth::access::require_entity_accessible(
@@ -263,7 +263,7 @@ async fn delete_personal_track_lyrics(
     let principal = require_authenticated(bearer_credential(&headers)).await?;
     STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let Some(track_db_id) = lyra_db::lookup::find_node_id_by_id(db, &id)? else {
                 return Ok(StatusCode::NO_CONTENT);
             };
@@ -289,7 +289,7 @@ async fn put_shared_track_lyrics(
         .map_err(lyrics_upload_error_to_app_error)?;
     STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
                 .ok_or_else(|| AppError::not_found(format!("Track not found: {id}")))?;
             crate::services::auth::access::require_entity_accessible(
@@ -313,7 +313,7 @@ async fn delete_shared_track_lyrics(
     require_permission(&principal, lyra_db::Permission::ManageMetadata)?;
     STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let track_db_id = lyra_db::lookup::find_node_id_by_id(db, &id)?
                 .ok_or_else(|| AppError::not_found(format!("Track not found: {id}")))?;
             crate::services::auth::access::require_entity_accessible(

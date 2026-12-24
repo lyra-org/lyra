@@ -191,7 +191,7 @@ pub(crate) async fn create_session_for_user(
 pub(crate) async fn create_session_for_user_when(
     principal: &Principal,
     metadata: SessionMetadata,
-    allowed: impl FnOnce(&lyra_db::DbWrite<'_, '_>, DbId) -> anyhow::Result<bool>,
+    allowed: impl FnOnce(&lyra_db::OutsideCatalogWrite<'_, '_>, DbId) -> anyhow::Result<bool>,
 ) -> Result<CreatedSession, AuthError> {
     let metadata = metadata.normalized()?;
     let token = random_hex_secret::<SESSION_TOKEN_BYTES>();
@@ -215,7 +215,7 @@ pub(crate) async fn create_session_for_user_when(
     };
     STATE
         .db
-        .write(|db| -> Result<(), AuthError> {
+        .write_outside_catalog(|db| -> Result<(), AuthError> {
             let user_db_id = principal.require(db)?;
             if !allowed(db, user_db_id)? {
                 return Err(AuthError::InvalidBearerCredential);
@@ -278,7 +278,7 @@ pub(crate) fn is_expired(session: &Session) -> bool {
 pub(super) async fn revoke_expired_session(token_hash: &str) -> anyhow::Result<bool> {
     let removed = STATE
         .db
-        .write(|db| -> anyhow::Result<_> {
+        .write_outside_catalog(|db| -> anyhow::Result<_> {
             let Some((_, session, session_id)) =
                 lyra_db::users::find_by_session_token_hash(db, token_hash)?
             else {
@@ -300,7 +300,7 @@ pub(crate) async fn revoke_session_by_token(token: &str) -> SessionServiceResult
     let token_hash = hash_secret(token.trim());
     let (removed, session_public_id) = STATE
         .db
-        .write(|db| -> anyhow::Result<_> {
+        .write_outside_catalog(|db| -> anyhow::Result<_> {
             let session_public_id = lyra_db::users::find_by_session_token_hash(db, &token_hash)?
                 .map(|(_, session, _)| session.id);
             let removed = lyra_db::users::revoke_session_by_token_hash(db, &token_hash)?;
@@ -390,7 +390,7 @@ pub(crate) async fn revoke_session(
 ) -> Result<bool, AuthError> {
     let removed = STATE
         .db
-        .write(|db| -> Result<_, AuthError> {
+        .write_outside_catalog(|db| -> Result<_, AuthError> {
             let principal = principal.current(db)?;
             let principal_db_id = principal.require(db)?;
             let Some((session_id, _)) =
@@ -467,7 +467,7 @@ pub(crate) async fn set_plugin_data(
     );
     STATE
         .db
-        .write(|db| {
+        .write_outside_catalog(|db| {
             let session_id = live_session_id(db, token)?;
             lyra_db::users::set_session_plugin_data(db, session_id, plugin_id, value.as_deref())
         })

@@ -96,7 +96,7 @@ async fn put_favorite(
 
     let outcome = STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             let Some(target_db_id) = lyra_db::lookup::find_node_id_by_id(db, &target_id)? else {
                 principal.require(db)?;
                 return Ok(None);
@@ -123,7 +123,7 @@ async fn delete_favorite(
 
     let outcome = STATE
         .db
-        .write(|db| -> Result<_, AppError> {
+        .write_outside_catalog(|db| -> Result<_, AppError> {
             principal.require(db)?;
             let target_db_id = resolve_target(db, &target_id, || target_not_found(&target_id))?;
             Ok(favorite_service::remove_for_principal(

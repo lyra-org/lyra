@@ -3,7 +3,11 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use crate::DbAccessMut;
+use crate::{
+    DbAccessMut,
+    ExecOutside,
+    OutsideCatalogMut,
+};
 
 use crate::nanoid;
 use agdb::{
@@ -780,7 +784,7 @@ fn edge_u32(edge: &DbElement, key: &str) -> Option<u32> {
 /// Stamps `kind = Provider`. One active row is retained per `(track, provider)`;
 /// a changed upstream ID replaces the existing row in place.
 pub fn upsert_from_plugin(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     track_id: DbId,
     input: LyricsInput,
     provider_lyrics_id: String,
@@ -805,7 +809,7 @@ pub fn upsert_from_plugin(
 }
 
 pub fn upsert_personal(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     track_id: DbId,
     input: LyricsInput,
     owner_db_id: DbId,
@@ -826,7 +830,7 @@ pub fn upsert_personal(
 }
 
 pub fn upsert_shared(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     track_id: DbId,
     input: LyricsInput,
     max_ts_ms: Option<u64>,
@@ -851,7 +855,7 @@ enum LyricsIdentity<'a> {
 }
 
 fn upsert_inner(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     track_id: DbId,
     input: LyricsInput,
     identity: LyricsIdentity<'_>,
@@ -863,7 +867,7 @@ fn upsert_inner(
 
 /// Writes a row of `track_id`, or for a local identity of its track source, from validated input.
 fn write_row(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     track_id: DbId,
     mut input: LyricsInput,
     identity: LyricsIdentity<'_>,
@@ -953,7 +957,7 @@ fn write_row(
                 last_checked_at_ms: now,
                 updated_at_ms: existing.updated_at_ms,
             };
-            db.exec_mut(QueryBuilder::insert().element(&bumped).query())?;
+            db.exec_outside(QueryBuilder::insert().element(&bumped).query())?;
             return Ok(existing_db_id);
         }
 
@@ -976,7 +980,7 @@ fn write_row(
             last_checked_at_ms: now,
             updated_at_ms: now,
         };
-        db.exec_mut(QueryBuilder::insert().element(&lyrics).query())?;
+        db.exec_outside(QueryBuilder::insert().element(&lyrics).query())?;
 
         insert_children(db, existing_db_id, &input.lines)?;
         return Ok(existing_db_id);
@@ -1000,7 +1004,7 @@ fn write_row(
         updated_at_ms: now,
     };
     let lyrics_db_id = db
-        .exec_mut(QueryBuilder::insert().element(&lyrics).query())?
+        .exec_outside(QueryBuilder::insert().element(&lyrics).query())?
         .elements
         .first()
         .map(|element| element.id)
@@ -1030,21 +1034,21 @@ enum Parent {
 }
 
 fn link(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     from: DbId,
     lyrics_db_id: DbId,
     key: Option<&str>,
 ) -> anyhow::Result<()> {
     let edge = QueryBuilder::insert().edges().from(from).to(lyrics_db_id);
     match key {
-        Some(key) => db.exec_mut(edge.values_uniform([(key, 1_u64).into()]).query())?,
-        None => db.exec_mut(edge.query())?,
+        Some(key) => db.exec_outside(edge.values_uniform([(key, 1_u64).into()]).query())?,
+        None => db.exec_outside(edge.query())?,
     };
     Ok(())
 }
 
 fn insert_children(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     lyrics_db_id: DbId,
     lines: &[LineInput],
 ) -> anyhow::Result<()> {
@@ -1057,13 +1061,13 @@ fn insert_children(
             text: line.text.clone(),
         };
         let line_db_id = db
-            .exec_mut(QueryBuilder::insert().element(&line_row).query())?
+            .exec_outside(QueryBuilder::insert().element(&line_row).query())?
             .elements
             .first()
             .map(|element| element.id)
             .ok_or_else(|| anyhow::anyhow!("lyric line insert returned no id"))?;
 
-        db.exec_mut(
+        db.exec_outside(
             QueryBuilder::insert()
                 .edges()
                 .from(lyrics_db_id)
@@ -1082,12 +1086,12 @@ fn insert_children(
                 char_end: word.char_end,
             };
             let word_db_id = db
-                .exec_mut(QueryBuilder::insert().element(&word_row).query())?
+                .exec_outside(QueryBuilder::insert().element(&word_row).query())?
                 .elements
                 .first()
                 .map(|element| element.id)
                 .ok_or_else(|| anyhow::anyhow!("lyric word insert returned no id"))?;
-            db.exec_mut(
+            db.exec_outside(
                 QueryBuilder::insert()
                     .edges()
                     .from(line_db_id)
@@ -1100,7 +1104,7 @@ fn insert_children(
     Ok(())
 }
 
-fn remove_children(db: &mut impl DbAccessMut, lyrics_db_id: DbId) -> anyhow::Result<()> {
+fn remove_children(db: &mut impl OutsideCatalogMut, lyrics_db_id: DbId) -> anyhow::Result<()> {
     // Graph walk: Lyrics -[edge]-> LyricLine -[edge]-> LyricWord, so lines
     // sit at distance 2 and words at distance 4 from the Lyrics node.
     let line_ids: Vec<DbId> = db
@@ -1143,7 +1147,7 @@ fn remove_children(db: &mut impl DbAccessMut, lyrics_db_id: DbId) -> anyhow::Res
     to_remove.extend(line_ids);
 
     if !to_remove.is_empty() {
-        db.exec_mut(QueryBuilder::remove().ids(to_remove).query())?;
+        db.exec_outside(QueryBuilder::remove().ids(to_remove).query())?;
     }
     Ok(())
 }
@@ -1154,7 +1158,7 @@ pub(crate) fn delete_by_db_id(db: &mut impl DbAccessMut, lyrics_db_id: DbId) -> 
 }
 
 pub fn delete_personal(
-    db: &mut impl DbAccessMut,
+    db: &mut impl OutsideCatalogMut,
     track_id: DbId,
     owner_db_id: DbId,
 ) -> anyhow::Result<bool> {
@@ -1165,7 +1169,7 @@ pub fn delete_personal(
     Ok(true)
 }
 
-pub fn delete_shared(db: &mut impl DbAccessMut, track_id: DbId) -> anyhow::Result<bool> {
+pub fn delete_shared(db: &mut impl OutsideCatalogMut, track_id: DbId) -> anyhow::Result<bool> {
     let Some(row) = find_shared(db, track_id)? else {
         return Ok(false);
     };
@@ -1203,7 +1207,7 @@ pub(crate) fn delete_personal_for_owner(
 }
 
 /// Removes the rows hanging off the track, every kind but local, and returns whether it had any.
-pub fn delete_for_track(db: &mut impl DbAccessMut, track_id: DbId) -> anyhow::Result<bool> {
+pub fn delete_for_track(db: &mut impl OutsideCatalogMut, track_id: DbId) -> anyhow::Result<bool> {
     if !is_track(db, track_id)? {
         return Ok(false);
     }
@@ -1230,9 +1234,9 @@ pub fn delete_for_track(db: &mut impl DbAccessMut, track_id: DbId) -> anyhow::Re
     Ok(any)
 }
 
-fn remove_row(db: &mut impl DbAccessMut, lyrics_db_id: DbId) -> anyhow::Result<()> {
+fn remove_row(db: &mut impl OutsideCatalogMut, lyrics_db_id: DbId) -> anyhow::Result<()> {
     remove_children(db, lyrics_db_id)?;
-    db.exec_mut(QueryBuilder::remove().ids(lyrics_db_id).query())?;
+    db.exec_outside(QueryBuilder::remove().ids(lyrics_db_id).query())?;
     Ok(())
 }
 

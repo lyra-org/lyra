@@ -163,7 +163,7 @@ impl BookmarksModule {
         let input = BookmarkInput::new(position_ms, options.comment)
             .map_err(|err| crate::plugins::runtime_error(err.to_string()))?;
         let outcome = db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 let viewer = ids::viewer_of(db, &principal)?;
                 let Some(track) = ids::visible_db_id(db, &viewer, &track_id)? else {
                     return Ok(None);
@@ -186,7 +186,7 @@ impl BookmarksModule {
         #[context] principal: Principal,
     ) -> luau::runtime::Result<bool> {
         let outcome = db
-            .write(|db| -> anyhow::Result<_> {
+            .write_outside_catalog(|db| -> anyhow::Result<_> {
                 crate::plugins::auth::require_user_db_id(&principal, db)?;
                 let Some(track) = ids::db_id(db, &track_id)? else {
                     return Ok(None);
