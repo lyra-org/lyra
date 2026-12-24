@@ -10,10 +10,11 @@ fn main() -> anyhow::Result<()> {
     // mimalloc otherwise purges freed memory only from later allocations, which an idle server
     // does not make. Options are plain globals, so this runs before any other thread exists.
     mimalloc::option_set(mimalloc::sys::mi_option_purge_delay, 0);
+    // The image sets the commit when it runs, so commits that differ only elsewhere share a binary.
+    let commit_hash =
+        std::env::var("LYRA_GIT_HASH").unwrap_or_else(|_| env!("LYRA_GIT_HASH").to_string());
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(lyra_server::run(lyra_server::BuildInfo {
-            commit_hash: env!("LYRA_GIT_HASH").to_string(),
-        }))
+        .block_on(lyra_server::run(lyra_server::BuildInfo { commit_hash }))
 }
