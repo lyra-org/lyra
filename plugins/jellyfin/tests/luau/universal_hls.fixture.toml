@@ -1,0 +1,14 @@
+run_as = "owner"
+
+[[users]]
+key = "owner"
+admin = true
+
+[[api_keys]]
+key = "phone"
+user = "owner"
+
+[[tracks]]
+key = "song"
+title = "Song"
+file = "song.opus"

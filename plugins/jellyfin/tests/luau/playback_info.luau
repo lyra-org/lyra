@@ -1,5 +1,6 @@
 local fixture = ...
 
+local media = require("../../protocol/items/media")
 local playback = require("../../protocol/items/playback")
 
 local track = playback.resolve_track_for_playback(fixture.ids.song)
@@ -249,8 +250,13 @@ assert(not refusing.SupportsTranscoding and refusing.TranscodingUrl == nil, "tra
 local cued_transcode = media_source({ DeviceProfile = { DirectPlayProfiles = ogg, TranscodingProfiles = opus } }, cued)
 assert(not cued_transcode.SupportsDirectPlay, "the client could play the file, not the track")
 contains(cued_transcode.TranscodingUrl, `/audio/{cued_transcode.Id}/stream.opus?`)
-local universal_source = playback.build_audio_media_source(cued.id, cued, false)
-assert(not playback.audio_supports_direct_play(universal_source, { "ogg" }), "universal transcodes too")
+local universal_direct = playback.universal_playback(cued, media.resolve_playback_source_for_track(cued), {
+	containers = { "ogg" },
+	limits = {},
+	direct_play = true,
+	stream_copy = true,
+})
+assert(not universal_direct, "universal transcodes too")
 assert(media_source(nil).Size ~= nil, "an uncut track has its file's size")
 
 -- Audio Lyra can't decode, as WavPack, is only sent as it is: a client that can't play it is

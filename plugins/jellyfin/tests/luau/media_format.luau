@@ -7,7 +7,9 @@ local playback = require("../../protocol/items/playback")
 -- The public stream reads omit the file's path, as reads for anyone who can't manage libraries do.
 local track = playback.resolve_track_for_public_stream(fixture.ids.song)
 assert(track ~= nil, "song resolves")
-local source = playback.build_audio_media_source(track.id, track, true)
+local public = media.resolve_public_playback_source(track, true)
+local source =
+	media.build_media_info(track, public, track.id, track.track_title, false, media.probed_container(public))[1]
 assert(source ~= nil, "song has a media source")
 assert(source.Path == nil, `path {source.Path}`)
 
@@ -64,7 +66,7 @@ assert(without_sources.Container == "mov,mp4,m4a,3gp,3g2,mj2", "the item's conta
 
 -- Playback info keeps the whole list.
 assert(
-	playback.build_audio_media_source(book.id, book, true).Container == "mov,mp4,m4a,3gp,3g2,mj2",
+	playback.build_playback_info(book.id, book).MediaSources[1].Container == "mov,mp4,m4a,3gp,3g2,mj2",
 	"PlaybackInfo reports the source as probed"
 )
 

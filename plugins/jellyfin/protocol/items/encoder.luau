@@ -60,6 +60,10 @@ function module.can_encode(codec: string): boolean
 	return ENCODABLE_CODECS[string.lower(codec)] == true
 end
 
+function module.is_lossless(codec: string): boolean
+	return LOSSLESS_CODECS[string.lower(codec)] == true
+end
+
 -- Upstream's output codec among those a request lists: the first it can encode to, else the first.
 function module.output_codec(codecs: { string }): string?
 	for _, codec in codecs do

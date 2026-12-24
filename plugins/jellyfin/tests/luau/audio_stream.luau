@@ -2,6 +2,7 @@ local fixture = ...
 
 local audio = require("../../routes/audio")
 local item_ids = require("../../protocol/items/identifiers")
+local media = require("../../protocol/items/media")
 
 local ids = fixture.ids
 
@@ -86,8 +87,8 @@ assert(resampled.options and resampled.options.sample_rate_hz == 44100, "over th
 assert(universal_direct({ container = "ogg", audioBitRate = "1000", maxStreamingBitrate = "3000" }), "audio bitrate")
 assert(not universal_direct({ container = "ogg", maxStreamingBitrate = "2999" }), "over the maximum")
 assert(universal_direct({ container = "ogg" }), "under the default maximum")
-local resolve_source = playback.resolve_playback_source_for_track
-playback.resolve_playback_source_for_track = function(song: any, include_entry: boolean?): any
+local resolve_source = media.resolve_playback_source_for_track
+media.resolve_playback_source_for_track = function(song: any, include_entry: boolean?): any
 	local source = resolve_source(song, include_entry)
 	if source then
 		source = table.clone(source)
@@ -97,7 +98,7 @@ playback.resolve_playback_source_for_track = function(song: any, include_entry: 
 end
 assert(not universal_direct({ container = "ogg" }), "an unknown bitrate counts as 40 Mbps, over the default")
 assert(universal_direct({ container = "ogg", maxStreamingBitrate = "40000000" }), "40 Mbps allowed")
-playback.resolve_playback_source_for_track = resolve_source
+media.resolve_playback_source_for_track = resolve_source
 
 -- The routes serve what upstream's transcoding profiles name: HLS in any codec the server
 -- encodes, and a progressive stream in any name of its container.
@@ -176,3 +177,13 @@ end
 assert(capped(audio.handle_stream_route, nil, "32") == nil, "stream depth for 32")
 assert(capped(audio.handle_stream_route, nil, nil) == nil, "stream depth unasked")
 assert(capped(audio.handle_universal_route, fixture.api_keys.desk, "16") == 16, "universal depth")
+for _, handler in { audio.handle_universal_route, audio.handle_hls_main_route } do
+	local playlist = request(
+		handler,
+		ids.song,
+		fixture.api_keys.desk,
+		{ container = "mp3", transcodingProtocol = "hls", audioCodec = "flac", maxAudioBitDepth = "16" }
+	)
+	assert(playlist.kind == "hls_playlist", `HLS depth kind {playlist.kind} status {playlist.status}`)
+	assert(playlist.options.bit_depth == 16, `HLS depth {playlist.options.bit_depth}`)
+end

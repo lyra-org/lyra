@@ -376,10 +376,10 @@ end
 
 -- Upstream's `IsAudioDirectStreamSupported`: a profile the source's container isn't in, naming the
 -- source's codec as its codec or its container.
-local function has_audio_direct_stream_profile(media_source: MediaSource, device_profile: JsonObject): boolean
+local function audio_direct_stream_profile(media_source: MediaSource, device_profile: JsonObject): JsonObject?
 	local codec = media_source_audio_codec(media_source)
 	if codec == nil then
-		return false
+		return nil
 	end
 	local lowered = string.lower(codec)
 	for _, profile in device_profiles.object_list(device_profile, "DirectPlayProfiles") do
@@ -393,10 +393,10 @@ local function has_audio_direct_stream_profile(media_source: MediaSource, device
 				or (container ~= nil and string.lower(container) == lowered)
 			)
 		then
-			return true
+			return profile
 		end
 	end
-	return false
+	return nil
 end
 
 type TranscodeReasons = { [string]: boolean }
@@ -558,7 +558,7 @@ local function optimal_audio_stream(
 		if not playable and media_source.SupportsDirectStream and exceeded then
 			reasons.ContainerBitrateExceedsLimit = true
 		end
-	elseif has_audio_direct_stream_profile(media_source, device_profile) then
+	elseif audio_direct_stream_profile(media_source, device_profile) ~= nil then
 		reasons.ContainerNotSupported = true
 		if media_source.SupportsDirectStream and exceeded then
 			reasons.ContainerBitrateExceedsLimit = true
@@ -806,55 +806,64 @@ local function apply_device_profile(
 	return stream, nil
 end
 
-function module.build_audio_media_source(item_id: string?, track: Track?, public: boolean?): MediaSource?
-	local source = if public
-		then media.resolve_public_playback_source(track, true)
-		else module.resolve_playback_source_for_track(track, true)
-	local has_lyrics = false
-	if track then
-		local ok, entries = pcall(function(): { lyrics.LyricsSummary }?
-			return lyrics.by_track({ track.id })[track.id]
-		end)
-		has_lyrics = ok and entries ~= nil and #entries > 0
-	end
-	local media_sources = media.build_media_info(
-		track,
-		source,
-		item_id,
-		if track then track.track_title else item_id,
-		has_lyrics,
-		media.probed_container(source)
-	)
-	return media_sources[1]
+-- What a `/universal` request says of the audio its client plays.
+type UniversalRequest = {
+	-- The containers the client plays, each naming the codecs it plays in it after `|`, if not any.
+	containers: { string },
+	transcoding_container: string?,
+	limits: AudioPlaybackLimits,
+	direct_play: boolean,
+	stream_copy: boolean,
+}
+
+-- Upstream's HLS audio codecs by segment container, of those the server segments.
+local HLS_AUDIO_CODECS: { [string]: { [string]: boolean } } = {
+	ts = { aac = true, mp3 = true },
+	mp4 = { aac = true, alac = true, flac = true, mp3 = true, opus = true },
+}
+
+local function hls_audio_codecs(container: string?): { [string]: boolean }?
+	return HLS_AUDIO_CODECS[string.lower(container or "")]
 end
 
-function module.audio_supports_direct_play(
-	media_source: MediaSource?,
-	containers: { string },
-	max_bitrate_bps: number?,
-	max_sample_rate_hz: number?,
-	max_bit_depth: number?,
-	max_channels: number?,
-	enable_direct_play: boolean?,
-	forbid_stream_copy: boolean?
-): boolean
-	if
-		media_source == nil
-		or not media_source.SupportsDirectPlay
-		or enable_direct_play == false
-		or forbid_stream_copy == true
-	then
-		return false
+-- Whether a `/universal` request plays the track's file as it is, and otherwise the codec its audio
+-- keeps over HLS, if any. As in upstream's `GetOptimalAudioStream`, audio keeps its codec when the
+-- client plays it, but not in the source's container, and its segments' container takes it. The
+-- rest is converted, as is audio over the maximum bitrate, HE-AAC, which the server never segments
+-- as it is, and lossy audio over any other limit, which meets it only by an encode whatever the
+-- codec.
+function module.universal_playback(
+	track: Track,
+	source: PlaybackSourceInfo?,
+	request: UniversalRequest
+): (boolean, api.DeliveryCodec?)
+	if source == nil or not request.stream_copy then
+		return false, nil
+	end
+	local media_sources =
+		media.build_media_info(track, source, track.id, track.track_title, false, media.probed_container(source))
+	local media_source = media_sources[1]
+	local device_profile = universal_device_profile(request.containers)
+	local within_limits = media_source_respects_audio_limits(media_source, request.limits)
+	if audio_direct_play_profile(media_source, device_profile) ~= nil then
+		return media_source.SupportsDirectPlay and request.direct_play and within_limits, nil
 	end
 
-	local limits: AudioPlaybackLimits = {
-		max_bitrate_bps = max_bitrate_bps,
-		max_sample_rate_hz = max_sample_rate_hz,
-		max_bit_depth = max_bit_depth,
-		max_channels = max_channels,
-	}
-	return audio_direct_play_profile(media_source, universal_device_profile(containers)) ~= nil
-		and media_source_respects_audio_limits(media_source, limits)
+	local profile = audio_direct_stream_profile(media_source, device_profile)
+	local codec = source.codec
+	if
+		profile == nil
+		or codec == nil
+		or not media_source.SupportsDirectStream
+		or bitrate_limit_exceeded(media_source, request.limits.max_bitrate_bps)
+		or not (within_limits or encoder.is_lossless(codec))
+	then
+		return false, nil
+	end
+	local segmented = hls_audio_codecs(device_profiles.string_field(profile, "Container"))
+		or hls_audio_codecs(request.transcoding_container)
+		or HLS_AUDIO_CODECS.ts
+	return false, if segmented[codec] then encoder.delivery_codec(codec) else nil
 end
 
 function module.parse_playback_report_body(ctx: ApiContext?): (PlaybackPayload?, ApiResponse?)

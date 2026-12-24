@@ -222,6 +222,7 @@ local function hls_codecs_request(codecs: { string }): ({ api.DeliveryCodec }?, 
 end
 
 -- `/universal` takes the client's direct-play containers and falls back to its transcoding settings.
+-- Over HLS, audio the client plays in another container than the source's keeps its codec.
 function module.handle_universal_route(ctx: ApiContext): ApiResponse
 	local query = if ctx and ctx.request then ctx.request.query else nil
 	local request = if ctx then ctx.request else nil
@@ -276,7 +277,7 @@ function module.handle_universal_route(ctx: ApiContext): ApiResponse
 		return responses.bad_request(`StartTimeTicks {start_ticks_err}`)
 	end
 	local start_offset_ms = jellyfin_ticks_to_ms(start_ticks)
-	local forbid_stream_copy = jellyfin_boolean(raw_auto_copy) == false
+	local stream_copy_enabled = jellyfin_boolean(raw_auto_copy) ~= false
 	local direct_play_enabled = jellyfin_boolean(raw_enable_direct_play) ~= false
 	local transcoding_enabled = jellyfin_boolean(raw_enable_transcoding) ~= false
 
@@ -305,21 +306,21 @@ function module.handle_universal_route(ctx: ApiContext): ApiResponse
 
 	local source = media.resolve_playback_source_for_track(track)
 	local source_channels = if source then source.channels else nil
-	-- As upstream, only the maximum streaming bitrate, or its profile's 8 Mbps default, limits direct
-	-- play; the audio bitrate only sets the encode's.
-	local media_source = playback.build_audio_media_source(track.id, track, false)
-	if
-		playback.audio_supports_direct_play(
-			media_source,
-			containers,
-			max_bitrate_value or playback.DEFAULT_MAX_STREAMING_BITRATE,
-			sample_rate_hz,
-			bit_depth,
-			channels,
-			direct_play_enabled,
-			forbid_stream_copy
-		)
-	then
+	local direct_play, kept_codec = playback.universal_playback(track, source, {
+		containers = containers,
+		transcoding_container = transcoding_container,
+		limits = {
+			-- As upstream, only the maximum streaming bitrate, or its profile's 8 Mbps default, limits
+			-- what is sent as it is; the audio bitrate only sets the encode's.
+			max_bitrate_bps = max_bitrate_value or playback.DEFAULT_MAX_STREAMING_BITRATE,
+			max_sample_rate_hz = sample_rate_hz,
+			max_bit_depth = bit_depth,
+			max_channels = channels,
+		},
+		direct_play = direct_play_enabled,
+		stream_copy = stream_copy_enabled,
+	})
+	if direct_play then
 		return api.response.stream_track(track_id)
 	end
 
@@ -333,6 +334,16 @@ function module.handle_universal_route(ctx: ApiContext): ApiResponse
 	end
 
 	if hls_requested then
+		if kept_codec ~= nil then
+			-- Without a bitrate, which would re-encode audio the server can segment as it is.
+			return api.response.hls_playlist(track_id, {
+				preferred_codecs = { kept_codec },
+				sample_rate_hz = sample_rate_hz,
+				channels = channels,
+				bit_depth = output_bit_depth(bit_depth),
+				start_offset_ms = start_offset_ms,
+			})
+		end
 		if preferred_codecs ~= nil and hls_codec == nil then
 			return responses.bad_request("unsupported hls codec; supported values: aac, alac, flac, mp3, opus")
 		end
@@ -353,6 +364,7 @@ function module.handle_universal_route(ctx: ApiContext): ApiResponse
 			bitrate_bps = settings.bitrate_bps,
 			sample_rate_hz = sample_rate_hz,
 			channels = settings.channels,
+			bit_depth = output_bit_depth(bit_depth),
 			start_offset_ms = start_offset_ms,
 		}
 		return api.response.hls_playlist(track_id, options)
@@ -554,6 +566,7 @@ local function resolve_audio_hls_query_options(
 		requests.parse_query_string(query, { "audioBitRate", "AudioBitRate", "AudioBitrate" }, nil)
 	local raw_max_bitrate = requests.parse_query_string(query, { "maxStreamingBitrate", "MaxStreamingBitrate" }, nil)
 	local raw_sample_rate = requests.parse_query_string(query, { "audioSampleRate", "AudioSampleRate" }, nil)
+	local raw_bit_depth = requests.parse_query_string(query, { "maxAudioBitDepth", "MaxAudioBitDepth" }, nil)
 	local raw_start_ticks = requests.parse_query_string(query, { "startTimeTicks", "StartTimeTicks" }, nil)
 
 	local requested_audio_bitrate, requested_audio_bitrate_err = extract_integer_param(raw_audio_bitrate)
@@ -567,6 +580,10 @@ local function resolve_audio_hls_query_options(
 	local sample_rate_hz, sample_rate_err = extract_integer_param(raw_sample_rate)
 	if sample_rate_err then
 		return nil, nil, responses.bad_request(`audioSampleRate {sample_rate_err}`)
+	end
+	local bit_depth, bit_depth_err = extract_integer_param(raw_bit_depth)
+	if bit_depth_err then
+		return nil, nil, responses.bad_request(`maxAudioBitDepth {bit_depth_err}`)
 	end
 	local channel_request, channels_err = parse_requested_channels(query)
 	if channel_request == nil then
@@ -596,6 +613,7 @@ local function resolve_audio_hls_query_options(
 		bitrate_bps = settings.bitrate_bps,
 		sample_rate_hz = sample_rate_hz,
 		channels = settings.channels,
+		bit_depth = output_bit_depth(bit_depth),
 		start_offset_ms = jellyfin_ticks_to_ms(start_ticks),
 	},
 		selected_codec or "aac",
