@@ -1004,7 +1004,8 @@ api.get(P .. "/Items/{id}/PlaybackInfo", function(ctx: ApiContext)
 		access_token,
 		if identity then identity.device_id else nil
 	)
-	return api.response.json(200, response)
+	-- Its URLs may carry the caller's token.
+	return api.response.json(200, response, { ["cache-control"] = "no-store" })
 end, { auth = "public", case_insensitive = true })
 api.get(P .. "/Items/{itemId}/File", function(ctx: ApiContext)
 	return session.handle_item_file_stream_request(ctx)

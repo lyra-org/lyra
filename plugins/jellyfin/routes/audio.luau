@@ -724,6 +724,7 @@ function module.handle_hls_master_route(ctx: ApiContext): ApiResponse
 		build_audio_hls_master_playlist(request.track, request.query, request.options, request.selected_codec),
 		{
 			["content-type"] = "application/x-mpegurl",
+			["cache-control"] = "no-store",
 		}
 	)
 end

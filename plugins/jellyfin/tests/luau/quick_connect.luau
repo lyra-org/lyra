@@ -33,6 +33,7 @@ end
 local function initiate(): any
 	local response = call(quick_connect.handle_initiate, { authorization = `MediaBrowser {IDENTITY}` })
 	assert(response.status == 200, `initiate: {response.status}`)
+	assert(response.headers["cache-control"] == "no-store", "it carries the login's secret")
 	return response.body
 end
 

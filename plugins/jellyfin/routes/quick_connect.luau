@@ -105,7 +105,7 @@ local function quick_connect_result(
 		AppName = if identity then identity.client else "",
 		AppVersion = if identity then identity.version else "",
 		DateAdded = session.iso_timestamp_ms(created_at_ms),
-	})
+	}, { ["cache-control"] = "no-store" })
 end
 
 function module.handle_enabled(): ApiResponse
