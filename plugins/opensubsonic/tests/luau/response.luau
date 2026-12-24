@@ -13,6 +13,7 @@ end
 local ok = response.ok(query({ f = "json" }), { tokenInfo = { username = "owner" } }) :: any
 assert(ok.status == 200)
 assert(string.find(ok.headers["content-type"], "application/json", 1, true))
+assert(ok.headers["cache-control"] == "private, no-cache", "kept, so a form post is compressed too")
 local body = (serde.json.decode(ok.body) :: any)["subsonic-response"]
 assert(body.status == "ok" and body.version == "1.16.1" and body.openSubsonic == true)
 assert(body.tokenInfo.username == "owner")

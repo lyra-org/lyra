@@ -51,6 +51,7 @@ for _, params in { { f = "json" }, { f = "jsonp", callback = "handle" }, {} } ::
 		local stream, body = streamed(params, sections)
 		assert(stream.kind == "stream" and stream.status == 200)
 		assert(stream.headers["content-type"] == whole.headers["content-type"], stream.headers["content-type"])
+		assert(stream.headers["cache-control"] == whole.headers["cache-control"])
 		assert(body == whole.body, `{params.f or "xml"}: streamed\n{body}\nwhole\n{whole.body}`)
 	end
 end

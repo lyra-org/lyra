@@ -113,6 +113,12 @@ local function format_of(query: ApiQueryParams): Format?
 	return { json = false, content_type = "text/xml; charset=utf-8" }
 end
 
+-- No answer carries a secret, so a client may keep any of them, a form post's too, which is what
+-- lets Lyra compress it.
+local function headers_of(format: Format): { [string]: string }
+	return { ["content-type"] = format.content_type, ["cache-control"] = "private, no-cache" }
+end
+
 local XML_DECLARATION = `<?xml version="1.0" encoding="UTF-8"?>`
 
 local function render(query: ApiQueryParams, fields: JsonObject, http_status: number): ApiResponse
@@ -122,7 +128,7 @@ local function render(query: ApiQueryParams, fields: JsonObject, http_status: nu
 		local missing = envelope("failed", { error = module.error(10, "Required parameter is missing: callback") })
 		return render({ f = { "json" } }, missing, 200)
 	end
-	local headers = { ["content-type"] = format.content_type }
+	local headers = headers_of(format)
 	if format.json then
 		local json = serde.json.encode({ ["subsonic-response"] = fields })
 		return api.response.text(http_status, if format.callback then `{format.callback}({json});` else json, headers)
@@ -251,7 +257,7 @@ function module.ok_stream(
 	table.sort(container_keys)
 
 	local outer = envelope("ok")
-	local headers = { ["content-type"] = format.content_type }
+	local headers = headers_of(format)
 
 	if format.json then
 		local callback = format.callback
