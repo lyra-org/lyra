@@ -690,6 +690,17 @@ async fn handlers_see_the_peer_address() {
 }
 
 #[tokio::test]
+async fn accepted_sockets_send_small_writes_at_once() {
+    let mut listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let client = connect(listener.local_addr().unwrap()).await;
+
+    let (accepted, peer) = timeout(BOUND, accept(&mut listener)).await.unwrap();
+
+    assert_eq!(peer, client.local_addr().unwrap());
+    assert!(accepted.nodelay().unwrap());
+}
+
+#[tokio::test]
 async fn responses_stream_as_their_chunks_arrive() {
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Bytes>(1);
     let chunk_rx = Arc::new(Mutex::new(Some(chunk_rx)));

@@ -117,7 +117,7 @@ pub(super) async fn serve(
         let (stream, peer) = tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
-            accepted = Listener::accept(&mut listener) => accepted,
+            accepted = accept(&mut listener) => accepted,
         };
         while connections.try_join_next().is_some() {}
         let Some(permit) = gate.admit(peer.ip()) else {
@@ -151,6 +151,16 @@ pub(super) async fn serve(
         );
         connections.shutdown().await;
     }
+}
+
+/// The next connection, with Nagle's algorithm off: hyper sends the head of a streamed response
+/// before its body, whose last segment would otherwise wait for the peer to acknowledge the head.
+async fn accept(listener: &mut TcpListener) -> (TcpStream, SocketAddr) {
+    let (stream, peer) = Listener::accept(listener).await;
+    if let Err(err) = stream.set_nodelay(true) {
+        tracing::debug!(%peer, error = %err, "failed to turn Nagle's algorithm off");
+    }
+    (stream, peer)
 }
 
 /// Settles a connection's standing as hyper dispatches each request, before anything is polled:
