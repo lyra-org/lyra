@@ -537,6 +537,64 @@ local function in_request_order(
 	return page, total
 end
 
+-- Pages the tracks `built` finds among `ids` in the order of `ids`, repeats included, handing `emit`
+-- those on the page a batch at a time; returns the total. Tracks off the page are only counted, as
+-- reading one costs far more. Unless `count_all`, those after the page aren't counted either.
+local function page_in_order(
+	built: tracks.TrackQuery,
+	ids: { string },
+	start_index: number,
+	limit: number?,
+	count_all: boolean,
+	emit: ({ tracks.Track }) -> ()
+): number
+	built.sort, built.seed, built.offset = nil, nil, nil
+	local finish = if limit ~= nil then start_index + limit else math.huge
+	local total = 0
+	results.in_batches(ids, function(part: { string })
+		if total >= finish and not count_all then
+			return
+		end
+		built.ids = part
+		if total >= finish or total + #part <= start_index then
+			built.limit = 0
+			local found = tracks.query(built).total
+			local distinct: { [string]: boolean } = {}
+			local distinct_count = 0
+			for _, id in part do
+				if not distinct[id] then
+					distinct[id] = true
+					distinct_count += 1
+				end
+			end
+			-- Which ids the query found matters only when some repeat and some are missing.
+			if found == distinct_count or distinct_count == #part then
+				total += if found == distinct_count then #part else found
+				return
+			end
+		end
+		built.limit = nil
+		local found: { [string]: tracks.Track } = {}
+		for _, track in tracks.query(built).items do
+			found[track.id] = track
+		end
+		local page: { tracks.Track } = {}
+		for _, id in part do
+			local track = found[id]
+			if track then
+				if total >= start_index and total < finish then
+					table.insert(page, track)
+				end
+				total += 1
+			end
+		end
+		if #page > 0 then
+			emit(page)
+		end
+	end)
+	return total
+end
+
 local SORTED_ENTITIES: { [string]: query.Entity } = { audio = "track", musicalbum = "release", musicartist = "artist" }
 
 -- Whether `SortBy` names a key with a Lyra meaning for a listed type. Upstream sorts a playlist's
@@ -624,13 +682,12 @@ local CHILD_TYPES: { [string]: { string } } = {
 	Genre = {},
 }
 
--- A playlist's children are its tracks, each once, in playlist order. As upstream, they list as the
--- tracks those ids name, so the listing's filters and `SortBy` apply; nil when there are none the
--- caller can see.
-local function playlist_children(options: ItemsQueryOptions, scope: Scope): ItemsQueryOptions?
+-- The ids of a playlist's children, its tracks, each once, in playlist order: those `Ids` names when
+-- it names any, and none when the caller can't see the playlist.
+local function playlist_child_ids(options: ItemsQueryOptions, scope: Scope): { string }
 	local playlist = playlist_access.find(scope.id)
 	if not playlist or not playlist_access.can_view(playlist, options.user_id) then
-		return nil
+		return {}
 	end
 	local wanted: { [string]: boolean }? = nil
 	if #options.ids > 0 then
@@ -640,19 +697,35 @@ local function playlist_children(options: ItemsQueryOptions, scope: Scope): Item
 		end
 	end
 	local ids: { string } = {}
+	local seen: { [string]: boolean } = {}
 	for _, track_id in playlist_access.track_ids(playlist) do
-		local hex_id = item_ids.encode(track_id)
-		if hex_id and (wanted == nil or wanted[track_id]) then
-			table.insert(ids, hex_id)
+		if not seen[track_id] and (wanted == nil or wanted[track_id]) then
+			seen[track_id] = true
+			table.insert(ids, track_id)
 		end
 	end
-	if #ids == 0 then
-		return nil
+	return ids
+end
+
+-- As upstream, a playlist's children list as the tracks their ids name, so the listing's filters and
+-- `SortBy` apply.
+local function children_options(options: ItemsQueryOptions, track_ids: { string }): ItemsQueryOptions
+	local ids: { string } = {}
+	for _, track_id in track_ids do
+		table.insert(ids, item_ids.encode(track_id) :: string)
 	end
 	local children = table.clone(options)
 	children.parent_id = nil
 	children.ids = ids
 	return children
+end
+
+-- Whether a listing of a playlist's children can page them by their ids alone: not when `SortBy` or
+-- a resume listing orders them, nor when `PersonIds` with `PersonTypes` first reads them all.
+local function pages_in_playlist_order(options: ItemsQueryOptions): boolean
+	return not options.resume
+		and (#options.sort_by == 0 or not sorted(options))
+		and (#options.person_ids == 0 or #options.person_types == 0)
 end
 
 -- Lists the catalog items and playlists `options` asks for, paged as one list, handing `emit` the
@@ -761,25 +834,41 @@ function module.each_item_batch(options: ItemsQueryOptions, emit: ({ ItemInfo })
 		options = table.clone(options)
 		options.include_item_types = wanted
 	end
-	local playlist_order = false
+	local track_ids: { string }? = nil
 	if scope.entity_type == "Playlist" then
-		local children = playlist_children(options, scope)
-		if not children then
+		track_ids = playlist_child_ids(options, scope)
+		if #track_ids == 0 then
 			return 0, options.start_index
 		end
-		options = children
-		playlist_order = true
 	end
 	local realize_with = options
 	local listed = 0
-	local total, start_index = list(options, playlist_order, count == "all", function(stubs)
+	local function realize(stubs: { ItemInfo })
 		local items = catalog.realize(stubs, realize_with)
 		stubs = nil :: any
 		listed += #items
 		if #items > 0 then
 			emit(items)
 		end
-	end)
+	end
+	local total, start_index = 0, options.start_index
+	if track_ids and pages_in_playlist_order(options) then
+		realize_with = children_options(options, {})
+		local built = if options_module.wants_item_type(options, "audio")
+			then query.tracks(realize_with, lookups.scope(nil))
+			else nil
+		if built then
+			total = page_in_order(built, track_ids, start_index, options.limit, count == "all", function(found)
+				realize(catalog.track_stubs(found))
+			end)
+		end
+	else
+		if track_ids then
+			options = children_options(options, track_ids)
+			realize_with = options
+		end
+		total, start_index = list(options, track_ids ~= nil, count == "all", realize)
+	end
 	if count == "page" then
 		return listed, start_index
 	elseif count == "none" then
@@ -1013,8 +1102,8 @@ function module.playable_track_ids(item_id: string, user_id: string): ({ string 
 	options.sort_by = { "SortName" }
 	local built: tracks.TrackQuery?
 	if kind == "Playlist" then
-		local children = playlist_children(options, scope)
-		built = if children then query.tracks(children, lookups.scope(nil)) else nil
+		local track_ids = playlist_child_ids(options, scope)
+		built = if #track_ids > 0 then query.tracks(children_options(options, track_ids), lookups.scope(nil)) else nil
 	else
 		built = query.tracks(options, scope)
 	end
@@ -1237,28 +1326,25 @@ function module.each_playlist_track_batch(playlist: Playlist?, options: ItemsQue
 	for _, track_ref in track_refs do
 		table.insert(track_ids, track_ref.track_id)
 	end
-	local tracks_by_id: { [string]: tracks.Track } = if #track_ids > 0 then tracks.get(track_ids) else {}
-
-	local entries: { tracks.Track } = {}
-	for _, track_ref in track_refs do
-		local track = tracks_by_id[track_ref.track_id]
-		if track and track.available then
-			table.insert(entries, track)
-		end
-	end
 
 	-- As upstream, an entry's `PlaylistItemId` is its track's id.
-	local page, total_count, start_index = results.paginate_items(entries, options.start_index, options.limit)
-	results.in_batches(page, function(batch)
-		local items = catalog.realize(catalog.track_stubs(batch), options)
-		for _, item in items do
-			item.PlaylistItemId = item.Id
+	local total = page_in_order(
+		{ available = true },
+		track_ids,
+		options.start_index,
+		options.limit,
+		true,
+		function(found)
+			local items = catalog.realize(catalog.track_stubs(found), options)
+			for _, item in items do
+				item.PlaylistItemId = item.Id
+			end
+			if #items > 0 then
+				emit(items)
+			end
 		end
-		if #items > 0 then
-			emit(items)
-		end
-	end)
-	return total_count, start_index
+	)
+	return total, math.min(options.start_index, total)
 end
 
 function module.list_playlist_track_items(

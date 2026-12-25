@@ -1,0 +1,47 @@
+run_as = "listener"
+
+# "Long" repeats tracks and holds ones the listener may not see ("Hidden") or whose file is gone
+# ("Gone"), so a page's place in the playlist isn't its place in the listing.
+
+tracks = [
+  { key = "a", title = "A", release = "open" },
+  { key = "b", title = "B", release = "open" },
+  { key = "c", title = "C", release = "open" },
+  { key = "d", title = "D", release = "open" },
+  { key = "e", title = "E", release = "open" },
+  { key = "f", title = "F", release = "open" },
+  { key = "hidden", title = "Hidden", release = "secret" },
+  { key = "gone", title = "Gone", release = "open", file = "song.opus", missing = true },
+]
+
+[[users]]
+key = "listener"
+
+[[users]]
+key = "other"
+
+[[libraries]]
+key = "music"
+name = "Music"
+users = ["listener", "other"]
+
+[[libraries]]
+key = "private"
+name = "Private"
+users = ["other"]
+
+[[releases]]
+key = "open"
+title = "Open"
+library = "music"
+
+[[releases]]
+key = "secret"
+title = "Secret"
+library = "private"
+
+[[playlists]]
+key = "long"
+owner = "listener"
+name = "Long"
+tracks = ["hidden", "f", "a", "gone", "a", "a", "b", "hidden", "hidden", "e", "c", "f", "d", "gone"]
