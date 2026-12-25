@@ -438,7 +438,8 @@ fn cover_gained(
     Ok(())
 }
 
-/// The owner lost a cover; `last` is whether it has none left.
+/// The owner lost a cover; `last` is whether it has none left. The playlists a release's cover can
+/// show in are the caller's to sync.
 fn cover_lost(
     db: &mut impl OutsideCatalogMut,
     owner_db_id: DbId,
@@ -448,7 +449,6 @@ fn cover_lost(
     match kind {
         OwnerKind::Release if last => {
             display::repair_genre_covers_for_release(db, owner_db_id)?;
-            display::resync_playlist_covers_for_release(db, owner_db_id)?;
         }
         OwnerKind::Playlist => {
             super::playlists::bump_revision(db, owner_db_id)?;
@@ -475,7 +475,12 @@ pub fn remove(
     source: CoverSource,
 ) -> anyhow::Result<Option<DetachedCover>> {
     let kind = OwnerKind::of(db, owner_db_id)?;
-    detach(db, owner_db_id, kind, source)
+    let detached = detach(db, owner_db_id, kind, source)?;
+    if detached.is_some() && kind == OwnerKind::Release && source_edges(db, owner_db_id)?.is_empty()
+    {
+        display::resync_playlist_covers_for_release(db, owner_db_id)?;
+    }
+    Ok(detached)
 }
 
 fn detach(
@@ -501,7 +506,8 @@ fn detach(
     Ok(Some(DetachedCover { cover, orphaned }))
 }
 
-/// Detaches every cover of the owner, as when the owner is deleted.
+/// Detaches every cover of an owner about to be deleted. The playlists a release's cover can show
+/// in are the caller's to sync once it is gone.
 pub fn remove_all(db: &mut impl OutsideCatalogMut, owner_db_id: DbId) -> anyhow::Result<()> {
     let kind = match OwnerKind::of(db, owner_db_id)? {
         // A playlist going with its covers needs no new revision.

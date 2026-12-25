@@ -5,6 +5,8 @@
 
 use crate::DbAccessMut;
 
+use std::collections::HashSet;
+
 pub mod custom_fields;
 pub(crate) mod fields;
 pub mod layers;
@@ -66,12 +68,30 @@ pub(crate) fn remove_entities(db: &mut impl DbAccessMut, node_ids: &[DbId]) -> a
         return Ok(());
     }
     let playlist_db_ids = super::covers::display::playlist_ids_for_tracks(db, node_ids)?;
+    let uncovered = playlists_of_remaining_tracks(db, node_ids)?;
     let dismissals = super::dismissals::around(db, node_ids)?;
     cascade_remove_entities_pre_favorites(db, node_ids)?;
     cascade_remove_favorites_and_nodes(db, node_ids)?;
     super::dismissals::collect(db, &dismissals)?;
     super::playlists::bump_revisions(db, &playlist_db_ids)?;
-    super::covers::display::sync_playlist_covers(db, &playlist_db_ids)
+    super::covers::display::sync_playlist_covers(
+        db,
+        &super::dedup_positive_ids(&[playlist_db_ids, uncovered].concat()),
+    )
+}
+
+/// The playlists holding a track that stays while a release of its among `node_ids` goes.
+fn playlists_of_remaining_tracks(
+    db: &impl DbAccess,
+    node_ids: &[DbId],
+) -> anyhow::Result<Vec<DbId>> {
+    let removed: HashSet<DbId> = node_ids.iter().copied().collect();
+    let mut remaining = Vec::new();
+    for release in super::graph::existing_ids(db, node_ids, "Release")? {
+        remaining.extend(super::graph::neighbor_ids(db, release, "Track")?);
+    }
+    remaining.retain(|track| !removed.contains(track));
+    super::covers::display::playlist_ids_for_tracks(db, &remaining)
 }
 
 fn cascade_remove_entities_pre_favorites(

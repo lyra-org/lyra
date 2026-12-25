@@ -1964,6 +1964,67 @@ mod tests {
         Ok(())
     }
 
+    /// Removing many releases at once syncs each playlist once, including one holding a track that
+    /// outlives its release.
+    #[test]
+    fn removing_covered_releases_syncs_each_playlist_once() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let user_db_id = users::create(&mut db, &test_user("playlist-release-cascade")?)?;
+        let (all, _) = insert_playlist(&mut db, user_db_id)?;
+        let (outliving, _) = insert_playlist(&mut db, user_db_id)?;
+        let mut removed = Vec::new();
+        for index in 0..6 {
+            let release = insert_release(&mut db, &format!("Release {index}"))?;
+            insert_cover(&mut db, release, &format!("cascade-{index}"))?;
+            for place in 0..2 {
+                let track = insert_track(&mut db, &format!("Track {index}.{place}"))?;
+                link_track(&mut db, release, track)?;
+                db.transaction_mut(|t| crate::playlists::add_track(t, all, track))?;
+                if index == 0 && place == 0 {
+                    db.transaction_mut(|t| crate::playlists::add_track(t, outliving, track))?;
+                } else if index < 4 {
+                    removed.push(track);
+                }
+            }
+            if index < 4 {
+                removed.push(release);
+            }
+        }
+        for playlist in [all, outliving] {
+            sync_playlist_cover(&mut db, playlist)?;
+        }
+        let revision = |db: &agdb::DbAny| -> anyhow::Result<u64> {
+            Ok(playlists::get_by_id(db, outliving)?
+                .expect("playlist")
+                .revision)
+        };
+        let before = revision(&db)?;
+
+        reset_playlist_cover_sync_count();
+        db.transaction_mut(|t| crate::metadata::cascade_remove_entities(t, &removed))?;
+        assert_eq!(playlist_cover_sync_count(), 2);
+
+        let winner = |playlist_db_id| -> anyhow::Result<Option<DbId>> {
+            let playlist = playlists::get_by_id(&db, playlist_db_id)?.expect("playlist");
+            let (_, profile) = get_profile(
+                &db,
+                DisplayCoverScope::Instance,
+                DisplayCoverTargetKind::Playlist,
+                None,
+                &playlist.id,
+            )?
+            .expect("profile");
+            Ok(get_winner(&db, &profile, DisplayCoverWinnerKind::Random)?
+                .map(|winner| winner.release_db_id))
+        };
+        let sources = playlist_cover_sources(&db, all)?;
+        assert_eq!(sources.len(), 2);
+        assert_eq!(winner(all)?, Some(sources[0].1));
+        assert_eq!(winner(outliving)?, None);
+        assert_eq!(revision(&db)?, before, "its entries stay as they were");
+        Ok(())
+    }
+
     #[test]
     fn deleting_a_playlist_removes_its_cover_profile() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
