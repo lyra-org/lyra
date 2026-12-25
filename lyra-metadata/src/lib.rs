@@ -435,7 +435,6 @@ mod tests {
         ParsedReleaseGroup,
         RawTrackTags,
         TrackMetadata,
-        coalesce_release_groups,
         extract_lookup_hints_from_file_path,
         extract_lookup_hints_from_file_path_with_library_root,
         infer_lookup_hints_from_tracks,
@@ -1028,6 +1027,12 @@ mod tests {
                 year: Some(2019),
             }
         );
+    }
+
+    fn coalesce_release_groups<T: crate::ReleaseCoalesceTrack>(
+        groups: Vec<ParsedReleaseGroup<T>>,
+    ) -> Vec<Vec<T>> {
+        crate::coalesce_release_groups(groups, || false).expect("not cancelled")
     }
 
     fn coalesce_track(

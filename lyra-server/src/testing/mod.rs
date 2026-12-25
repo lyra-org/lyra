@@ -224,7 +224,7 @@ pub async fn prepare_fixture(
                 }
             })
             .collect();
-        let mut coalesced = services::metadata::ingestion::coalesce_disc_groups(parsed_groups);
+        let mut coalesced = services::metadata::ingestion::coalesce_disc_groups(parsed_groups, || false).expect("not cancelled");
         if coalesced.is_empty() {
             anyhow::bail!("raw_tags produced no coalesced release groups");
         }

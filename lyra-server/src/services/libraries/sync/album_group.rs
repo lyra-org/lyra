@@ -81,7 +81,7 @@ pub(super) async fn process_album_group(
     let work_id = progress
         .start_work(SyncStageKey::MetadataParse, details.clone())
         .await;
-    let candidate_dirs = group.candidate_dirs();
+    let candidate_dirs = Arc::new(group.candidate_dirs());
     let files = GroupFiles::of(&group);
     let library_root = group.library_root;
     let parse = async {
@@ -172,7 +172,20 @@ pub(super) async fn process_album_group(
         })
         .collect::<Vec<_>>();
 
-    let batches = coalesce_group_tracks(&source_dir, &candidate_dirs, parsed.metadata)
+    let coalesced = tokio::task::spawn_blocking({
+        let (source_dir, candidate_dirs) = (source_dir.clone(), Arc::clone(&candidate_dirs));
+        let cancellation = progress.cancellation().clone();
+        move || {
+            coalesce_group_tracks(&source_dir, &candidate_dirs, parsed.metadata, || {
+                cancellation.is_cancelled()
+            })
+        }
+    })
+    .await?;
+    let Some(coalesced) = coalesced else {
+        return Err(SyncRunControlError::Cancelled.into());
+    };
+    let batches = coalesced
         .into_iter()
         .filter(|batch| plan.selects(batch))
         .collect::<Vec<_>>();

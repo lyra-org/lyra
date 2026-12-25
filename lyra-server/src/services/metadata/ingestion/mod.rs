@@ -81,7 +81,11 @@ impl MetadataApplyResult {
     }
 }
 
-pub(crate) fn coalesce_disc_groups(groups: Vec<ParsedMetadataGroup>) -> Vec<Vec<TrackMetadata>> {
+/// Coalesces parsed folders into batches, or gives up with `None` once `cancelled` says to.
+pub(crate) fn coalesce_disc_groups(
+    groups: Vec<ParsedMetadataGroup>,
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<Vec<TrackMetadata>>> {
     lyra_metadata::coalesce_release_groups(
         groups
             .into_iter()
@@ -91,16 +95,19 @@ pub(crate) fn coalesce_disc_groups(groups: Vec<ParsedMetadataGroup>) -> Vec<Vec<
                 tracks: group.metadata,
             })
             .collect(),
+        cancelled,
     )
 }
 
 /// Coalesces one metadata group's parsed tracks into batches, comparing the folders
-/// `candidate_dirs` puts them in. A track it doesn't name counts as in `source_dir`.
+/// `candidate_dirs` puts them in. A track it doesn't name counts as in `source_dir`. A folder of
+/// thousands of releases takes a while, so it gives up with `None` once `cancelled` says to.
 pub(crate) fn coalesce_group_tracks(
     source_dir: &Path,
     candidate_dirs: &BTreeMap<DbId, PathBuf>,
     metadata: Vec<TrackMetadata>,
-) -> Vec<Vec<TrackMetadata>> {
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<Vec<TrackMetadata>>> {
     let mut metadata_by_dir: BTreeMap<PathBuf, Vec<TrackMetadata>> = BTreeMap::new();
     for track in metadata {
         let dir = candidate_dirs
@@ -120,6 +127,7 @@ pub(crate) fn coalesce_group_tracks(
                 metadata,
             })
             .collect(),
+        cancelled,
     )
 }
 
@@ -622,9 +630,12 @@ mod tests {
             if !parse_output.skipped.is_empty() {
                 crate::services::metadata::log_skip_summary(&parse_output.skipped);
             }
-            for metadata in
-                coalesce_group_tracks(&source_dir, &candidate_dirs, parse_output.metadata)
-            {
+            let batches =
+                coalesce_group_tracks(&source_dir, &candidate_dirs, parse_output.metadata, || {
+                    false
+                })
+                .expect("not cancelled");
+            for metadata in batches {
                 apply_whole_read(db, library_db_id, metadata)?;
             }
         }
@@ -3463,7 +3474,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             ),
         ];
 
-        let coalesced = coalesce_disc_groups(groups);
+        let coalesced = coalesce_disc_groups(groups, || false).expect("not cancelled");
         assert_eq!(coalesced.len(), 1);
         assert_eq!(coalesced[0].len(), 2);
         assert!(
@@ -3500,7 +3511,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             ),
         ];
 
-        let coalesced = coalesce_disc_groups(groups);
+        let coalesced = coalesce_disc_groups(groups, || false).expect("not cancelled");
         assert_eq!(coalesced.len(), 2);
         assert!(coalesced.iter().all(|batch| batch.len() == 1));
     }
@@ -3532,7 +3543,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             ),
         ];
 
-        let coalesced = coalesce_disc_groups(groups);
+        let coalesced = coalesce_disc_groups(groups, || false).expect("not cancelled");
         assert_eq!(coalesced.len(), 1);
         assert_eq!(coalesced[0].len(), 2);
         assert!(
@@ -3569,7 +3580,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             ),
         ];
 
-        let coalesced = coalesce_disc_groups(groups);
+        let coalesced = coalesce_disc_groups(groups, || false).expect("not cancelled");
         assert_eq!(coalesced.len(), 2);
         assert!(coalesced.iter().all(|batch| batch.len() == 1));
     }
@@ -3594,7 +3605,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             ),
         ];
 
-        let coalesced = coalesce_disc_groups(groups);
+        let coalesced = coalesce_disc_groups(groups, || false).expect("not cancelled");
         assert_eq!(coalesced.len(), 2);
 
         let merged_main = coalesced

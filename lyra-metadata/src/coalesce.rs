@@ -8,8 +8,14 @@ use std::{
         BTreeMap,
         HashMap,
     },
-    path::Path,
+    path::{
+        Path,
+        PathBuf,
+    },
 };
+
+#[cfg(test)]
+mod oracle;
 
 use crate::{
     ParsedReleaseGroup,
@@ -23,26 +29,116 @@ struct ReleaseGroupCandidate<T: ReleaseCoalesceTrack> {
     source_dir: String,
     tracks: Vec<T>,
     inferred_disc_from_dir: Option<u32>,
+    tags: ReleaseTags,
+}
+
+/// What a candidate's tracks say about their release, read from them once, as each candidate is
+/// compared with many.
+#[derive(Debug, Clone)]
+struct ReleaseTags {
+    title: Option<String>,
+    title_key: Option<String>,
+    artist_key: Option<String>,
+    year: Option<u32>,
+    /// The normalized barcode every track that has one agrees on.
+    barcode: Option<String>,
+}
+
+impl ReleaseTags {
+    fn of<T: ReleaseCoalesceTrack>(tracks: &[T]) -> Self {
+        let title = representative_release_title(tracks);
+        Self {
+            title_key: title.as_deref().map(normalize_text_key),
+            title,
+            artist_key: representative_artist_key(tracks),
+            year: representative_year(tracks),
+            barcode: barcode(tracks).as_deref().and_then(normalize_barcode),
+        }
+    }
+
+    /// Whether both have a title and it is the same.
+    fn same_title(&self, other: &Self) -> bool {
+        self.title_key.is_some() && self.title_key == other.title_key
+    }
+
+    /// Whether the barcodes match, when both have one.
+    fn same_barcode(&self, other: &Self) -> Option<bool> {
+        Some(self.barcode.as_ref()? == other.barcode.as_ref()?)
+    }
+}
+
+/// A sign that two candidates are one release. No candidate joins a bucket without sharing one
+/// with each of its members.
+#[derive(Debug, Eq, Hash, PartialEq)]
+enum Evidence {
+    Barcode(String),
+    Title(String),
+    /// A disc folder inside this folder.
+    DiscFolderIn(Option<PathBuf>),
+    /// A folder whose name gives no disc.
+    Folder(PathBuf),
 }
 
 impl<T: ReleaseCoalesceTrack> ReleaseGroupCandidate<T> {
+    fn new(source_dir: String, inferred_disc_from_dir: Option<u32>, tracks: Vec<T>) -> Self {
+        Self {
+            tags: ReleaseTags::of(&tracks),
+            source_dir,
+            tracks,
+            inferred_disc_from_dir,
+        }
+    }
+
+    fn dir(&self) -> &Path {
+        Path::new(&self.source_dir)
+    }
+
+    fn tag_evidence(&self) -> impl Iterator<Item = Evidence> {
+        let barcode = self.tags.barcode.clone().map(Evidence::Barcode);
+        let title = self.tags.title_key.clone().map(Evidence::Title);
+        barcode.into_iter().chain(title)
+    }
+
+    /// The evidence this candidate offers the ones after it.
+    fn offered(&self) -> impl Iterator<Item = Evidence> {
+        let folder = match self.inferred_disc_from_dir {
+            Some(_) => Evidence::DiscFolderIn(self.dir().parent().map(Path::to_path_buf)),
+            None => Evidence::Folder(self.dir().to_path_buf()),
+        };
+        self.tag_evidence().chain([folder])
+    }
+
+    /// The evidence of another candidate this one can join by: tags they share, or a layout
+    /// [`disc_folder_layout`] accepts.
+    fn sought(&self) -> impl Iterator<Item = Evidence> {
+        let parent = self.dir().parent().map(Path::to_path_buf);
+        let layout = match self.inferred_disc_from_dir {
+            Some(_) => [
+                parent.clone().map(Evidence::Folder),
+                Some(Evidence::DiscFolderIn(parent)),
+            ],
+            None => [
+                Some(Evidence::DiscFolderIn(Some(self.dir().to_path_buf()))),
+                None,
+            ],
+        };
+        self.tag_evidence().chain(layout.into_iter().flatten())
+    }
+
     /// The disc a track sits on: its tag's, else its disc folder's, else the first.
     fn disc_of(&self, track: &T) -> u32 {
         track.disc().or(self.inferred_disc_from_dir).unwrap_or(1)
     }
 
     /// Each track's disc and track position, or `None` when a track has no track number.
-    fn positions(&self) -> Option<Vec<(DiscTrack, &T)>> {
+    fn positions(&self) -> Option<Vec<DiscTrack>> {
         self.tracks
             .iter()
             .map(|track| {
-                Some((
-                    DiscTrack {
-                        disc: self.disc_of(track),
-                        track: track.track()?,
-                    },
-                    track,
-                ))
+                Some(DiscTrack {
+                    disc: self.disc_of(track),
+                    track: track.track()?,
+                })
             })
             .collect()
     }
@@ -54,8 +150,7 @@ impl<T: ReleaseCoalesceTrack> ReleaseGroupCandidate<T> {
     }
 
     fn nested_in(&self, other: &Self) -> bool {
-        let (own, other) = (Path::new(&self.source_dir), Path::new(&other.source_dir));
-        own != other && own.starts_with(other)
+        self.dir() != other.dir() && self.dir().starts_with(other.dir())
     }
 }
 
@@ -68,7 +163,38 @@ struct DiscTrack {
 /// One release the folders assemble, and whether a member took a disc number of its own.
 struct Bucket<T: ReleaseCoalesceTrack> {
     members: Vec<ReleaseGroupCandidate<T>>,
+    /// The member and track, by their indexes, at each position.
+    taken: HashMap<DiscTrack, Vec<(usize, usize)>>,
+    /// Whether a member's track has no track number, so nothing can join.
+    closed: bool,
     assembled: bool,
+}
+
+impl<T: ReleaseCoalesceTrack> Bucket<T> {
+    fn new() -> Self {
+        Self {
+            members: Vec::new(),
+            taken: HashMap::new(),
+            closed: false,
+            assembled: false,
+        }
+    }
+
+    fn push(&mut self, candidate: ReleaseGroupCandidate<T>) {
+        let member = self.members.len();
+        match candidate.positions() {
+            Some(positions) => {
+                for (track, position) in positions.into_iter().enumerate() {
+                    self.taken
+                        .entry(position)
+                        .or_default()
+                        .push((member, track));
+                }
+            }
+            None => self.closed = true,
+        }
+        self.members.push(candidate);
+    }
 }
 
 enum Join {
@@ -78,13 +204,12 @@ enum Join {
     Disc(u32),
 }
 
+/// Assembles the tracks of each release from the folders of each coalesce group. Returns `None`
+/// once `cancelled` tells to stop, which it is asked before placing each folder's release.
 pub fn coalesce_release_groups<T: ReleaseCoalesceTrack>(
     groups: Vec<ParsedReleaseGroup<T>>,
-) -> Vec<Vec<T>> {
-    if groups.is_empty() {
-        return Vec::new();
-    }
-
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<Vec<T>>> {
     let mut by_coalesce_group: BTreeMap<usize, Vec<ReleaseGroupCandidate<T>>> = BTreeMap::new();
     for group in groups {
         if group.tracks.is_empty() {
@@ -98,51 +223,68 @@ pub fn coalesce_release_groups<T: ReleaseCoalesceTrack>(
             by_coalesce_group
                 .entry(group.coalesce_group_key)
                 .or_default()
-                .push(ReleaseGroupCandidate {
-                    source_dir: group.source_dir.clone(),
-                    tracks,
+                .push(ReleaseGroupCandidate::new(
+                    group.source_dir.clone(),
                     inferred_disc_from_dir,
-                });
+                    tracks,
+                ));
         }
     }
 
     let mut coalesced_batches = Vec::new();
     for mut candidates in by_coalesce_group.into_values() {
         candidates.sort_by(|left, right| {
-            left.source_dir.cmp(&right.source_dir).then_with(|| {
-                representative_release_title(&left.tracks)
-                    .unwrap_or_default()
-                    .cmp(&representative_release_title(&right.tracks).unwrap_or_default())
-            })
+            left.source_dir
+                .cmp(&right.source_dir)
+                .then_with(|| left.tags.title.cmp(&right.tags.title))
         });
 
         let mut buckets: Vec<Bucket<T>> = Vec::new();
+        // The buckets by what their first member offers, so a candidate is compared only with the
+        // ones it may join.
+        let mut offering: HashMap<Evidence, Vec<usize>> = HashMap::new();
         for mut candidate in candidates {
-            let joined = buckets
-                .iter()
-                .enumerate()
-                .find_map(|(index, bucket)| Some((index, join(bucket, &candidate)?)));
-            match joined {
+            if cancelled() {
+                return None;
+            }
+            let joined = candidate.positions().and_then(|positions| {
+                let mut possible: Vec<usize> = candidate
+                    .sought()
+                    .filter_map(|evidence| offering.get(&evidence))
+                    .flatten()
+                    .copied()
+                    .collect();
+                possible.sort_unstable();
+                possible.dedup();
+                possible
+                    .into_iter()
+                    .find_map(|index| Some((index, join(&buckets[index], &candidate, &positions)?)))
+            });
+            let index = match joined {
                 Some((index, join)) => {
-                    let bucket = &mut buckets[index];
                     if let Join::Disc(disc) = join {
                         for track in &mut candidate.tracks {
                             track.set_disc(Some(disc));
                         }
-                        bucket.assembled = true;
+                        buckets[index].assembled = true;
                     }
-                    bucket.members.push(candidate);
+                    index
                 }
-                None => buckets.push(Bucket {
-                    members: vec![candidate],
-                    assembled: false,
-                }),
-            }
+                None => {
+                    for evidence in candidate.offered() {
+                        offering.entry(evidence).or_default().push(buckets.len());
+                    }
+                    buckets.push(Bucket::new());
+                    buckets.len() - 1
+                }
+            };
+            buckets[index].push(candidate);
         }
 
         for Bucket {
             members: mut bucket,
             assembled,
+            ..
         } in buckets
         {
             // A disc folder names the disc of the tracks that don't, and once a nested folder
@@ -176,7 +318,7 @@ pub fn coalesce_release_groups<T: ReleaseCoalesceTrack>(
         }
     }
 
-    coalesced_batches
+    Some(coalesced_batches)
 }
 
 /// How `candidate` joins `bucket`, if it does. Every track needs a track number, and a folder
@@ -189,51 +331,51 @@ pub fn coalesce_release_groups<T: ReleaseCoalesceTrack>(
 fn join<T: ReleaseCoalesceTrack>(
     bucket: &Bucket<T>,
     candidate: &ReleaseGroupCandidate<T>,
+    positions: &[DiscTrack],
 ) -> Option<Join> {
-    if bucket
-        .members
-        .iter()
-        .any(|member| discs_contradict(member, candidate))
-    {
+    if bucket.closed {
         return None;
     }
-    let candidate_positions = candidate.positions()?;
-    let mut taken: HashMap<DiscTrack, Vec<&T>> = HashMap::new();
-    for member in &bucket.members {
-        for (position, track) in member.positions()? {
-            taken.entry(position).or_default().push(track);
-        }
-    }
-
-    let mut collisions = candidate_positions
+    let mut collisions = candidate
+        .tracks
         .iter()
-        .filter_map(|(position, track)| Some((*track, taken.get(position)?)))
+        .zip(positions)
+        .filter_map(|(track, position)| Some((track, bucket.taken.get(position)?)))
         .peekable();
     if collisions.peek().is_none() {
         return bucket
             .members
             .iter()
-            .all(|member| groups_can_merge(member, candidate))
+            .all(|member| {
+                groups_can_merge(member, candidate) && !discs_contradict(member, candidate)
+            })
             .then_some(Join::Merge);
     }
 
-    let assembles = candidate.disc_less()
+    let assembles = bucket
+        .members
+        .iter()
+        .all(|member| assembly_tags_compatible(&member.tags, &candidate.tags))
+        && candidate.disc_less()
         && bucket
             .members
             .iter()
             .any(|member| candidate.nested_in(member))
-        && bucket
+        && !bucket
             .members
             .iter()
-            .all(|member| assembly_tags_compatible(member, candidate))
+            .any(|member| discs_contradict(member, candidate))
         && collisions.all(|(track, held)| {
-            held.iter()
-                .all(|other| crate::different_tracks(&facts(track), &facts(*other)))
+            held.iter().all(|&(member, other)| {
+                let other = &bucket.members[member].tracks[other];
+                crate::different_tracks(&facts(track), &facts(other))
+            })
         });
     if !assembles {
         return None;
     }
-    let last_disc = taken
+    let last_disc = bucket
+        .taken
         .keys()
         .map(|position| position.disc)
         .max()
@@ -333,41 +475,18 @@ fn groups_can_merge<T: ReleaseCoalesceTrack>(
     left: &ReleaseGroupCandidate<T>,
     right: &ReleaseGroupCandidate<T>,
 ) -> bool {
-    if let (Some(left_barcode), Some(right_barcode)) =
-        (barcode(&left.tracks), barcode(&right.tracks))
-    {
-        return crate::barcodes_match(&left_barcode, &right_barcode);
-    }
-    if !soft_checks_compatible(left, right) {
-        return false;
-    }
-
-    same_title(left, right) || disc_folder_layout(left, right)
+    left.tags.same_barcode(&right.tags).unwrap_or_else(|| {
+        soft_checks_compatible(&left.tags, &right.tags)
+            && (left.tags.same_title(&right.tags) || disc_folder_layout(left, right))
+    })
 }
 
 /// Whether two groups' release tags let one be another disc of the other: a matching barcode, or
 /// the same title, album artist and year with no barcode against it.
-fn assembly_tags_compatible<T: ReleaseCoalesceTrack>(
-    left: &ReleaseGroupCandidate<T>,
-    right: &ReleaseGroupCandidate<T>,
-) -> bool {
-    if let (Some(left_barcode), Some(right_barcode)) =
-        (barcode(&left.tracks), barcode(&right.tracks))
-    {
-        return crate::barcodes_match(&left_barcode, &right_barcode);
-    }
-    same_title(left, right)
-        && representative_artist_key(&left.tracks) == representative_artist_key(&right.tracks)
-        && representative_year(&left.tracks) == representative_year(&right.tracks)
-}
-
-fn same_title<T: ReleaseCoalesceTrack>(
-    left: &ReleaseGroupCandidate<T>,
-    right: &ReleaseGroupCandidate<T>,
-) -> bool {
-    let title =
-        |tracks: &[T]| representative_release_title(tracks).map(|title| normalize_text_key(&title));
-    title(&left.tracks).is_some() && title(&left.tracks) == title(&right.tracks)
+fn assembly_tags_compatible(left: &ReleaseTags, right: &ReleaseTags) -> bool {
+    left.same_barcode(right).unwrap_or_else(|| {
+        left.same_title(right) && left.artist_key == right.artist_key && left.year == right.year
+    })
 }
 
 /// One is a disc folder of the other, or both are disc folders in the same folder.
@@ -375,7 +494,7 @@ fn disc_folder_layout<T: ReleaseCoalesceTrack>(
     left: &ReleaseGroupCandidate<T>,
     right: &ReleaseGroupCandidate<T>,
 ) -> bool {
-    let (left_dir, right_dir) = (Path::new(&left.source_dir), Path::new(&right.source_dir));
+    let (left_dir, right_dir) = (left.dir(), right.dir());
     match (
         left.inferred_disc_from_dir.is_some(),
         right.inferred_disc_from_dir.is_some(),
@@ -396,27 +515,12 @@ fn barcode<T: ReleaseCoalesceTrack>(tracks: &[T]) -> Option<String> {
     }))
 }
 
-fn soft_checks_compatible<T: ReleaseCoalesceTrack>(
-    left: &ReleaseGroupCandidate<T>,
-    right: &ReleaseGroupCandidate<T>,
-) -> bool {
-    if let (Some(left_artist), Some(right_artist)) = (
-        representative_artist_key(&left.tracks),
-        representative_artist_key(&right.tracks),
-    ) && left_artist != right_artist
-    {
-        return false;
+/// Whether neither the artists nor the years of two groups differ, where both have one.
+fn soft_checks_compatible(left: &ReleaseTags, right: &ReleaseTags) -> bool {
+    fn agree<V: PartialEq>(left: &Option<V>, right: &Option<V>) -> bool {
+        left.is_none() || right.is_none() || left == right
     }
-
-    if let (Some(left_year), Some(right_year)) = (
-        representative_year(&left.tracks),
-        representative_year(&right.tracks),
-    ) && left_year != right_year
-    {
-        return false;
-    }
-
-    true
+    agree(&left.artist_key, &right.artist_key) && agree(&left.year, &right.year)
 }
 
 fn infer_disc_from_folder_name(source_dir: &str) -> Option<u32> {
@@ -516,17 +620,11 @@ fn select_canonical_release_title<T: ReleaseCoalesceTrack>(
 
     let mut candidates: Vec<Candidate> = bucket
         .iter()
-        .map(|group| {
-            let title = representative_release_title(&group.tracks);
-            let normalized_title = title.as_deref().map(normalize_text_key).unwrap_or_default();
-            let min_disc = minimum_disc_number(group);
-
-            Candidate {
-                title,
-                normalized_title,
-                min_disc,
-                track_count: group.tracks.len(),
-            }
+        .map(|group| Candidate {
+            title: group.tags.title.clone(),
+            normalized_title: group.tags.title_key.clone().unwrap_or_default(),
+            min_disc: minimum_disc_number(group),
+            track_count: group.tracks.len(),
         })
         .collect();
 
@@ -606,4 +704,212 @@ fn split_tracks_by_release_key<T: ReleaseCoalesceTrack>(
         by_release_key.entry(release_key).or_default().push(track);
     }
     by_release_key
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::TrackMetadata;
+
+    /// A small deterministic generator, so a failing case can be repeated by its seed.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut mixed = self.0;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((mixed ^ (mixed >> 31)) % limit as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, values: &[&'a str]) -> &'a str {
+            values[self.below(values.len())]
+        }
+
+        fn chance(&mut self, percent: usize) -> bool {
+            self.below(100) < percent
+        }
+    }
+
+    const TITLES: &[&str] = &[
+        "Album",
+        "album ",
+        "Caf\u{e9}",
+        "Cafe\u{301}",
+        "\u{591c}\u{306e}\u{6b4c}",
+        "Greatest Hits",
+        "GREATEST HITS",
+        "Album Deluxe",
+        "\u{c9}t\u{e9}",
+        " ",
+    ];
+    const ARTISTS: &[&str] = &["One", "one", "Two", "Bj\u{f6}rk", "Bjo\u{308}rk", " "];
+    const BARCODES: &[&str] = &[
+        "602455505934",
+        "0602455505934",
+        "00602455505934",
+        "602 455-505934",
+        "4547366000001",
+        "4547366000002",
+        "00000000",
+        "not a barcode",
+    ];
+    const FOLDERS: &[&str] = &[
+        "/m",
+        "/m/A",
+        "/m/A/",
+        "/m/A/CD1",
+        "/m/A/CD2",
+        "/m/A/Disc 1",
+        "/m/A/Bonus",
+        "/m/A/CD1/audio",
+        "/m/B",
+        "/m/B/CD 2",
+        "/m/\u{591c}",
+        "CD1",
+        "/",
+    ];
+
+    fn untagged_track() -> TrackMetadata {
+        TrackMetadata {
+            id: Default::default(),
+            file_path: None,
+            album: None,
+            album_artists: None,
+            date: None,
+            year: None,
+            title: None,
+            artists: None,
+            artist_relations: Default::default(),
+            disc: None,
+            disc_total: None,
+            track: None,
+            track_total: None,
+            duration_ms: None,
+            genres: None,
+            label: None,
+            catalog_number: None,
+            sort_names: Default::default(),
+            media_formats: Default::default(),
+            barcode: None,
+            release_types: Default::default(),
+            track_gain_db: None,
+            album_gain_db: None,
+        }
+    }
+
+    fn random_track(random: &mut Random, single_album: Option<&str>) -> TrackMetadata {
+        let optional = |random: &mut Random, percent, values: &[&str]| {
+            random
+                .chance(percent)
+                .then(|| random.pick(values).to_string())
+        };
+        TrackMetadata {
+            album: match single_album {
+                Some(album) => Some(album.to_string()),
+                None => optional(random, 90, TITLES),
+            },
+            album_artists: optional(random, 50, ARTISTS).map(|artist| vec![artist]),
+            artists: optional(random, 90, ARTISTS).map(|artist| vec![artist]),
+            title: optional(random, 90, &["Intro", "intro", "Song", "Outro"]),
+            year: random.chance(60).then(|| 2000 + random.below(2) as u32),
+            disc: random.chance(40).then(|| 1 + random.below(3) as u32),
+            track: random.chance(95).then(|| 1 + random.below(12) as u32),
+            duration_ms: random
+                .chance(80)
+                .then(|| 60_000 * (1 + random.below(3) as u64)),
+            barcode: optional(random, 35, BARCODES),
+            ..untagged_track()
+        }
+    }
+
+    fn random_groups(random: &mut Random) -> Vec<ParsedReleaseGroup<TrackMetadata>> {
+        // Uniform tags leave the merges to the layout, as a well tagged release does.
+        let uniform = random.chance(50);
+        // And one release across the folders, naming no disc, is what nested discs assemble from.
+        let shared = random.chance(30).then(|| TrackMetadata {
+            disc: None,
+            ..random_track(random, None)
+        });
+        (0..1 + random.below(12))
+            .map(|_| {
+                let mut tracks: Vec<TrackMetadata> = Vec::new();
+                let first = shared.clone().unwrap_or_else(|| random_track(random, None));
+                for number in 0..random.below(6) {
+                    let mut track = random_track(random, first.album.as_deref());
+                    if uniform {
+                        track = TrackMetadata {
+                            title: track.title,
+                            duration_ms: track.duration_ms,
+                            track: Some(number as u32 + 1),
+                            ..first.clone()
+                        };
+                    }
+                    tracks.push(track);
+                }
+                ParsedReleaseGroup {
+                    coalesce_group_key: random.below(2),
+                    source_dir: random.pick(FOLDERS).to_string(),
+                    tracks,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn random_folders_assemble_as_comparing_every_pair_does() {
+        let (mut merged, mut assembled_discs) = (0, 0);
+        for seed in 0..4_000 {
+            let groups = random_groups(&mut Random(seed));
+            let folders = groups
+                .iter()
+                .filter(|group| !group.tracks.is_empty())
+                .count();
+            let last_disc = |tracks: &[TrackMetadata]| tracks.iter().filter_map(|t| t.disc).max();
+            let tagged = groups
+                .iter()
+                .filter_map(|group| last_disc(&group.tracks))
+                .max();
+            let expected = oracle::coalesce_release_groups(groups.clone());
+            merged += usize::from(expected.len() < folders);
+            let assembled = expected.iter().filter_map(|tracks| last_disc(tracks)).max();
+            assembled_discs += usize::from(assembled > tagged.max(Some(2)));
+            let assembled = coalesce_release_groups(groups, || false).expect("not cancelled");
+            assert_eq!(
+                format!("{assembled:?}"),
+                format!("{expected:?}"),
+                "seed {seed}"
+            );
+        }
+        assert!(merged > 500, "{merged} of the libraries merged folders");
+        assert!(
+            assembled_discs > 20,
+            "{assembled_discs} gave a folder a disc"
+        );
+    }
+
+    #[test]
+    fn coalescing_stops_once_cancelled() {
+        let singles = (0..100)
+            .map(|index| ParsedReleaseGroup {
+                coalesce_group_key: 0,
+                source_dir: "/m/Singles".to_string(),
+                tracks: vec![TrackMetadata {
+                    album: Some(format!("Single {index}")),
+                    ..untagged_track()
+                }],
+            })
+            .collect();
+        let asked = Cell::new(0);
+        let cancelled = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 10
+        };
+
+        assert!(coalesce_release_groups(singles, cancelled).is_none());
+        assert_eq!(asked.get(), 11, "nothing is placed after the cancel");
+    }
 }

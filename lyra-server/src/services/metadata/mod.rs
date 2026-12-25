@@ -1809,7 +1809,8 @@ mod tests {
                 metadata: vec![track],
             })
             .collect();
-        Ok(ingestion::coalesce_disc_groups(groups)
+        Ok(ingestion::coalesce_disc_groups(groups, || false)
+            .expect("not cancelled")
             .into_iter()
             .map(|release| release.iter().map(|track| track.year).collect())
             .collect())
