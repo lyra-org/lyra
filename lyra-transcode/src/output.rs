@@ -181,6 +181,15 @@ impl Output {
         }))
     }
 
+    /// Whether [`Transcode::first_segment`](crate::Transcode::first_segment) can start this HLS
+    /// rendition within it: a codec whose segments join those of another encode. HE-AAC's
+    /// encoder counts the frames that send its headers from the start of its stream, and a copy
+    /// is cut where the source's packets fall.
+    pub fn starts_within(&self) -> bool {
+        let codec = self.resolved_codec();
+        matches!(self.target, Target::Hls(_)) && codec.encodes() && codec != AudioCodec::HeAac
+    }
+
     /// Calls `written` on the transcode's thread with each file of this HLS rendition as soon as
     /// it is complete under its name, in the order they are written: the init segment, if any,
     /// then the segments in order. Other outputs have no files and ignore it.

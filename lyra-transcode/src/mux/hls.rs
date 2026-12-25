@@ -60,7 +60,10 @@ pub(crate) struct SegmentFiles {
     /// written, the last taking whatever remains.
     count: Option<u64>,
     timescale: u32,
-    written: u64,
+    /// The first segment written to its file: those before it are another encode's.
+    first: u64,
+    /// The segments ended, written to their files or not.
+    ended: u64,
 }
 
 impl SegmentFiles {
@@ -69,13 +72,15 @@ impl SegmentFiles {
         length: Option<u64>,
         count: Option<u64>,
         timescale: u32,
+        first: u64,
     ) -> Self {
         Self {
             target,
             length,
             count,
             timescale,
-            written: 0,
+            first,
+            ended: 0,
         }
     }
 
@@ -85,15 +90,15 @@ impl SegmentFiles {
 
     /// Whether another segment may begin after the one being written.
     fn may_cut(&self) -> bool {
-        self.count.is_none_or(|count| self.written + 1 < count)
+        self.count.is_none_or(|count| self.ended + 1 < count)
     }
 
     /// Fails unless every segment the playlist lists was written.
     fn complete(&self) -> Result<()> {
         match self.count {
-            Some(count) if self.written < count => Err(Error::Decode(format!(
+            Some(count) if self.ended < count => Err(Error::Decode(format!(
                 "the audio ends in segment {} of the {count} its length lists",
-                self.written
+                self.ended
             ))),
             _ => Ok(()),
         }
@@ -111,9 +116,11 @@ impl SegmentFiles {
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        write_whole(&self.target.segment_path(self.written), bytes)?;
-        self.tell(HlsFile::Segment(self.written));
-        self.written += 1;
+        if self.ended >= self.first {
+            write_whole(&self.target.segment_path(self.ended), bytes)?;
+            self.tell(HlsFile::Segment(self.ended));
+        }
+        self.ended += 1;
         Ok(())
     }
 
@@ -167,7 +174,7 @@ impl Cutter {
 
 /// A rendition's packets, cut into segments.
 pub(crate) enum Segmenter {
-    Ts(TsSegmenter),
+    Ts(Box<TsSegmenter>),
     Fmp4(Box<Fmp4Segmenter>),
 }
 
@@ -177,6 +184,16 @@ impl Segmenter {
             Self::Ts(segmenter) => segmenter.push(packet, samples),
             Self::Fmp4(segmenter) => segmenter.push(packet, samples),
         }
+    }
+
+    /// Pushes `silence` for each of the `packets` before the first of an encode that starts
+    /// within the rendition, so that what it pushes is cut, timed and counted as the whole
+    /// rendition's encode has it. The segments they fall in go in no file.
+    pub(crate) fn skip(&mut self, packets: u64, silence: &EncodedPacket) -> Result<()> {
+        for _ in 0..packets {
+            self.push(&silence.data, silence.samples)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn finish(self) -> Result<()> {
@@ -213,7 +230,7 @@ impl TsSegmenter {
     }
 
     fn end_segment(&mut self) -> Result<()> {
-        self.muxer.flush(&mut self.segment);
+        self.muxer.end_segment(&mut self.segment);
         self.files.write(&self.segment)?;
         self.segment.clear();
         self.segment_start = self.position;
@@ -231,7 +248,7 @@ impl TsSegmenter {
     }
 
     fn finish(mut self) -> Result<()> {
-        if self.position > self.segment_start || self.files.written == 0 {
+        if self.position > self.segment_start || self.files.ended == 0 {
             self.end_segment()?;
         }
         self.files.complete()
@@ -300,7 +317,7 @@ impl Timeline {
     /// counted of packets whose last ends with the length: a stream whose last packets run on
     /// past it, as an encoder's padding does, is cut there the same, and its segmenter makes no
     /// more cuts than counted.
-    fn cuts(&self, period: u64, length: u64, limit: u64) -> Vec<u64> {
+    pub(crate) fn cuts(&self, period: u64, length: u64, limit: u64) -> Vec<u64> {
         let packet = self.packet.max(1);
         let end = self.edit + length;
         let packets = end.div_ceil(packet);

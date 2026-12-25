@@ -7,6 +7,9 @@
 //! each segment begins with the program's tables and a PES packet, so that a client can start
 //! at any segment.
 //!
+//! A segment's audio packets are a multiple of 16, as many as their continuity counter counts,
+//! so that it follows any other encode's segment before it as it follows its own.
+//!
 //! The muxing is written here, as an HLS audio rendition needs little of the format: one
 //! program of one elementary stream, its PES packets of whole frames, timed by their PTS.
 
@@ -23,6 +26,8 @@ const FIRST_PTS: u64 = 126_000;
 const PCR_LEAD: u64 = 63_000;
 /// The payload a PES packet gathers frames up to.
 const PES_PAYLOAD: usize = 2_930;
+/// The room for payload in the first TS packet of a PES packet, after its PCR.
+const FIRST_ROOM: usize = PACKET_LEN - 4 - 8;
 const STREAM_ID_AUDIO: u8 = 0xc0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,17 +73,21 @@ impl TsMuxer {
 
     /// Adds a frame that starts at sample `start` of the stream.
     pub(crate) fn frame(&mut self, frame: &[u8], start: u64, out: &mut Vec<u8>) {
-        if self.pes_start.is_none() {
-            self.pes_start = Some(start);
-        }
-        self.pes.extend_from_slice(frame);
         if self.pes.len() >= PES_PAYLOAD {
-            self.flush(out);
+            self.flush(false, out);
         }
+        self.pes_start.get_or_insert(start);
+        self.pes.extend_from_slice(frame);
     }
 
-    /// Ends the PES packet being gathered, as a segment ends.
-    pub(crate) fn flush(&mut self, out: &mut Vec<u8>) {
+    /// Ends the segment, which holds a frame at least.
+    pub(crate) fn end_segment(&mut self, out: &mut Vec<u8>) {
+        self.flush(true, out);
+    }
+
+    /// Ends the PES packet being gathered, in more TS packets than it fills where it ends the
+    /// segment, for the audio packets of the segment to be a multiple of 16.
+    fn flush(&mut self, ends_segment: bool, out: &mut Vec<u8>) {
         let Some(start) = self.pes_start.take() else {
             return;
         };
@@ -88,7 +97,15 @@ impl TsMuxer {
         let pcr = pts.saturating_sub(PCR_LEAD);
         let mut rest = pes.as_slice();
         let mut first = true;
-        while !rest.is_empty() {
+        let filled = 1 + pes
+            .len()
+            .saturating_sub(FIRST_ROOM)
+            .div_ceil(PACKET_LEN - 4);
+        let mut packets = filled;
+        if ends_segment {
+            packets += (usize::from(self.audio_cc) + filled).wrapping_neg() % 16;
+        }
+        for following in (0..packets).rev() {
             let packet_start = out.len();
             out.push(0x47);
             let pusi = if first { 0x40 } else { 0x00 };
@@ -103,8 +120,10 @@ impl TsMuxer {
                 field.extend_from_slice(&pcr_bytes(pcr));
             }
             let room = PACKET_LEN - 4 - if field.is_empty() { 0 } else { 1 + field.len() };
-            if rest.len() < room {
-                let stuffing = room - rest.len();
+            // Each packet that follows takes a byte at least, as only payload is counted.
+            let take = room.min(rest.len() - following);
+            if take < room {
+                let stuffing = room - take;
                 if field.is_empty() {
                     // A field of its length byte alone takes 1 byte, with its flags 2.
                     match stuffing {
@@ -127,7 +146,6 @@ impl TsMuxer {
             let has_field = out.len() > control_at + 1;
             out[control_at] = if has_field { 0x30 } else { 0x10 } | (self.audio_cc & 0x0f);
             self.audio_cc = self.audio_cc.wrapping_add(1);
-            let take = (PACKET_LEN - (out.len() - packet_start)).min(rest.len());
             out.extend_from_slice(&rest[..take]);
             rest = &rest[take..];
             debug_assert_eq!(out.len() - packet_start, PACKET_LEN);
@@ -244,10 +262,44 @@ mod tests {
         muxer.start_segment(&mut out);
         for (index, len) in [7usize, 183, 184, 400, 3_000].into_iter().enumerate() {
             muxer.frame(&vec![0xaa; len], index as u64 * 1024, &mut out);
-            muxer.flush(&mut out);
+            muxer.flush(false, &mut out);
         }
         assert_eq!(out.len() % PACKET_LEN, 0);
         assert!(out.chunks(PACKET_LEN).all(|packet| packet[0] == 0x47));
+    }
+
+    /// A segment's audio packets are a multiple of 16, each with payload, whatever its frames,
+    /// and hold their bytes whole.
+    #[test]
+    fn a_segments_audio_packets_count_round_to_zero() {
+        let mut muxer = TsMuxer::new(StreamType::Mpeg2Audio, 24_000);
+        for frames in (1..40).chain([200]) {
+            for len in [24usize, 105, 418, 1_440] {
+                let mut out = Vec::new();
+                muxer.start_segment(&mut out);
+                for index in 0..frames {
+                    muxer.frame(&vec![0xaa; len], index * 576, &mut out);
+                }
+                muxer.end_segment(&mut out);
+                let audio: Vec<&[u8]> = (out.chunks(PACKET_LEN))
+                    .filter(|packet| packet[1] & 0x1f == 1 && packet[2] == 0)
+                    .collect();
+                assert_eq!(audio.len() % 16, 0, "{frames} frames of {len}");
+                let mut payload = 0;
+                for (index, packet) in audio.iter().enumerate() {
+                    assert_eq!(usize::from(packet[3] & 0x0f), index % 16);
+                    let field = match packet[3] & 0x30 {
+                        0x30 => 1 + usize::from(packet[4]),
+                        _ => 0,
+                    };
+                    assert!(4 + field < PACKET_LEN, "a packet without payload");
+                    let header = if packet[1] & 0x40 != 0 { 14 } else { 0 };
+                    payload += PACKET_LEN - 4 - field;
+                    payload -= header;
+                }
+                assert_eq!(payload, frames as usize * len);
+            }
+        }
     }
 
     #[test]

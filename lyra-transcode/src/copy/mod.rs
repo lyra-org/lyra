@@ -78,6 +78,7 @@ pub(crate) fn copy_hls(
         end.map(|end| end.saturating_sub(start)),
         segments,
         rate,
+        0,
     );
     let extra_data = source.extra_data().map(<[u8]>::to_vec);
     let mp3_frame = if rate >= 32_000 { 1_152 } else { 576 };
@@ -96,7 +97,11 @@ pub(crate) fn copy_hls(
         .map_err(Error::InvalidOutputSpec)?;
     let (mut segmenter, aac_frame) = match track {
         None => (
-            Segmenter::Ts(TsSegmenter::new(mp3_stream_type(rate), rate, files)),
+            Segmenter::Ts(Box::new(TsSegmenter::new(
+                mp3_stream_type(rate),
+                rate,
+                files,
+            ))),
             None,
         ),
         Some(track) => {

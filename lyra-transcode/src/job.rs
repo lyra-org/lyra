@@ -49,6 +49,7 @@ use crate::{
     Result,
     encode::{
         self,
+        EncodedPacket,
         PacketEncoder,
         Settings,
         aac::Aac,
@@ -111,7 +112,9 @@ use crate::{
     resample::{
         Quality,
         Resampler,
+        gcd,
         resampled_frames,
+        start_before,
     },
     sink::ByteSink,
 };
@@ -131,6 +134,7 @@ pub struct Transcode {
     start_ms: Option<u64>,
     end_ms: Option<u64>,
     expected: Box<ExpectedInput>,
+    first_segment: u64,
     output: Output,
 }
 
@@ -143,6 +147,7 @@ impl Transcode {
             start_ms: None,
             end_ms: None,
             expected: Box::new(|_| true),
+            first_segment: 0,
             output,
         }
     }
@@ -171,9 +176,22 @@ impl Transcode {
         self
     }
 
+    /// Writes the segments of an HLS rendition from this one on, which join those before it of
+    /// another encode of the rendition, without encoding much before it. Its init segment is
+    /// the same as theirs. Only for an output that [`Output::starts_within`].
+    pub fn first_segment(mut self, index: u64) -> Self {
+        self.first_segment = index;
+        self
+    }
+
     /// Starts the transcode on a thread of its own, once its output is found valid.
     pub fn start(self) -> Result<TranscodeHandle> {
         self.output.validate()?;
+        if self.first_segment > 0 && !self.output.starts_within() {
+            return Err(Error::InvalidOutputSpec(
+                "this output is encoded from its start".to_string(),
+            ));
+        }
         Ok(TranscodeHandle::start(self))
     }
 }
@@ -203,6 +221,7 @@ pub fn decode_pcm_s16(
         start: 0,
         end: end_ms.map(|ms| frame_at(ms, rate)),
         fill_to: None,
+        within: false,
     };
     let stop = || match deadline {
         Some(deadline) if Instant::now() >= deadline => Err(Error::Timeout),
@@ -477,12 +496,14 @@ fn frame_at(ms: u64, sample_rate: u32) -> u64 {
 }
 
 /// The source's frames a transcode takes: from `start` to before `end`, and silence after the
-/// audio to `fill_to`.
+/// audio to `fill_to`. One of an encode that starts `within` its rendition may start past the
+/// audio.
 #[derive(Clone, Copy)]
 struct Range {
     start: u64,
     end: Option<u64>,
     fill_to: Option<u64>,
+    within: bool,
 }
 
 fn run(transcode: Transcode, abort: &AtomicBool, frames: &AtomicU64) -> Result<()> {
@@ -491,6 +512,7 @@ fn run(transcode: Transcode, abort: &AtomicBool, frames: &AtomicU64) -> Result<(
         start_ms,
         end_ms,
         expected,
+        first_segment,
         output,
     } = transcode;
     let mut source = Source::open_expected(&input, expected)?;
@@ -556,17 +578,92 @@ fn run(transcode: Transcode, abort: &AtomicBool, frames: &AtomicU64) -> Result<(
     }
     .map(|end| end.saturating_sub(start));
     let source_bits = source.bits_per_sample;
+    let entry = match &output.target {
+        Target::Hls(target) if first_segment > 0 => {
+            let settings = Settings::resolve(&output, rate, source.layout().count(), source_bits);
+            let frames = expected.ok_or_else(|| {
+                Error::InvalidOutputSpec("a source of unknown length starts at 0".to_string())
+            })?;
+            Entry::before(first_segment, target, &settings, rate, frames)?
+        }
+        _ => Entry::default(),
+    };
     let range = Range {
-        start,
+        start: start + entry.source_frames,
         end,
         fill_to,
+        within: first_segment > 0,
     };
     decode(&mut source, range, &stop, frames, |layout| {
         let settings = Settings::resolve(&output, rate, layout.count(), source_bits);
         let expected = expected.map(|frames| resampled_frames(frames, rate, settings.sample_rate));
-        let writer = writer(output, &settings, rate, expected, segments)?;
-        Pipeline::new(&settings, Quality::Listening, writer, layout, rate)
+        let writer = writer(output, &settings, rate, expected, segments, entry)?;
+        let mut pipeline = Pipeline::new(&settings, Quality::Listening, writer, layout, rate)?;
+        pipeline.unsettled = entry.unsettled as usize * settings.channels;
+        Ok(pipeline)
     })
+}
+
+/// How much before its first segment an encode that starts within a rendition starts, in ms, for
+/// the source's decoder and its own encoder, which code audio against what came before it, to
+/// settle.
+const SETTLE_MS: u64 = 2_000;
+
+/// Where an encode of an HLS rendition starts, for its segments from one on to be cut, timed
+/// and counted as those of the whole rendition's encode, and to join them.
+#[derive(Debug, Clone, Copy, Default)]
+struct Entry {
+    segment: u64,
+    /// The rendition's packets before the first encoded.
+    packets: u64,
+    /// The source's frames before the first decoded, counted from the rendition's start.
+    source_frames: u64,
+    /// The resampled frames before the first encoded, which the resampler settles in.
+    unsettled: u64,
+}
+
+impl Entry {
+    /// The entry before `segment` of a rendition of `frames` of a source at `source_rate`.
+    fn before(
+        segment: u64,
+        target: &HlsTarget,
+        settings: &Settings,
+        source_rate: u32,
+        frames: u64,
+    ) -> Result<Self> {
+        let rate = settings.sample_rate;
+        let seconds = target.segment_seconds.max(1);
+        let (timeline, timescale) =
+            hls_timeline(target.segment_type, settings, source_rate, seconds * rate)?;
+        let scale = u64::from(timescale / rate);
+        let length = resampled_frames(frames, source_rate, rate) * scale;
+        let period = u64::from(seconds) * u64::from(timescale);
+        let cuts = timeline.cuts(period, length, segment);
+        let cut = cuts
+            .get(segment as usize - 1)
+            .ok_or_else(|| Error::InvalidOutputSpec(format!("no segment {segment}")))?;
+        let settle = (SETTLE_MS * u64::from(timescale) / 1_000).div_ceil(timeline.packet);
+        let mut packets = cut.saturating_sub(settle);
+        if settings.codec == AudioCodec::Mp3 {
+            // The encoder starts a frame free of those before it at the packets nearest each
+            // multiple of the period, counted from its first: whole periods after the
+            // rendition's first, those are the packets segments are cut before.
+            let shared = gcd(period as usize, timeline.packet as usize) as u64;
+            packets -= packets % (period / shared);
+        }
+        let first = packets * timeline.packet / scale;
+        let (source_frames, unsettled) = if rate == source_rate {
+            (first, 0)
+        } else {
+            start_before(first, source_rate, rate)
+        };
+        Ok(Self {
+            segment,
+            packets,
+            source_frames,
+            unsettled,
+        })
+    }
 }
 
 /// Decodes `range` of `source` through the pipeline `pipeline` makes for the source's layout.
@@ -583,6 +680,7 @@ fn decode<'a>(
         start,
         end,
         fill_to,
+        within,
     } = range;
     if start > 0 {
         source.seek(start)?;
@@ -590,8 +688,9 @@ fn decode<'a>(
     let rate = source.sample_rate;
     let mut make = Some(pipeline);
     let mut pipeline: Option<Pipeline> = None;
-    // Whether the source gave any audio, before the range or in it.
+    // Whether the source gave any audio, before the range or in it, and where that ended.
     let mut audio = false;
+    let mut audio_end = 0;
     // The source frame the output continues from.
     let mut next = start;
     let mut samples = Vec::new();
@@ -603,6 +702,7 @@ fn decode<'a>(
         }
         let frames = decoded.samples.len() / channels;
         audio |= frames > 0;
+        audio_end = decoded.position + frames as i64;
         decoded_frames.fetch_add(frames as u64, Ordering::Relaxed);
         let position = decoded.position;
         let past_end = end.filter(|&end| position >= end as i64);
@@ -637,13 +737,20 @@ fn decode<'a>(
         pipeline.push(&samples, decoded.layout)?;
         next = first.max(next) + (to - from) as u64;
     }
-    if !audio {
+    if !audio && !within {
         return Err(no_audio());
     }
+    // The frames missing before the range, whose encode doesn't fill them.
+    let mut missing_before = 0;
     let mut pipeline = match pipeline {
         Some(pipeline) => pipeline,
         // The audio ends before the range starts.
-        None => make.take().expect("a pipeline")(source.layout())?,
+        None => {
+            if within && audio {
+                missing_before = (start as i64 - audio_end).max(0) as u64;
+            }
+            make.take().expect("a pipeline")(source.layout())?
+        }
     };
     let layout = pipeline.from.clone();
     // Packets at the end that failed to decode leave a gap no later audio closes.
@@ -663,7 +770,7 @@ fn decode<'a>(
     }
     if let Some(fill_to) = fill_to {
         let missing = fill_to.saturating_sub(next);
-        if let Err(error) = check_tail(missing, rate) {
+        if let Err(error) = check_tail(missing_before + missing, rate) {
             let _ = pipeline.finish();
             return Err(error);
         }
@@ -687,6 +794,8 @@ struct Pipeline<'a> {
     writer: Box<dyn AudioWriter + 'a>,
     mixed: Vec<f32>,
     resampled: Vec<f32>,
+    /// The resampled samples still to leave out, before the resampler settled.
+    unsettled: usize,
 }
 
 impl<'a> Pipeline<'a> {
@@ -716,6 +825,7 @@ impl<'a> Pipeline<'a> {
             writer,
             mixed: Vec::new(),
             resampled: Vec::new(),
+            unsettled: 0,
         })
     }
 
@@ -730,10 +840,7 @@ impl<'a> Pipeline<'a> {
             Some(resampler) => {
                 self.resampled.clear();
                 resampler.process(&self.mixed, &mut self.resampled)?;
-                if self.resampled.is_empty() {
-                    return Ok(());
-                }
-                self.writer.write(&self.resampled)
+                self.write_resampled()
             }
             None => self.writer.write(&self.mixed),
         }
@@ -762,27 +869,36 @@ impl<'a> Pipeline<'a> {
         if let Some(resampler) = &mut self.resampler {
             self.resampled.clear();
             resampler.finish(&mut self.resampled)?;
-            if !self.resampled.is_empty() {
-                self.writer.write(&self.resampled)?;
-            }
+            self.write_resampled()?;
         }
         self.writer.finish()
+    }
+
+    fn write_resampled(&mut self) -> Result<()> {
+        let left_out = self.unsettled.min(self.resampled.len());
+        self.unsettled -= left_out;
+        match &self.resampled[left_out..] {
+            [] => Ok(()),
+            settled => self.writer.write(settled),
+        }
     }
 }
 
 /// The writer of `output`, of audio as `settings` give it. `expected` is the frames it will
-/// take, and `segments` the HLS segments they make, where known.
+/// take, and `segments` the HLS segments they make, where known, of which it writes those from
+/// `entry` on.
 fn writer(
     output: Output,
     settings: &Settings,
     source_rate: u32,
     expected: Option<u64>,
     segments: Option<u64>,
+    entry: Entry,
 ) -> Result<Box<dyn AudioWriter>> {
     let layout = encode::layout(settings.codec, settings.channels);
     let sink = match output.target {
         Target::Hls(target) => {
-            return hls_writer(target, settings, source_rate, expected, segments);
+            return hls_writer(target, settings, source_rate, expected, segments, entry);
         }
         Target::Bytes(destination) => ByteSink::new(destination, output.streaming),
     };
@@ -897,13 +1013,15 @@ fn mp4_writer(
 
 /// The writer of an HLS rendition of audio as `settings` give it, from a source at
 /// `source_rate`. `expected` is the frames it will take where known, and `segments` the most
-/// segments its playlist lists, of which it writes as many as it has packets to cut them before.
+/// segments its playlist lists, of which it writes as many as it has packets to cut them before,
+/// from `entry` on.
 fn hls_writer(
     target: HlsTarget,
     settings: &Settings,
     source_rate: u32,
     expected: Option<u64>,
     segments: Option<u64>,
+    entry: Entry,
 ) -> Result<Box<dyn AudioWriter>> {
     let rate = settings.sample_rate;
     let period = target.segment_seconds.max(1) * rate;
@@ -914,18 +1032,26 @@ fn hls_writer(
         let period = u64::from(target.segment_seconds.max(1)) * u64::from(timescale);
         timeline.segments(period, length, limit)
     });
-    let files = SegmentFiles::new(target, length, segments, timescale);
-    let (encoder, segmenter) = match (segment_type, settings.codec) {
+    let files = SegmentFiles::new(target, length, segments, timescale, entry.segment);
+    let (encoder, mut segmenter) = match (segment_type, settings.codec) {
         (HlsSegmentType::MpegTs, AudioCodec::Mp3) => (
             Box::new(Mp3::new(settings, false, NonZeroU32::new(period))?) as Box<dyn PacketEncoder>,
-            Segmenter::Ts(TsSegmenter::new(mp3_stream_type(rate), rate, files)),
+            Segmenter::Ts(Box::new(TsSegmenter::new(
+                mp3_stream_type(rate),
+                rate,
+                files,
+            ))),
         ),
         (
             HlsSegmentType::FragmentedMp4,
             codec @ (AudioCodec::Flac | AudioCodec::Alac | AudioCodec::Opus),
         ) => {
             let encoder = match codec {
-                AudioCodec::Flac => Mp4Encoder::Flac(Box::new(Flac::new(settings)?)),
+                AudioCodec::Flac => {
+                    let mut encoder = Flac::new(settings)?;
+                    encoder.skip(entry.packets)?;
+                    Mp4Encoder::Flac(Box::new(encoder))
+                }
                 AudioCodec::Alac => Mp4Encoder::Alac(Box::new(Alac::new(settings)?)),
                 _ => Mp4Encoder::Opus(Box::new(Opus::new(settings, source_rate)?)),
             };
@@ -950,7 +1076,27 @@ fn hls_writer(
         }
         (segment_type, codec) => return Err(no_hls_segments(segment_type, codec)),
     };
+    if entry.packets > 0 {
+        segmenter.skip(entry.packets, &silent_packet(settings, source_rate)?)?;
+    }
     Ok(Box::new(HlsWriter::new(encoder, segmenter)))
+}
+
+/// A packet of silence as an encoder of an HLS rendition of `settings` gives it.
+fn silent_packet(settings: &Settings, source_rate: u32) -> Result<EncodedPacket> {
+    let mut encoder: Box<dyn PacketEncoder> = match settings.codec {
+        AudioCodec::Mp3 => Box::new(Mp3::new(settings, false, None)?),
+        AudioCodec::Flac => Box::new(Flac::new(settings)?),
+        AudioCodec::Alac => Box::new(Alac::new(settings)?),
+        AudioCodec::Opus => Box::new(Opus::new(settings, source_rate)?),
+        _ => Box::new(Aac::new(settings, Framing::Raw, None)?),
+    };
+    let silence = vec![0.0; settings.channels * SILENCE_FRAMES as usize];
+    let mut packets = Vec::new();
+    while packets.is_empty() {
+        encoder.encode(&silence, &mut packets)?;
+    }
+    Ok(packets.swap_remove(0))
 }
 
 fn no_hls_segments(segment_type: HlsSegmentType, codec: AudioCodec) -> Error {
@@ -2229,6 +2375,196 @@ pub(crate) mod tests {
                 assert!(told.whole, "{name}: {told:?}");
                 assert!(!told.next_begun, "{name}: {told:?}");
             }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The segments an encode writes from each one on join those of the whole rendition's encode:
+    /// the same files of a codec coded alike from any start, and of the others the same packets
+    /// at the same times, decoding as close to the source. Little before them is encoded.
+    #[test]
+    fn segments_of_an_encode_started_within_join_the_whole_renditions() {
+        const FMP4: HlsSegmentType = HlsSegmentType::FragmentedMp4;
+        let dir = scratch("started-within");
+        let rate = 44_100;
+        let seconds = 26;
+        let mut noise = 1u32;
+        // Tones that beat, over noise.
+        let samples: Vec<i16> = (0..rate * seconds)
+            .map(|n| {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let t = f64::from(n) / f64::from(rate) * std::f64::consts::TAU;
+                let tones = (t * 440.0).sin() + (t * 442.5).sin() + (t * 3_001.0).sin();
+                (tones * 6_000.0) as i16 + ((noise >> 23) as i16 - 256)
+            })
+            .collect();
+        let input = dir.join("source.wav");
+        wav(&input, rate, &samples);
+
+        let kbps = |output: Output| output.audio_bitrate_kbps(96);
+        type Adjust = fn(Output) -> Output;
+        type Rendition = (&'static str, HlsSegmentType, AudioCodec, bool, Adjust);
+        let renditions: [Rendition; 8] = [
+            ("flac", FMP4, AudioCodec::Flac, true, |output| output),
+            ("flac-48", FMP4, AudioCodec::Flac, true, |output| {
+                output.sample_rate_hz(48_000)
+            }),
+            ("alac", FMP4, AudioCodec::Alac, false, |output| output),
+            ("aac", FMP4, AudioCodec::Aac, false, kbps),
+            ("aac-32", FMP4, AudioCodec::Aac, false, |output| {
+                output.audio_bitrate_kbps(96).sample_rate_hz(32_000)
+            }),
+            ("opus", FMP4, AudioCodec::Opus, false, kbps),
+            (
+                "mp3-48",
+                HlsSegmentType::MpegTs,
+                AudioCodec::Mp3,
+                true,
+                |output| output.audio_bitrate_kbps(96).sample_rate_hz(48_000),
+            ),
+            (
+                "mp3-vbr",
+                HlsSegmentType::MpegTs,
+                AudioCodec::Mp3,
+                false,
+                |output| output.audio_quality(50),
+            ),
+        ];
+        let run = |name: &str, segment_type, codec, adjust: Adjust, first: u64| {
+            let out = dir.join(format!("{name}-{first}"));
+            std::fs::create_dir_all(&out).expect("HLS directory");
+            let output = adjust(Output::hls(&out, segment_type, 6).codec(codec));
+            let handle = Transcode::new(&input, output)
+                .first_segment(first)
+                .start()
+                .expect("the transcode starts");
+            let shared = Arc::clone(&handle.shared);
+            handle.wait().expect("the transcode succeeds");
+            (out, shared.frames.load(Ordering::Relaxed))
+        };
+        let check = &|(name, segment_type, codec, same_bytes, adjust): Rendition| {
+            let read = |dir: &Path, index: usize| {
+                std::fs::read(dir.join(segment_type.segment_name(index as u64))).expect("segment")
+            };
+            let (whole, _) = run(name, segment_type, codec, adjust, 0);
+            let count = segments(&whole).len();
+            assert_eq!(count, 5, "{name}");
+            let init = |dir: &Path| {
+                (segment_type.init_segment())
+                    .map(|init| std::fs::read(dir.join(init)).expect("init segment"))
+                    .unwrap_or_default()
+            };
+            let mut linear = init(&whole);
+            let mut joined = linear.clone();
+            linear.extend((0..count).flat_map(|index| read(&whole, index)));
+            joined.extend(read(&whole, 0));
+            for first in 1..count {
+                let (within, decoded) = run(name, segment_type, codec, adjust, first as u64);
+                let case = format!("{name} from segment {first}");
+                assert_eq!(segments(&within), segments(&whole)[first..], "{case}");
+                assert_eq!(init(&within), init(&whole), "{case}");
+                if codec != AudioCodec::Mp3 {
+                    let left = u64::from(rate) * (u64::from(seconds) - 6 * first as u64);
+                    let most = left + u64::from(rate) * 3;
+                    assert!(
+                        decoded < most,
+                        "{case}: {decoded} frames decoded for {left}"
+                    );
+                }
+                for index in first..count {
+                    if same_bytes {
+                        assert!(
+                            read(&within, index) == read(&whole, index),
+                            "{case}: {index}"
+                        );
+                    } else if segment_type == FMP4 {
+                        assert_eq!(
+                            decode_time(&read(&within, index)),
+                            decode_time(&read(&whole, index)),
+                            "{case}: {index}"
+                        );
+                    }
+                }
+                joined.extend(read(&within, first));
+            }
+
+            let decode = |kind: &str, bytes: &[u8]| {
+                let path = dir.join(format!("{name}-{kind}.mp4"));
+                std::fs::write(&path, bytes).expect("joined segments");
+                decode_pcm_s16(&path, None, rate, 1, None)
+            };
+            if segment_type != FMP4 {
+                return;
+            }
+            let linear = decode("linear", &linear).expect("the whole rendition decodes");
+            let joined = decode("joined", &joined).expect("the joined segments decode");
+            assert_eq!(joined.len(), linear.len(), "{name}");
+            if codec == AudioCodec::Alac {
+                assert!(joined == linear, "{name}");
+            }
+            // The most the audio by each join is off the source, and off a neighbour of it.
+            for join in 1..count {
+                let at = join * 6 * rate as usize;
+                let worst = |decoded: &[i16]| {
+                    let off: Vec<i32> = (at - 4_410..at + 8_820)
+                        .map(|n| i32::from(decoded[n]) - i32::from(samples[n]))
+                        .collect();
+                    let step = off.windows(2).map(|pair| (pair[1] - pair[0]).abs()).max();
+                    (off.iter().map(|off| off.abs()).max(), step)
+                };
+                let ((off, step), (whole_off, whole_step)) = (worst(&joined), worst(&linear));
+                let bound = |most: Option<i32>| most.map(|most| most * 3 / 2 + 8);
+                assert!(
+                    off <= bound(whole_off),
+                    "{name} {join}: {off:?} {whole_off:?}"
+                );
+                assert!(
+                    step <= bound(whole_step),
+                    "{name} {join}: {step:?} {whole_step:?}"
+                );
+            }
+        };
+        std::thread::scope(|scope| {
+            for rendition in renditions {
+                scope.spawn(move || check(rendition));
+            }
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn outputs_that_do_not_start_within_are_refused_a_first_segment() {
+        let hls = |codec| Output::hls("a", HlsSegmentType::FragmentedMp4, 6).codec(codec);
+        for output in [
+            hls(AudioCodec::HeAac),
+            hls(AudioCodec::Copy),
+            Output::stream(Vec::new()).codec(AudioCodec::Flac),
+        ] {
+            assert!(!output.starts_within());
+            let refused = Transcode::new("a", output).first_segment(1).start();
+            assert!(matches!(refused, Err(Error::InvalidOutputSpec(_))));
+        }
+    }
+
+    /// An encode started past the audio's end fills its segments as the whole's encode does, and
+    /// fails where that does, for more missing than silence fills.
+    #[test]
+    fn an_encode_started_past_the_audio_counts_what_is_missing_from_its_end() {
+        let dir = scratch("started-past");
+        let rate = 8_000;
+        wav(&dir.join("tone.wav"), rate, &tone(rate, 7 * rate as usize));
+        for (end_ms, filled) in [(60_000, true), (72_000, false)] {
+            let out = dir.join(end_ms.to_string());
+            std::fs::create_dir_all(&out).expect("HLS directory");
+            let output =
+                Output::hls(&out, HlsSegmentType::FragmentedMp4, 6).codec(AudioCodec::Flac);
+            let outcome = Transcode::new(dir.join("tone.wav"), output)
+                .end_ms(Some(end_ms))
+                .first_segment(9)
+                .start()
+                .expect("the transcode starts")
+                .wait();
+            assert_eq!(outcome.is_ok(), filled, "{end_ms}: {outcome:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }

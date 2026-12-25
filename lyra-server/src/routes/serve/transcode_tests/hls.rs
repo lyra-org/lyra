@@ -1731,11 +1731,12 @@ async fn an_abandoned_transcode_pauses_until_its_listener_is_back() -> anyhow::R
         assert_eq!(uris.len(), 60);
         fetch_segment(uris[0]).await?;
         let (_, mut progress) = session_job(uris[0]).await?;
-        let paused = *tokio::time::timeout(
+        let paused = tokio::time::timeout(
             Duration::from_secs(60),
             progress.wait_for(|progress| progress.paused || progress.state != EncodeState::Running),
         )
-        .await??;
+        .await??
+        .clone();
         assert_eq!(paused.state, EncodeState::Running);
         assert!(paused.ready.contains(HlsFile::Segment(50)));
         assert!(!paused.ready.contains(HlsFile::Segment(51)));
@@ -1748,8 +1749,102 @@ async fn an_abandoned_transcode_pauses_until_its_listener_is_back() -> anyhow::R
             "the paused transcode holds a permit"
         );
 
-        fetch_segment(uris[59]).await?;
+        // Within what the transcode reaches soon, which goes on to the end.
+        fetch_segment(uris[53]).await?;
         assert_eq!(ended_job(uris[0]).await?.1, EncodeState::Finished);
+        anyhow::Ok(())
+    }
+    .await;
+    reset_hls_state_for_test().await;
+    checked
+}
+
+/// A seek far ahead starts a transcode there, whose segments join those of the first: the same,
+/// of a lossless codec, as one transcode of the whole makes. Those between are completed only
+/// once asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_is_transcoded_from_where_it_goes() -> anyhow::Result<()> {
+    use lyra_transcode::HlsFile;
+
+    let dir = tempfile::tempdir()?;
+    // 200 segments, of which the first request lets 51 be encoded.
+    write_long_wav(&dir.path().join("long.wav"), 1_200)?;
+    let library = Library::of_file(dir.path(), "long", "long.wav", 1_200_000).await?;
+    let checked = async {
+        let playlist = library
+            .playlist_of(library.id_of("long"), in_codec("flac"))
+            .await?;
+        let uris: Vec<&str> = playlist
+            .lines()
+            .filter(|line| line.starts_with("/api/stream/hls/"))
+            .collect();
+        assert_eq!(uris.len(), 200);
+        let init = playlist
+            .lines()
+            .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
+            .expect("an init segment")
+            .trim_end_matches('"');
+        let first_init = fetch_segment(init).await?.body;
+        let (_, progress) = session_job(uris[0]).await?;
+        let ready = |index: u64| progress.borrow().ready.contains(HlsFile::Segment(index));
+
+        let mut fetched = std::collections::BTreeMap::new();
+        for index in [180, 199, 120, 121, 0, 119] {
+            let body = fetch_segment(uris[index]).await?.body;
+            fetched.insert(index, body);
+        }
+        for index in [60, 90, 110] {
+            assert!(!ready(index), "segment {index} was completed unasked");
+        }
+        assert_eq!(fetch_segment(init).await?.body, first_init);
+
+        let whole = tempfile::tempdir()?;
+        let output = lyra_transcode::Output::hls(
+            whole.path(),
+            lyra_transcode::HlsSegmentType::FragmentedMp4,
+            6,
+        )
+        .codec(lyra_transcode::AudioCodec::Flac);
+        lyra_transcode::Transcode::new(dir.path().join("long.wav"), output)
+            .end_ms(Some(1_200_000))
+            .start()?
+            .wait()?;
+        for (index, body) in &fetched {
+            let linear = std::fs::read(whole.path().join(format!("segment-{index:05}.m4s")))?;
+            assert!(*body == linear, "segment {index} is not the linear one");
+        }
+
+        // Asked for all, the job ends once the last gap is closed.
+        for uri in &uris {
+            fetch_segment(uri).await?;
+        }
+        assert_eq!(ended_job(uris[0]).await?.1, EncodeState::Finished);
+        anyhow::Ok(())
+    }
+    .await;
+    reset_hls_state_for_test().await;
+    checked
+}
+
+/// A codec whose encoder can't start within a rendition is encoded from its start to a seek.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_in_he_aac_is_transcoded_to_from_the_start() -> anyhow::Result<()> {
+    use lyra_transcode::HlsFile;
+
+    let dir = tempfile::tempdir()?;
+    write_long_wav(&dir.path().join("long.wav"), 60)?;
+    let library = Library::of_file(dir.path(), "long", "long.wav", 60_000).await?;
+    let checked = async {
+        let playlist = library
+            .playlist_of(library.id_of("long"), in_codec("he_aac"))
+            .await?;
+        let last = playlist
+            .lines()
+            .rfind(|line| line.starts_with("/api/stream/hls/"))
+            .expect("a segment");
+        fetch_segment(last).await?;
+        let (_, progress) = session_job(last).await?;
+        assert!((0..10).all(|index| progress.borrow().ready.contains(HlsFile::Segment(index))));
         anyhow::Ok(())
     }
     .await;
@@ -1899,6 +1994,35 @@ async fn a_transcode_never_goes_on_with_a_file_put_in_place_of_its_own() -> anyh
         let (again, _) = paused_rendition(&library, 0).await?;
         assert_ne!(session_job(&again).await?.0, session_job(&first).await?.0);
         fetch_segment(&again.replace("segment-00000", "segment-00054")).await?;
+        anyhow::Ok(())
+    }
+    .await;
+    reset_hls_state_for_test().await;
+    checked
+}
+
+/// A seek after the track's file was replaced isn't answered from the new file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_never_reads_a_file_put_in_place_of_the_tracks() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("long.wav");
+    // 100 segments, of which the first request lets 51 be encoded.
+    write_long_wav(&path, 600)?;
+    let library = Library::of_file(dir.path(), "long", "long.wav", 600_000).await?;
+    let checked = async {
+        let playlist = library
+            .playlist_of(library.id_of("long"), in_codec("flac"))
+            .await?;
+        let uris: Vec<&str> = (playlist.lines())
+            .filter(|line| line.starts_with("/api/stream/hls/"))
+            .collect();
+        fetch_segment(uris[0]).await?;
+        let retagged = dir.path().join("retagged.wav");
+        std::fs::copy(&path, &retagged)?;
+        std::fs::rename(&retagged, &path)?;
+
+        assert_eq!(get_segment(uris[99]).await?.0, StatusCode::GONE);
+        fetch_segment(uris[0]).await?;
         anyhow::Ok(())
     }
     .await;

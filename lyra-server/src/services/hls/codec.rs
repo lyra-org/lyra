@@ -76,6 +76,16 @@ impl HlsCodecProfile {
         !(self.is_copy && self.codec == AudioCodec::Mp3)
     }
 
+    /// About how many segments an encode completes in the time another takes to start at one of
+    /// the rendition's. MP3's encoder, at the 44.1 kHz most sources have, starts only every 16
+    /// segments, and encodes from there.
+    pub(crate) fn segments_to_start(&self) -> u64 {
+        match self.codec {
+            AudioCodec::Mp3 => 16,
+            _ => 3,
+        }
+    }
+
     pub(crate) fn from_requested(codec: Option<AudioCodec>) -> Result<Self, HlsError> {
         match codec.unwrap_or(AudioCodec::Aac) {
             // The init segment's edit leaves out the encoder's delay, or a copied source's.

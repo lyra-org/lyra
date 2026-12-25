@@ -83,8 +83,7 @@ impl Resampler {
                 // frames, so that its delay is whole frames at both rates. The reflection at
                 // each end spans one FFT, as the filter does.
                 let (from, to) = (from_hz as usize, to_hz as usize);
-                let span = from / gcd(from, to);
-                let fft_frames = CHUNK_FRAMES.div_ceil(2 * span) * 2 * span;
+                let fft_frames = fft_frames(from, to);
                 let inner = Fft::<f32>::new_custom(
                     from,
                     to,
@@ -252,7 +251,25 @@ fn reflection(frames: &[f32], channels: usize, edge: usize, end: End) -> Vec<f32
     out
 }
 
-fn gcd(mut a: usize, mut b: usize) -> usize {
+/// The input frames of each FFT at [`Quality::Listening`].
+fn fft_frames(from: usize, to: usize) -> usize {
+    let span = from / gcd(from, to);
+    CHUNK_FRAMES.div_ceil(2 * span) * 2 * span
+}
+
+/// Where to start the input of a [`Resampler`] at [`Quality::Listening`] for its output from
+/// frame `output` on to be that of the whole input: a frame of the input, and how many frames
+/// of the output from there to leave out. The FFTs start where the whole input's do, and the
+/// one the output starts in follows another of the audio, not of its reflection.
+pub(crate) fn start_before(output: u64, from_hz: u32, to_hz: u32) -> (u64, u64) {
+    let (from, to) = (from_hz as usize, to_hz as usize);
+    let frames_in = fft_frames(from, to);
+    let (frames_in, frames_out) = (frames_in as u64, (frames_in * to / from) as u64);
+    let ffts = (output / frames_out).saturating_sub(2);
+    (ffts * frames_in, output - ffts * frames_out)
+}
+
+pub(crate) fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
         (a, b) = (b, a % b);
     }

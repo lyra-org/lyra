@@ -361,30 +361,37 @@ async fn get_hls_segment(
         if !progress.borrow().ready.contains(segment) {
             SEGMENT_WAITS.send_modify(|waits| *waits += 1);
         }
-        let reached = tokio::select! {
+        let (ready, state, source_changed) = tokio::select! {
             reached = progress.wait_for(|progress| {
                 progress.ready.contains(segment) || progress.state != EncodeState::Running
-            }) => *reached.map_err(|_| session_gone())?,
+            }) => {
+                let reached = reached.map_err(|_| session_gone())?;
+                (
+                    reached.ready.contains(segment),
+                    reached.state,
+                    reached.source_changed,
+                )
+            }
             () = shutdown.cancelled() => {
                 return Err(AppError::service_unavailable("server is shutting down"));
             }
         };
         // A job being torn down serves nothing, whatever it had ready: its files are going away.
         // The session waits on the job that replaced it, if one did.
-        if reached.state == EncodeState::TornDown {
+        if state == EncodeState::TornDown {
             match session_job_dir(&session_id).await {
                 Some(dir) if dir != segment_dir => continue,
                 _ => return Err(session_gone()),
             }
         }
-        if !reached.ready.contains(segment) {
+        if !ready {
             // The job may have been replaced, or the session ended, since the wait saw it end.
             match session_job_dir(&session_id).await {
                 None => return Err(session_gone()),
                 Some(dir) if dir != segment_dir => continue,
                 Some(_) => {}
             }
-            if reached.source_changed {
+            if source_changed {
                 return Err(AppError::gone(
                     "the track's file changed during playback; request its playlist again",
                 ));
@@ -393,7 +400,7 @@ async fn get_hls_segment(
                 track_public_id = %job_key.track_public_id(),
                 %session_id,
                 segment = segment_name,
-                state = ?reached.state,
+                state = ?state,
                 segment_wait_ms = wait_started.elapsed().as_millis() as u64,
                 playlist_segment_count,
                 "HLS transcode stopped without generating a listed segment"
@@ -467,7 +474,7 @@ fn hls_playlist_docs(op: TransformOperation) -> TransformOperation {
 #[cfg(feature = "docgen")]
 fn hls_segment_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Get HLS segment").description(
-        "Serves a public HLS segment generated from `/api/stream/{track_id}/hls.m3u8`: the init segment or a media segment its playlist lists. The transcode pauses about five minutes past the furthest segment requested, and goes on as later ones are. A segment the transcode has yet to complete is answered once it does, however far ahead of the transcode it is, or with 503 if the server begins shutting down first. Any other name is not found, as is every segment once the session or its transcode has been cleaned up. A listed segment the transcode stopped without completing fails with 500: one it finished without, or one past where it failed, as a transcode that completes no segment for 15 seconds, or nothing for 30 seconds as it starts, does. It fails with 410 where the track's file changed after the playlist was made and the transcode had to open it again; a new playlist is of the new file. The next playlist request for the track replaces a failed transcode with a new one, which the earlier sessions on it then use too.",
+        "Serves a public HLS segment generated from `/api/stream/{track_id}/hls.m3u8`: the init segment or a media segment its playlist lists. The transcode pauses about five minutes past the furthest segment requested, and goes on as later ones are. A segment it has yet to complete is answered once it does: one it wouldn't reach soon, as after a seek, is transcoded next, and the transcode goes on from there, except in `he_aac` or a copy, which run up to it. The answer is 503 if the server begins shutting down first. Any other name is not found, as is every segment once the session or its transcode has been cleaned up. A listed segment the transcode stopped without completing fails with 500: one it finished without, or one past where it failed, as a transcode that completes no segment for 15 seconds, or nothing for 30 seconds as it starts, does. It fails with 410 where the track's file changed after the playlist was made and the transcode had to open it again, as after a seek; a new playlist is of the new file. The next playlist request for the track replaces a failed transcode with a new one, which the earlier sessions on it then use too.",
     )
 }
 

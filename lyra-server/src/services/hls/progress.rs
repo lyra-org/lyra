@@ -3,30 +3,37 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
+use std::collections::HashSet;
+
 use lyra_transcode::HlsFile;
 use tokio::time::Instant;
 
-/// The files of a job its encode has completed. An encode completes them in order, so the
-/// media segments are a prefix of the playlist's.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The files of a job completed, by whichever of its encodes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ReadySegments {
     init: bool,
-    media: u64,
+    media: HashSet<u64>,
 }
 
 impl ReadySegments {
     pub(crate) fn contains(&self, file: HlsFile) -> bool {
         match file {
             HlsFile::Init => self.init,
-            HlsFile::Segment(index) => index < self.media,
+            HlsFile::Segment(index) => self.media.contains(&index),
         }
     }
 
-    /// Marks `file` complete, and with a media segment every segment before it.
+    /// Whether every segment of a playlist of `segments` is.
+    pub(crate) fn contains_all(&self, segments: u64) -> bool {
+        self.media.len() as u64 >= segments
+    }
+
     pub(crate) fn mark_ready(&mut self, file: HlsFile) {
         match file {
             HlsFile::Init => self.init = true,
-            HlsFile::Segment(index) => self.media = self.media.max(index + 1),
+            HlsFile::Segment(index) => {
+                self.media.insert(index);
+            }
         }
     }
 }
@@ -43,7 +50,7 @@ pub(crate) enum EncodeState {
 }
 
 /// What a job's encodes, one at a time, have done so far, which segment requests wait on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HlsProgress {
     pub(crate) ready: ReadySegments,
     pub(crate) state: EncodeState,
@@ -74,9 +81,9 @@ impl HlsProgress {
             return false;
         }
         self.last_active_at = Some(now);
-        let before = self.ready;
+        let news = !self.ready.contains(file);
         self.ready.mark_ready(file);
-        self.ready != before
+        news
     }
 
     pub(crate) fn pause(&mut self) {
@@ -100,20 +107,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn marking_a_segment_ready_covers_the_segments_before_it() {
+    fn files_are_ready_one_by_one() {
         let mut ready = ReadySegments::default();
-        assert!(!ready.contains(HlsFile::Segment(0)));
-
         ready.mark_ready(HlsFile::Segment(2));
-        assert!(ready.contains(HlsFile::Segment(0)));
         assert!(ready.contains(HlsFile::Segment(2)));
-        assert!(!ready.contains(HlsFile::Segment(3)));
+        assert!(!ready.contains(HlsFile::Segment(1)));
         assert!(!ready.contains(HlsFile::Init));
 
-        ready.mark_ready(HlsFile::Segment(1));
-        assert!(!ready.contains(HlsFile::Segment(3)));
         ready.mark_ready(HlsFile::Init);
         assert!(ready.contains(HlsFile::Init));
+        ready.mark_ready(HlsFile::Segment(0));
+        assert!(!ready.contains_all(3));
+        ready.mark_ready(HlsFile::Segment(1));
+        assert!(ready.contains_all(3));
     }
 
     #[test]

@@ -128,6 +128,23 @@ impl Flac {
         })
     }
 
+    /// Numbers the frames as those after `blocks` others, by coding as many of a sample each.
+    pub(crate) fn skip(&mut self, blocks: u64) -> Result<()> {
+        let silence = vec![0; self.channels];
+        for _ in 0..blocks {
+            self.writer
+                .write(
+                    self.info.sample_rate,
+                    self.info.channels,
+                    self.bits,
+                    &silence,
+                )
+                .map_err(|error| Error::Encode(format!("FLAC: {error}")))?;
+            self.frame.take();
+        }
+        Ok(())
+    }
+
     /// The STREAMINFO of the frames so far: before the first, of an unknown length, frame
     /// sizes and checksum.
     pub(crate) fn stream_info(&self) -> StreamInfoBlock {

@@ -508,24 +508,29 @@ async fn create_hls_job(
         .map_err(anyhow::Error::from)?;
 
     let progress = watch::Sender::new(HlsProgress::running());
-    let demand = Demand::new(session.caller.clone());
+    let starts_within = build_hls_output(&job_dir, job_key.output).starts_within();
+    let demand = Demand::new(
+        session.caller.clone(),
+        starts_within.then(|| job_key.profile().segments_to_start()),
+    );
     let segments = session.playlist_segment_count;
     let start: Box<StartEncode> = Box::new({
         let (demand, progress, job_dir) = (demand.clone(), progress.clone(), job_dir.clone());
         let (input_path, job_key) = (input_path.to_string(), job_key.clone());
-        move |permit| {
+        move |first, permit| {
             let aborted = CancellationToken::new();
             let pace = Pace::new(&demand, permit, progress.clone(), aborted.clone(), segments);
             let output = build_hls_output(&job_dir, job_key.output)
                 .on_hls_file(move |file| pace.completed(file));
             let transcode = transcode_of_source(&input_path, output, &job_key.source, &progress)
                 .start_ms(job_key.start_ms)
-                .end_ms(job_key.end_ms);
+                .end_ms(job_key.end_ms)
+                .first_segment(first);
             let handle = transcode.start().map_err(|err| err.to_string())?;
             Ok(HlsEncode::transcode(handle, aborted))
         }
     });
-    let encode = match start(permit) {
+    let encode = match start(0, permit) {
         Ok(encode) => encode,
         Err(err) => {
             cleanup_hls_dir(&job_dir).await;
@@ -535,6 +540,7 @@ async fn create_hls_job(
 
     let restarts = Restarts {
         demand: demand.clone(),
+        segments,
         start,
     };
     let stop = CancellationToken::new();
@@ -888,7 +894,7 @@ pub(crate) mod test_helpers {
         HlsJob {
             dir_path,
             progress: watch::Sender::new(HlsProgress::running()),
-            demand: Demand::new(test_caller()),
+            demand: Demand::new(test_caller(), None),
             stop: CancellationToken::new(),
             driver: None,
             session_ids: HashSet::new(),
