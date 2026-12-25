@@ -27,12 +27,13 @@ COPY --parents Cargo.toml Cargo.lock rust-toolchain.toml clippy.toml repository.
 FROM toolchain AS clippy
 
 # /build is kept between builds, so Cargo rebuilds only what changed. Cargo goes by modification
-# times, so rsync compares contents and gives only the changed files a new one.
+# times, so rsync compares contents and gives only the changed files a new one. Clippy runs none of
+# the dependencies' code but their build scripts and macros, so it compiles them unoptimised.
 RUN --mount=type=bind,from=source,target=/source \
     --mount=type=cache,id=lyra-clippy,target=/build,sharing=locked \
     rsync --recursive --links --checksum --delete --exclude=/target /source/ ./ \
-    && cargo clippy --locked --workspace --all-targets -- -D warnings \
-    && cargo clippy --locked -p lyra-server -- -D warnings
+    && cargo clippy --locked --config 'profile.dev.package."*".opt-level=0' --workspace --all-targets -- -D warnings \
+    && cargo clippy --locked --config 'profile.dev.package."*".opt-level=0' -p lyra-server -- -D warnings
 
 FROM toolchain AS builder
 
