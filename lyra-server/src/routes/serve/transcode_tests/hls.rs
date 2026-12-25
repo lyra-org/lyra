@@ -98,6 +98,16 @@ async fn session_job(
     Ok((dir, progress.subscribe()))
 }
 
+/// What the requests for the job behind the session `uri` is a segment of ask through.
+async fn session_demand(uri: &str) -> anyhow::Result<crate::services::hls::pace::Demand> {
+    let sessions = HLS_SESSIONS.read().await;
+    let session =
+        (sessions.get(session_id(uri)?)).ok_or_else(|| anyhow::anyhow!("{uri}: no session"))?;
+    let jobs = HLS_JOBS.read().await;
+    let job = (jobs.get(&session.job_key)).ok_or_else(|| anyhow::anyhow!("{uri}: no job"))?;
+    Ok(job.demand.clone())
+}
+
 /// The directory of the job behind the session `uri` is a segment of, once its transcode has
 /// ended, and how it ended.
 async fn ended_job(uri: &str) -> anyhow::Result<(PathBuf, EncodeState)> {
@@ -1671,6 +1681,82 @@ async fn a_segment_ahead_of_the_transcode_is_served_once_reached() -> anyhow::Re
     checked
 }
 
+/// `seconds` of quiet noise at 8 kHz, as a mono WAV file.
+fn write_long_wav(path: &Path, seconds: u32) -> std::io::Result<()> {
+    const RATE: u32 = 8_000;
+    let mut noise = 1_u32;
+    let data = (0..RATE * seconds)
+        .flat_map(|_| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((noise >> 26) as i16).to_le_bytes()
+        })
+        .collect::<Vec<_>>();
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + data.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    for field in [1_u16, 1] {
+        wav.extend(field.to_le_bytes());
+    }
+    wav.extend(RATE.to_le_bytes());
+    wav.extend((RATE * 2).to_le_bytes());
+    for field in [2_u16, 16] {
+        wav.extend(field.to_le_bytes());
+    }
+    wav.extend(b"data");
+    wav.extend((data.len() as u32).to_le_bytes());
+    wav.extend(data);
+    std::fs::write(path, wav)
+}
+
+/// The transcode of a listener who left after the first segment stops a bounded way ahead,
+/// letting its permit go, and goes on to the end once the listener is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_transcode_pauses_until_its_listener_is_back() -> anyhow::Result<()> {
+    use crate::services::transcoding::capacity::try_acquire_for;
+    use lyra_transcode::HlsFile;
+
+    let dir = tempfile::tempdir()?;
+    // 60 segments, of which the first request lets 51 be encoded.
+    write_long_wav(&dir.path().join("long.wav"), 360)?;
+    let library = Library::of_file(dir.path(), "long", "long.wav", 360_000).await?;
+    let checked = async {
+        let playlist = library
+            .playlist_of(library.id_of("long"), in_codec("flac"))
+            .await?;
+        let uris: Vec<&str> = playlist
+            .lines()
+            .filter(|line| line.starts_with("/api/stream/hls/"))
+            .collect();
+        assert_eq!(uris.len(), 60);
+        fetch_segment(uris[0]).await?;
+        let (_, mut progress) = session_job(uris[0]).await?;
+        let paused = *tokio::time::timeout(
+            Duration::from_secs(60),
+            progress.wait_for(|progress| progress.paused || progress.state != EncodeState::Running),
+        )
+        .await??;
+        assert_eq!(paused.state, EncodeState::Running);
+        assert!(paused.ready.contains(HlsFile::Segment(50)));
+        assert!(!paused.ready.contains(HlsFile::Segment(51)));
+        let permits = (0..STATE.config().transcoding.max_concurrent)
+            .map_while(|user| try_acquire_for(&Caller::User(format!("holder-{user}"))).ok())
+            .count();
+        assert_eq!(
+            permits,
+            STATE.config().transcoding.max_concurrent as usize,
+            "the paused transcode holds a permit"
+        );
+
+        fetch_segment(uris[59]).await?;
+        assert_eq!(ended_job(uris[0]).await?.1, EncodeState::Finished);
+        anyhow::Ok(())
+    }
+    .await;
+    reset_hls_state_for_test().await;
+    checked
+}
+
 /// A client fetches the init segment as soon as it has the playlist, which may be before the
 /// transcode has written it, and gets it whole.
 #[tokio::test(flavor = "multi_thread")]
@@ -1689,6 +1775,130 @@ async fn an_init_segment_is_served_only_once_written() -> anyhow::Result<()> {
             "the init segment holds {} bytes and no moov",
             init.body.len()
         );
+        anyhow::Ok(())
+    }
+    .await;
+    reset_hls_state_for_test().await;
+    checked
+}
+
+/// The files this process has open at `path`.
+#[cfg(target_os = "linux")]
+fn open_at(path: &Path) -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("the open files")
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|target| target == path)
+        .count()
+}
+
+/// The path of the first segment of a rendition of `library`'s only track from `start_ms` on,
+/// and the job's progress once its transcode has paused.
+#[cfg(target_os = "linux")]
+async fn paused_rendition(
+    library: &Library,
+    start_ms: u64,
+) -> anyhow::Result<(String, tokio::sync::watch::Receiver<HlsProgress>)> {
+    let options = HlsPlaylistOptions {
+        start_offset_ms: Some(start_ms),
+        ..in_codec("flac")
+    };
+    let playlist = library.playlist_of(library.id_of("long"), options).await?;
+    let first = (playlist.lines())
+        .find(|line| line.starts_with("/api/stream/hls/"))
+        .expect("a segment")
+        .to_string();
+    fetch_segment(&first).await?;
+    let (_, mut progress) = session_job(&first).await?;
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        progress.wait_for(|progress| progress.paused),
+    )
+    .await??;
+    Ok((first, progress))
+}
+
+/// Playing one long track after another leaves only so many transcodes alive, and a listener
+/// back at one that was retired gets the rest of it, as one transcode of the whole makes it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn paused_transcodes_are_bounded_and_go_on_once_retired() -> anyhow::Result<()> {
+    use futures::{
+        StreamExt,
+        TryStreamExt,
+    };
+
+    use crate::services::hls::pace::MAX_PAUSED;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().canonicalize()?.join("long.wav");
+    write_long_wav(&path, 330)?;
+    let library = Library::of_file(dir.path(), "long", "long.wav", 330_000).await?;
+    let checked = async {
+        let (first, _) = paused_rendition(&library, 0).await?;
+        assert_eq!(open_at(&path), 1);
+        futures::stream::iter(1..=MAX_PAUSED as u64 + 3)
+            .map(|start_ms| paused_rendition(&library, start_ms))
+            .buffer_unordered(4)
+            .try_collect::<Vec<_>>()
+            .await?;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while open_at(&path) > MAX_PAUSED {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("{} transcodes are alive", open_at(&path)))?;
+        assert_eq!(open_at(&path), MAX_PAUSED);
+
+        let last = first.replace("segment-00000", "segment-00054");
+        let served = fetch_segment(&last).await?.body;
+        let whole = tempfile::tempdir()?;
+        let output = lyra_transcode::Output::hls(
+            whole.path(),
+            lyra_transcode::HlsSegmentType::FragmentedMp4,
+            6,
+        )
+        .codec(lyra_transcode::AudioCodec::Flac);
+        lyra_transcode::Transcode::new(&path, output)
+            .end_ms(Some(330_000))
+            .start()?
+            .wait()?;
+        let linear = std::fs::read(whole.path().join("segment-00054.m4s"))?;
+        assert!(served == linear, "the segment is not the linear one");
+        anyhow::Ok(())
+    }
+    .await;
+    reset_hls_state_for_test().await;
+    checked
+}
+
+/// A track's file replaced during playback, as a tag editor does, is never joined to what was
+/// transcoded of the one before it: what was is still served, the rest is gone, and a new
+/// playlist is of the new file.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transcode_never_goes_on_with_a_file_put_in_place_of_its_own() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("long.wav");
+    write_long_wav(&path, 330)?;
+    let library = Library::of_file(dir.path(), "long", "long.wav", 330_000).await?;
+    let checked = async {
+        let (first, _) = paused_rendition(&library, 0).await?;
+        let before = fetch_segment(&first).await?.body;
+        let retagged = dir.path().join("retagged.wav");
+        std::fs::copy(&path, &retagged)?;
+        std::fs::rename(&retagged, &path)?;
+
+        // The file is opened again only by another transcode.
+        session_demand(&first).await?.retire();
+        let last = first.replace("segment-00000", "segment-00054");
+        assert_eq!(get_segment(&last).await?.0, StatusCode::GONE);
+        assert!(fetch_segment(&first).await?.body == before);
+
+        let (again, _) = paused_rendition(&library, 0).await?;
+        assert_ne!(session_job(&again).await?.0, session_job(&first).await?.0);
+        fetch_segment(&again.replace("segment-00000", "segment-00054")).await?;
         anyhow::Ok(())
     }
     .await;

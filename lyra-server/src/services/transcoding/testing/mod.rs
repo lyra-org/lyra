@@ -147,16 +147,12 @@ pub(crate) fn feed_next_encode(source: &Path, input: &GatedInput) {
         .push((source, input.path()));
 }
 
-/// What an encode of `input_path` reads: the input fed in place of it, once, or the file.
-pub(crate) fn fed_input(input_path: String) -> String {
-    let Ok(source) = std::fs::canonicalize(&input_path) else {
-        return input_path;
-    };
+/// The input fed in place of the file at `input_path`, given to one encode.
+pub(crate) fn take_fed_input(input_path: &str) -> Option<String> {
+    let source = std::fs::canonicalize(input_path).ok()?;
     let mut fed = FED_INPUTS.lock().expect("fed inputs poisoned");
-    match fed.iter().position(|(fed_source, _)| *fed_source == source) {
-        Some(at) => fed.remove(at).1,
-        None => input_path,
-    }
+    let at = (fed.iter()).position(|(fed_source, _)| *fed_source == source)?;
+    Some(fed.remove(at).1)
 }
 
 /// What an input holds, as `generate.py` synthesizes it.

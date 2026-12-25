@@ -64,14 +64,26 @@ use super::codec::{
 use super::driver::{
     DRIVER_STOP_TIMEOUT,
     HlsEncode,
+    Restarts,
+    StartEncode,
     drive_hls_encode,
-    publish_files,
+};
+use super::pace::{
+    Demand,
+    Pace,
 };
 use super::progress::{
     EncodeState,
     HlsProgress,
 };
-use crate::services::playback_sources::SourceVersion;
+use crate::services::{
+    auth::caller::Caller,
+    playback_sources::SourceVersion,
+    transcoding::capacity::{
+        TranscodePermit,
+        acquire_for_new_job,
+    },
+};
 
 pub(crate) const HLS_JOB_TEMP_DIR_PREFIX: &str = "lyra-hls-job-";
 
@@ -85,11 +97,17 @@ pub(crate) static HLS_JOBS: LazyLock<HlsJobs> =
     LazyLock::new(|| Arc::new(RwLock::new(HashMap::new())));
 pub(crate) static HLS_JOB_CREATING: LazyLock<HlsJobWaiters> =
     LazyLock::new(|| Arc::new(Mutex::new(HashMap::new())));
+/// Wakes the requests waiting for a permit to create a job as the creation of any job ends: it may
+/// be theirs.
+static CREATION_ENDED: Notify = Notify::const_new();
+
 #[derive(Clone)]
 pub(crate) struct HlsSession {
     pub(crate) playlist_segment_count: u64,
     pub(crate) job_key: HlsJobKey,
     pub(crate) holder: HlsSessionHolder,
+    /// Whom the encodes the session asks for are charged to.
+    pub(crate) caller: Caller,
     pub(crate) activity: Arc<SessionActivity>,
 }
 
@@ -171,6 +189,8 @@ pub(crate) struct HlsJob {
     /// What the job's encode has completed and whether it still runs, which segment requests
     /// wait on.
     pub(crate) progress: watch::Sender<HlsProgress>,
+    /// What segment requests ask of the job's encode.
+    pub(crate) demand: Demand,
     /// Stops the job's driver, and with it the encode.
     stop: CancellationToken,
     driver: Option<JoinHandle<()>>,
@@ -447,11 +467,37 @@ pub(crate) async fn hls_registry_counts() -> (usize, usize) {
     (job_count, session_count)
 }
 
-async fn create_hls_job(input_path: &str, job_key: &HlsJobKey) -> Result<HlsJob, HlsError> {
-    let transcode_permit = crate::services::transcoding::capacity::acquire_shared()
-        .await
-        .map_err(|_| HlsError::Saturated)?;
+/// A transcode of the file at `input_path` to `output`, which fails, noted in `progress`, where
+/// the file it opens isn't `version` of the source: a job's encodes each open the file, and the
+/// segments of two files don't join.
+fn transcode_of_source(
+    input_path: &str,
+    output: lyra_transcode::Output,
+    version: &SourceVersion,
+    progress: &watch::Sender<HlsProgress>,
+) -> Transcode {
+    #[cfg(test)]
+    if let Some(fed) = crate::services::transcoding::testing::take_fed_input(input_path) {
+        return Transcode::new(fed, output);
+    }
+    let (version, progress) = (version.clone(), progress.clone());
+    Transcode::new(input_path, output).input_as_expected(move |metadata| {
+        let expected = SourceVersion::of(version.source_public_id.clone(), metadata)
+            .is_ok_and(|opened| opened == version);
+        if !expected {
+            progress.send_modify(|progress| progress.source_changed = true);
+        }
+        expected
+    })
+}
 
+/// Starts the job for `job_key`, as `session` asks for it.
+async fn create_hls_job(
+    input_path: &str,
+    job_key: &HlsJobKey,
+    session: &NewHlsSession,
+    permit: TranscodePermit,
+) -> Result<HlsJob, HlsError> {
     let job_id = generate_hls_session_id();
     let job_dir = crate::services::STATE.boot.get().hls_dir.join(format!(
         "{HLS_JOB_TEMP_DIR_PREFIX}{}-{}-{job_id}",
@@ -462,31 +508,44 @@ async fn create_hls_job(input_path: &str, job_key: &HlsJobKey) -> Result<HlsJob,
         .map_err(anyhow::Error::from)?;
 
     let progress = watch::Sender::new(HlsProgress::running());
-    let output =
-        build_hls_output(&job_dir, job_key.output).on_hls_file(publish_files(progress.clone()));
-    #[cfg(test)]
-    let input_path = crate::services::transcoding::testing::fed_input(input_path.to_string());
-    let transcode = Transcode::new(input_path, output)
-        .start_ms(job_key.start_ms)
-        .end_ms(job_key.end_ms);
-
-    let transcode_handle = match transcode.start() {
-        Ok(handle) => handle,
+    let demand = Demand::new(session.caller.clone());
+    let segments = session.playlist_segment_count;
+    let start: Box<StartEncode> = Box::new({
+        let (demand, progress, job_dir) = (demand.clone(), progress.clone(), job_dir.clone());
+        let (input_path, job_key) = (input_path.to_string(), job_key.clone());
+        move |permit| {
+            let aborted = CancellationToken::new();
+            let pace = Pace::new(&demand, permit, progress.clone(), aborted.clone(), segments);
+            let output = build_hls_output(&job_dir, job_key.output)
+                .on_hls_file(move |file| pace.completed(file));
+            let transcode = transcode_of_source(&input_path, output, &job_key.source, &progress)
+                .start_ms(job_key.start_ms)
+                .end_ms(job_key.end_ms);
+            let handle = transcode.start().map_err(|err| err.to_string())?;
+            Ok(HlsEncode::transcode(handle, aborted))
+        }
+    });
+    let encode = match start(permit) {
+        Ok(encode) => encode,
         Err(err) => {
             cleanup_hls_dir(&job_dir).await;
-            return Err(anyhow::Error::from(err).into());
+            return Err(anyhow::anyhow!(err).into());
         }
     };
 
-    let encode = HlsEncode::transcode(transcode_handle, transcode_permit);
+    let restarts = Restarts {
+        demand: demand.clone(),
+        start,
+    };
     let stop = CancellationToken::new();
     let driver = tokio::spawn(tracing::Instrument::instrument(
-        drive_hls_encode(encode, progress.clone(), stop.clone()),
+        drive_hls_encode(encode, restarts, progress.clone(), stop.clone()),
         tracing::warn_span!("hls_job", track_public_id = %job_key.track_public_id),
     ));
     Ok(HlsJob {
         dir_path: job_dir,
         progress,
+        demand,
         stop,
         driver: Some(driver),
         session_ids: HashSet::new(),
@@ -496,7 +555,7 @@ async fn create_hls_job(input_path: &str, job_key: &HlsJobKey) -> Result<HlsJob,
 
 /// Marks a key's job as being created. Dropping it clears the marker and wakes the requests
 /// waiting on it, however creation ends, so a creator cancelled mid-way, such as by its client
-/// disconnecting while waiting for a permit, never leaves them waiting forever.
+/// disconnecting, never leaves them waiting forever.
 struct CreationGuard {
     job_key: HlsJobKey,
 }
@@ -516,6 +575,7 @@ impl Drop for CreationGuard {
         if let Some(notify) = notify {
             notify.notify_waiters();
         }
+        CREATION_ENDED.notify_waiters();
     }
 }
 
@@ -527,6 +587,7 @@ async fn finish_hls_job_creation(job_key: &HlsJobKey) {
     if let Some(notify) = notify {
         notify.notify_waiters();
     }
+    CREATION_ENDED.notify_waiters();
 }
 
 /// A session a playlist request opens on the job for its rendition.
@@ -534,18 +595,27 @@ pub(crate) struct NewHlsSession {
     pub(crate) id: String,
     pub(crate) playlist_segment_count: u64,
     pub(crate) holder: HlsSessionHolder,
+    pub(crate) caller: Caller,
 }
 
 /// Opens `session` on the job for `job_key`, starting the job when there is none or its encode
 /// failed, and returns whether it joined a running one. The session joins the job in the same
 /// step that finds or registers it, so no job sits in the registry without its first session,
 /// where cleanup would take it for idle.
+///
+/// It waits for the job's permit before it marks the job as being created, so a caller without
+/// room for an encode holds off no other, and joins the job if another creates it meanwhile.
 pub(crate) async fn open_hls_session(
     job_key: &HlsJobKey,
     input_path: &str,
     session: NewHlsSession,
 ) -> Result<bool, HlsError> {
+    let asked_at = tokio::time::Instant::now();
+    let mut permit = None;
     loop {
+        // Waiting from before the registry is looked at, so no job registered since goes unseen.
+        let mut ended = std::pin::pin!(CREATION_ENDED.notified());
+        ended.as_mut().enable();
         if attach_to_registered_job(job_key, &session).await? {
             return Ok(true);
         }
@@ -557,9 +627,21 @@ pub(crate) async fn open_hls_session(
             tokio::pin!(notified);
             notified.as_mut().enable();
             drop(creating);
+            permit = None;
             notified.await;
             continue;
         }
+        let Some(permit) = permit.take() else {
+            drop(creating);
+            permit = tokio::select! {
+                biased;
+                () = ended => None,
+                acquired = acquire_for_new_job(&session.caller, asked_at) => {
+                    Some(acquired.map_err(|_| HlsError::Saturated)?)
+                }
+            };
+            continue;
+        };
         creating.insert(job_key.clone(), Arc::new(Notify::new()));
         drop(creating);
         let creation = CreationGuard {
@@ -571,7 +653,7 @@ pub(crate) async fn open_hls_session(
         if attach_to_registered_job(job_key, &session).await? {
             return Ok(true);
         }
-        let job = create_hls_job(input_path, job_key).await?;
+        let job = create_hls_job(input_path, job_key, &session, permit).await?;
         // Registering runs to the end even if this request is cancelled, so a started job is
         // either registered or torn down, never dropped with its transcode still running.
         return HLS_JOB_TASKS
@@ -629,6 +711,7 @@ fn attach_session(
             playlist_segment_count: session.playlist_segment_count,
             job_key: job_key.clone(),
             holder: session.holder.clone(),
+            caller: session.caller.clone(),
             activity: SessionActivity::since(Instant::now()),
         },
     );
@@ -777,7 +860,12 @@ pub(crate) mod test_helpers {
             id: id.to_string(),
             playlist_segment_count,
             holder: HlsSessionHolder::Public,
+            caller: test_caller(),
         }
+    }
+
+    pub(crate) fn test_caller() -> Caller {
+        Caller::User("listener".to_string())
     }
 
     /// Registers `job` for `job_key` as a new playlist's job does, opening `session_id` on it
@@ -800,6 +888,7 @@ pub(crate) mod test_helpers {
         HlsJob {
             dir_path,
             progress: watch::Sender::new(HlsProgress::running()),
+            demand: Demand::new(test_caller()),
             stop: CancellationToken::new(),
             driver: None,
             session_ids: HashSet::new(),
@@ -815,6 +904,7 @@ pub(crate) mod test_helpers {
         let mut job = build_test_job(dir_path);
         job.driver = Some(tokio::spawn(drive_hls_encode(
             encode,
+            crate::services::hls::driver::test_encode::no_restarts(),
             job.progress.clone(),
             job.stop.clone(),
         )));
@@ -827,6 +917,7 @@ pub(crate) mod test_helpers {
             playlist_segment_count,
             job_key,
             holder: HlsSessionHolder::Public,
+            caller: test_caller(),
             activity: SessionActivity::since(Instant::now()),
         }
     }
@@ -1019,10 +1110,8 @@ mod tests {
             .insert(job_key.clone(), build_test_job(test_dir.clone()));
         drop(creating);
 
-        assert!(
-            matches!(late.await, Ok(true)),
-            "the registered job was joined"
-        );
+        let (late, ()) = tokio::join!(late, finish_hls_job_creation(&job_key));
+        assert!(matches!(late, Ok(true)), "the registered job was joined");
         let jobs = HLS_JOBS.read().await;
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[&job_key].dir_path, test_dir);
@@ -1031,6 +1120,72 @@ mod tests {
         assert!(HLS_JOB_CREATING.lock().await.is_empty());
         drop(held);
 
+        reset_hls_state_for_test().await;
+    }
+
+    /// A request whose caller has no room for an encode holds no one else's off, and joins the job
+    /// another starts meanwhile, which is charged to that one alone.
+    #[tokio::test]
+    async fn a_request_waiting_for_a_permit_holds_off_no_other() {
+        use crate::services::transcoding::{
+            capacity::{
+                PERMIT_WAITS,
+                try_acquire_for,
+            },
+            testing::{
+                feed_next_encode,
+                gated_input,
+                held_from,
+                sweep_wav,
+            },
+        };
+
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
+        reset_hls_state_for_test().await;
+
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let source = dir.path().join("source.wav");
+        std::fs::write(&source, "").expect("the source exists");
+        let (_, wav) = sweep_wav(2);
+        let input = gated_input(&dir.path().join("held.wav"), wav, held_from(1));
+        feed_next_encode(&source, &input);
+        let source = source.to_string_lossy();
+        let job_key = aac_job_key("track-pub-607", "source-pub-6071");
+        insert_test_source(&job_key).await;
+        let fill = |name: &str| {
+            let caller = Caller::User(name.to_string());
+            std::iter::from_fn(|| try_acquire_for(&caller).ok()).collect::<Vec<_>>()
+        };
+        let open = |name: &str| {
+            let session = NewHlsSession {
+                caller: Caller::User(name.to_string()),
+                ..public_session(name, 1)
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                open_hls_session(&job_key, &source, session),
+            )
+        };
+
+        let amys = fill("amy");
+        let mut waits = PERMIT_WAITS.subscribe();
+        waits.mark_unchanged();
+        let mut amy = std::pin::pin!(open("amy"));
+        tokio::select! {
+            _ = &mut amy => panic!("amy has no room"),
+            waiting = waits.changed() => waiting.expect("waits are counted"),
+        }
+        let bob = open("bob").await.expect("bob waits for no one's permit");
+        assert!(matches!(bob, Ok(false)));
+        let amy = amy.await.expect("amy waits no longer than the job takes");
+        assert!(matches!(amy, Ok(true)));
+        let room = amys.len();
+        drop(amys);
+        assert_eq!(fill("amy").len(), room);
+        assert_eq!(fill("bob").len(), room - 1);
+
+        drop(input);
         reset_hls_state_for_test().await;
     }
 

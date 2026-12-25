@@ -9,6 +9,9 @@ pub enum Error {
     /// a damaged file.
     #[error("failed to read input: {0}")]
     ReadInput(#[source] std::io::Error),
+    /// The file at the input's path isn't the one the caller expected there.
+    #[error("the input file changed")]
+    InputChanged,
     #[error("unsupported input: {0}")]
     UnsupportedInput(String),
     #[error("failed to decode input: {0}")]

@@ -7,6 +7,7 @@
 //! channels, resampled to its rate and written through its encoder, on a thread of its own.
 
 use std::{
+    fs::Metadata,
     future::Future,
     num::NonZeroU32,
     panic::{
@@ -129,8 +130,11 @@ pub struct Transcode {
     input: PathBuf,
     start_ms: Option<u64>,
     end_ms: Option<u64>,
+    expected: Box<ExpectedInput>,
     output: Output,
 }
+
+type ExpectedInput = dyn FnOnce(&Metadata) -> bool + Send;
 
 impl Transcode {
     pub fn new(input: impl Into<PathBuf>, output: Output) -> Self {
@@ -138,8 +142,19 @@ impl Transcode {
             input: input.into(),
             start_ms: None,
             end_ms: None,
+            expected: Box::new(|_| true),
             output,
         }
+    }
+
+    /// Fails the transcode with [`Error::InputChanged`] unless `expected` takes the file it opened
+    /// at its input's path, by its metadata. It reads no other.
+    pub fn input_as_expected(
+        mut self,
+        expected: impl FnOnce(&Metadata) -> bool + Send + 'static,
+    ) -> Self {
+        self.expected = Box::new(expected);
+        self
     }
 
     /// Where the output starts: the source's first frame at or after `start_ms`.
@@ -475,9 +490,10 @@ fn run(transcode: Transcode, abort: &AtomicBool, frames: &AtomicU64) -> Result<(
         input,
         start_ms,
         end_ms,
+        expected,
         output,
     } = transcode;
-    let mut source = Source::open(&input)?;
+    let mut source = Source::open_expected(&input, expected)?;
     let rate = source.sample_rate;
     let start = start_ms.map_or(0, |ms| frame_at(ms, rate));
     let mut end = end_ms.map(|ms| frame_at(ms, rate));

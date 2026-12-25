@@ -481,7 +481,8 @@ impl TranscodeCache {
         let input_unchanged = spec.input_unchanged;
         let input_path = spec.input_path.clone();
         #[cfg(test)]
-        let encode_input = super::testing::fed_input(spec.input_path);
+        let encode_input =
+            super::testing::take_fed_input(&spec.input_path).unwrap_or(spec.input_path);
         #[cfg(not(test))]
         let encode_input = spec.input_path;
         let writer = PartWriter {

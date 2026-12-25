@@ -100,8 +100,8 @@ pub fn hls_segment_count(length_ms: u64, segment_seconds: u32) -> u64 {
         .max(1)
 }
 
-/// A file of an HLS rendition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A file of an HLS rendition, ordered as they are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HlsFile {
     Init,
     /// Segment `index`, counted from 0.

@@ -21,11 +21,17 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::progress::{
-    EncodeState,
-    HlsProgress,
+use super::{
+    pace::Demand,
+    progress::{
+        EncodeState,
+        HlsProgress,
+    },
 };
-use crate::services::shutdown::TRANSCODE_ABORT_TIMEOUT;
+use crate::services::{
+    shutdown::TRANSCODE_ABORT_TIMEOUT,
+    transcoding::capacity::TranscodePermit,
+};
 
 /// How long a running encode may complete no segment before it counts as stuck and is stopped.
 /// A segment holds a few seconds of audio, so an encode this slow to complete one has stopped
@@ -51,52 +57,63 @@ pub(crate) struct HlsEncode {
 }
 
 impl HlsEncode {
-    /// The transcode in `handle`, whose thread holds `permit` until it exits, so a transcode
-    /// stuck where it never sees an abort keeps counting against the limit.
-    pub(crate) fn transcode(handle: TranscodeHandle, permit: impl Send + 'static) -> Self {
-        handle.hold_until_exit(permit);
+    /// The transcode in `handle`, which `aborted` tells of an abort where its pace holds it back.
+    pub(crate) fn transcode(handle: TranscodeHandle, aborted: CancellationToken) -> Self {
         let (completion, abort) = handle.detach();
         Self {
             finished: Box::pin(async move { completion.await.map_err(|err| err.to_string()) }),
-            abort: Box::new(move || abort.abort()),
+            abort: Box::new(move || {
+                abort.abort();
+                aborted.cancel();
+            }),
         }
     }
 }
 
-/// Publishes each file of a job's rendition to `progress` as its transcode completes it.
-pub(crate) fn publish_files(
-    progress: watch::Sender<HlsProgress>,
-) -> impl Fn(HlsFile) + Send + 'static {
-    move |file| {
-        // Read under the lock the driver checks for a stall under, so a file published after
-        // that check is late by the clock the check used.
-        progress.send_if_modified(|progress| progress.complete(file, Instant::now()));
-    }
+/// Publishes `file` of a job's rendition to `progress` as its transcode completes it.
+pub(crate) fn publish_file(progress: &watch::Sender<HlsProgress>, file: HlsFile) {
+    // Read under the lock the driver checks for a stall under, so a file published after that
+    // check is late by the clock the check used.
+    progress.send_if_modified(|progress| progress.complete(file, Instant::now()));
 }
+
+/// How a driver starts another encode of its job's rendition once one is retired.
+pub(crate) struct Restarts {
+    /// What decides when.
+    pub(crate) demand: Demand,
+    pub(crate) start: Box<StartEncode>,
+}
+
+pub(crate) type StartEncode = dyn Fn(TranscodePermit) -> Result<HlsEncode, String> + Send + Sync;
 
 enum End {
     Encoded(Result<(), String>),
     Stalled,
     Stopped,
+    Retired,
 }
 
 /// Watches over a job's encode until it stops. It stops an encode that completes no file for
 /// [`HLS_STARTUP_WINDOW`] from this call, made as the encode launches, or [`HLS_STALL_WINDOW`]
-/// from when it last completed one,
+/// from when it last completed one or went on after a pause, but not one that is paused,
 /// and gives a stopped encode up to [`TRANSCODE_ABORT_TIMEOUT`] to end before publishing how it
 /// ended to `progress`. The encode publishes the files it completes there itself, before it ends.
+/// It stops a retired encode too, and starts another with `restarts` once a request waits for it:
+/// one at a time, as they write the same files, so the job fails where the retired one doesn't
+/// stop.
 /// Cancelling `stop` stops the encode for whoever cancelled it, who publishes its end first.
 ///
 /// The encode is aborted and its end published as failed if the returned future is dropped
 /// before it ends, polled or not.
 pub(crate) fn drive_hls_encode(
     encode: HlsEncode,
+    restarts: Restarts,
     progress: watch::Sender<HlsProgress>,
     stop: CancellationToken,
 ) -> impl Future<Output = ()> + Send + 'static {
     let HlsEncode { finished, abort } = encode;
     // Taken as the encode launches, not when the driver is first polled.
-    let started = Instant::now();
+    let mut started = Instant::now();
     let ending = Ending {
         progress: progress.clone(),
         abort: Some(abort),
@@ -104,61 +121,110 @@ pub(crate) fn drive_hls_encode(
     };
     async move {
         let (mut ending, mut finished) = (ending, finished);
-        let mut updates = progress.subscribe();
-
-        // Ordered so the encode's end and a stop win over a deadline falling due with them.
-        let end = loop {
-            let deadline = stall_deadline(&updates.borrow_and_update(), started);
-            tokio::select! {
-                biased;
-                result = &mut finished => break End::Encoded(result),
-                () = stop.cancelled() => break End::Stopped,
-                // A completed file moves the deadline, which the next round recomputes.
-                Ok(()) = updates.changed() => {}
-                () = sleep_until(deadline) => {
-                    // Checked under the lock files are published under, so a file published in
-                    // time, even while the deadline was falling due, moves the deadline first.
-                    let progress = progress.borrow();
-                    if stall_deadline(&progress, started) <= Instant::now() {
-                        break End::Stalled;
+        loop {
+            match watch(&mut finished, started, &restarts.demand, &progress, &stop).await {
+                End::Encoded(result) => {
+                    ending.abort = None;
+                    match result {
+                        Ok(()) => ending.state = EncodeState::Finished,
+                        Err(err) => tracing::warn!(error = %err, "HLS transcode failed"),
+                    }
+                    break;
+                }
+                End::Stalled => {
+                    tracing::warn!(
+                        stall_window_secs = HLS_STALL_WINDOW.as_secs(),
+                        startup_window_secs = HLS_STARTUP_WINDOW.as_secs(),
+                        "HLS transcode stopped making progress; stopping it"
+                    );
+                    ending.abort_now();
+                    stopped(finished).await;
+                    break;
+                }
+                End::Stopped => {
+                    ending.abort_now();
+                    stopped(finished).await;
+                    break;
+                }
+                End::Retired => {
+                    ending.abort_now();
+                    if !stopped(finished).await {
+                        break;
                     }
                 }
             }
-        };
 
-        match end {
-            End::Encoded(result) => {
-                ending.abort = None;
-                match result {
-                    Ok(()) => ending.state = EncodeState::Finished,
-                    Err(err) => tracing::warn!(error = %err, "HLS transcode failed"),
+            let permit = tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                permit = restarts.demand.next_start(&progress) => permit,
+            };
+            // Before the encode starts, which publishes there from then on.
+            progress.send_modify(HlsProgress::start_over);
+            started = Instant::now();
+            match (restarts.start)(permit) {
+                Ok(encode) => {
+                    finished = encode.finished;
+                    ending.abort = Some(encode.abort);
                 }
-            }
-            End::Stalled => {
-                tracing::warn!(
-                    stall_window_secs = HLS_STALL_WINDOW.as_secs(),
-                    startup_window_secs = HLS_STARTUP_WINDOW.as_secs(),
-                    "HLS transcode stopped making progress; stopping it"
-                );
-                ending.abort_now();
-                wait_for_abort(finished).await;
-            }
-            End::Stopped => {
-                ending.abort_now();
-                wait_for_abort(finished).await;
+                Err(err) => {
+                    tracing::warn!(error = %err, "HLS transcode failed to start");
+                    break;
+                }
             }
         }
         drop(ending);
     }
 }
 
-/// When an encode started at `started` that has made `progress` counts as stalled.
-fn stall_deadline(progress: &HlsProgress, started: Instant) -> Instant {
-    progress
-        .last_completed_at
-        .map_or(started + HLS_STARTUP_WINDOW, |completed_at| {
-            completed_at + HLS_STALL_WINDOW
-        })
+/// Waits for the encode started at `started` that `finished` tells the end of to end, or for a
+/// reason to stop it.
+async fn watch(
+    finished: &mut Finished,
+    started: Instant,
+    demand: &Demand,
+    progress: &watch::Sender<HlsProgress>,
+    stop: &CancellationToken,
+) -> End {
+    let mut updates = progress.subscribe();
+    // Ordered so the encode's end and a stop win over a deadline falling due with them.
+    loop {
+        let deadline = stall_deadline(&updates.borrow_and_update(), started);
+        tokio::select! {
+            biased;
+            result = &mut *finished => return End::Encoded(result),
+            () = stop.cancelled() => return End::Stopped,
+            () = demand.retired() => return End::Retired,
+            // A completed file moves the deadline, which the next round recomputes.
+            Ok(()) = updates.changed() => {}
+            () = sleep_until_due(deadline) => {
+                // Checked under the lock files are published under, so a file published in
+                // time, even while the deadline was falling due, moves the deadline first.
+                let progress = progress.borrow();
+                if stall_deadline(&progress, started).is_some_and(|due| due <= Instant::now()) {
+                    return End::Stalled;
+                }
+            }
+        }
+    }
+}
+
+/// When an encode started at `started` that has made `progress` counts as stalled: never while it
+/// is paused.
+fn stall_deadline(progress: &HlsProgress, started: Instant) -> Option<Instant> {
+    let due = progress
+        .last_active_at
+        .map_or(started + HLS_STARTUP_WINDOW, |active_at| {
+            active_at + HLS_STALL_WINDOW
+        });
+    (!progress.paused).then_some(due)
+}
+
+async fn sleep_until_due(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Stops the encode and publishes how it ended when the driver ends, however it does, so
@@ -193,19 +259,20 @@ impl Drop for Ending {
     }
 }
 
-/// Waits for an aborted encode to stop. One that doesn't within the abort timeout, such as one
-/// stuck where it never checks for the abort, is left to stop on its own: its completion is
-/// dropped, while its thread keeps what it holds until it exits.
-async fn wait_for_abort(finished: Finished) {
-    if tokio::time::timeout(TRANSCODE_ABORT_TIMEOUT, finished)
+/// Waits for an aborted encode to stop, and tells whether it did. One that doesn't within the
+/// abort timeout, such as one stuck where it never checks for the abort, is left to stop on its
+/// own: its completion is dropped, while its thread keeps what it holds until it exits.
+async fn stopped(finished: Finished) -> bool {
+    let stopped = tokio::time::timeout(TRANSCODE_ABORT_TIMEOUT, finished)
         .await
-        .is_err()
-    {
+        .is_ok();
+    if !stopped {
         tracing::warn!(
             timeout_ms = TRANSCODE_ABORT_TIMEOUT.as_millis() as u64,
             "HLS transcode did not stop cleanly; leaving it to stop on its own"
         );
     }
+    stopped
 }
 
 #[cfg(test)]
@@ -282,6 +349,15 @@ pub(crate) mod test_encode {
         encode(true)
     }
 
+    /// The restarts of a job whose encode is never retired.
+    pub(crate) fn no_restarts() -> Restarts {
+        let caller = crate::services::auth::caller::Caller::User("amy".to_string());
+        Restarts {
+            demand: Demand::new(caller),
+            start: Box::new(|_| Err("no encode was to be started".to_string())),
+        }
+    }
+
     /// [`test_encode`], stuck where it never sees an abort.
     pub(crate) fn test_encode_ignoring_abort() -> (HlsEncode, EncodeControl) {
         encode(false)
@@ -292,6 +368,7 @@ pub(crate) mod test_encode {
 mod tests {
     use super::test_encode::*;
     use super::*;
+    use crate::services::auth::caller::Caller;
     use std::sync::{
         Arc,
         atomic::{
@@ -319,7 +396,12 @@ mod tests {
         let stop = CancellationToken::new();
         let (held, permit) = oneshot::channel::<()>();
         control.hold_until_exit(held);
-        let driver = tokio::spawn(drive_hls_encode(encode, progress.clone(), stop.clone()));
+        let driver = tokio::spawn(drive_hls_encode(
+            encode,
+            no_restarts(),
+            progress.clone(),
+            stop.clone(),
+        ));
         (progress, stop, permit, driver)
     }
 
@@ -336,7 +418,7 @@ mod tests {
         let (encode, control) = test_encode();
         let (progress, _stop, mut permit, driver) = start(encode, &control);
 
-        publish_files(progress.clone())(HlsFile::Segment(1));
+        publish_file(&progress, HlsFile::Segment(1));
         control.finish(Ok(()));
         let end = ended(&progress).await;
 
@@ -378,7 +460,7 @@ mod tests {
     async fn an_encode_that_stops_completing_files_is_stopped_a_stall_window_later() {
         let (encode, control) = test_encode();
         let (progress, _stop, mut permit, driver) = start(encode, &control);
-        let publish = publish_files(progress.clone());
+        let publish = |file| publish_file(&progress, file);
 
         tokio::time::sleep(Duration::from_secs(1)).await;
         publish(HlsFile::Init);
@@ -404,10 +486,11 @@ mod tests {
     async fn a_file_completed_before_the_drivers_first_look_counts_as_progress() {
         let (encode, control) = test_encode();
         let progress = watch::Sender::new(HlsProgress::running());
-        publish_files(progress.clone())(HlsFile::Init);
+        publish_file(&progress, HlsFile::Init);
         let started = Instant::now();
         let driver = tokio::spawn(drive_hls_encode(
             encode,
+            no_restarts(),
             progress.clone(),
             CancellationToken::new(),
         ));
@@ -425,7 +508,12 @@ mod tests {
         let (encode, control) = test_encode();
         let progress = watch::Sender::new(HlsProgress::running());
         let launched = Instant::now();
-        let driver = drive_hls_encode(encode, progress.clone(), CancellationToken::new());
+        let driver = drive_hls_encode(
+            encode,
+            no_restarts(),
+            progress.clone(),
+            CancellationToken::new(),
+        );
 
         tokio::time::advance(Duration::from_secs(10)).await;
         driver.await;
@@ -441,7 +529,7 @@ mod tests {
         let (progress, _stop, _permit, driver) = start(encode, &control);
 
         tokio::time::sleep(HLS_STARTUP_WINDOW - Duration::from_millis(1)).await;
-        publish_files(progress.clone())(HlsFile::Segment(0));
+        publish_file(&progress, HlsFile::Segment(0));
         tokio::time::sleep(HLS_STALL_WINDOW / 2).await;
 
         assert!(!*control.aborted().borrow(), "the file went unseen");
@@ -458,13 +546,14 @@ mod tests {
         let progress = watch::Sender::new(HlsProgress::running());
         let mut driver = Box::pin(drive_hls_encode(
             encode,
+            no_restarts(),
             progress.clone(),
             CancellationToken::new(),
         ));
         assert!(futures::poll!(driver.as_mut()).is_pending());
 
         tokio::time::advance(Duration::from_secs(1)).await;
-        publish_files(progress.clone())(HlsFile::Init);
+        publish_file(&progress, HlsFile::Init);
         let completed = Instant::now();
         tokio::time::advance(HLS_STALL_WINDOW - Duration::from_secs(2)).await;
         assert!(futures::poll!(driver.as_mut()).is_pending());
@@ -473,6 +562,24 @@ mod tests {
         assert_eq!(completed.elapsed(), HLS_STALL_WINDOW);
         assert!(*control.aborted().borrow());
         assert_eq!(progress.borrow().state, EncodeState::Failed);
+    }
+
+    /// A paused encode completes nothing for as long as it is paused, and has a stall window from
+    /// when it goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_encode_is_not_stalled() {
+        let (encode, control) = test_encode();
+        let (progress, _stop, _permit, driver) = start(encode, &control);
+        publish_file(&progress, HlsFile::Segment(0));
+        progress.send_modify(HlsProgress::pause);
+        tokio::time::sleep(HLS_STALL_WINDOW * 20).await;
+        assert!(!*control.aborted().borrow(), "a paused encode was stopped");
+
+        progress.send_modify(|progress| progress.resume(Instant::now()));
+        let resumed = Instant::now();
+        assert_eq!(ended(&progress).await.state, EncodeState::Failed);
+        assert_eq!(resumed.elapsed(), HLS_STALL_WINDOW);
+        driver.await.expect("driver ended");
     }
 
     /// An encode that ends at the instant its deadline falls due ended; it didn't stall.
@@ -495,6 +602,7 @@ mod tests {
         let progress = watch::Sender::new(HlsProgress::running());
         let driver = tokio::spawn(drive_hls_encode(
             encode,
+            no_restarts(),
             progress.clone(),
             CancellationToken::new(),
         ));
@@ -591,6 +699,7 @@ mod tests {
 
         drop(drive_hls_encode(
             encode,
+            no_restarts(),
             progress.clone(),
             CancellationToken::new(),
         ));
@@ -608,10 +717,82 @@ mod tests {
         let (progress, _stop, _permit, driver) = start(encode, &control);
         assert_eq!(ended(&progress).await.state, EncodeState::Failed);
 
-        publish_files(progress.clone())(HlsFile::Segment(0));
+        publish_file(&progress, HlsFile::Segment(0));
 
         assert!(!progress.borrow().ready.contains(HlsFile::Segment(0)));
         control.finish(Err("aborted at last".to_string()));
         driver.await.expect("driver ended");
+    }
+
+    /// Drives `encode`, returning what its job's requests ask through, the job's progress and the
+    /// encodes started after it.
+    async fn start_restartable(
+        encode: HlsEncode,
+    ) -> (
+        crate::services::testing::RuntimeTestGuard,
+        Demand,
+        watch::Sender<HlsProgress>,
+        tokio::sync::mpsc::UnboundedReceiver<EncodeControl>,
+    ) {
+        let guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state().expect("init test state");
+        let demand = no_restarts().demand;
+        let (started, starts) = tokio::sync::mpsc::unbounded_channel();
+        let restarts = Restarts {
+            demand: demand.clone(),
+            start: Box::new(move |permit| {
+                let (encode, control) = test_encode();
+                control.hold_until_exit(permit);
+                let _ = started.send(control);
+                Ok(encode)
+            }),
+        };
+        let progress = watch::Sender::new(HlsProgress::running());
+        let stop = CancellationToken::new();
+        tokio::spawn(drive_hls_encode(encode, restarts, progress.clone(), stop));
+        (guard, demand, progress, starts)
+    }
+
+    /// A retired encode is stopped, and another started only once a request waits for a file it
+    /// left missing, whose end then is the job's.
+    #[tokio::test(start_paused = true)]
+    async fn a_retired_encode_is_replaced_once_a_request_waits() {
+        let (encode, first) = test_encode();
+        let (_guard, demand, progress, mut starts) = start_restartable(encode).await;
+        let caller = Caller::User("amy".to_string());
+        publish_file(&progress, HlsFile::Segment(0));
+
+        demand.retire();
+        let mut aborted = first.aborted();
+        aborted.wait_for(|aborted| *aborted).await.expect("aborted");
+        demand.ask(HlsFile::Segment(0), &caller).served();
+        tokio::time::sleep(HLS_STARTUP_WINDOW * 2).await;
+        assert!(starts.is_empty(), "an encode was started for nothing");
+        assert_eq!(progress.borrow().state, EncodeState::Running);
+
+        let _next = demand.ask(HlsFile::Segment(1), &caller);
+        let second = starts.recv().await.expect("an encode starts");
+        // Going over what the first completed keeps it from counting as stalled.
+        for _ in 0..3 {
+            tokio::time::sleep(HLS_STALL_WINDOW - Duration::from_secs(1)).await;
+            publish_file(&progress, HlsFile::Segment(0));
+        }
+        assert_eq!(progress.borrow().state, EncodeState::Running);
+        second.finish(Ok(()));
+        assert_eq!(ended(&progress).await.state, EncodeState::Finished);
+        assert!(starts.recv().await.is_none(), "another encode was started");
+    }
+
+    /// Two encodes would write to the same files, so the job of a retired one that doesn't stop
+    /// fails.
+    #[tokio::test(start_paused = true)]
+    async fn no_encode_starts_beside_one_that_does_not_stop() {
+        let (encode, stuck) = test_encode_ignoring_abort();
+        let (_guard, demand, progress, mut starts) = start_restartable(encode).await;
+        demand.retire();
+        let _next = demand.ask(HlsFile::Segment(1), &Caller::User("amy".to_string()));
+        assert_eq!(ended(&progress).await.state, EncodeState::Failed);
+        assert!(starts.recv().await.is_none(), "another encode was started");
+        stuck.finish(Err("aborted at last".to_string()));
     }
 }

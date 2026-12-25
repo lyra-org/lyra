@@ -14,7 +14,10 @@ pub(crate) mod opus;
 
 use std::{
     collections::VecDeque,
-    fs::File,
+    fs::{
+        File,
+        Metadata,
+    },
     io::{
         BufReader,
         Cursor,
@@ -150,6 +153,34 @@ pub(crate) struct Source {
     adts_config: Option<Vec<u8>>,
 }
 
+/// What the start of a stream tells apart from its reader.
+struct StreamStart {
+    file_type: FileType,
+    /// An ADTS stream's first frame, of whose header the reader keeps neither the profile nor a
+    /// program_config_element() in place of a channel configuration.
+    adts_frame: Option<Vec<u8>>,
+    /// [`Source::uncounted`].
+    uncounted: bool,
+}
+
+impl StreamStart {
+    fn read(file_type: FileType, stream: impl Read) -> Result<Self> {
+        let (adts_frame, uncounted) = match file_type {
+            FileType::Aac => (adts::first_frame(stream).map_err(Error::ReadInput)?, true),
+            FileType::Mpeg => (
+                None,
+                !mpeg::counts_frames(stream).map_err(Error::ReadInput)?,
+            ),
+            _ => (None, false),
+        };
+        Ok(Self {
+            file_type,
+            adts_frame,
+            uncounted,
+        })
+    }
+}
+
 /// What a packet decoded to.
 enum Decoding {
     /// Audio, from the frame at this position.
@@ -189,48 +220,48 @@ impl Decoder {
 
 impl Source {
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        Self::open_expected(path, |_| true)
+    }
+
+    /// Opens the file at `path` where `expected` takes what it opened, by its metadata.
+    pub(crate) fn open_expected(
+        path: &Path,
+        expected: impl FnOnce(&Metadata) -> bool,
+    ) -> Result<Self> {
         let mut file = File::open(path).map_err(Error::ReadInput)?;
-        // A file is opened once, so that a pipe's audio is read whole: the start a type is
-        // guessed from is read again from a regular file, and kept for the decoder of a pipe.
-        let regular = file.metadata().map_err(Error::ReadInput)?.is_file();
-        let (file_type, head, mss) = if regular {
+        let metadata = file.metadata().map_err(Error::ReadInput)?;
+        if !expected(&metadata) {
+            return Err(Error::InputChanged);
+        }
+        // A file is opened once, so that a pipe's audio is read whole, and nothing is read of a
+        // file put in its place: its start is read again from a regular file, and kept for the
+        // decoder of a pipe.
+        let regular = metadata.is_file();
+        let (start, mss) = if regular {
             let file_type = guess_file_type(BufReader::new(&mut file))?;
             file.rewind().map_err(Error::ReadInput)?;
+            let start = StreamStart::read(file_type, &mut file)?;
+            file.rewind().map_err(Error::ReadInput)?;
             let mss = MediaSourceStream::new(Box::new(file), Default::default());
-            (file_type, Vec::new(), mss)
+            (start, mss)
         } else {
             let mut head = Vec::new();
             (&mut file)
                 .take(PIPE_HEAD_BYTES)
                 .read_to_end(&mut head)
                 .map_err(Error::ReadInput)?;
-            let file_type = guess_file_type(Cursor::new(&head))?;
-            let source = ReadOnlySource::new(Cursor::new(head.clone()).chain(file));
+            let start = StreamStart::read(guess_file_type(Cursor::new(&head))?, &*head)?;
+            let source = ReadOnlySource::new(Cursor::new(head).chain(file));
             (
-                file_type,
-                head,
+                start,
                 MediaSourceStream::new(Box::new(source), Default::default()),
             )
         };
-        // An ADTS stream's first frame, read apart from the reader, which keeps neither its
-        // profile nor a program_config_element() in place of a channel configuration.
-        let adts_frame = match file_type {
-            FileType::Aac if regular => {
-                adts::first_frame(File::open(path).map_err(Error::ReadInput)?)
-            }
-            FileType::Aac => adts::first_frame(Cursor::new(&head)),
-            _ => Ok(None),
-        }
-        .map_err(Error::ReadInput)?;
-        let uncounted = match file_type {
-            FileType::Aac => true,
-            FileType::Mpeg if regular => {
-                !mpeg::counts_frames(File::open(path).map_err(Error::ReadInput)?)
-                    .map_err(Error::ReadInput)?
-            }
-            FileType::Mpeg => !mpeg::counts_frames(Cursor::new(&head)).map_err(Error::ReadInput)?,
-            _ => false,
-        };
+        let StreamStart {
+            file_type,
+            adts_frame,
+            uncounted,
+        } = start;
         let options = FormatOptions::default();
         let reader: Box<dyn FormatReader> = match file_type {
             FileType::Vorbis | FileType::Opus | FileType::OggFlac => {
@@ -1115,6 +1146,27 @@ mod tests {
                 source.lost_to().is_none_or(|lost_to| lost_to <= frames),
                 "{name}: {:?}",
                 source.lost_to()
+            );
+        }
+    }
+
+    /// A source is of the one file opened at its path, where its caller expects that one: what is
+    /// read apart from its reader isn't of a file put there since.
+    #[test]
+    fn a_source_reads_only_the_file_it_opened() {
+        let dir = crate::job::tests::scratch("one-open");
+        for name in ["mp3-vbr.mp3", "aac.aac"] {
+            let path = dir.join(name);
+            std::fs::copy(asset(name), &path).expect("copies");
+            let refused = Source::open_expected(&path, |_| false);
+            assert!(matches!(refused, Err(Error::InputChanged)), "{name}");
+
+            let mut source = Source::open_expected(&path, |_| std::fs::remove_file(&path).is_ok())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(
+                pcm(&mut source),
+                pcm(&mut Source::open(&asset(name)).expect("opens")),
+                "{name}"
             );
         }
     }

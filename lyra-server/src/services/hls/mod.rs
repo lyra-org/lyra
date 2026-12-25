@@ -7,6 +7,7 @@ pub(crate) mod cleanup;
 pub(crate) mod codec;
 pub(crate) mod driver;
 pub(crate) mod init;
+pub(crate) mod pace;
 pub(crate) mod progress;
 pub(crate) mod state;
 
