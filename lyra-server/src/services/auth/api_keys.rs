@@ -14,7 +14,9 @@ use crate::{
         hash_secret,
         random_hex_secret,
         resolve_principal,
+        touches,
     },
+    services::state::GenerationState,
 };
 
 const API_KEY_BYTES: usize = 16;
@@ -25,9 +27,7 @@ const LAST_USED_SWEEP_THRESHOLD: usize = 1024;
 
 // Debounce last_used_at_ms writes to avoid taking a write turn on every
 // api-key-authed request. Only the in-memory mutex is taken on steady-state auth.
-fn last_used_cache(
-    generation: &crate::services::state::GenerationState,
-) -> std::sync::MutexGuard<'_, HashMap<DbId, i64>> {
+fn last_used_cache(generation: &GenerationState) -> std::sync::MutexGuard<'_, HashMap<DbId, i64>> {
     generation
         .auth_caches
         .api_key_last_used
@@ -44,9 +44,8 @@ fn should_persist_last_used(api_key_id: DbId, now: i64) -> bool {
     )
 }
 
-fn record_persisted_last_used(api_key_id: DbId, now: i64) {
-    let generation = STATE.generation();
-    let mut cache = last_used_cache(&generation);
+pub(super) fn record_persisted_last_used(generation: &GenerationState, api_key_id: DbId, now: i64) {
+    let mut cache = last_used_cache(generation);
     if cache.len() >= LAST_USED_SWEEP_THRESHOLD {
         let stale_cutoff = 2 * LAST_USED_DEBOUNCE_MS;
         cache.retain(|_, last| now.saturating_sub(*last) < stale_cutoff);
@@ -245,37 +244,7 @@ pub(crate) async fn resolve_api_key(key: &str) -> anyhow::Result<Option<Resolved
 
     let now = lyra_db::users::now_ms();
     if should_persist_last_used(api_key_id, now) {
-        let mut fresh = None;
-        let persisted = STATE
-            .db
-            .write_outside_catalog(|db| -> anyhow::Result<()> {
-                // Re-verify in the write: key may have been revoked between read and write.
-                let fresh_id = match lyra_db::api_keys::find_by_key_hash(db, &key_hash)? {
-                    Some(fresh) => fresh.db_id.map(Into::into),
-                    None => None,
-                };
-                fresh = Some(fresh_id == Some(api_key_id));
-                if fresh == Some(true) {
-                    lyra_db::api_keys::update_last_used_at(db, api_key_id, now)?;
-                }
-                Ok(())
-            })
-            .await;
-        match fresh {
-            None => persisted?,
-            Some(false) => {
-                forget_last_used(api_key_id);
-                return Ok(None);
-            }
-            Some(true) => match persisted {
-                Ok(()) => record_persisted_last_used(api_key_id, now),
-                Err(err) => tracing::warn!(
-                    error = %err,
-                    api_key_id = ?api_key_id,
-                    "failed to persist api key last_used_at_ms; continuing with successful auth",
-                ),
-            },
-        }
+        touches::api_key_used(api_key_id, key_hash, now);
     }
 
     Ok(Some(ResolvedApiKey {
@@ -477,7 +446,7 @@ mod tests {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state().expect("init test state");
         let id = DbId(9_002);
-        record_persisted_last_used(id, 1_000);
+        record_persisted_last_used(&STATE.generation(), id, 1_000);
         assert!(!should_persist_last_used(
             id,
             1_000 + LAST_USED_DEBOUNCE_MS - 1
@@ -490,9 +459,13 @@ mod tests {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state().expect("init test state");
         for i in 0..=LAST_USED_SWEEP_THRESHOLD {
-            record_persisted_last_used(DbId(10_000 + i as i64), 0);
+            record_persisted_last_used(&STATE.generation(), DbId(10_000 + i as i64), 0);
         }
-        record_persisted_last_used(DbId(20_000), 10 * LAST_USED_DEBOUNCE_MS);
+        record_persisted_last_used(
+            &STATE.generation(),
+            DbId(20_000),
+            10 * LAST_USED_DEBOUNCE_MS,
+        );
         let generation = STATE.generation();
         let cache = last_used_cache(&generation);
         assert!(cache.contains_key(&DbId(20_000)));
@@ -504,7 +477,7 @@ mod tests {
         let _guard = futures::executor::block_on(crate::services::testing::runtime_test_lock());
         crate::services::testing::init_default_test_state().expect("init test state");
         for i in 0..LAST_USED_SWEEP_THRESHOLD {
-            record_persisted_last_used(DbId(30_000 + i as i64), i as i64);
+            record_persisted_last_used(&STATE.generation(), DbId(30_000 + i as i64), i as i64);
         }
         let generation = STATE.generation();
         assert_eq!(
@@ -513,7 +486,7 @@ mod tests {
         );
 
         let now = (LAST_USED_SWEEP_THRESHOLD as i64) + 1;
-        record_persisted_last_used(DbId(40_000), now);
+        record_persisted_last_used(&STATE.generation(), DbId(40_000), now);
         let cache = last_used_cache(&generation);
         assert!(cache.len() <= LAST_USED_SWEEP_THRESHOLD);
         assert!(cache.contains_key(&DbId(40_000)));

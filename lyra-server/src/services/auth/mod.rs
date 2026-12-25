@@ -38,6 +38,7 @@ pub(crate) mod passwords;
 pub(crate) mod sessions;
 pub(crate) mod setup_code;
 pub(crate) mod socket_tickets;
+pub(crate) mod touches;
 
 pub(crate) fn random_hex_secret<const BYTES: usize>() -> String {
     let mut bytes = [0u8; BYTES];
@@ -529,7 +530,7 @@ async fn resolve_auth_from_session_token(token: &str) -> AuthResult<Option<Resol
         return Err(AuthError::SessionExpired);
     };
 
-    sessions::touch_last_seen(&session_public_id).await;
+    sessions::touch_last_seen(&session_public_id);
 
     Ok(Some(ResolvedAuth {
         principal,

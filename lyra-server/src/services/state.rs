@@ -160,6 +160,7 @@ pub(crate) type RuntimeScopeHandle = SwapHandle<Option<Arc<RuntimeScope>>>;
 pub(crate) struct AuthCaches {
     pub(crate) api_key_last_used: StdMutex<HashMap<DbId, i64>>,
     pub(crate) session_last_seen: StdMutex<HashMap<String, i64>>,
+    pub(crate) touches: crate::services::auth::touches::Touches,
     pub(crate) media_tokens: MediaTokenStore,
     pub(crate) socket_tickets: SocketTicketStore,
     pub(crate) device_logins: DeviceLoginStore,

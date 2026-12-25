@@ -33,7 +33,7 @@ pub(crate) async fn check_auth(holder: &auth::CredentialHolder) -> AuthStatus {
     match principal {
         Ok(Some(principal)) => {
             if let auth::AuthCredential::Session { public_id } = holder.credential() {
-                auth::sessions::touch_last_seen(public_id).await;
+                auth::sessions::touch_last_seen(public_id);
             }
             AuthStatus::Valid(principal.accessible_library_ids)
         }

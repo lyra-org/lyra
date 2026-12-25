@@ -325,6 +325,7 @@ async fn serve(
 
     services::hls::state::teardown_all_hls_jobs().await;
     plugin_bootstrap::teardown_loaded_plugins().await;
+    services::auth::touches::drain().await;
 
     if let Some(reason) = services::shutdown::failure() {
         anyhow::bail!("server stopped after a fatal error: {reason}");

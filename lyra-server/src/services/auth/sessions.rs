@@ -26,7 +26,9 @@ use crate::{
             Owners,
         },
         random_hex_secret,
+        touches,
     },
+    services::state::GenerationState,
 };
 use lyra_db::{
     Permission,
@@ -135,7 +137,7 @@ const LAST_SEEN_SWEEP_THRESHOLD: usize = 1024;
 // Debounce last_seen_at_ms writes to avoid taking a write turn on every
 // session-authed request. Only the in-memory mutex is taken on steady-state auth.
 fn last_seen_cache(
-    generation: &crate::services::state::GenerationState,
+    generation: &GenerationState,
 ) -> std::sync::MutexGuard<'_, HashMap<String, i64>> {
     generation
         .auth_caches
@@ -144,7 +146,7 @@ fn last_seen_cache(
         .expect("session last_seen cache poisoned")
 }
 
-fn should_persist_last_seen(session_public_id: &str, now: i64) -> bool {
+pub(super) fn should_persist_last_seen(session_public_id: &str, now: i64) -> bool {
     let generation = STATE.generation();
     let cache = last_seen_cache(&generation);
     !matches!(
@@ -153,9 +155,12 @@ fn should_persist_last_seen(session_public_id: &str, now: i64) -> bool {
     )
 }
 
-fn record_persisted_last_seen(session_public_id: &str, now: i64) {
-    let generation = STATE.generation();
-    let mut cache = last_seen_cache(&generation);
+pub(super) fn record_persisted_last_seen(
+    generation: &GenerationState,
+    session_public_id: &str,
+    now: i64,
+) {
+    let mut cache = last_seen_cache(generation);
     if cache.len() >= LAST_SEEN_SWEEP_THRESHOLD {
         let stale_cutoff = 2 * LAST_SEEN_DEBOUNCE_MS;
         cache.retain(|_, last| now.saturating_sub(*last) < stale_cutoff);
@@ -173,8 +178,7 @@ fn record_persisted_last_seen(session_public_id: &str, now: i64) {
 }
 
 fn forget_last_seen(session_public_id: &str) {
-    let generation = STATE.generation();
-    last_seen_cache(&generation).remove(session_public_id);
+    last_seen_cache(&STATE.generation()).remove(session_public_id);
 }
 
 /// Creates a session for the principal's user, verifying the user in the write that
@@ -225,47 +229,16 @@ pub(crate) async fn create_session_for_user_when(
         })
         .await?;
     // Seed the cache so the next request inside the debounce window is a no-op.
-    record_persisted_last_seen(&session.id, now);
+    record_persisted_last_seen(&STATE.generation(), &session.id, now);
 
     Ok(CreatedSession { token })
 }
 
-pub(crate) async fn touch_last_seen(session_public_id: &str) {
+/// Stores that the session is in use, at most once a minute and without waiting for other writes.
+pub(crate) fn touch_last_seen(session_public_id: &str) {
     let now = lyra_db::users::now_ms();
-    if !should_persist_last_seen(session_public_id, now) {
-        return;
-    }
-
-    let mut found = None;
-    let persisted = STATE
-        .db
-        .write_outside_catalog(|db| -> anyhow::Result<()> {
-            // Resolve in the write: the session may have been revoked since auth.
-            let session = lyra_db::users::find_session_by_public_id(db, session_public_id)?;
-            found = Some(session.is_some());
-            if let Some((session_id, _)) = session {
-                lyra_db::users::update_session_last_seen(db, session_id, now)?;
-            }
-            Ok(())
-        })
-        .await;
-    match (found, persisted) {
-        (Some(false), _) => forget_last_seen(session_public_id),
-        (Some(true), Ok(())) => record_persisted_last_seen(session_public_id, now),
-        (Some(true), Err(err)) => tracing::warn!(
-            error = %err,
-            session_public_id,
-            "failed to persist session last_seen_at_ms; continuing with successful auth",
-        ),
-        (None, result) => {
-            if let Err(err) = result {
-                tracing::warn!(
-                    error = %err,
-                    session_public_id,
-                    "failed to verify session before last_seen update",
-                );
-            }
-        }
+    if should_persist_last_seen(session_public_id, now) {
+        touches::session_seen(session_public_id, now);
     }
 }
 
