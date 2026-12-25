@@ -77,44 +77,6 @@ impl Candidates {
     }
 }
 
-/// Whether any path from the track reaches a file entry.
-fn has_entry(db: &impl DbAccess, track_id: DbId) -> anyhow::Result<bool> {
-    Ok(db
-        .exec(
-            QueryBuilder::search()
-                .from(track_id)
-                .limit(1)
-                .where_()
-                .key("db_element_id")
-                .value("Entry")
-                .and()
-                .beyond()
-                .where_()
-                .not()
-                .key("db_element_id")
-                .value("Entry")
-                .end_where()
-                .query(),
-        )?
-        .result
-        > 0)
-}
-
-fn has_track(db: &impl DbAccess, release_id: DbId) -> anyhow::Result<bool> {
-    Ok(db
-        .exec(
-            QueryBuilder::search()
-                .from(release_id)
-                .limit(1)
-                .where_()
-                .key("db_element_id")
-                .value("Track")
-                .query(),
-        )?
-        .result
-        > 0)
-}
-
 /// The `kind` nodes among `ids` that `held` does not hold.
 fn unheld(
     db: &impl DbAccess,
@@ -152,13 +114,17 @@ pub fn collect(db: &mut impl DbAccessMut, candidates: Candidates) -> anyhow::Res
         mut cue_sheets,
     } = candidates;
 
-    let tracks = unheld(db, &tracks, "Track", |track| has_entry(db, track))?;
+    let tracks = unheld(db, &tracks, "Track", |track| {
+        Ok(!super::entries::get_by_track(db, track)?.is_empty())
+    })?;
     let left = Candidates::around(db, &tracks)?;
     releases.extend(left.releases);
     track_sources.extend(left.track_sources);
     metadata::remove_entities(db, &tracks)?;
 
-    let releases = unheld(db, &releases, "Release", |release| has_track(db, release))?;
+    let releases = unheld(db, &releases, "Release", |release| {
+        Ok(!neighbor_ids(db, release, "Track")?.is_empty())
+    })?;
     metadata::remove_entities(db, &releases)?;
 
     let track_sources = unheld(db, &track_sources, "TrackSource", |source| {

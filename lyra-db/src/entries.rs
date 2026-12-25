@@ -302,22 +302,35 @@ pub fn parent_id(db: &impl super::DbAccess, entry_db_id: DbId) -> anyhow::Result
     Ok(parents.into_iter().next())
 }
 
+/// The search from a track for its files. It goes on through the track's sources, and the cue
+/// tracks those are segments of, alone: past an artist the track credits lie the metadata layers of
+/// everything crediting them.
+macro_rules! files_search {
+    ($search:expr, $track_db_id:expr) => {
+        $search
+            .from($track_db_id)
+            .where_()
+            .beyond()
+            .where_()
+            .edge()
+            .or()
+            .key("db_element_id")
+            .value("TrackSource")
+            .or()
+            .key("db_element_id")
+            .value("CueTrack")
+            .end_where()
+            .query()
+    };
+}
+
+/// The files the track plays, each once, including those a sync can't find or read.
 pub fn get_by_track(db: &impl DbAccess, track_db_id: DbId) -> anyhow::Result<Vec<Entry>> {
     let entries: Vec<Entry> = db
-        .exec(
-            QueryBuilder::select()
-                .elements::<Entry>()
-                .search()
-                .from(track_db_id)
-                .where_()
-                .beyond()
-                .where_()
-                .not()
-                .key("db_element_id")
-                .value("Entry")
-                .end_where()
-                .query(),
-        )?
+        .exec(files_search!(
+            QueryBuilder::select().elements::<Entry>().search(),
+            track_db_id
+        ))?
         .try_into()?;
 
     Ok(entries)
@@ -1163,6 +1176,159 @@ mod tests {
         set_lrc_stamp(&mut db, entry, None)?;
         assert!(!keys(&db)?.contains("lrc_modified_at_ms"));
         assert_eq!(get_by_id(&db, entry)?.expect("entry").lrc_stamp(), None);
+        Ok(())
+    }
+
+    /// The files any path from the track leads to, in the order a search meets them.
+    fn reachable_from_track(db: &DbAny, track: DbId) -> anyhow::Result<Vec<DbId>> {
+        Ok(db
+            .exec(
+                QueryBuilder::search()
+                    .from(track)
+                    .where_()
+                    .element::<Entry>()
+                    .and()
+                    .beyond()
+                    .where_()
+                    .not()
+                    .element::<Entry>()
+                    .end_where()
+                    .query(),
+            )?
+            .ids())
+    }
+
+    #[test]
+    fn a_tracks_files_are_those_of_its_sources_and_cue_segments() -> anyhow::Result<()> {
+        use crate::fixtures::{
+            insert_file_entry,
+            insert_track,
+            insert_track_source,
+        };
+        let mut db = crate::test_db::new_test_db()?;
+        let library = crate::test_db::insert_library(&mut db, "Music", "/music")?;
+        let names = [
+            "one.flac",
+            "copy.flac",
+            "gone.flac",
+            "image.flac",
+            "image.cue",
+        ];
+        let [one, copy, gone, image, cue] = names.map(|name| {
+            insert_file_entry(&mut db, library, name).expect("a file entry is inserted")
+        });
+        set_missing(&mut db, &[gone], 1)?;
+
+        let several = insert_track(&mut db, "Several files")?;
+        for (entry, key) in [(one, "one"), (copy, "copy"), (gone, "gone")] {
+            insert_track_source(&mut db, several, entry, key)?;
+        }
+        let sharing = insert_track(&mut db, "Shares a file")?;
+        insert_track_source(&mut db, sharing, one, "shared")?;
+        let segments = [
+            insert_track(&mut db, "Segment 1")?,
+            insert_track(&mut db, "Segment 2")?,
+        ];
+        let sheet = crate::cue::sheets::upsert(&mut db, cue, "hash")?;
+        for (track_no, track) in (1..).zip(segments) {
+            let cue_track = crate::cue::tracks::upsert(
+                &mut db,
+                sheet,
+                cue,
+                track_no,
+                image,
+                None,
+                track_no * 100,
+            )?;
+            let source =
+                insert_track_source(&mut db, track, image, &format!("segment-{track_no}"))?;
+            crate::fixtures::connect(&mut db, source, cue_track)?;
+        }
+        // The first segment also has a file of its own.
+        insert_track_source(&mut db, segments[0], copy, "ripped")?;
+        let fileless = insert_track(&mut db, "No file")?;
+        let artist = crate::fixtures::insert_artist(&mut db, "Artist")?;
+        for track in [several, sharing, segments[0], segments[1], fileless] {
+            crate::test_db::connect_artist(&mut db, track, artist)?;
+        }
+
+        for (track, expected) in [
+            (several, vec![gone, copy, one]),
+            (sharing, vec![one]),
+            (segments[0], vec![copy, image]),
+            (segments[1], vec![image]),
+            (fileless, vec![]),
+        ] {
+            let files = get_by_track(&db, track)?
+                .into_iter()
+                .filter_map(|entry| entry.db_id)
+                .collect::<Vec<_>>();
+            assert_eq!(files, expected, "the track's files, newest source first");
+            assert_eq!(files, reachable_from_track(&db, track)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finding_a_tracks_files_does_not_walk_what_else_credits_its_artist() -> anyhow::Result<()> {
+        use crate::{
+            CreditType,
+            metadata::layers::{
+                self,
+                edges::{
+                    self,
+                    LayerCreditInput,
+                },
+            },
+        };
+        let mut db = crate::test_db::new_test_db()?;
+        let library = crate::test_db::insert_library(&mut db, "Music", "/music")?;
+        let artist = crate::fixtures::insert_artist(&mut db, "Artist")?;
+        let credited_track = |db: &mut DbAny, title: &str| -> anyhow::Result<DbId> {
+            let track = crate::fixtures::insert_track(db, title)?;
+            crate::test_db::connect_artist(db, track, artist)?;
+            layers::upsert(
+                db,
+                track,
+                &crate::MetadataLayer::new("local-scanner", Default::default(), 0),
+            )?;
+            let layer = layers::layer_id(db, track, "local-scanner")?.expect("the layer is stored");
+            edges::replace_credits(
+                db,
+                layer,
+                CreditType::Artist,
+                &[LayerCreditInput {
+                    artist_id: artist,
+                    detail: None,
+                }],
+            )?;
+            Ok(track)
+        };
+        let track = credited_track(&mut db, "Song")?;
+        let file = crate::fixtures::insert_file_entry(&mut db, library, "song.flac")?;
+        crate::fixtures::insert_track_source(&mut db, track, file, "song")?;
+        let visited = |db: &DbAny| -> anyhow::Result<usize> {
+            Ok(db
+                .exec(files_search!(QueryBuilder::search(), track))?
+                .elements
+                .len())
+        };
+
+        let before = visited(&db)?;
+        for number in 0..200 {
+            credited_track(&mut db, &format!("Other {number}"))?;
+        }
+
+        assert_eq!(
+            visited(&db)?,
+            before,
+            "the artist's other credits stay out of the search"
+        );
+        let files = get_by_track(&db, track)?
+            .into_iter()
+            .map(|entry| entry.db_id)
+            .collect::<Vec<_>>();
+        assert_eq!(files, vec![Some(file)]);
         Ok(())
     }
 
