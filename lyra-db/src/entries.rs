@@ -6,6 +6,8 @@
 use crate::{
     DbAccess,
     DbAccessMut,
+    ExecOutside,
+    OutsideCatalogMut,
 };
 
 use std::{
@@ -113,6 +115,8 @@ pub struct Entry {
     pub kind: EntryKind,
     pub file_kind: Option<String>,
     pub name: String,
+    /// The BLAKE3 hash of a file's whole content; absent until it was read in full after it was
+    /// added or changed.
     pub hash: Option<String>,
     pub size: u64,
     pub file_modified_at_ms: u64,
@@ -133,7 +137,7 @@ pub struct Entry {
 }
 
 /// What tells one version of a file from another without reading it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileStamp {
     pub size: u64,
     pub modified_at_ms: u64,
@@ -143,6 +147,14 @@ impl Entry {
     /// Whether a sync last failed to find the entry on disk.
     pub fn is_missing(&self) -> bool {
         self.missing_at_ms.is_some()
+    }
+
+    /// The version of the file a sync last saw.
+    pub fn stamp(&self) -> FileStamp {
+        FileStamp {
+            size: self.size,
+            modified_at_ms: self.file_modified_at_ms,
+        }
     }
 
     /// The `.lrc` file beside the audio file, as a sync last read it.
@@ -393,6 +405,70 @@ pub fn load_existing(db: &impl super::DbAccess, library_root: DbId) -> anyhow::R
     Ok(qr.try_into()?)
 }
 
+/// The present files of the library whose content hash isn't stored.
+pub fn unhashed_files(db: &impl super::DbAccess, library_root: DbId) -> anyhow::Result<Vec<DbId>> {
+    let found = db.exec(
+        QueryBuilder::search()
+            .from(library_root)
+            .where_()
+            .not_beyond()
+            .where_()
+            .node()
+            .and()
+            .distance(CountComparison::GreaterThan(0))
+            .and()
+            .not()
+            .key("db_element_id")
+            .value("Entry")
+            .end_where()
+            .and()
+            .node()
+            .and()
+            .key("kind")
+            .value(EntryKind::File)
+            .and()
+            .not()
+            .keys("hash")
+            .and()
+            .not()
+            .keys("missing_at_ms")
+            .query(),
+    )?;
+    Ok(found.ids())
+}
+
+/// Stores the content hash of each file whose entry is still the one that was read, at the
+/// version that was read. Returns how many were stored.
+pub fn set_hashes(
+    db: &mut impl OutsideCatalogMut,
+    hashed: &[(Entry, String)],
+) -> anyhow::Result<usize> {
+    let mut stored = 0;
+    for (read, hash) in hashed {
+        let Some(entry_id) = read.db_id else {
+            continue;
+        };
+        let unchanged = get_by_id(db, entry_id)?.is_some_and(|entry| {
+            entry.id == read.id
+                && entry.full_path == read.full_path
+                && entry.stamp() == read.stamp()
+                && entry.hash.is_none()
+                && !entry.is_missing()
+        });
+        if !unchanged {
+            continue;
+        }
+        db.exec_outside(
+            QueryBuilder::insert()
+                .values_uniform([("hash", hash.as_str()).into()])
+                .ids(entry_id)
+                .query(),
+        )?;
+        stored += 1;
+    }
+    Ok(stored)
+}
+
 /// A library's entries as read before a scan, which each group of the scan compares against and
 /// finds its parents in, so a group costs its own size and not the library's. The ids stay good
 /// for the sync: only a run of the library removes its entries, and one runs at a time, so any
@@ -520,6 +596,22 @@ impl StoredEntries {
                 QueryBuilder::remove()
                     .values(["synced_at_ms"])
                     .ids(&changed)
+                    .query(),
+            )?;
+        }
+        // The hash of a file's earlier version doesn't outlive it, even one stored since the scan
+        // read the library.
+        let outdated = to_update
+            .iter()
+            .chain(to_move)
+            .filter(|entry| entry.hash.is_none())
+            .filter_map(|entry| entry.db_id)
+            .collect::<Vec<_>>();
+        if !outdated.is_empty() {
+            db.exec_mut(
+                QueryBuilder::remove()
+                    .values(["hash"])
+                    .ids(&outdated)
                     .query(),
             )?;
         }
@@ -1731,6 +1823,106 @@ mod tests {
         assert_eq!(primary(&db)?, Some(mp3), "a rejected file stops authoring");
         db.transaction_mut(|t| reconcile_rejected(t, &[lossless], &[]))?;
         assert_eq!(primary(&db)?, Some(flac), "an accepted file takes it again");
+        Ok(())
+    }
+
+    #[test]
+    fn a_hash_is_stored_only_for_the_version_that_was_read() -> anyhow::Result<()> {
+        let mut db = TestDb::initialized()?.into_inner();
+        let library_db_id = crate::test_db::insert_library(&mut db, "Music", "/music")?;
+        let library = crate::libraries::get_by_id(&db, library_db_id)?.expect("library");
+        let paths = ["/music/kept.flac", "/music/changed.flac"];
+        sync_scanned(
+            &mut db,
+            &library,
+            paths.map(|path| scanned(path, EntryKind::File)).to_vec(),
+        )?;
+        let unhashed = |db: &DbAny| -> anyhow::Result<Vec<Entry>> {
+            unhashed_files(db, library_db_id)?
+                .into_iter()
+                .map(|id| Ok(get_by_id(db, id)?.expect("entry")))
+                .collect()
+        };
+        let read = unhashed(&db)?
+            .into_iter()
+            .map(|entry| (entry, "read".to_string()))
+            .collect::<Vec<_>>();
+        assert_eq!(read.len(), 2);
+        let changed = Entry {
+            size: 2,
+            ..scanned(paths[1], EntryKind::File)
+        };
+        sync_scanned(
+            &mut db,
+            &library,
+            vec![scanned(paths[0], EntryKind::File), changed.clone()],
+        )?;
+
+        assert_eq!(set_hashes(&mut db, &read)?, 1);
+        let left = unhashed(&db)?;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].full_path, Path::new(paths[1]));
+
+        // A changed file loses the hash of its earlier version.
+        let kept = Entry {
+            size: 3,
+            ..scanned(paths[0], EntryKind::File)
+        };
+        sync_scanned(&mut db, &library, vec![kept, changed])?;
+        assert_eq!(unhashed(&db)?.len(), 2);
+
+        // So does one taken for a file elsewhere, though it was hashed since the scan began.
+        let stored = StoredEntries::new(&library, load_existing(&db, library_db_id)?)?;
+        let hashed = unhashed(&db)?
+            .into_iter()
+            .map(|entry| (entry, "late".to_string()))
+            .collect::<Vec<_>>();
+        assert_eq!(set_hashes(&mut db, &hashed)?, 2);
+        let moved = Entry {
+            db_id: stored
+                .at_path(Path::new(paths[1]))
+                .and_then(|old| old.db_id),
+            file_modified_at_ms: 9,
+            ..scanned("/music/moved.flac", EntryKind::File)
+        };
+        let changes = stored.changes(vec![moved]);
+        stored.apply_entry_changes(&mut db, changes)?;
+        let left = unhashed(&db)?;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].full_path, Path::new("/music/moved.flac"));
+
+        // A hash read before the entry was taken for another file isn't that file's.
+        let late = vec![(left[0].clone(), "late".to_string())];
+        let stored = StoredEntries::new(&library, load_existing(&db, library_db_id)?)?;
+        let taken = Entry {
+            db_id: left[0].db_id,
+            full_path: PathBuf::from("/music/taken.flac"),
+            ..left[0].clone()
+        };
+        let changes = stored.changes(vec![taken]);
+        stored.apply_entry_changes(&mut db, changes)?;
+        assert_eq!(set_hashes(&mut db, &late)?, 0);
+        let current = unhashed(&db)?
+            .into_iter()
+            .map(|entry| (entry, "current".to_string()))
+            .collect::<Vec<_>>();
+        assert_eq!(current.len(), 1);
+        assert_eq!(set_hashes(&mut db, &current)?, 1);
+        assert_eq!(set_hashes(&mut db, &current)?, 0, "a stored hash stays");
+        assert!(unhashed(&db)?.is_empty());
+        let stored = StoredEntries::new(&library, load_existing(&db, library_db_id)?)?;
+        let unhashed_again = Entry {
+            hash: None,
+            file_modified_at_ms: 10,
+            ..current[0].0.clone()
+        };
+        let changes = stored.changes(vec![unhashed_again]);
+        stored.apply_entry_changes(&mut db, changes)?;
+        assert_eq!(unhashed(&db)?.len(), 1);
+
+        let seen = HashSet::from([PathBuf::from(paths[0])]);
+        mark_missing(&mut db, &library, &seen, &ProtectedPaths::default(), |_, _| Vec::new())?;
+        assert!(unhashed(&db)?.is_empty(), "a missing file can't be hashed");
         Ok(())
     }
 

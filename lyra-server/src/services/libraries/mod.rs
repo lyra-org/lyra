@@ -5,6 +5,7 @@
 
 mod configured;
 pub(crate) mod control;
+pub(crate) mod hashing;
 mod orchestrator;
 pub(crate) mod purge;
 mod roots;

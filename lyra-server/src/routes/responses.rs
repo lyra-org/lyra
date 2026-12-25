@@ -830,6 +830,12 @@ pub struct EntryResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_kind: Option<String>,
     pub name: String,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "BLAKE3 hash of a file's whole content. Absent until the server has read the whole file, which it does in the background after a sync adds the file or finds it changed."
+        )
+    )]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
     pub size: u64,

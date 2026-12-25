@@ -18,6 +18,7 @@ use std::{
 
 use super::{
     MediaRoots,
+    hashing,
     orchestrator::{
         SyncRunControlError,
         SyncRunProgress,
@@ -32,7 +33,7 @@ use super::{
         ScanError,
         ScanGaps,
         ScanScope,
-        hash_entry_group,
+        hash_cue_sheets,
         prepare_entry_scan_plan,
     },
 };
@@ -284,7 +285,7 @@ pub(crate) async fn sync_entries_incremental(
     })
 }
 
-/// Hashes the group's files and applies what changed, in one write. A group with no changes makes
+/// Hashes the group's cue sheets and applies what changed, in one write. A group with no changes makes
 /// no write, and so counts as no catalog change. The group applies only if the run is not
 /// cancelled once it holds its write turn; a cancelled run starts hashing none of its other files.
 async fn apply_entry_group(
@@ -295,7 +296,7 @@ async fn apply_entry_group(
 ) -> anyhow::Result<EntrySyncResult> {
     progress.check_cancelled()?;
     let entries = tokio::select! {
-        entries = hash_entry_group(entries) => entries?,
+        entries = hash_cue_sheets(entries) => entries?,
         err = progress.cancelled() => return Err(err.into()),
     };
     #[cfg(test)]
@@ -517,6 +518,7 @@ pub(crate) async fn sync_library_pipeline(
         .ok_or_else(|| anyhow::anyhow!("library missing db_id"))?;
     progress.set_status(SyncRunStatus::Running).await;
     progress.check_cancelled()?;
+    let reading = hashing::hold_for_scan(library_db_id, progress.cancellation());
     let observation = sync_entries_incremental(db, library, progress.clone()).await?;
     mark_missing_entries_for_scan(db, library, &observation, progress.clone()).await?;
     progress.check_cancelled()?;
@@ -532,6 +534,7 @@ pub(crate) async fn sync_library_pipeline(
         ),
         Ok(()) => {}
     }
+    drop(reading);
     // Every group is applied by now, so a release can't look alone in a folder because another
     // album's files in it are still to come; those a failed group left stay unread.
     let audio_folders = if plans.is_empty() {

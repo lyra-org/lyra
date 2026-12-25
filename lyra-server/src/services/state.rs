@@ -189,6 +189,7 @@ pub(crate) struct GenerationState {
     pub(crate) connection_bindings: ConnectionBindings,
     pub(crate) socket_claims: SocketClaims,
     pub(crate) library_sync: LibrarySyncRegistries,
+    pub(crate) hash_queue: Arc<crate::services::libraries::hashing::HashQueue>,
     pub(crate) catalog_index: crate::services::catalog::index::IndexCache,
     pub(crate) hls_cleanup: HlsCleanupState,
     pub(crate) transcode_cache: Arc<crate::services::transcoding::cache::TranscodeCache>,

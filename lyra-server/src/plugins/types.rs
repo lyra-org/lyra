@@ -458,7 +458,13 @@ impl DescribeInterface for EntryInfo {
                     Option::<String>::luau_type(),
                     Some("The path on disk, for callers who manage libraries."),
                 ),
-                field("hash", Option::<String>::luau_type(), None),
+                field(
+                    "hash",
+                    Option::<String>::luau_type(),
+                    Some(
+                        "The BLAKE3 hash of the file's whole content; nil until the server has read it in the background after a sync added or changed it.",
+                    ),
+                ),
                 field("size", u64::luau_type(), None),
                 field("file_modified_at_ms", u64::luau_type(), None),
                 field("file_created_at_ms", u64::luau_type(), None),

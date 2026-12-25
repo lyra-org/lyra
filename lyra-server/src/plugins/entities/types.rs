@@ -132,7 +132,7 @@ describe_interface!(LuauProjectionEntryInfo for ProjectionEntryInfo, "Projection
     full_path: Option<String> as "full_path" = "The path on disk, for callers who manage libraries.",
     kind: String as "kind",
     name: String as "name",
-    hash: Option<String> as "hash",
+    hash: Option<String> as "hash" = "The BLAKE3 hash of the file's whole content; nil until the server has read it in the background after a sync added or changed it.",
     size: u64 as "size",
     file_modified_at_ms: u64 as "file_modified_at_ms",
 });

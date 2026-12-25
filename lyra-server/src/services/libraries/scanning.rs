@@ -15,7 +15,11 @@ use std::{
         Path,
         PathBuf,
     },
-    time,
+    time::{
+        self,
+        Duration,
+        Instant,
+    },
 };
 
 use anyhow::Context;
@@ -38,6 +42,7 @@ use crate::services::{
         albums_left_by,
         group_by_source_dir,
     },
+    playback_sources::SourceVersion,
 };
 use lyra_db::{
     Entry,
@@ -437,13 +442,15 @@ fn modified_ms(md: &std::fs::Metadata) -> Option<u64> {
 /// The scanned entries with what the library already knows of them: the stored ids of those at a
 /// known path, and the hash a file keeps while its size and modification time do. A file at a new
 /// path takes over the entry of a file the scan no longer sees, one outside the protected paths,
-/// when exactly one such entry and exactly one new file share their content.
+/// when exactly one such entry and exactly one new file share their content. An entry gone before
+/// its file was hashed goes by the file's size and modification time instead, or, in the first scan
+/// that no longer sees it, by size and name.
 struct MoveMatch {
     entries: Vec<Entry>,
     /// The indices of the files at a new path.
     new_files: Vec<usize>,
-    /// The hashed files the scan no longer sees, by hash.
-    gone_by_hash: HashMap<String, Vec<Entry>>,
+    /// The files the scan no longer sees.
+    gone: Vec<Entry>,
 }
 
 impl MoveMatch {
@@ -452,16 +459,15 @@ impl MoveMatch {
             .iter()
             .map(|entry| entry.full_path.clone())
             .collect::<HashSet<_>>();
-        let mut gone_by_hash: HashMap<String, Vec<Entry>> = HashMap::new();
-        for e in stored.entries() {
-            if e.kind == EntryKind::File
-                && !scanned_paths.contains(&e.full_path)
-                && !protected.cover(&e.full_path)
-                && let Some(ref h) = e.hash
-            {
-                gone_by_hash.entry(h.clone()).or_default().push(e.clone());
-            }
-        }
+        let gone = stored
+            .entries()
+            .filter(|entry| {
+                entry.kind == EntryKind::File
+                    && !scanned_paths.contains(&entry.full_path)
+                    && !protected.cover(&entry.full_path)
+            })
+            .cloned()
+            .collect();
 
         let mut entries = Vec::with_capacity(scanned.len());
         let mut new_files = Vec::new();
@@ -470,7 +476,7 @@ impl MoveMatch {
                 Some(old) => {
                     e.db_id = old.db_id;
                     e.id = old.id.clone();
-                    if old.size == e.size && old.file_modified_at_ms == e.file_modified_at_ms {
+                    if old.stamp() == e.stamp() {
                         e.hash = old.hash.clone();
                     }
                 }
@@ -482,46 +488,61 @@ impl MoveMatch {
         Self {
             entries,
             new_files,
-            gone_by_hash,
+            gone,
         }
     }
 
-    /// The entries and, as they were, those that moved, hashing the new files when an entry the
-    /// scan no longer sees could have moved to one of them.
+    /// The entries and, as they were, those that moved, hashing the new files that a hashed entry
+    /// the scan no longer sees could have moved to: those of its size.
     async fn resolve(self) -> anyhow::Result<(Vec<Entry>, Vec<Entry>)> {
         let Self {
             mut entries,
             new_files,
-            gone_by_hash,
+            gone,
         } = self;
         let mut moved_from = Vec::new();
-        if gone_by_hash.is_empty() || new_files.is_empty() {
+        if gone.is_empty() || new_files.is_empty() {
             return Ok((entries, moved_from));
         }
+        let gone_sizes = gone
+            .iter()
+            .filter(|entry| entry.hash.is_some())
+            .map(|entry| entry.size)
+            .collect::<HashSet<_>>();
         let to_hash = new_files
             .iter()
-            .map(|&index| entries[index].full_path.clone())
+            .map(|&index| &entries[index])
+            .filter(|entry| gone_sizes.contains(&entry.size))
+            .cloned()
             .collect();
-        let hashes = hash_files(to_hash).await?;
-        let mut new_by_hash: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut hashes = hash_files(to_hash).await?;
         for &index in &new_files {
             let entry = &mut entries[index];
-            entry.hash = hashes
-                .get(entry.full_path.to_string_lossy().as_ref())
-                .cloned();
-            if let Some(hash) = &entry.hash {
-                new_by_hash.entry(hash.clone()).or_default().push(index);
-            }
+            entry.hash = hashes.remove(&entry.full_path);
         }
-        for (hash, indices) in &new_by_hash {
-            let ([index], Some([old])) = (
-                indices.as_slice(),
-                gone_by_hash.get(hash).map(Vec::as_slice),
-            ) else {
-                continue;
-            };
-            let entry = &mut entries[*index];
-            if entry.file_kind != old.file_kind {
+
+        let pairs =
+            |key: &dyn Fn(&Entry) -> Option<MoveKey>| sole_pairs(&gone, &entries, &new_files, key);
+        let by_hash = pairs(&|entry| entry.hash.clone().map(MoveKey::Hash));
+        // The strongest evidence first. Moving a folder keeps its files' names, which tell apart
+        // files of one size written at once, and stand in for times the move didn't keep.
+        let unhashed =
+            pairs(&|entry| Some(MoveKey::NameAndStamp(entry.name.clone(), entry.stamp())))
+                .into_iter()
+                .chain(pairs(&|entry| Some(MoveKey::Stamp(entry.stamp()))))
+                .chain(
+                    pairs(&|entry| Some(MoveKey::NameAndSize(entry.name.clone(), entry.size)))
+                        .into_iter()
+                        // Over time, other files come to share a missing one's name and size.
+                        .filter(|(old, _)| !old.is_missing()),
+                )
+                .filter(|(old, _)| old.hash.is_none());
+        let pairs = by_hash.into_iter().chain(unhashed).collect::<Vec<_>>();
+        let mut matched = HashSet::new();
+        for (old, index) in pairs {
+            let entry = &mut entries[index];
+            if entry.file_kind != old.file_kind || entry.db_id.is_some() || !matched.insert(&old.id)
+            {
                 continue;
             }
             entry.db_id = old.db_id;
@@ -532,29 +553,77 @@ impl MoveMatch {
     }
 }
 
-pub(crate) async fn hash_entry_group(mut entries: Vec<Entry>) -> anyhow::Result<Vec<Entry>> {
+/// What a file at a new path shares with the entry it is taken for.
+#[derive(PartialEq, Eq, Hash)]
+enum MoveKey {
+    Hash(String),
+    NameAndStamp(String, FileStamp),
+    Stamp(FileStamp),
+    NameAndSize(String, u64),
+}
+
+/// The gone entries and the indices of the new files that share a key no other gone entry or new
+/// file has.
+fn sole_pairs<'a>(
+    gone: &'a [Entry],
+    entries: &[Entry],
+    new_files: &[usize],
+    key: &dyn Fn(&Entry) -> Option<MoveKey>,
+) -> Vec<(&'a Entry, usize)> {
+    let mut sharing: HashMap<MoveKey, (Vec<&Entry>, Vec<usize>)> = HashMap::new();
+    for old in gone {
+        if let Some(key) = key(old) {
+            sharing.entry(key).or_default().0.push(old);
+        }
+    }
+    for &index in new_files {
+        if let Some((_, indices)) = key(&entries[index]).and_then(|key| sharing.get_mut(&key)) {
+            indices.push(index);
+        }
+    }
+    sharing
+        .into_values()
+        .filter_map(
+            |(old, indices)| match (old.as_slice(), indices.as_slice()) {
+                ([old], [index]) => Some((*old, *index)),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+/// Hashes the cue sheets among `entries`, whose stored tracks record it. The other files, which
+/// can be large, are hashed after the scan listed them, by [`super::hashing`].
+pub(crate) async fn hash_cue_sheets(mut entries: Vec<Entry>) -> anyhow::Result<Vec<Entry>> {
     let to_hash = entries
         .iter()
-        .filter(|entry| entry.kind == EntryKind::File && entry.hash.is_none())
-        .map(|entry| entry.full_path.clone())
+        .filter(|entry| entry.file_kind.as_deref() == Some("cue") && entry.hash.is_none())
+        .cloned()
         .collect();
-    let hash_map = hash_files(to_hash).await?;
+    let mut hashes = hash_files(to_hash).await?;
     for entry in &mut entries {
-        if entry.kind == EntryKind::File
-            && entry.hash.is_none()
-            && let Some(hash) = hash_map.get(entry.full_path.to_string_lossy().as_ref())
-        {
-            entry.hash = Some(hash.clone());
+        if entry.hash.is_none() {
+            entry.hash = hashes.remove(&entry.full_path);
         }
     }
     Ok(entries)
 }
 
-/// The content hash of each of `paths` that could be read, by path.
-async fn hash_files(paths: Vec<PathBuf>) -> anyhow::Result<HashMap<String, String>> {
-    let hashed = file_work::map(paths, hash_file)
-        .await
-        .context("file hashing task panicked")?;
+/// The content hash of each of `files` that could be read as scanned, by path.
+async fn hash_files(files: Vec<Entry>) -> anyhow::Result<HashMap<PathBuf, String>> {
+    let hashed = file_work::map(files, |file| match hash_file(&file, |_| true) {
+        Ok(hash) => Some((file.full_path, hash)),
+        Err(err) => {
+            tracing::warn!(
+                path = %file.full_path.display(),
+                error = %err,
+                "failed to hash file"
+            );
+            None
+        }
+    })
+    .await
+    .context("file hashing task panicked")?;
     Ok(hashed.into_iter().flatten().collect())
 }
 
@@ -562,39 +631,50 @@ async fn hash_files(paths: Vec<PathBuf>) -> anyhow::Result<HashMap<String, Strin
 /// with only a few files read at once.
 const HASH_READ_BYTES: usize = 1 << 20;
 
-fn hash_file(path: PathBuf) -> Option<(String, String)> {
-    let file_path = path.to_string_lossy().into_owned();
-    let mut file = match File::open(&path) {
-        Ok(file) => file,
-        Err(err) => {
-            tracing::warn!(
-                path = %file_path,
-                error = %err,
-                "failed to open file for hashing"
-            );
-            return None;
-        }
-    };
+/// Why a file has no hash.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum HashError {
+    #[error("the file is not as the last scan saw it, or changed while it was read")]
+    Changed,
+    #[error("stopped")]
+    Stopped,
+    #[error(transparent)]
+    Unreadable(#[from] std::io::Error),
+}
+
+/// The content hash of the file of `entry`, while it is the version the entry records from the
+/// first byte read to the last. `go_on` is asked after each read, with how long reading and
+/// hashing it took.
+pub(super) fn hash_file(
+    entry: &Entry,
+    mut go_on: impl FnMut(Duration) -> bool,
+) -> Result<String, HashError> {
+    let version = SourceVersion::read(entry.id.clone(), &entry.full_path)?;
+    let modified_at_ms = u64::try_from(version.modified_ns / 1_000_000).ok();
+    if version.size != entry.size || modified_at_ms != Some(entry.file_modified_at_ms) {
+        return Err(HashError::Changed);
+    }
+    let mut file = File::open(&entry.full_path)?;
     let mut hasher = Hasher::new();
     let mut buffer = vec![0; HASH_READ_BYTES];
     loop {
+        let started = Instant::now();
         match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => {
                 hasher.update(&buffer[..read]);
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(err) => {
-                tracing::warn!(
-                    path = %file_path,
-                    error = %err,
-                    "failed to hash file"
-                );
-                return None;
-            }
+            Err(err) => return Err(err.into()),
+        }
+        if !go_on(started.elapsed()) {
+            return Err(HashError::Stopped);
         }
     }
-    Some((file_path, hasher.finalize().to_hex().to_string()))
+    if SourceVersion::of(entry.id.clone(), &file.metadata()?)? != version {
+        return Err(HashError::Changed);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 /// Scans the library as [`scan_fs`] does with `scope`, and plans what changed. Fails closed when
@@ -686,7 +766,13 @@ mod tests {
         UNIX_EPOCH,
     };
 
+    use tokio_util::sync::CancellationToken;
+
     use super::*;
+    use crate::services::libraries::hashing::{
+        Hashed,
+        hash_library,
+    };
     use crate::services::libraries::sync::{
         mark_missing_entries_for_scan,
         sync_entries_incremental,
@@ -736,6 +822,23 @@ mod tests {
             crate::services::libraries::SyncRunProgress::unreported_for_test(),
         )
         .await
+    }
+
+    /// Hashes what the scans so far left, as the server does in the background.
+    async fn hash(db: &DbAsync, library: &Library) -> anyhow::Result<Hashed> {
+        hash_library(db, library.db_id.unwrap(), &CancellationToken::new()).await
+    }
+
+    async fn entry_at(db: &DbAsync, library: &Library, path: &Path) -> anyhow::Result<Entry> {
+        load_existing(db, library)
+            .await?
+            .into_iter()
+            .find(|entry| entry.full_path == path)
+            .with_context(|| format!("no entry at {}", path.display()))
+    }
+
+    fn digest(bytes: &[u8]) -> String {
+        blake3::hash(bytes).to_hex().to_string()
     }
 
     #[tokio::test]
@@ -827,25 +930,22 @@ mod tests {
         let library = new_library(&db, &root).await?;
 
         full_sync(&db, &library).await?;
-        let existing = load_existing(&db, &library).await?;
-        let entry = existing
-            .iter()
-            .find(|entry| entry.full_path == track)
-            .expect("entry exists");
+        hash(&db, &library).await?;
+        let entry = entry_at(&db, &library, &track).await?;
         let entry_db_id = entry.db_id.unwrap();
-        let old_hash = entry.hash.clone().unwrap();
+        assert_eq!(entry.hash, Some(digest(b"track1")));
 
         fs::write(&track, b"track1-updated")?;
 
         full_sync(&db, &library).await?;
-        let updated = load_existing(&db, &library).await?;
-        let updated_entry = updated
-            .iter()
-            .find(|entry| entry.full_path == track)
-            .expect("entry exists");
-        let new_hash = updated_entry.hash.clone().unwrap();
+        let updated_entry = entry_at(&db, &library, &track).await?;
+        assert_eq!(updated_entry.hash, None, "the old content's hash stayed");
+        hash(&db, &library).await?;
+        assert_eq!(
+            entry_at(&db, &library, &track).await?.hash,
+            Some(digest(b"track1-updated"))
+        );
 
-        assert_ne!(old_hash, new_hash);
         assert_eq!(updated_entry.db_id, Some(entry_db_id));
         assert!(
             updated_entry.synced_at_ms.is_none(),
@@ -1525,9 +1625,186 @@ mod tests {
             .collect::<Vec<_>>();
         std::fs::write(&path, &bytes)?;
 
-        let (hashed_path, digest) = hash_file(path.clone()).expect("hashes");
-        assert_eq!(hashed_path, path.to_string_lossy());
-        assert_eq!(digest, blake3::hash(&bytes).to_hex().to_string());
+        assert_eq!(hash_file(&scanned_file(&path)?, |_| true)?, digest(&bytes));
+        Ok(())
+    }
+
+    /// The entry a scan makes of the one file beside `path`.
+    fn scanned_file(path: &Path) -> anyhow::Result<Entry> {
+        scan_fs(path.parent().expect("parent"), ScanScope::alone())?
+            .entries
+            .into_iter()
+            .find(|entry| entry.full_path == path)
+            .context("the file is scanned")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_changed_while_it_is_read_has_no_hash() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("long.flac");
+        fs::write(&path, vec![1; 2 * HASH_READ_BYTES])?;
+        let entry = scanned_file(&path)?;
+        let modified = fs::metadata(&path)?.modified()?;
+
+        // As a tag editor that keeps the file's size and modification time.
+        let rewrite = |_| {
+            use std::os::unix::fs::FileExt;
+            let file = fs::OpenOptions::new().write(true).open(&path);
+            file.and_then(|file| {
+                file.write_all_at(b"tag", 0)?;
+                file.set_modified(modified)
+            })
+            .is_ok()
+        };
+        assert!(matches!(
+            hash_file(&entry, rewrite),
+            Err(HashError::Changed)
+        ));
+        assert!(hash_file(&entry, |_| true).is_ok(), "it is hashed later");
+
+        fs::write(&path, b"another version")?;
+        assert!(matches!(
+            hash_file(&entry, |_| panic!("the changed file was read")),
+            Err(HashError::Changed)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_scan_hashes_only_cue_sheets_and_what_may_have_moved() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let at = |name: &str| dir.path().join(name);
+        fs::write(at("one.flac"), b"one")?;
+        fs::write(at("one.cue"), b"sheet")?;
+        let db = new_db()?;
+        let library = new_library(&db, dir.path()).await?;
+        full_sync(&db, &library).await?;
+        let hash_of = async |name: &str| {
+            entry_at(&db, &library, &at(name))
+                .await
+                .map(|entry| entry.hash)
+        };
+        assert_eq!(hash_of("one.flac").await?, None, "read before it is listed");
+        assert_eq!(hash_of("one.cue").await?, Some(digest(b"sheet")));
+        hash(&db, &library).await?;
+
+        fs::remove_file(at("one.flac"))?;
+        fs::write(at("two.flac"), b"another size")?;
+        fs::write(at("three.flac"), b"3rd")?;
+        full_sync(&db, &library).await?;
+        assert_eq!(
+            hash_of("two.flac").await?,
+            None,
+            "its size rules out a move"
+        );
+        assert_eq!(hash_of("three.flac").await?, Some(digest(b"3rd")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_file_moved_before_it_was_hashed_goes_by_size_with_time_or_name() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let at = |name: &str| dir.path().join(name);
+        let time = |seconds| UNIX_EPOCH + time::Duration::from_secs(seconds);
+        let write = |name: &str, bytes: &[u8], seconds| -> anyhow::Result<()> {
+            fs::write(at(name), bytes)?;
+            fs::File::options()
+                .write(true)
+                .open(at(name))?
+                .set_modified(time(seconds))?;
+            Ok(())
+        };
+        write("moved.flac", b"aa", 100)?;
+        write("touched.flac", b"bbb", 100)?;
+        write("copied.flac", b"cccc", 100)?;
+        fs::create_dir(at("folder"))?;
+        write("folder/untimed.flac", b"ffffff", 100)?;
+        write("twin 1.flac", b"ddddd", 100)?;
+        write("twin 2.flac", b"eeeee", 100)?;
+        let db = new_db()?;
+        let library = new_library(&db, dir.path()).await?;
+        full_sync(&db, &library).await?;
+        let id_of = async |name: &str| {
+            entry_at(&db, &library, &at(name))
+                .await
+                .map(|entry| (entry.id.clone(), entry.is_missing()))
+        };
+        let moved = id_of("moved.flac").await?.0;
+        let untimed = id_of("folder/untimed.flac").await?.0;
+
+        for name in ["moved", "touched", "copied", "twin 1", "twin 2"] {
+            fs::rename(at(&format!("{name}.flac")), at(&format!("new {name}.flac")))?;
+        }
+        fs::rename(at("folder"), at("new folder"))?;
+        write("new folder/untimed.flac", b"ffffff", 200)?;
+        write("new touched.flac", b"bbb", 200)?;
+        write("new copied again.flac", b"cccc", 100)?;
+        full_sync(&db, &library).await?;
+
+        assert_eq!(id_of("new moved.flac").await?, (moved, false));
+        assert!(id_of("moved.flac").await.is_err());
+        assert_eq!(id_of("new folder/untimed.flac").await?, (untimed, false));
+        for name in ["touched.flac", "copied.flac", "twin 1.flac", "twin 2.flac"] {
+            assert!(id_of(name).await?.1, "{name} was matched on a guess");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_file_missing_before_it_was_hashed_is_not_taken_for_a_later_one() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir(at("album"))?;
+        fs::write(at("album/01.flac"), b"one")?;
+        fs::write(at("kept.flac"), b"kept")?;
+        let db = new_db()?;
+        let library = new_library(&db, dir.path()).await?;
+        full_sync(&db, &library).await?;
+        let id = entry_at(&db, &library, &at("album/01.flac")).await?.id;
+
+        fs::remove_dir_all(at("album"))?;
+        full_sync(&db, &library).await?;
+        fs::create_dir(at("other album"))?;
+        fs::write(at("other album/01.flac"), b"two")?;
+        fs::File::options()
+            .write(true)
+            .open(at("other album/01.flac"))?
+            .set_modified(UNIX_EPOCH + time::Duration::from_secs(100))?;
+        full_sync(&db, &library).await?;
+
+        let gone = entry_at(&db, &library, &at("album/01.flac")).await?;
+        assert_eq!((&gone.id, gone.is_missing()), (&id, true));
+        assert_ne!(
+            entry_at(&db, &library, &at("other album/01.flac"))
+                .await?
+                .id,
+            id
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_hashed_file_moves_whatever_its_modification_time() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (old, new) = (dir.path().join("old.flac"), dir.path().join("new.flac"));
+        fs::write(&old, b"content")?;
+        let db = new_db()?;
+        let library = new_library(&db, dir.path()).await?;
+        full_sync(&db, &library).await?;
+        hash(&db, &library).await?;
+        let id = entry_at(&db, &library, &old).await?.id;
+
+        fs::rename(&old, &new)?;
+        fs::File::options()
+            .write(true)
+            .open(&new)?
+            .set_modified(UNIX_EPOCH + time::Duration::from_secs(100))?;
+        full_sync(&db, &library).await?;
+        let moved = entry_at(&db, &library, &new).await?;
+        assert_eq!((moved.id, moved.hash), (id, Some(digest(b"content"))));
         Ok(())
     }
 
