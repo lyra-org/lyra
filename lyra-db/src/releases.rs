@@ -363,6 +363,19 @@ pub fn unlink_track(
     })
 }
 
+/// Moves every track of the release `from` to `to`, without updating the display covers of the
+/// playlists holding them: those playlists are returned, each once, for the caller to sync.
+#[must_use = "the covers of these playlists are the caller's to sync"]
+pub fn move_tracks(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow::Result<Vec<DbId>> {
+    let track_db_ids = super::graph::neighbor_ids(db, from, "Track")?;
+    for &track_db_id in &track_db_ids {
+        super::graph::ensure_owned_edge(db, to, track_db_id)?;
+        super::chains::remove_for_departing_track(db, from, track_db_id)?;
+        super::graph::remove_edges_between(db, from, track_db_id)?;
+    }
+    super::covers::display::playlist_ids_for_tracks(db, &track_db_ids)
+}
+
 #[derive(Debug, Default)]
 #[must_use = "the releases the track left may be empty, and are the caller's to collect"]
 pub struct TrackReleaseDelta {

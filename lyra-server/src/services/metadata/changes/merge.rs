@@ -289,6 +289,7 @@ pub(super) fn apply(
     loser_ids: &[String],
     expected: &[ManualFill],
     merges: &mut Vec<Merge>,
+    playlists: &mut BTreeSet<DbId>,
 ) -> Result<MergeOutcome, ChangeError> {
     let targets = targets(t, context, winner_id, loser_ids)?;
     let fills = manual_fills(t, &targets)?;
@@ -307,6 +308,7 @@ pub(super) fn apply(
                 targets.winner,
                 loser,
                 &context.unique_track_ids,
+                playlists,
             )?);
         } else {
             merges.extend(merge_into(t, targets.kind, targets.winner, loser)?);
@@ -428,7 +430,12 @@ pub(crate) fn merge_into(
             lyra_db::external_ids::absorb(t, winner, loser)?;
             merge_artist_into(t, winner, loser).map(|merge| vec![merge])
         }
-        MergeKind::Release => merge_release(t, winner, loser, &HashSet::new()),
+        MergeKind::Release => {
+            let mut playlists = BTreeSet::new();
+            let merges = merge_release(t, winner, loser, &HashSet::new(), &mut playlists)?;
+            lyra_db::covers::display::sync_playlist_covers(t, &playlists)?;
+            Ok(merges)
+        }
         MergeKind::Track => {
             // A release a track merge reshapes forgets its provider matches, as after a scan.
             let shapes = lyra_db::releases::Shapes::of_releases_holding(t, [winner, loser])?;
@@ -441,12 +448,14 @@ pub(crate) fn merge_into(
     }
 }
 
-/// Merges the release `loser` into `winner`, its tracks combining as a user's merge plans them.
+/// Merges the release `loser` into `winner`, its tracks combining as a user's merge plans them, and
+/// adds to `playlists` as [`folding::merge_release_into`] tells.
 fn merge_release(
     t: &mut impl DbAccessMut,
     winner: DbId,
     loser: DbId,
     unique_track_ids: &HashSet<(String, String)>,
+    playlists: &mut BTreeSet<DbId>,
 ) -> anyhow::Result<Vec<Merge>> {
     if winner == loser {
         return Ok(Vec::new());
@@ -457,7 +466,7 @@ fn merge_release(
         Mode::Manual,
     )
     .expect("a merge a user asks for always has a plan");
-    folding::apply_plan(t, winner, loser, &plan)
+    folding::apply_plan(t, winner, loser, &plan, playlists)
 }
 
 /// The entities whose stored values name `loser`, by a layer or as `linked`.

@@ -21,7 +21,10 @@ pub(crate) mod model;
 mod rename_genre;
 mod scan_alias;
 
-use std::collections::HashSet;
+use std::collections::{
+    BTreeSet,
+    HashSet,
+};
 
 use agdb::{
     DbError,
@@ -420,6 +423,7 @@ fn apply_change(
     context: &ChangeContext,
     change: &MetadataChange,
     merges: &mut Vec<Merge>,
+    playlists: &mut BTreeSet<DbId>,
 ) -> Result<ChangeResult, ChangeError> {
     Ok(match change {
         MetadataChange::EditMetadata {
@@ -503,7 +507,7 @@ fn apply_change(
         } => {
             let expected = require_expected(expected.as_deref())?;
             ChangeResult::Merge(merge::apply(
-                t, context, winner_id, loser_ids, expected, merges,
+                t, context, winner_id, loser_ids, expected, merges, playlists,
             )?)
         }
         MetadataChange::SetPrimarySource {
@@ -602,14 +606,16 @@ pub(crate) async fn apply(
             runs,
         };
         let mut merges = Vec::new();
+        let mut playlists = BTreeSet::new();
         let results = changes
             .iter()
             .enumerate()
             .map(|(index, change)| {
-                apply_change(db, &context, change, &mut merges)
+                apply_change(db, &context, change, &mut merges, &mut playlists)
                     .map_err(|error| ChangeSetError::Failed { index, error })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        lyra_db::covers::display::sync_playlist_covers(db, &playlists)?;
         Ok((results, merges))
     })?;
     STATE.generation().merge_journal.record(merges);

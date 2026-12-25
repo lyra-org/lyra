@@ -2484,6 +2484,7 @@ mod tests {
                         db,
                         self.winner,
                         self.loser,
+                        &mut Default::default(),
                     )
                 })
                 .await?;

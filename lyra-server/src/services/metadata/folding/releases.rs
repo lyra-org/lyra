@@ -71,11 +71,13 @@ pub(crate) fn select_release_merge_winner(
 
 /// Merges `loser` into `winner`, returning the merge for the transaction's owner to record once
 /// it has committed; `None` when they are one release. The dismissals naming `loser` name `winner`
-/// in its place.
+/// in its place. The playlists holding a track of `loser` join `playlists`, for the caller to sync
+/// their display covers in the same transaction, once for all the merges it makes.
 pub(crate) fn merge_release_into(
     db: &mut impl DbAccessMut,
     winner: DbId,
     loser: DbId,
+    playlists: &mut BTreeSet<DbId>,
 ) -> anyhow::Result<Option<Merge>> {
     if winner == loser {
         return Ok(None);
@@ -91,14 +93,7 @@ pub(crate) fn merge_release_into(
 
     // Every loser track moves to the winner, so its chains stay whole there.
     lyra_db::chains::move_release_chains(db, loser, winner)?;
-    for track in lyra_db::tracks::get_direct(db, loser)? {
-        let Some(track_db_id) = track.db_id.map(Into::into) else {
-            continue;
-        };
-        lyra_db::releases::link_track(db, winner, track_db_id)?;
-        // The loser goes below, with or without tracks.
-        let _ = lyra_db::releases::unlink_track(db, loser, track_db_id)?;
-    }
+    playlists.extend(lyra_db::releases::move_tracks(db, loser, winner)?);
 
     lyra_db::external_ids::absorb(db, winner, loser)?;
     // A barcode links and separates releases as their IDs do, so the winner keeps the loser's.
@@ -172,7 +167,7 @@ mod tests {
     use lyra_db::test_db::new_test_db;
 
     fn merge_and_check(db: &mut impl DbAccessMut, winner: DbId, loser: DbId) -> anyhow::Result<()> {
-        merge_release_into(db, winner, loser)?;
+        merge_release_into(db, winner, loser, &mut BTreeSet::new())?;
         lyra_db::orphans::testing::assert_artists_tracked(db)
     }
 

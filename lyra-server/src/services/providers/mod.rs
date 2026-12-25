@@ -418,6 +418,61 @@ mod tests {
     }
 
     #[test]
+    fn deduplicating_releases_syncs_each_playlist_cover_once() -> anyhow::Result<()> {
+        use lyra_db::covers::display;
+
+        let mut db = new_test_db()?;
+        let library_db_id = insert_library(&mut db, "Music", "/music")?;
+        let owner = lyra_db::test_db::insert_user(&mut db, "owner")?;
+        let playlist = lyra_db::playlists::create(
+            &mut db,
+            &lyra_db::Playlist {
+                db_id: None,
+                id: lyra_db::nanoid(),
+                name: "Mix".to_string(),
+                description: None,
+                is_public: Some(false),
+                created_at_ms: None,
+                updated_at_ms: None,
+                revision: 1,
+                created_request_id: None,
+            },
+            owner,
+            &[],
+        )?;
+        for (index, id) in ["a", "a", "a", "b", "b"].into_iter().enumerate() {
+            let release = insert_release(&mut db, &format!("Release {index}"))?;
+            connect(&mut db, library_db_id, release)?;
+            for place in 0..2 {
+                let track = insert_track(&mut db, &format!("Track {index}.{place}"))?;
+                lyra_db::fixtures::link_track(&mut db, release, track)?;
+                lyra_db::playlists::add_track(&mut db, playlist, track)?;
+            }
+            external_ids::upsert(
+                &mut db,
+                release,
+                "musicbrainz",
+                "release_id",
+                id,
+                IdSource::Resolved,
+            )?;
+        }
+
+        display::reset_playlist_cover_sync_count();
+        let merged = deduplicate_releases_by_external_id(
+            &mut db,
+            library_db_id,
+            &DeclaredIds::unique([("musicbrainz", "release_id")]),
+            &HashSet::new(),
+            None,
+            &mut Vec::new(),
+        )?;
+        assert_eq!(merged, 3);
+        assert_eq!(display::playlist_cover_sync_count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn a_merged_releases_favorites_ratings_and_tags_move_to_the_winner() -> anyhow::Result<()> {
         use lyra_db::{
             favorites::FavoriteKind,
@@ -829,7 +884,7 @@ mod tests {
                 IdSource::Resolved,
             )?;
         }
-        db.transaction_mut(|t| merge_release_into(t, holder, merged))?;
+        db.transaction_mut(|t| merge_release_into(t, holder, merged, &mut Default::default()))?;
 
         assert_eq!(
             deduplicate_releases_by_external_id(

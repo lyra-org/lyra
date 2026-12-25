@@ -563,12 +563,14 @@ pub(crate) fn combined(mut winner: Tracklist, loser: Tracklist, plan: &ReleasePl
 
 /// Carries out `plan`: the loser's moved discs take their numbers as manual values, the loser
 /// merges into the winner, and its folded tracks then fold into the winner's as copies. Returns
-/// the merges, for the transaction's owner to record once it has committed.
+/// the merges, for the transaction's owner to record once it has committed, and adds to `playlists`
+/// as [`merge_release_into`](super::merge_release_into) tells.
 pub(crate) fn apply(
     t: &mut impl DbAccessMut,
     winner: DbId,
     loser: DbId,
     plan: &ReleasePlan,
+    playlists: &mut BTreeSet<DbId>,
 ) -> anyhow::Result<Vec<Merge>> {
     let absorbed: HashSet<DbId> = plan.folds.iter().map(|fold| fold.absorbed).collect();
     let moves: HashMap<u32, u32> = plan
@@ -590,7 +592,7 @@ pub(crate) fn apply(
     }
     // The release merges first: folding away a loser's last track would leave it empty for
     // orphan collection to take.
-    let mut merges: Vec<Merge> = super::merge_release_into(t, winner, loser)?
+    let mut merges: Vec<Merge> = super::merge_release_into(t, winner, loser, playlists)?
         .into_iter()
         .collect();
     for fold in &plan.folds {

@@ -5,7 +5,10 @@
 
 use lyra_db::DbAccessMut;
 
-use std::collections::HashSet;
+use std::collections::{
+    BTreeSet,
+    HashSet,
+};
 
 use agdb::DbId;
 
@@ -45,6 +48,7 @@ pub(super) fn deduplicate_releases_by_external_id(
     });
 
     let mut merged_count = 0;
+    let mut playlists = BTreeSet::new();
     for (linked, component) in components {
         pair_linked(
             db,
@@ -72,7 +76,13 @@ pub(super) fn deduplicate_releases_by_external_id(
                             folded_tracks = plan.folds.len(),
                             "merging releases by shared ids"
                         );
-                        merges.extend(folding::apply_plan(db, winner, loser, &plan)?);
+                        merges.extend(folding::apply_plan(
+                            db,
+                            winner,
+                            loser,
+                            &plan,
+                            &mut playlists,
+                        )?);
                         merged_count += 1;
                         Ok(Pairing::Merged)
                     }
@@ -92,6 +102,7 @@ pub(super) fn deduplicate_releases_by_external_id(
         )?;
     }
 
+    lyra_db::covers::display::sync_playlist_covers(db, &playlists)?;
     Ok(merged_count)
 }
 
@@ -115,7 +126,7 @@ mod tests {
         winner: DbId,
         loser: DbId,
     ) -> anyhow::Result<()> {
-        folding::merge_release_into(db, winner, loser)?;
+        folding::merge_release_into(db, winner, loser, &mut BTreeSet::new())?;
         lyra_db::orphans::testing::assert_artists_tracked(db)
     }
 

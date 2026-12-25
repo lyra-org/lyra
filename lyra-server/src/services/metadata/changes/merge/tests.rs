@@ -921,6 +921,118 @@ async fn chained_release_merges_leave_one_of_each_row() -> anyhow::Result<()> {
     })
 }
 
+/// Gives `release` a cover of its own.
+fn insert_cover(db: &mut impl DbAccessMut, release: DbId) -> anyhow::Result<()> {
+    let id = nanoid();
+    lyra_db::covers::upsert(
+        db,
+        release,
+        lyra_db::covers::CoverSource::Local,
+        lyra_db::Cover {
+            db_id: None,
+            path: format!("/covers/{id}.png"),
+            id,
+            mime_type: "image/png".to_string(),
+            hash: "a".repeat(64),
+            blurhash: None,
+            provider_id: None,
+        },
+    )?;
+    Ok(())
+}
+
+/// However many releases and tracks a change set merges, each playlist holding them recomputes its
+/// cover once, and ends on the one its final entries call for.
+#[tokio::test]
+async fn release_merges_sync_each_playlist_cover_once() -> anyhow::Result<()> {
+    use lyra_db::covers::display;
+
+    let _guard = runtime_test_lock().await;
+    init_default_test_state()?;
+    let admin = admin().await?;
+    let (releases, playlists) = STATE
+        .db
+        .write(|db| -> anyhow::Result<_> {
+            let library = insert_library(db, "Music", "/music")?;
+            let owner = insert_user(db, "playlist-owner")?;
+            let mut playlists = Vec::new();
+            for name in ["One", "Two"] {
+                playlists.push(lyra_db::playlists::create(
+                    db,
+                    &lyra_db::Playlist {
+                        db_id: None,
+                        id: nanoid(),
+                        name: name.to_string(),
+                        description: None,
+                        is_public: Some(false),
+                        created_at_ms: None,
+                        updated_at_ms: None,
+                        revision: 1,
+                        created_request_id: None,
+                    },
+                    owner,
+                    &[],
+                )?);
+            }
+            let mut releases = Vec::new();
+            for index in 0..6 {
+                let release = insert_release(db, &format!("Release {index}"))?;
+                lyra_db::graph::ensure_owned_edge(db, library, release)?;
+                // Both winners start without a cover, so every playlist shows a loser's.
+                if index >= 2 {
+                    insert_cover(db, release)?;
+                }
+                for place in 0..3 {
+                    let track = insert_track(db, &format!("Track {index}.{place}"))?;
+                    lyra_db::releases::link_track(db, release, track)?;
+                    for &playlist in &playlists {
+                        lyra_db::playlists::add_track(db, playlist, track)?;
+                    }
+                }
+                releases.push(release);
+            }
+            display::sync_playlist_covers(db, &playlists)?;
+            Ok((releases, playlists))
+        })
+        .await?;
+    let ids = STATE.db.read(|db| public_ids(db, &releases));
+
+    display::reset_playlist_cover_sync_count();
+    super::super::apply(
+        &admin,
+        &[
+            merge_change(&ids[0], &ids[2..4], Some(Vec::new())),
+            merge_change(&ids[1], &ids[4..6], Some(Vec::new())),
+        ],
+    )
+    .await
+    .map_err(operation_error)?;
+    assert_eq!(display::playlist_cover_sync_count(), playlists.len());
+
+    STATE.db.read(|db| -> anyhow::Result<_> {
+        for playlist_db_id in playlists {
+            let playlist = lyra_db::playlists::get_by_id(db, playlist_db_id)?.expect("playlist");
+            let sources = display::playlist_cover_sources(db, playlist_db_id)?;
+            assert_eq!(sources.len(), 2, "each winner took a loser's cover");
+            let (_, profile) = display::get_profile(
+                db,
+                display::DisplayCoverScope::Instance,
+                display::DisplayCoverTargetKind::Playlist,
+                None,
+                &playlist.id,
+            )?
+            .expect("profile");
+            let winner =
+                display::get_winner(db, &profile, display::DisplayCoverWinnerKind::Random)?;
+            assert_eq!(
+                winner.map(|winner| winner.release_db_id),
+                Some(sources[0].1)
+            );
+        }
+        Ok(())
+    })
+}
+
 #[tokio::test]
 async fn a_locked_winner_takes_loser_manual_values_for_its_empty_keys() -> anyhow::Result<()> {
     let _guard = runtime_test_lock().await;

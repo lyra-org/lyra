@@ -1560,11 +1560,11 @@ pub fn playlist_ids_for_tracks(
     Ok(playlist_db_ids)
 }
 
-pub fn sync_playlist_covers(
+pub fn sync_playlist_covers<'a>(
     db: &mut impl OutsideCatalogMut,
-    playlist_db_ids: &[DbId],
+    playlist_db_ids: impl IntoIterator<Item = &'a DbId>,
 ) -> anyhow::Result<()> {
-    for playlist_db_id in playlist_db_ids.iter().copied() {
+    for &playlist_db_id in playlist_db_ids {
         sync_playlist_cover(db, playlist_db_id)?;
     }
     Ok(())

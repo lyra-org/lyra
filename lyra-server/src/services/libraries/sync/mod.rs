@@ -3375,7 +3375,14 @@ FILE "album.flac" WAVE
         );
         STATE
             .db
-            .write(|db| crate::services::metadata::folding::merge_release_into(db, winner, loser))
+            .write(|db| {
+                crate::services::metadata::folding::merge_release_into(
+                    db,
+                    winner,
+                    loser,
+                    &mut Default::default(),
+                )
+            })
             .await?;
         assert_eq!(sole_release_of(&second, &other).await?, winner);
         let expected = Some(cover_path(&first_root.join("Album")));
@@ -8022,7 +8029,12 @@ FILE "two.flac" WAVE
         assert_ne!(winner, loser, "the groups must make separate releases");
         let mut writer = STATE.db.writer().await;
         let merge = writer.write(|db| {
-            crate::services::metadata::folding::merge_release_into(db, winner, loser)
+            crate::services::metadata::folding::merge_release_into(
+                db,
+                winner,
+                loser,
+                &mut Default::default(),
+            )
         })?;
         STATE.generation().merge_journal.record(merge);
         drop(writer);
@@ -8085,7 +8097,12 @@ FILE "two.flac" WAVE
         assert_ne!(winner, loser, "the groups must make separate releases");
         let mut writer = STATE.db.writer().await;
         let merge = writer.write(|db| {
-            crate::services::metadata::folding::merge_release_into(db, winner, loser)
+            crate::services::metadata::folding::merge_release_into(
+                db,
+                winner,
+                loser,
+                &mut Default::default(),
+            )
         })?;
         STATE.generation().merge_journal.record(merge);
         drop(writer);
