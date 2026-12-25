@@ -219,11 +219,6 @@ fn seen_in(table: &Table, seen: &Bits, id: DbId) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{
-        AtomicUsize,
-        Ordering,
-    };
-
     use lyra_db::{
         CreditType,
         artists::relations::{
@@ -255,6 +250,7 @@ mod tests {
     use crate::services::{
         STATE,
         testing::{
+            Counted,
             init_default_test_state,
             runtime_test_lock,
         },
@@ -430,30 +426,6 @@ mod tests {
         })
     }
 
-    /// Counts the queries of what reads through it.
-    struct Counted<'a, D> {
-        db: &'a D,
-        queries: AtomicUsize,
-    }
-
-    impl<D: DbAccess> DbAccess for Counted<'_, D> {
-        fn exec_wrapped(
-            &self,
-            query: &mut dyn lyra_db::WrappedQuery,
-        ) -> Result<agdb::QueryResult, agdb::DbError> {
-            self.queries.fetch_add(1, Ordering::Relaxed);
-            self.db.exec_wrapped(query)
-        }
-
-        fn catalog_stamp(&self) -> Option<lyra_db::CatalogStamp> {
-            self.db.catalog_stamp()
-        }
-
-        fn shared_serial(&self) -> Option<u64> {
-            self.db.shared_serial()
-        }
-    }
-
     #[tokio::test]
     async fn checking_entities_queries_each_once_or_not_at_all() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
@@ -466,12 +438,9 @@ mod tests {
             .expect("a viewer of both libraries");
         let checked = [seeded.entities.clone(), seeded.entities.clone()].concat();
         let queries = |db: &dyn DbAccess| -> anyhow::Result<usize> {
-            let counted = Counted {
-                db: &db,
-                queries: AtomicUsize::new(0),
-            };
+            let counted = Counted::new(&db);
             accessible_entities(&counted, principal, &checked)?;
-            Ok(counted.queries.into_inner())
+            Ok(counted.queries())
         };
 
         STATE.db.read(|db| -> anyhow::Result<()> {

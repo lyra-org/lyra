@@ -50,6 +50,7 @@ pub(crate) use self::fake_dispatch::{
 };
 #[cfg(test)]
 pub(crate) use self::test_state::{
+    Counted,
     admin_principal,
     create_session,
     for_each_db_gap,
@@ -452,10 +453,15 @@ mod test_state {
             Arc,
             Mutex as StdMutex,
             PoisonError,
+            atomic::{
+                AtomicUsize,
+                Ordering,
+            },
         },
     };
 
     use agdb::DbId;
+    use lyra_db::DbAccess;
 
     use super::{
         library_config,
@@ -490,6 +496,52 @@ mod test_state {
         let guard = futures::executor::block_on(super::runtime_test_lock());
         init_default_test_state()?;
         Ok((lyra_db::test_db::new_test_db()?, guard))
+    }
+
+    /// Counts the queries of what reads through it, and the elements they return.
+    pub(crate) struct Counted<'a, D> {
+        db: &'a D,
+        queries: AtomicUsize,
+        elements: AtomicUsize,
+    }
+
+    impl<'a, D> Counted<'a, D> {
+        pub(crate) fn new(db: &'a D) -> Self {
+            Self {
+                db,
+                queries: AtomicUsize::new(0),
+                elements: AtomicUsize::new(0),
+            }
+        }
+
+        pub(crate) fn queries(&self) -> usize {
+            self.queries.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn elements(&self) -> usize {
+            self.elements.load(Ordering::Relaxed)
+        }
+    }
+
+    impl<D: DbAccess> DbAccess for Counted<'_, D> {
+        fn exec_wrapped(
+            &self,
+            query: &mut dyn lyra_db::WrappedQuery,
+        ) -> Result<agdb::QueryResult, agdb::DbError> {
+            let result = self.db.exec_wrapped(query)?;
+            self.queries.fetch_add(1, Ordering::Relaxed);
+            self.elements
+                .fetch_add(result.elements.len(), Ordering::Relaxed);
+            Ok(result)
+        }
+
+        fn catalog_stamp(&self) -> Option<lyra_db::CatalogStamp> {
+            self.db.catalog_stamp()
+        }
+
+        fn shared_serial(&self) -> Option<u64> {
+            self.db.shared_serial()
+        }
     }
 
     /// A plugin runtime stand-in that keeps the updates services hand it.

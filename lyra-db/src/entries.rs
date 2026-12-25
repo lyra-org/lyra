@@ -1921,7 +1921,13 @@ mod tests {
         assert_eq!(unhashed(&db)?.len(), 1);
 
         let seen = HashSet::from([PathBuf::from(paths[0])]);
-        mark_missing(&mut db, &library, &seen, &ProtectedPaths::default(), |_, _| Vec::new())?;
+        mark_missing(
+            &mut db,
+            &library,
+            &seen,
+            &ProtectedPaths::default(),
+            |_, _| Vec::new(),
+        )?;
         assert!(unhashed(&db)?.is_empty(), "a missing file can't be hashed");
         Ok(())
     }

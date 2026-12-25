@@ -7,27 +7,38 @@
 
 use lyra_db::DbAccess;
 
-use std::collections::{
-    HashMap,
-    HashSet,
+use std::{
+    cmp::Reverse,
+    collections::{
+        BTreeMap,
+        HashMap,
+        HashSet,
+    },
 };
 
-use agdb::{
-    DbId,
-    QueryBuilder,
-};
+use agdb::DbId;
 use lyra_db::Track;
-use rand::seq::SliceRandom;
+use rand::{
+    Rng,
+    seq::SliceRandom,
+};
 
 use super::{
     MixHandlerSpec,
     MixSeedType,
     MixViewer,
-    filter_tracks_by_library_visibility,
     request::ResolvedSeeds,
     visible_track_ids,
 };
-use crate::services::auth::Principal;
+use crate::services::{
+    auth::Principal,
+    catalog::index::{
+        self,
+        Scoped,
+        Snapshot,
+        bits::Bits,
+    },
+};
 
 const MAX_PER_ARTIST: usize = 3;
 
@@ -101,12 +112,8 @@ fn builtin_from_release(
 ) -> anyhow::Result<Vec<Track>> {
     let seed_genres = lyra_db::genres::get_for_release(db, release_db_id)?;
     if seed_genres.is_empty() {
-        return fallback_from_seed_tracks(
-            db,
-            lyra_db::tracks::get_direct(db, release_db_id)?,
-            viewer,
-            limit,
-        );
+        let tracks = lyra_db::tracks::get_direct(db, release_db_id)?;
+        return tracks_from_seeds(db, &db_ids(tracks), viewer, limit);
     }
     let weighted = expand_and_weight(db, &seed_genres)?;
     tracks_for_genres(db, &weighted, viewer, limit)
@@ -130,12 +137,8 @@ fn builtin_from_artist(
             .into_iter()
             .filter_map(|release| release.db_id.map(DbId::from))
             .collect();
-        return fallback_from_seed_tracks(
-            db,
-            lyra_db::tracks::get_by_releases(db, &release_ids)?,
-            viewer,
-            limit,
-        );
+        let tracks = lyra_db::tracks::get_by_releases(db, &release_ids)?;
+        return tracks_from_seeds(db, &db_ids(tracks), viewer, limit);
     }
     let weighted = expand_and_weight(db, &seed_genres)?;
     tracks_for_genres(db, &weighted, viewer, limit)
@@ -200,7 +203,7 @@ fn builtin_from_playlist(
     let seed_track_ids = evenly_spaced(&track_ids, PLAYLIST_SEED_COUNT);
     let seed_genres = collect_genres_from_track_ids(db, &seed_track_ids)?;
     if seed_genres.is_empty() {
-        return fallback_from_seed_track_ids(db, &track_ids, viewer, limit);
+        return tracks_from_seeds(db, &track_ids, viewer, limit);
     }
     let weighted = expand_and_weight(db, &seed_genres)?;
     tracks_for_genres(db, &weighted, viewer, limit)
@@ -313,57 +316,74 @@ fn tracks_for_genres(
     if genres.is_empty() {
         return Ok(Vec::new());
     }
+    let index = index::snapshot(db)?;
+    let ranked = rank_by_genres(&index, genres, &mut rand::rng());
+    pick(db, &index, ranked, viewer, limit)
+}
 
-    let release_scores = release_weighted_scores(db, genres)?;
-    if release_scores.is_empty() {
-        return Ok(Vec::new());
+/// The tracks of the genres' releases, each once: those of the releases with the highest summed
+/// genre weight first, and shuffled among equal ones. Every release counts, visible or not, as
+/// for the seed genres.
+fn rank_by_genres(index: &Snapshot, genres: &[(DbId, u32)], rng: &mut impl Rng) -> Vec<u32> {
+    let everything = index.scope_with(None::<&HashSet<String>>, None);
+    let catalog = Scoped::new(index, &everything);
+
+    let mut scores: BTreeMap<u32, u32> = BTreeMap::new();
+    for &(genre, weight) in genres {
+        for release in index
+            .genres
+            .slot(genre)
+            .into_iter()
+            .flat_map(|genre| catalog.releases_of_genre(genre))
+        {
+            *scores.entry(release).or_insert(0) += weight;
+        }
+    }
+    let mut tiers: BTreeMap<Reverse<u32>, Vec<u32>> = BTreeMap::new();
+    for (release, score) in scores {
+        tiers.entry(Reverse(score)).or_default().push(release);
     }
 
-    // Group releases by score tier
-    let mut releases_by_score: HashMap<u32, Vec<DbId>> = HashMap::new();
-    for (&release_id, &score) in &release_scores {
-        releases_by_score.entry(score).or_default().push(release_id);
+    let mut ranked = Vec::new();
+    let mut seen = Bits::empty(index.tracks.len());
+    for releases in tiers.into_values() {
+        let start = ranked.len();
+        for track in releases
+            .into_iter()
+            .flat_map(|release| catalog.tracks_of_release(release))
+        {
+            if !seen.contains(track) {
+                seen.insert(track);
+                ranked.push(track);
+            }
+        }
+        ranked[start..].shuffle(rng);
     }
-    let mut tiers: Vec<u32> = releases_by_score.keys().copied().collect();
-    tiers.sort_unstable_by(|a, b| b.cmp(a));
+    ranked
+}
 
-    let mut rng = rand::rng();
-    let mut all_tracks: Vec<Track> = Vec::new();
-    let mut seen = HashSet::new();
-
-    // Fetch tracks tier-by-tier
-    for tier in &tiers {
-        let Some(mut tier_releases) = releases_by_score.remove(tier) else {
-            continue;
-        };
-        tier_releases.shuffle(&mut rng);
-
-        let tier_tracks = lyra_db::tracks::get_direct_many(db, &tier_releases)?;
-        let mut tier_flat: Vec<Track> = tier_tracks.into_values().flatten().collect();
-        tier_flat.retain(|t| {
-            t.db_id
-                .clone()
-                .map(DbId::from)
-                .is_some_and(|id| seen.insert(id))
-        });
-        tier_flat.shuffle(&mut rng);
-        all_tracks.extend(tier_flat);
-    }
-    all_tracks = filter_tracks_by_library_visibility(
-        db,
-        all_tracks,
-        viewer.accessible_library_ids.as_ref(),
-    )?;
-
-    // Partition into unheard and heard, preserving score order within each
-    let (unheard, heard) = partition_by_listen_history(db, all_tracks, viewer.principal.as_ref())?;
-
-    let mut combined = unheard;
-    combined.extend(heard);
-
-    let result = cap_per_artist(db, combined, limit)?;
-
-    Ok(result)
+/// The blend of `ranked` tracks: those the viewer sees, unheard ones first, spread over artists.
+/// It is chosen in the index, so only the tracks it holds are loaded.
+fn pick(
+    db: &impl DbAccess,
+    index: &Snapshot,
+    mut ranked: Vec<u32>,
+    viewer: &MixViewer,
+    limit: usize,
+) -> anyhow::Result<Vec<Track>> {
+    let scope = index.scope_with(viewer.accessible_library_ids.as_ref(), None);
+    ranked.retain(|track| scope.tracks.contains(*track));
+    let ranked = unheard_first(db, index, ranked, viewer.principal.as_ref())?;
+    let scoped = Scoped::new(index, &scope);
+    let picked = cap_per_artist(ranked, |track| scoped.track_lead(track), limit)
+        .into_iter()
+        .map(|track| index.tracks.id(track))
+        .collect::<Vec<_>>();
+    let tracks = lyra_db::tracks::get_by_ids(db, &picked)?;
+    Ok(picked
+        .iter()
+        .filter_map(|id| tracks.get(id).cloned())
+        .collect())
 }
 
 /// Mixes from seed track ids: their releases' genres, or the seed tracks themselves
@@ -380,162 +400,80 @@ fn builtin_from_seed_track_ids(
 
     let seed_genres = collect_genres_from_track_ids(db, track_ids)?;
     if seed_genres.is_empty() {
-        return fallback_from_seed_track_ids(db, track_ids, viewer, limit);
+        return tracks_from_seeds(db, track_ids, viewer, limit);
     }
     let weighted = expand_and_weight(db, &seed_genres)?;
     tracks_for_genres(db, &weighted, viewer, limit)
 }
 
-fn fallback_from_seed_track_ids(
+/// The seed tracks themselves, shuffled, for seeds without genres.
+fn tracks_from_seeds(
     db: &impl DbAccess,
     track_ids: &[DbId],
     viewer: &MixViewer,
     limit: usize,
 ) -> anyhow::Result<Vec<Track>> {
-    let tracks_by_id = lyra_db::tracks::get_by_ids(db, track_ids)?;
-    let tracks = track_ids
+    let index = index::snapshot(db)?;
+    let mut tracks = track_ids
         .iter()
-        .filter_map(|id| tracks_by_id.get(id).cloned())
-        .collect();
-    fallback_from_seed_tracks(db, tracks, viewer, limit)
-}
-
-fn fallback_from_seed_tracks(
-    db: &impl DbAccess,
-    mut tracks: Vec<Track>,
-    viewer: &MixViewer,
-    limit: usize,
-) -> anyhow::Result<Vec<Track>> {
-    tracks =
-        filter_tracks_by_library_visibility(db, tracks, viewer.accessible_library_ids.as_ref())?;
-    if tracks.is_empty() {
-        return Ok(tracks);
-    }
-
+        .filter_map(|id| index.tracks.slot(*id))
+        .collect::<Vec<_>>();
     tracks.shuffle(&mut rand::rng());
-    let (unheard, heard) = partition_by_listen_history(db, tracks, viewer.principal.as_ref())?;
-    let mut combined = unheard;
-    combined.extend(heard);
-    cap_per_artist(db, combined, limit)
+    pick(db, &index, tracks, viewer, limit)
 }
 
-fn release_weighted_scores(
-    db: &impl DbAccess,
-    genres: &[(DbId, u32)],
-) -> anyhow::Result<HashMap<DbId, u32>> {
-    let mut scores: HashMap<DbId, u32> = HashMap::new();
-    for &(genre_id, weight) in genres {
-        let releases: Vec<lyra_db::Release> = db
-            .exec(
-                QueryBuilder::select()
-                    .elements::<lyra_db::Release>()
-                    .search()
-                    .from(genre_id)
-                    .where_()
-                    .neighbor()
-                    .end_where()
-                    .query(),
-            )?
-            .try_into()?;
-        for release in releases {
-            if let Some(db_id) = release.db_id.map(DbId::from) {
-                *scores.entry(db_id).or_insert(0) += weight;
-            }
-        }
-    }
-    Ok(scores)
+fn db_ids(tracks: Vec<Track>) -> Vec<DbId> {
+    tracks
+        .into_iter()
+        .filter_map(|track| track.db_id.map(DbId::from))
+        .collect()
 }
 
-fn partition_by_listen_history(
+/// `tracks` with those the viewer has not listened to first, each part in the order given.
+fn unheard_first(
     db: &impl DbAccess,
-    tracks: Vec<Track>,
+    index: &Snapshot,
+    tracks: Vec<u32>,
     viewer: Option<&Principal>,
-) -> anyhow::Result<(Vec<Track>, Vec<Track>)> {
+) -> anyhow::Result<Vec<u32>> {
     let Some(viewer) = viewer else {
-        return Ok((tracks, Vec::new()));
+        return Ok(tracks);
     };
-    let user_db_id = viewer.require(db)?;
-
-    let listened = lyra_db::listens::listened_track_ids(db, user_db_id)?;
-
-    let mut unheard = Vec::new();
-    let mut heard = Vec::new();
-    for track in tracks {
-        let track_db_id = track.db_id.clone().map(DbId::from);
-        if !track_db_id.is_some_and(|id| listened.contains(&id)) {
-            unheard.push(track);
-        } else {
-            heard.push(track);
-        }
-    }
-
-    Ok((unheard, heard))
+    let listened = lyra_db::listens::listened_track_ids(db, viewer.require(db)?)?;
+    let listened = index.tracks.slots(&listened);
+    let (mut ordered, heard): (Vec<_>, Vec<_>) = tracks
+        .into_iter()
+        .partition(|track| !listened.contains(*track));
+    ordered.extend(heard);
+    Ok(ordered)
 }
 
-fn cap_per_artist(
-    db: &impl DbAccess,
-    tracks: Vec<Track>,
-    limit: usize,
-) -> anyhow::Result<Vec<Track>> {
-    let track_ids: Vec<DbId> = tracks
-        .iter()
-        .filter_map(|t| t.db_id.clone().map(DbId::from))
-        .collect();
-
-    let artists_by_track = lyra_db::artists::get_many_by_owner(db, &track_ids)?;
-
-    let primary_artist_for = |track: &Track| -> Option<DbId> {
-        let track_db_id = track.db_id.clone().map(DbId::from)?;
-        artists_by_track
-            .get(&track_db_id)?
-            .first()?
-            .db_id
-            .clone()
-            .map(DbId::from)
-    };
-
-    // First pass: prefer diversity — cap per artist
-    let mut artist_counts: HashMap<DbId, usize> = HashMap::new();
-    let mut result = Vec::with_capacity(limit);
-    let mut overflow = Vec::new();
-
-    for track in tracks {
-        match primary_artist_for(&track) {
-            Some(artist_id) => {
-                let count = artist_counts.entry(artist_id).or_insert(0);
-                if *count < MAX_PER_ARTIST {
-                    *count += 1;
-                    result.push(track);
-                } else {
-                    overflow.push(track);
-                }
-            }
-            None => {
-                result.push(track);
-            }
-        }
-    }
-
-    // Second pass: if under limit, backfill from overflow
-    if result.len() < limit {
-        for track in overflow {
-            result.push(track);
-            if result.len() >= limit {
-                break;
-            }
-        }
-    }
-
-    result.truncate(limit);
-    Ok(result)
+/// At most `limit` of `tracks` in order, [`MAX_PER_ARTIST`] of each lead artist, followed by the
+/// ones over that when they are too few.
+fn cap_per_artist(tracks: Vec<u32>, lead: impl Fn(u32) -> Option<u32>, limit: usize) -> Vec<u32> {
+    let mut artist_counts: HashMap<u32, usize> = HashMap::new();
+    let (mut picked, over): (Vec<_>, Vec<_>) = tracks.into_iter().partition(|track| {
+        lead(*track).is_none_or(|artist| {
+            let count = artist_counts.entry(artist).or_insert(0);
+            *count += 1;
+            *count <= MAX_PER_ARTIST
+        })
+    });
+    picked.extend(over);
+    picked.truncate(limit);
+    picked
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::mix::{
-        DEFAULT_LIMIT,
-        MAX_LIMIT,
+    use crate::services::{
+        STATE,
+        mix::{
+            DEFAULT_LIMIT,
+            MAX_LIMIT,
+        },
+        testing::Counted,
     };
     use lyra_db::DbAccessMut;
     use lyra_db::{
@@ -1060,6 +998,70 @@ mod tests {
             "expected high overlap track (pos {high_pos}) before low overlap track (pos {low_pos})"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_track_ranks_by_its_best_release_even_an_unseen_one() -> anyhow::Result<()> {
+        let mut db = new_test_db()?;
+        let rock = genres::resolve_by_name(&mut db, "Rock")?;
+        let blues = genres::resolve_by_name(&mut db, "Blues")?;
+        let seen = insert_library(&mut db, "Seen", "/tmp/lyra-mix-seen")?;
+        let unseen = insert_library(&mut db, "Unseen", "/tmp/lyra-mix-unseen")?;
+
+        let shared = insert_track(&mut db, "Shared")?;
+        for _ in 0..8 {
+            let track = insert_track(&mut db, "Seen")?;
+            let release = place_track(&mut db, seen, track)?;
+            genres::link_to_release(&mut db, rock, release)?;
+        }
+        let release = place_track(&mut db, seen, shared)?;
+        genres::link_to_release(&mut db, rock, release)?;
+        let release = place_track(&mut db, unseen, shared)?;
+        genres::link_to_release(&mut db, rock, release)?;
+        genres::link_to_release(&mut db, blues, release)?;
+
+        let library = lyra_db::libraries::get_by_id(&db, seen)?.expect("library exists");
+        let viewer = MixViewer {
+            accessible_library_ids: Some(HashSet::from([library.id])),
+            ..MixViewer::default()
+        };
+        let mixed = tracks_for_genres(&db, &[(rock, 10), (blues, 10)], &viewer, DEFAULT_LIMIT)?;
+        assert_eq!(mixed.len(), 9);
+        assert_eq!(mixed[0].track_title, "Shared");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_blend_loads_only_the_tracks_it_holds() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        crate::services::testing::init_default_test_state()?;
+        let mut costs = Vec::new();
+        for added in [10, 100] {
+            let genre = STATE
+                .db
+                .write(|db| -> anyhow::Result<_> {
+                    let genre = genres::resolve_by_name(db, "Rock")?;
+                    let artist = insert_artist(db, "Artist")?;
+                    let release = insert_release(db, "Release")?;
+                    genres::link_to_release(db, genre, release)?;
+                    for _ in 0..added {
+                        let track = insert_track(db, "Track")?;
+                        lyra_db::fixtures::link_track(db, release, track)?;
+                        connect_artist(db, track, artist)?;
+                    }
+                    Ok(genre)
+                })
+                .await?;
+            costs.push(STATE.db.read(|db| -> anyhow::Result<_> {
+                index::snapshot(db)?;
+                let counted = Counted::new(&db);
+                let mixed = builtin_from_genre(&counted, genre, &MixViewer::default(), 5)?;
+                assert_eq!(mixed.len(), 5);
+                Ok((counted.queries(), counted.elements()))
+            })?);
+        }
+        assert_eq!(costs[0], costs[1], "queries and elements read");
         Ok(())
     }
 
