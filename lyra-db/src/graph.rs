@@ -175,7 +175,7 @@ pub fn direct_edge_ids(db: &impl DbAccess, from: DbId, to: DbId) -> anyhow::Resu
 }
 
 pub fn edge_exists(db: &impl DbAccess, from: DbId, to: DbId) -> anyhow::Result<bool> {
-    Ok(!direct_edge_ids(db, from, to)?.is_empty())
+    Ok(select_edge_to(db, from, to)?.is_some())
 }
 
 pub fn remove_edges_between(
@@ -781,6 +781,51 @@ mod tests {
     #[derive(agdb::DbType)]
     struct TestNode {
         name: String,
+    }
+
+    /// Counts the elements its queries return.
+    struct CountingDb<'a> {
+        db: &'a agdb::DbAny,
+        elements: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DbAccess for CountingDb<'_> {
+        fn exec_wrapped(
+            &self,
+            query: &mut dyn crate::WrappedQuery,
+        ) -> Result<agdb::QueryResult, agdb::DbError> {
+            let result = self.db.exec_wrapped(query)?;
+            self.elements
+                .fetch_add(result.elements.len(), std::sync::atomic::Ordering::Relaxed);
+            Ok(result)
+        }
+    }
+
+    #[test]
+    fn an_edge_of_a_node_with_many_is_found_without_reading_them_all() -> anyhow::Result<()> {
+        let mut db = crate::test_db::new_test_db()?;
+        let library = crate::test_db::insert_library(&mut db, "Music", "/music")?;
+        let mut releases = Vec::new();
+        for index in 0..300 {
+            let release = crate::fixtures::insert_release(&mut db, &format!("Release {index}"))?;
+            assert!(ensure_owned_edge(&mut db, library, release)?);
+            assert!(!ensure_owned_edge(&mut db, library, release)?);
+            releases.push(release);
+        }
+        let unowned = crate::fixtures::insert_release(&mut db, "Unowned")?;
+
+        let counting = CountingDb {
+            db: &db,
+            elements: Default::default(),
+        };
+        for &release in &releases {
+            assert!(edge_exists(&counting, library, release)?);
+            assert!(!edge_exists(&counting, release, library)?);
+        }
+        assert!(!edge_exists(&counting, library, unowned)?);
+        assert!(counting.elements.into_inner() < 20 * releases.len());
+        assert_eq!(direct_edges_from(&db, library)?.len(), releases.len());
+        Ok(())
     }
 
     #[test]
