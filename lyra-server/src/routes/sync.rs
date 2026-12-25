@@ -180,7 +180,7 @@ fn status_event(summary: SyncRunSummary) -> Result<Event, Infallible> {
 /// The sync status of each library `bearer` can see, then each change to it, as [`SyncReader`]
 /// reads them. Every `recheck_interval` the caller is read again, before anything more is sent:
 /// the stream ends once `bearer` no longer authenticates, and follows the libraries and details
-/// the caller sees now.
+/// the caller sees now. It also ends when the server shuts down, which waits for open streams.
 async fn sync_statuses(
     bearer: Option<String>,
     recheck_interval: Duration,
@@ -190,10 +190,12 @@ async fn sync_statuses(
     let reader = SyncReader::of(Some(&principal)).await?;
     let mut feed = SyncFeed::new(bearer, reader, receiver, recheck_interval);
     feed.send_owed().await?;
-    Ok(stream::unfold(feed, |mut feed| async move {
+    let statuses = stream::unfold(feed, |mut feed| async move {
         let summary = feed.next().await?;
         Some((summary, feed))
-    }))
+    });
+    let shutdown = crate::services::shutdown::token().cancelled_owned();
+    Ok(futures::StreamExt::take_until(statuses, shutdown))
 }
 
 struct SyncFeed {
@@ -919,6 +921,21 @@ mod tests {
         assert_quiet(&mut listened).await;
         end_test_run(&shown).await;
         end_test_run(&hidden).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_feed_ends_when_the_server_shuts_down() -> anyhow::Result<()> {
+        let _guard = runtime_test_lock().await;
+        let fixture = setup().await?;
+        let shutdown = crate::services::shutdown::reset();
+        let mut listened = feed(&token(fixture.listener).await?).await?;
+        next_where(&mut listened, |_| true).await?;
+
+        shutdown.cancel();
+        let ended = tokio::time::timeout(WAIT, listened.next()).await;
+        crate::services::shutdown::reset();
+        assert!(ended?.is_none());
         Ok(())
     }
 
