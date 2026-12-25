@@ -35,6 +35,7 @@ use crate::services::{
     },
     metadata::ingestion::{
         SourceDirGroup,
+        albums_left_by,
         group_by_source_dir,
     },
 };
@@ -44,9 +45,10 @@ use lyra_db::{
     entries::{
         EntryKind,
         FileStamp,
+        ProtectedPaths,
         StoredEntries,
+        UnsyncPlan,
         classify_file_kind,
-        is_protected,
     },
     is_supported_extension,
 };
@@ -60,8 +62,8 @@ pub(crate) struct EntryScanPlan {
     /// What the scan was compared against.
     pub(crate) stored: StoredEntries,
     pub(crate) observed_paths: HashSet<PathBuf>,
-    /// The entries that moved, as they were before.
-    pub(crate) moved_from: Vec<Entry>,
+    /// The files the moved entries leave to read again.
+    pub(crate) moves_unsync: UnsyncPlan,
     pub(crate) gaps: ScanGaps,
     pub(crate) lrc_files: LrcFiles,
 }
@@ -90,7 +92,7 @@ impl ScanGaps {
             .chain(self.skipped_links.iter().map(|(path, _)| path.as_path()))
     }
 
-    pub(crate) fn protected_paths(&self) -> Vec<PathBuf> {
+    pub(crate) fn protected_paths(&self) -> ProtectedPaths {
         self.unlistable
             .iter()
             .map(|(path, _)| path.clone())
@@ -445,7 +447,7 @@ struct MoveMatch {
 }
 
 impl MoveMatch {
-    fn new(scanned: Vec<Entry>, stored: &StoredEntries, protected: &[PathBuf]) -> Self {
+    fn new(scanned: Vec<Entry>, stored: &StoredEntries, protected: &ProtectedPaths) -> Self {
         let scanned_paths = scanned
             .iter()
             .map(|entry| entry.full_path.clone())
@@ -454,7 +456,7 @@ impl MoveMatch {
         for e in stored.entries() {
             if e.kind == EntryKind::File
                 && !scanned_paths.contains(&e.full_path)
-                && !is_protected(&e.full_path, protected)
+                && !protected.cover(&e.full_path)
                 && let Some(ref h) = e.hash
             {
                 gone_by_hash.entry(h.clone()).or_default().push(e.clone());
@@ -634,22 +636,45 @@ pub(crate) async fn prepare_entry_scan_plan(
             .iter()
             .map(|entry| entry.full_path.clone())
             .collect::<HashSet<_>>();
+        let moves_unsync = unsync_left_by_moves(&root, &stored, &observed_paths, &moved_from)?;
         let (mut dirs, files): (Vec<_>, Vec<_>) = enriched
             .into_iter()
             .partition(|entry| entry.kind == EntryKind::Dir);
         dirs.sort_by_key(|dir| dir.full_path.components().count());
-        EntryScanPlan {
+        Ok(EntryScanPlan {
             dirs,
             groups: group_by_source_dir(&root, files),
             stored,
             observed_paths,
-            moved_from,
+            moves_unsync,
             gaps,
             lrc_files,
-        }
+        })
     })
     .await
-    .context("library scan task panicked")
+    .context("library scan task panicked")?
+}
+
+/// The files of the albums `moved_from`, the entries that moved as they were before, were in, and
+/// those sharing a cue sheet with one.
+fn unsync_left_by_moves(
+    library_root: &Path,
+    stored: &StoredEntries,
+    observed_paths: &HashSet<PathBuf>,
+    moved_from: &[Entry],
+) -> anyhow::Result<UnsyncPlan> {
+    if moved_from.is_empty() {
+        return Ok(UnsyncPlan::default());
+    }
+    let present = stored
+        .entries()
+        .filter(|entry| observed_paths.contains(&entry.full_path))
+        .cloned()
+        .collect::<Vec<_>>();
+    UnsyncPlan::of_moves(
+        moved_from,
+        albums_left_by(library_root, moved_from, &present),
+    )
 }
 
 #[cfg(test)]
@@ -668,10 +693,7 @@ mod tests {
         sync_entry_dirs,
     };
     use lyra_db::DbAsync;
-    use lyra_db::entries::{
-        EntryKind,
-        mark_missing,
-    };
+    use lyra_db::entries::EntryKind;
     use lyra_db::test_db::TestDb;
 
     fn temp_path(name: &str) -> PathBuf {
@@ -917,21 +939,12 @@ mod tests {
             "group sync should not delete entries missing from other groups"
         );
 
-        db.write(|db| {
-            mark_missing(
-                db,
-                &library,
-                &observation.observed_paths,
-                &[],
-                |removed, surviving| {
-                    crate::services::metadata::ingestion::albums_left_by(
-                        &library.path,
-                        removed,
-                        surviving,
-                    )
-                },
-            )
-        })
+        mark_missing_entries_for_scan(
+            &db,
+            &library,
+            &observation,
+            crate::services::libraries::SyncRunProgress::unreported_for_test(),
+        )
         .await?;
         let after_prune = load_existing(&db, &library).await?;
         assert!(
@@ -1070,7 +1083,10 @@ mod tests {
             ScanScope::alone(),
         )
         .await?;
-        assert_eq!(plan.gaps.protected_paths(), vec![old.clone()]);
+        assert_eq!(
+            plan.gaps.protected_paths(),
+            [old.clone()].into_iter().collect()
+        );
         full_sync(&db, &library).await?;
 
         let entries = load_existing(&db, &library).await?;
@@ -1128,12 +1144,10 @@ mod tests {
             assert_eq!(entries[0].full_path, plain);
         }
         let plan = prepare_entry_scan_plan(&library, Vec::new(), ScanScope::alone()).await?;
-        let unlistable = plan
-            .gaps
-            .protected_paths()
-            .into_iter()
-            .collect::<HashSet<_>>();
-        assert_eq!(unlistable, HashSet::from([folder, file]));
+        assert_eq!(
+            plan.gaps.protected_paths(),
+            ProtectedPaths::from_iter([folder, file])
+        );
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
@@ -1394,7 +1408,7 @@ mod tests {
                 ]),
                 "follow_links {follow_links}"
             );
-            assert!(result.gaps.protected_paths().is_empty());
+            assert_eq!(result.gaps.protected_paths(), ProtectedPaths::default());
         }
         Ok(())
     }
@@ -1682,7 +1696,10 @@ mod tests {
             ScanScope::alone(),
         )
         .await?;
-        assert_eq!(plan.gaps.protected_paths(), vec![locked.clone()]);
+        assert_eq!(
+            plan.gaps.protected_paths(),
+            [locked.clone()].into_iter().collect()
+        );
         let result = full_sync(&db, &library).await;
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
         result?;

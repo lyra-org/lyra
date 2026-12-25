@@ -32,6 +32,27 @@ use agdb::{
 
 use crate::Library;
 
+mod missing;
+
+pub use missing::{
+    LeftBehind,
+    MarkBatch,
+    MarkCounts,
+    MarkPlan,
+    ProtectedPaths,
+    RemovalBatch,
+    RemovalPlan,
+    UnsyncBatch,
+    UnsyncPlan,
+    mark_plan,
+    removal_plan,
+};
+#[cfg(test)]
+pub(crate) use missing::{
+    mark_missing,
+    remove_missing,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, DbTypeMarker)]
 pub enum EntryKind {
     File,
@@ -612,7 +633,7 @@ pub enum PurgeScope {
     /// tracks only they hold. A rejected file never expires: it waits for a fix or a purge.
     Expired {
         missing_before_ms: u64,
-        protected: Vec<PathBuf>,
+        protected: ProtectedPaths,
     },
 }
 
@@ -690,7 +711,7 @@ pub fn purge_plan(
                 entry
                     .missing_at_ms
                     .is_some_and(|at| at <= *missing_before_ms)
-                    && !is_protected(&entry.full_path, protected)
+                    && !protected.cover(&entry.full_path)
             });
             Ok(entries_plan(db, expired, HashSet::new())?)
         }
@@ -812,99 +833,26 @@ fn tracks_plan(
     })
 }
 
-/// Removes the missing entries among `entry_ids`, with the sources and cue sheets depending on
-/// them, then the library's missing directories left without a file beneath, and collects the
-/// tracks and cue records that leaves unreferenced.
-pub fn remove_missing(
-    db: &mut impl DbAccessMut,
-    library: &Library,
-    entry_ids: &[DbId],
-) -> anyhow::Result<usize> {
-    let library_db_id = library
-        .db_id
-        .ok_or_else(|| anyhow::anyhow!("library missing db_id"))?;
-    let wanted = entry_ids.iter().copied().collect::<HashSet<_>>();
-    let existing = load_existing(db, library_db_id)?;
-    let removed = existing
-        .iter()
-        .filter(|entry| entry.is_missing())
-        .filter_map(|entry| entry.db_id)
-        .filter(|id| wanted.contains(id))
-        .collect::<HashSet<_>>();
-    if removed.is_empty() {
-        return Ok(0);
-    }
-    let emptied_dirs = existing
-        .iter()
-        .filter(|dir| dir.kind == EntryKind::Dir && dir.is_missing())
-        .filter(|dir| {
-            !existing.iter().any(|entry| {
-                entry.kind == EntryKind::File
-                    && entry.full_path.starts_with(&dir.full_path)
-                    && !entry.db_id.is_some_and(|id| removed.contains(&id))
-            })
-        })
-        .filter_map(|dir| dir.db_id);
-    // The missing root lists its newest members first; removing in that order keeps each
-    // edge removal short.
-    let mut doomed = removed.clone();
-    doomed.extend(emptied_dirs);
-    let mut order = missing_ids(db)?;
-    order.retain(|id| doomed.remove(id));
-    order.extend(doomed);
-    let mut left = crate::orphans::Candidates::default();
-    let mut dependents = Vec::new();
-    for &entry_id in &order {
-        for source in crate::track_sources::depending_on(db, entry_id)? {
-            left.tracks
-                .extend(super::graph::inbound_neighbor_ids(db, source, "Track")?);
-            left.cue_tracks
-                .extend(super::graph::neighbor_ids(db, source, "CueTrack")?);
-            dependents.push(source);
-        }
-        for sheet in super::graph::inbound_neighbor_ids(db, entry_id, "CueSheet")? {
-            dependents.extend(super::graph::neighbor_ids(db, sheet, "CueTrack")?);
-            dependents.push(sheet);
-        }
-    }
-    dependents.sort_unstable();
-    dependents.dedup();
-    crate::lyrics::remove_with_local_rows(db, &dependents)?;
-    db.exec_mut(QueryBuilder::remove().ids(&order).query())?;
-    let tracks = left.tracks.clone();
-    crate::orphans::collect(db, left)?;
-    crate::track_sources::primary::repick_and_reread(db, &tracks)?;
-    Ok(removed.len())
-}
-
 /// Releases the rejected entries `released` plans, once the purge removed its tracks: their hold
 /// ends, the sources still depending on them leave the tracks they share with other files, and
 /// the files it planned to read again lose their sync, so the next sync reads them as a fresh scan
 /// would. Returns how many it released.
-pub fn release_rejected(
-    db: &mut impl DbAccessMut,
-    library: &Library,
-    released: &Released,
-) -> anyhow::Result<usize> {
+pub fn release_rejected(db: &mut impl DbAccessMut, released: &Released) -> anyhow::Result<usize> {
     use super::graph::{
         inbound_neighbor_ids,
         remove_edges_between,
     };
 
-    let library_db_id = library
-        .db_id
-        .ok_or_else(|| anyhow::anyhow!("library missing db_id"))?;
-    let wanted = released.entries.iter().copied().collect::<HashSet<_>>();
-    let entries = load_existing(db, library_db_id)?
+    let ids = super::graph::existing_ids(db, &released.entries, "Entry")?;
+    let entries = super::graph::bulk_fetch_typed::<Entry>(db, ids, "Entry")?
         .into_iter()
-        .filter(|entry| entry.is_rejected() && !entry.is_missing())
-        .filter_map(|entry| entry.db_id)
-        .filter(|id| wanted.contains(id))
+        .filter(|(_, entry)| entry.is_rejected() && !entry.is_missing())
+        .map(|(id, _)| id)
         .collect::<Vec<_>>();
     if entries.is_empty() {
         return Ok(0);
     }
-    unsync(db, released.reread.clone(), &entries, &[])?;
+    missing::unsync(db, &released.reread, &entries, &HashSet::new())?;
     let mut left = crate::orphans::Candidates::default();
     for &entry_id in &entries {
         for source in crate::track_sources::depending_on(db, entry_id)? {
@@ -940,160 +888,6 @@ pub fn mark_synced(
             .query(),
     )?;
     reconcile_rejected(db, entry_ids, held)
-}
-
-/// Whether a scan that couldn't read `protected` paths can tell anything about `path`: not when
-/// it lies under one of them, nor when one lies under it.
-pub fn is_protected(path: &Path, protected: &[PathBuf]) -> bool {
-    protected
-        .iter()
-        .any(|protected| path.starts_with(protected) || protected.starts_with(path))
-}
-
-/// The album policy [`mark_missing`] and [`unsync_left_by_moves`] defer to: given the entries a sync no longer finds where
-/// they were and those it does find, picks the found ones that shared an album with the former,
-/// which lose their sync so the next one regroups them. The cue sheet rule needs no policy and
-/// stays in [`crate::cue::linked_entries`].
-pub trait LeftBehind: FnOnce(&[Entry], &[Entry]) -> Vec<DbId> {}
-
-impl<F: FnOnce(&[Entry], &[Entry]) -> Vec<DbId>> LeftBehind for F {}
-
-/// What [`mark_missing`] changed.
-#[derive(Debug, Default)]
-pub struct MarkResult {
-    pub marked: usize,
-    pub revived: usize,
-    pub removed_dirs: usize,
-}
-
-/// Marks the entries missing from `observed_paths` as missing, except where `protected` paths
-/// leave the scan without evidence, and revives the missing entries it observed. Missing
-/// directories with no file left beneath them are removed. The present entries `left_behind`
-/// picks, given the newly missing ones, lose their sync so the next one reads them again, as do
-/// those a newly missing or revived one shares a cue sheet with. Moves are
-/// [`unsync_left_by_moves`]'s.
-pub fn mark_missing(
-    db: &mut impl DbAccessMut,
-    library: &Library,
-    observed_paths: &HashSet<PathBuf>,
-    protected: &[PathBuf],
-    left_behind: impl LeftBehind,
-) -> anyhow::Result<MarkResult> {
-    let library_db_id = library
-        .db_id
-        .ok_or_else(|| anyhow::anyhow!("library missing db_id"))?;
-    let existing = load_existing(db, library_db_id)?;
-    let mut newly_missing = Vec::new();
-    let mut revived = Vec::new();
-    let mut present = Vec::new();
-    for entry in &existing {
-        if observed_paths.contains(&entry.full_path) {
-            if entry.is_missing() {
-                revived.push(entry.clone());
-            }
-            present.push(entry.clone());
-        } else if !entry.is_missing() && !is_protected(&entry.full_path, protected) {
-            newly_missing.push(entry.clone());
-        }
-    }
-    let missing_after = |entry: &Entry| {
-        !observed_paths.contains(&entry.full_path)
-            && (entry.is_missing() || !is_protected(&entry.full_path, protected))
-    };
-    let removed_dirs = existing
-        .iter()
-        .filter(|dir| dir.kind == EntryKind::Dir && missing_after(dir))
-        .filter(|dir| {
-            !existing.iter().any(|entry| {
-                entry.kind == EntryKind::File && entry.full_path.starts_with(&dir.full_path)
-            })
-        })
-        .filter_map(|dir| dir.db_id)
-        .collect::<Vec<_>>();
-
-    let left = left_behind(&newly_missing, &present);
-    let missing_ids = entry_ids(&newly_missing)?
-        .into_iter()
-        .filter(|entry_id| !removed_dirs.contains(entry_id))
-        .collect::<Vec<_>>();
-    let revived_ids = entry_ids(&revived)?;
-    let now = super::users::now_ms().unsigned_abs();
-
-    let changed = missing_ids
-        .iter()
-        .chain(&revived_ids)
-        .copied()
-        .collect::<Vec<_>>();
-    let kept = missing_ids
-        .iter()
-        .chain(&removed_dirs)
-        .copied()
-        .collect::<Vec<_>>();
-    unsync(db, left, &changed, &kept)?;
-    set_missing(db, &missing_ids, now)?;
-    clear_missing(db, &revived_ids)?;
-    crate::track_sources::primary::repick_depending_on(db, &changed)?;
-    if !removed_dirs.is_empty() {
-        db.exec_mut(QueryBuilder::remove().ids(&removed_dirs).query())?;
-    }
-    Ok(MarkResult {
-        marked: missing_ids.len(),
-        revived: revived_ids.len(),
-        removed_dirs: removed_dirs.len(),
-    })
-}
-
-/// Unsyncs the present entries `left_behind` picks given `moved_from`, the entries a sync is about
-/// to move, at their old paths, and those sharing a cue sheet with one, before any of the moves is
-/// stored: once an entry is stored at its new path, no later sync sees it move. A sync that stops
-/// before storing some of them leaves those unsynced, which the next one, seeing the moves again,
-/// would do anyway.
-pub fn unsync_left_by_moves(
-    db: &mut impl DbAccessMut,
-    library: &Library,
-    observed_paths: &HashSet<PathBuf>,
-    moved_from: &[Entry],
-    left_behind: impl LeftBehind,
-) -> anyhow::Result<()> {
-    let library_db_id = library
-        .db_id
-        .ok_or_else(|| anyhow::anyhow!("library missing db_id"))?;
-    let present = load_existing(db, library_db_id)?
-        .into_iter()
-        .filter(|entry| observed_paths.contains(&entry.full_path))
-        .collect::<Vec<_>>();
-    let left = left_behind(moved_from, &present);
-    let moved_ids = entry_ids(moved_from)?;
-    unsync(db, left, &moved_ids, &[])
-}
-
-fn entry_ids(entries: &[Entry]) -> anyhow::Result<Vec<DbId>> {
-    entries
-        .iter()
-        .map(|entry| {
-            entry
-                .db_id
-                .ok_or_else(|| anyhow::anyhow!("entry missing db_id"))
-        })
-        .collect()
-}
-
-/// Removes the sync of the `left` entries and of those sharing a cue sheet with a `changed` one,
-/// except the `kept` ones.
-fn unsync(
-    t: &mut impl super::DbAccessMut,
-    left: Vec<DbId>,
-    changed: &[DbId],
-    kept: &[DbId],
-) -> anyhow::Result<()> {
-    let mut unsynced = left.into_iter().collect::<HashSet<_>>();
-    for &entry_id in changed {
-        unsynced.extend(crate::cue::linked_entries(t, entry_id)?);
-    }
-    for entry_id in kept {
-        unsynced.remove(entry_id);
-    }
-    mark_unsynced(t, &unsynced.into_iter().collect::<Vec<_>>())
 }
 
 /// Records the `.lrc` file a sync read beside the audio file `entry_id`, or that it found none.
@@ -1707,17 +1501,23 @@ mod tests {
             .chain(dirs)
             .map(PathBuf::from)
             .collect::<HashSet<_>>();
-        mark_missing(&mut db, &library, &observed, &[], |removed, surviving| {
-            surviving
-                .iter()
-                .filter(|entry| {
-                    removed
-                        .iter()
-                        .any(|gone| gone.full_path.parent() == entry.full_path.parent())
-                })
-                .filter_map(|entry| entry.db_id)
-                .collect()
-        })?;
+        mark_missing(
+            &mut db,
+            &library,
+            &observed,
+            &Default::default(),
+            |removed, surviving| {
+                surviving
+                    .iter()
+                    .filter(|entry| {
+                        removed
+                            .iter()
+                            .any(|gone| gone.full_path.parent() == entry.full_path.parent())
+                    })
+                    .filter_map(|entry| entry.db_id)
+                    .collect()
+            },
+        )?;
 
         let synced = |db: &DbAny, path: &str| -> anyhow::Result<bool> {
             Ok(get_by_id(db, id_of(db, path)?)?
@@ -1749,7 +1549,9 @@ mod tests {
             .chain(&dirs)
             .map(PathBuf::from)
             .collect::<HashSet<_>>();
-        let result = mark_missing(&mut db, &library, &observed, &[], |_, _| Vec::new())?;
+        let result = mark_missing(&mut db, &library, &observed, &Default::default(), |_, _| {
+            Vec::new()
+        })?;
         assert_eq!(result.revived, 2);
         assert!(!missing(&db, paths[0])? && !missing(&db, paths[3])?);
         assert!(
@@ -1802,13 +1604,19 @@ mod tests {
         let seen = |kept: &[&str]| kept.iter().map(PathBuf::from).collect::<HashSet<_>>();
         let all = ["/music/A", paths[1], paths[2], "/music/B", paths[3]];
 
-        mark_missing(&mut db, &library, &seen(&all[3..]), &[], |_, _| Vec::new())?;
+        mark_missing(
+            &mut db,
+            &library,
+            &seen(&all[3..]),
+            &Default::default(),
+            |_, _| Vec::new(),
+        )?;
         assert_missing_root_matches(&db, library_db_id)?;
         mark_missing(
             &mut db,
             &library,
             &seen(&["/music/A", paths[1], "/music/B"]),
-            &[],
+            &Default::default(),
             |_, _| Vec::new(),
         )?;
         assert_missing_root_matches(&db, library_db_id)?;
@@ -1819,9 +1627,21 @@ mod tests {
             .collect::<Vec<_>>();
         remove_missing(&mut db, &library, &gone)?;
         assert_missing_root_matches(&db, library_db_id)?;
-        mark_missing(&mut db, &library, &seen(&[]), &[], |_, _| Vec::new())?;
+        mark_missing(
+            &mut db,
+            &library,
+            &seen(&[]),
+            &Default::default(),
+            |_, _| Vec::new(),
+        )?;
         assert_missing_root_matches(&db, library_db_id)?;
-        mark_missing(&mut db, &library, &seen(&all), &[], |_, _| Vec::new())?;
+        mark_missing(
+            &mut db,
+            &library,
+            &seen(&all),
+            &Default::default(),
+            |_, _| Vec::new(),
+        )?;
         assert_missing_root_matches(&db, library_db_id)?;
         assert!(missing_ids(&db)?.is_empty());
         Ok(())
@@ -1894,11 +1714,17 @@ mod tests {
             &mut db,
             &library,
             &seen(&[paths[0], paths[2]]),
-            &[],
+            &Default::default(),
             |_, _| Vec::new(),
         )?;
         assert_eq!(primary(&db)?, Some(mp3), "a missing file stops authoring");
-        mark_missing(&mut db, &library, &seen(&paths), &[], |_, _| Vec::new())?;
+        mark_missing(
+            &mut db,
+            &library,
+            &seen(&paths),
+            &Default::default(),
+            |_, _| Vec::new(),
+        )?;
         assert_eq!(primary(&db)?, Some(flac), "a file back takes it again");
 
         db.transaction_mut(|t| reconcile_rejected(t, &[lossless], &[lossless]))?;
@@ -1929,7 +1755,7 @@ mod tests {
             &mut db,
             &library,
             &observed,
-            &[PathBuf::from("/music/Locked")],
+            &[PathBuf::from("/music/Locked")].into_iter().collect(),
             |_, _| Vec::new(),
         )?;
         assert_eq!((result.marked, result.removed_dirs), (2, 1));

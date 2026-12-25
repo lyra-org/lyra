@@ -4,6 +4,7 @@
 // www.meshiplaw.com/lyra.
 
 use agdb::DbId;
+use anyhow::Context;
 use futures::StreamExt;
 use std::{
     collections::{
@@ -84,8 +85,9 @@ use lyra_db::{
     entries::{
         EntryKind,
         EntrySyncResult,
+        MarkCounts,
+        ProtectedPaths,
         StoredEntries,
-        mark_missing,
     },
 };
 
@@ -116,8 +118,8 @@ pub(crate) struct LibrarySyncOptions {
 
 /// What the scan saw: the paths it observed, those it couldn't read, and the `.lrc` files.
 pub(crate) struct ScanObservation {
-    pub(super) observed_paths: HashSet<std::path::PathBuf>,
-    protected_paths: Vec<std::path::PathBuf>,
+    pub(super) observed_paths: Arc<HashSet<std::path::PathBuf>>,
+    protected_paths: ProtectedPaths,
     lrc_files: LrcFiles,
 }
 
@@ -159,7 +161,7 @@ pub(crate) async fn sync_entries_incremental(
         groups,
         mut stored,
         observed_paths,
-        moved_from,
+        moves_unsync,
         lrc_files,
         ..
     } = scan_plan;
@@ -181,19 +183,10 @@ pub(crate) async fn sync_entries_incremental(
         "scan entry groups discovered"
     );
 
-    if !moved_from.is_empty() {
+    for batch in moves_unsync.batches() {
         #[cfg(test)]
         tests::before_unsync_left_by_moves()?;
-        db.write(|db| {
-            lyra_db::entries::unsync_left_by_moves(
-                db,
-                library,
-                &observed_paths,
-                &moved_from,
-                |moved, present| albums_left_by(&library.path, moved, present),
-            )
-        })
-        .await?;
+        db.write(|db| batch.apply(db)).await?;
     }
     sync_entry_dirs(db, &mut stored, dirs).await?;
 
@@ -284,7 +277,7 @@ pub(crate) async fn sync_entries_incremental(
     }
 
     Ok(ScanObservation {
-        observed_paths,
+        observed_paths: Arc::new(observed_paths),
         protected_paths,
         lrc_files,
     })
@@ -404,19 +397,8 @@ pub(super) async fn mark_missing_entries_for_scan(
     let work_id = progress
         .start_work(SyncStageKey::Cleanup, details.clone())
         .await;
-    let result = db
-        .write(|db| {
-            mark_missing(
-                db,
-                library,
-                &observation.observed_paths,
-                &observation.protected_paths,
-                |missing, present| albums_left_by(&library.path, missing, present),
-            )
-        })
-        .await;
-    let result = match result {
-        Ok(result) => result,
+    let counts = match mark_missing(db, library, observation).await {
+        Ok(counts) => counts,
         Err(err) => {
             progress
                 .fail_work(work_id, SyncStageKey::Cleanup, details, format!("{err:#}"))
@@ -428,14 +410,45 @@ pub(super) async fn mark_missing_entries_for_scan(
     tracing::info!(
         library_db_id = library_db_id.0,
         run_id = %run_id,
-        marked_missing = result.marked,
-        revived = result.revived,
-        removed_dirs = result.removed_dirs,
+        marked_missing = counts.marked,
+        revived = counts.revived,
+        removed_dirs = counts.removed_dirs,
         elapsed_ms = started.elapsed().as_millis() as u64,
         stage = "cleanup",
         "scan missing entries marked"
     );
     Ok(())
+}
+
+/// Marks what the scan didn't observe as missing, and revives what it did. Planned on a blocking
+/// thread, then written a batch at a time, so other writes wait for one batch at most.
+async fn mark_missing(
+    db: &DbAsync,
+    library: &Library,
+    observation: &ScanObservation,
+) -> anyhow::Result<MarkCounts> {
+    let plan = tokio::task::spawn_blocking({
+        let (db, library) = (db.clone(), library.clone());
+        let observed_paths = Arc::clone(&observation.observed_paths);
+        let protected_paths = observation.protected_paths.clone();
+        move || {
+            db.read(|db| {
+                lyra_db::entries::mark_plan(
+                    db,
+                    &library,
+                    &observed_paths,
+                    &protected_paths,
+                    |missing, present| albums_left_by(&library.path, missing, present),
+                )
+            })
+        }
+    })
+    .await
+    .context("missing entries planning panicked")??;
+    for batch in plan.batches() {
+        db.write(|db| batch.apply(db)).await?;
+    }
+    Ok(plan.counts())
 }
 
 /// Collects the artists the run's writes, and any since the last collection, left unreferenced.
@@ -6742,7 +6755,7 @@ FILE "a.flac" WAVE
                 &library,
                 &lyra_db::entries::PurgeScope::Expired {
                     missing_before_ms: u64::MAX,
-                    protected: Vec::new(),
+                    protected: Default::default(),
                 },
             )?)
         })?;

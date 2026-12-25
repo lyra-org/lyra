@@ -24,7 +24,6 @@ use lyra_db::{
     entries::{
         EntryKind,
         FileStamp,
-        is_protected,
     },
 };
 
@@ -80,7 +79,7 @@ pub(super) async fn sync_lyrics_files(
             continue;
         }
         let path = sidecar_path(&entry.full_path);
-        if is_protected(&path, &observation.protected_paths) {
+        if observation.protected_paths.cover(&path) {
             continue;
         }
         let seen = observation.lrc_files.get(&path).copied();
