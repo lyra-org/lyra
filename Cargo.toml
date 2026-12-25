@@ -94,5 +94,9 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
+# With one unit this crate alone takes most of a build.
+[profile.release.package.lyra-server]
+codegen-units = 16
+
 [profile.dev.package."*"]
 opt-level = 2
