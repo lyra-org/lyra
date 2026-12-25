@@ -25,6 +25,7 @@ use std::{
 use anyhow::Context;
 use blake3::Hasher;
 use lyra_db::nanoid;
+use tokio_util::sync::CancellationToken;
 use walkdir::{
     DirEntry,
     WalkDir,
@@ -228,8 +229,12 @@ impl ScanBounds {
 }
 
 /// Scans `root`, the root of the library `scope` scans, leaving to other libraries what they hold
-/// and following links as the library does.
-pub(crate) fn scan_fs(root: &Path, scope: ScanScope) -> anyhow::Result<ScanResult> {
+/// and following links as the library does. Fails once `stop` is cancelled.
+pub(crate) fn scan_fs(
+    root: &Path,
+    scope: ScanScope,
+    stop: &CancellationToken,
+) -> anyhow::Result<ScanResult> {
     let mut entries = Vec::new();
     let mut gaps = ScanGaps::default();
     let mut lrc_files = LrcFiles::new();
@@ -245,6 +250,7 @@ pub(crate) fn scan_fs(root: &Path, scope: ScanScope) -> anyhow::Result<ScanResul
     }
     .into_iter();
     while let Some(entry) = walker.next() {
+        anyhow::ensure!(!stop.is_cancelled(), "library scan stopped");
         let de = match entry {
             Ok(de) => de,
             Err(err) => {
@@ -679,20 +685,23 @@ pub(super) fn hash_file(
 
 /// Scans the library as [`scan_fs`] does with `scope`, and plans what changed. Fails closed when
 /// the scan finds no supported file while the library has a present file outside what the scan
-/// left out on purpose, as on an unmounted share: nothing then counts as gone.
+/// left out on purpose, as on an unmounted share: nothing then counts as gone. Dropping the future
+/// stops the scan.
 pub(crate) async fn prepare_entry_scan_plan(
     library: &Library,
     existing: Vec<Entry>,
     scope: ScanScope,
 ) -> anyhow::Result<EntryScanPlan> {
     let scanned_library = library.clone();
+    let stop = CancellationToken::new();
+    let _stop_on_drop = stop.clone().drop_guard();
     let (moves, stored, gaps, lrc_files) =
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let ScanResult {
                 entries: scanned,
                 gaps,
                 lrc_files,
-            } = scan_fs(&scanned_library.path, scope)?;
+            } = scan_fs(&scanned_library.path, scope, &stop)?;
             let stored = StoredEntries::new(&scanned_library, existing)?;
             let unexplained = stored.entries().any(|entry| {
                 entry.kind == EntryKind::File
@@ -1294,7 +1303,8 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("config.json"), &linked_file)?;
         std::os::unix::fs::symlink(root.join("nothing"), &broken)?;
 
-        let ScanResult { entries, gaps, .. } = scan_fs(&root, ScanScope::alone())?;
+        let ScanResult { entries, gaps, .. } =
+            scan_fs(&root, ScanScope::alone(), &CancellationToken::new())?;
 
         let paths = entries
             .iter()
@@ -1343,6 +1353,23 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_stopped_scan_ends_before_its_next_entry() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("song.mp3"), b"song")?;
+        let stop = CancellationToken::new();
+        assert_eq!(
+            scan_fs(root.path(), ScanScope::alone(), &stop)?
+                .entries
+                .len(),
+            2
+        );
+
+        stop.cancel();
+        assert!(scan_fs(root.path(), ScanScope::alone(), &stop).is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_root_that_is_a_link_still_scans_as_named() -> anyhow::Result<()> {
         let real = temp_path("link-root-real");
@@ -1351,7 +1378,8 @@ mod tests {
         let root = temp_path("link-root");
         std::os::unix::fs::symlink(&real, &root)?;
 
-        let ScanResult { entries, gaps, .. } = scan_fs(&root, ScanScope::alone())?;
+        let ScanResult { entries, gaps, .. } =
+            scan_fs(&root, ScanScope::alone(), &CancellationToken::new())?;
 
         assert!(gaps.skipped_links.is_empty());
         assert!(
@@ -1382,7 +1410,11 @@ mod tests {
     fn scan_following(root: &Path, others: &[PathBuf]) -> anyhow::Result<ScanResult> {
         let roots =
             MediaRoots::around(others.iter().cloned().chain([root.to_path_buf()])).following(root);
-        scan_fs(root, ScanScope::at(roots, root, true))
+        scan_fs(
+            root,
+            ScanScope::at(roots, root, true),
+            &CancellationToken::new(),
+        )
     }
 
     fn scanned(result: &ScanResult) -> HashSet<PathBuf> {
@@ -1494,7 +1526,11 @@ mod tests {
             std::os::unix::fs::symlink(&root, &link)?;
             let roots = MediaRoots::around([link.clone(), nested.clone()]).following(&link);
 
-            let result = scan_fs(&link, ScanScope::at(roots, &link, follow_links))?;
+            let result = scan_fs(
+                &link,
+                ScanScope::at(roots, &link, follow_links),
+                &CancellationToken::new(),
+            )?;
 
             assert_eq!(result.gaps.other_libraries, vec![link.join("nested")]);
             assert_eq!(
@@ -1521,11 +1557,19 @@ mod tests {
         std::os::unix::fs::symlink(&first, &second)?;
 
         let roots = || MediaRoots::around([first.clone(), second.clone()]);
-        let earliest = scan_fs(&first, ScanScope::at(roots(), &first, false))?;
+        let earliest = scan_fs(
+            &first,
+            ScanScope::at(roots(), &first, false),
+            &CancellationToken::new(),
+        )?;
         assert!(scanned(&earliest).contains(&first.join("song.mp3")));
         assert!(earliest.gaps.other_libraries.is_empty());
 
-        let later = scan_fs(&second, ScanScope::at(roots(), &second, false))?;
+        let later = scan_fs(
+            &second,
+            ScanScope::at(roots(), &second, false),
+            &CancellationToken::new(),
+        )?;
         assert!(later.entries.is_empty());
         assert_eq!(later.gaps.other_libraries, vec![second.clone()]);
         Ok(())
@@ -1631,11 +1675,15 @@ mod tests {
 
     /// The entry a scan makes of the one file beside `path`.
     fn scanned_file(path: &Path) -> anyhow::Result<Entry> {
-        scan_fs(path.parent().expect("parent"), ScanScope::alone())?
-            .entries
-            .into_iter()
-            .find(|entry| entry.full_path == path)
-            .context("the file is scanned")
+        scan_fs(
+            path.parent().expect("parent"),
+            ScanScope::alone(),
+            &CancellationToken::new(),
+        )?
+        .entries
+        .into_iter()
+        .find(|entry| entry.full_path == path)
+        .context("the file is scanned")
     }
 
     #[cfg(unix)]

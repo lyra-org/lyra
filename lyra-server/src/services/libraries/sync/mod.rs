@@ -142,7 +142,6 @@ pub(crate) async fn sync_entries_incremental(
         ))
     })?;
     let scan = prepare_entry_scan_plan(library, existing, scope);
-    // A cancelled run leaves a walk under way to finish on its own; it only reads.
     let scan_plan = tokio::select! {
         plan = scan => plan,
         err = progress.cancelled() => return Err(err.into()),
