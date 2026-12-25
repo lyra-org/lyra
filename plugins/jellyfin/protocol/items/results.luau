@@ -6,6 +6,8 @@
 
 local api = require("@lyra/api")
 
+local task = require("@harmony/task")
+
 local module = {}
 
 function module.build_query_result<T>(items: { T }, total_count: number, start_index: number): api.JsonValue
@@ -20,10 +22,29 @@ end
 -- bounded memory.
 module.BATCH_SIZE = 250
 
--- Hands `emit` the items a batch at a time, in order.
-function module.in_batches<T>(items: { T }, emit: ({ T }) -> ())
-	for start = 1, #items, module.BATCH_SIZE do
-		emit(table.move(items, start, math.min(start + module.BATCH_SIZE - 1, #items), 1, {}))
+-- Seconds a listing works before it lets other work run. Every plugin's work shares one thread, so
+-- other requests wait this long behind a listing, and longer behind a single read that takes longer.
+module.TURN_SECONDS = 0.005
+
+-- Lets other work run when the turn that began at `started` is used up; returns when the current one
+-- began. A short request ends within its turn, so it never waits for the others again.
+function module.end_turn(started: number): number
+	if os.clock() - started < module.TURN_SECONDS then
+		return started
+	end
+	task.wait(0)
+	return os.clock()
+end
+
+-- Hands `emit` the items a batch at a time, in order, letting other work run between two batches.
+-- `size` sets how many a batch holds in place of `BATCH_SIZE`.
+function module.in_batches<T>(items: { T }, emit: ({ T }) -> (), size: number?)
+	local batch_size = size or module.BATCH_SIZE
+	for start = 1, #items, batch_size do
+		if start > 1 then
+			task.wait(0)
+		end
+		emit(table.move(items, start, math.min(start + batch_size - 1, #items), 1, {}))
 	end
 end
 

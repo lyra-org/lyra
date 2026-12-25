@@ -4,6 +4,8 @@ local playlists = require("@lyra/playlists")
 local tracks = require("@lyra/tracks")
 local users = require("@lyra/users")
 
+local task = require("@harmony/task")
+
 local call = require("./_call")(harness)
 local cover_art = require("../../catalog/cover_art")
 local dates = require("../../protocol/dates")
@@ -89,3 +91,29 @@ assert(long.entry[1].id == fixture.ids.t1 and long.entry[501].id == fixture.ids.
 assert(long.entry[511].id == fixture.ids.a and long.entry[513].id == fixture.ids.a, "repeats stay")
 assert(long.entry[514].id == fixture.ids.t510, "and the hidden track is gone")
 assert(call.ok("getPlaylist", key, { id = fixture.ids.empty }).playlist.entry == nil, "an empty playlist has no entry")
+
+-- Other work runs while the entries are built, and what it changes neither fails the document nor
+-- misplaces another entry.
+local turns = 0
+local done = false
+task.spawn(function()
+	while not done do
+		task.wait(0)
+		turns += 1
+		if turns == 1 then
+			harness.catalog:remove(fixture.ids.t500)
+		end
+	end
+end)
+local changed = call.ok("getPlaylist", key, { id = fixture.ids.long }).playlist.entry
+done = true
+assert(turns >= 9, `other work runs meanwhile, got {turns} turns`)
+local at = 0
+for _, entry in long.entry do
+	if changed[at + 1] and changed[at + 1].id == entry.id then
+		at += 1
+	else
+		assert(entry.id == fixture.ids.t500, `{entry.title} is missing`)
+	end
+end
+assert(at == #changed, "every entry keeps its place")

@@ -85,12 +85,7 @@ local function replay_gain(source: PlaybackSourceInfo?): any
 	return { trackGain = source.track_gain_db, albumGain = source.album_gain_db }
 end
 
--- The `Child` of each track, in order, with every field the caller's view of it fills.
--- `saved_bookmarks` are the caller's bookmarks of the tracks when already read.
-function module.list(track_list: { Track }, saved_bookmarks: { [string]: bookmarks.Bookmark }?): { JsonObject }
-	if #track_list == 0 then
-		return {}
-	end
+local function build(track_list: { Track }, saved_bookmarks: { [string]: bookmarks.Bookmark }?): { JsonObject }
 	local ids = unique_ids(track_list :: any)
 
 	local projections = credits.projections(ids, { "credits", "releases", "external_ids" })
@@ -201,6 +196,14 @@ function module.list(track_list: { Track }, saved_bookmarks: { [string]: bookmar
 		table.insert(songs, item)
 	end
 	return songs
+end
+
+-- The `Child` of each track, in order, with every field the caller's view of it fills.
+-- `saved_bookmarks` are the caller's bookmarks of the tracks when already read.
+function module.list(track_list: { Track }, saved_bookmarks: { [string]: bookmarks.Bookmark }?): { JsonObject }
+	return response.build_in_turns(track_list, function(batch: { Track })
+		return build(batch, saved_bookmarks)
+	end)
 end
 
 return module

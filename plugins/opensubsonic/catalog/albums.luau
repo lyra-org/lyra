@@ -131,11 +131,7 @@ local function created_times(summaries: { ReleaseSummary }): { [string]: string 
 	return times
 end
 
--- The `AlbumID3` of each release, in order.
-function module.list(summaries: { ReleaseSummary }): { JsonObject }
-	if #summaries == 0 then
-		return {}
-	end
+local function build(summaries: { ReleaseSummary }): { JsonObject }
 	local ids: { string } = {}
 	for _, summary in summaries do
 		table.insert(ids, summary.id)
@@ -183,6 +179,11 @@ function module.list(summaries: { ReleaseSummary }): { JsonObject }
 		table.insert(albums, item)
 	end
 	return albums
+end
+
+-- The `AlbumID3` of each release, in order.
+function module.list(summaries: { ReleaseSummary }): { JsonObject }
+	return response.build_in_turns(summaries, build)
 end
 
 -- The `Child` of each release, in order, as directory-based methods such as `search2` list albums:

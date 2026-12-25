@@ -63,6 +63,7 @@ local function ids_listing_people(source: Source, options: ItemsQueryOptions): {
 	end
 	local kept: { string } = {}
 	local offset = 0
+	local turn_started = os.clock()
 	while true do
 		local stubs, total = source(offset, results.BATCH_SIZE)
 		local people_by_id = catalog.people_of_stubs(stubs, options)
@@ -79,6 +80,7 @@ local function ids_listing_people(source: Source, options: ItemsQueryOptions): {
 		if #stubs == 0 or offset >= total then
 			break
 		end
+		turn_started = results.end_turn(turn_started)
 	end
 	return kept
 end
@@ -149,6 +151,7 @@ local function credited_artist_ids(
 	paged.seed = nil
 	paged.offset = 0
 	paged.limit = results.BATCH_SIZE
+	local turn_started = os.clock()
 	while true do
 		local page = artists.query(paged)
 		for _, artist in page.items do
@@ -159,6 +162,7 @@ local function credited_artist_ids(
 		if #page.items == 0 or read >= page.total then
 			break
 		end
+		turn_started = results.end_turn(turn_started)
 	end
 end
 

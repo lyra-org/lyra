@@ -8,6 +8,7 @@ local api = require("@lyra/api")
 local server = require("@lyra/server")
 
 local serde = require("@harmony/serde")
+local task = require("@harmony/task")
 
 local request = require("./request")
 
@@ -155,6 +156,23 @@ function module.in_batches<T>(items: { T }, each: ({ T }) -> ())
 	for start = 1, #items, BATCH_SIZE do
 		each(table.move(items, start, math.min(start + BATCH_SIZE - 1, #items), 1, {}))
 	end
+end
+
+-- Items built without a pause. Every plugin's work shares one thread, so other requests wait this
+-- long behind a list.
+local BUILD_SIZE = 50
+
+-- The list items `build` turns `items` into, in order, letting other work run between parts of them.
+function module.build_in_turns<T>(items: { T }, build: ({ T }) -> { JsonObject }): { JsonObject }
+	local list: { JsonObject } = {}
+	for start = 1, #items, BUILD_SIZE do
+		if start > 1 then
+			task.wait(0)
+		end
+		local built = build(table.move(items, start, math.min(start + BUILD_SIZE - 1, #items), 1, {}))
+		table.move(built, 1, #built, #list + 1, list)
+	end
+	return list
 end
 
 -- The list `name` of `items`, in order, which `build` turns into list items a batch at a time. A

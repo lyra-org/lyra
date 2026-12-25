@@ -11,17 +11,14 @@ local ratings = require("@lyra/ratings")
 
 local cover_art = require("./cover_art")
 local dates = require("../protocol/dates")
+local response = require("../protocol/response")
 
 type JsonObject = { [string]: any }
 type ArtistSummary = artists.ArtistSummary
 
 local module = {}
 
--- The `ArtistID3` of each artist, in order.
-function module.list(summaries: { ArtistSummary }): { JsonObject }
-	if #summaries == 0 then
-		return {}
-	end
+local function build(summaries: { ArtistSummary }): { JsonObject }
 	local ids: { string } = {}
 	for _, summary in summaries do
 		table.insert(ids, summary.id)
@@ -45,6 +42,11 @@ function module.list(summaries: { ArtistSummary }): { JsonObject }
 		table.insert(items, item)
 	end
 	return items
+end
+
+-- The `ArtistID3` of each artist, in order.
+function module.list(summaries: { ArtistSummary }): { JsonObject }
+	return response.build_in_turns(summaries, build)
 end
 
 -- The `Artist` of each artist, in order, as directory-based methods such as `search2` list them.

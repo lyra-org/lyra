@@ -1780,13 +1780,15 @@ function helpers.prefetch_credit_relations(context: ItemContext, seed: Realizati
 	end
 
 	helpers.ensure_relation_entries(context.credited_artists_by_owner_id, ids)
-	local projection_lookup = entities.get(ids, { include = "credits" })
-	for _, id in ids do
-		local credits = helpers.projection_credits(projection_lookup[id])
-		if credits ~= nil then
-			context.credited_artists_by_owner_id[id] = credits
+	results.in_batches(ids, function(batch: { string })
+		local projection_lookup = entities.get(batch, { include = "credits" })
+		for _, id in batch do
+			local credits = helpers.projection_credits(projection_lookup[id])
+			if credits ~= nil then
+				context.credited_artists_by_owner_id[id] = credits
+			end
 		end
-	end
+	end)
 end
 
 function helpers.prefetch_provider_ids(context: ItemContext, seed: RealizationSeedInfo): ()
@@ -1954,28 +1956,34 @@ function helpers.prefetch_item_tags(context: ItemContext, seed: RealizationSeedI
 	context.tag_infos_by_item_id = helpers.fetch_tag_info_map(options.user_id, target_ids)
 end
 
+-- What a context reads, in an order that lets each use what those before it read.
+local CONTEXT_READS: { (context: ItemContext, seed: RealizationSeedInfo, options: ItemsQueryOptions) -> () } = {
+	helpers.collect_related_items,
+	helpers.prefetch_library_hex_ids,
+	helpers.prefetch_track_artists,
+	helpers.prefetch_release_covers,
+	helpers.prefetch_artist_covers,
+	helpers.prefetch_release_artists_and_genres,
+	helpers.prefetch_credit_relations,
+	helpers.prefetch_provider_ids,
+	helpers.prefetch_artist_people_relations,
+	helpers.prefetch_track_stats_and_media,
+	helpers.prefetch_favorites,
+	helpers.prefetch_ratings,
+	helpers.prefetch_track_lyrics,
+	helpers.prefetch_playlist_covers,
+	helpers.prefetch_playlist_runtimes,
+	helpers.prefetch_item_tags,
+}
+
 function helpers.build_realization_context(stubs: { ItemInfo }, options: ItemsQueryOptions): ItemContext
+	local turn_started = os.clock()
 	local context = helpers.new_realization_context(options)
 	local seed = helpers.collect_realization_seed(stubs, context)
-
-	helpers.collect_related_items(context, seed)
-
-	helpers.prefetch_library_hex_ids(context, seed)
-	helpers.prefetch_track_artists(context, seed)
-	helpers.prefetch_release_covers(context, seed)
-	helpers.prefetch_artist_covers(context, seed)
-	helpers.prefetch_release_artists_and_genres(context, seed, options)
-	helpers.prefetch_credit_relations(context, seed)
-	helpers.prefetch_provider_ids(context, seed)
-	helpers.prefetch_artist_people_relations(context, seed)
-	helpers.prefetch_track_stats_and_media(context, seed, options)
-	helpers.prefetch_favorites(context, seed)
-	helpers.prefetch_ratings(context, seed)
-	helpers.prefetch_track_lyrics(context, seed)
-	helpers.prefetch_playlist_covers(context, seed)
-	helpers.prefetch_playlist_runtimes(context, seed)
-	helpers.prefetch_item_tags(context, seed, options)
-
+	for _, read in CONTEXT_READS do
+		read(context, seed, options)
+		turn_started = results.end_turn(turn_started)
+	end
 	return context
 end
 
@@ -1993,7 +2001,9 @@ function helpers.realize_stubs(stubs: { ItemInfo }, options: ItemsQueryOptions):
 	local favorite_lookup = context.favorite_lookup
 	local parent_scope = lookups.scope(options.parent_id)
 	local scoped_release_id = if parent_scope.entity_type == "Release" then parent_scope.id else nil
+	local turn_started = os.clock()
 	for _, stub: ItemInfo in stubs do
+		turn_started = results.end_turn(turn_started)
 		local item: ItemInfo? = nil
 		local raw = stub._raw
 		if stub._type == "release" then
@@ -2153,7 +2163,22 @@ function module.find_genre_id_by_name(name: string): string?
 	return if genre_info then genre_info.id else nil
 end
 
-module.realize = helpers.realize_stubs
+-- Albums realized at a time. Each reads all of its tracks and their credits, and other listings hold
+-- theirs in memory at the same time.
+local ALBUM_BATCH_SIZE = 50
+
+function module.realize(stubs: { ItemInfo }, options: ItemsQueryOptions): { ItemInfo }
+	if #stubs == 0 or stubs[1]._type ~= "release" then
+		return helpers.realize_stubs(stubs, options)
+	end
+	local items: { ItemInfo } = {}
+	results.in_batches(stubs, function(batch)
+		local realized = helpers.realize_stubs(batch, options)
+		table.move(realized, 1, #realized, #items + 1, items)
+	end, ALBUM_BATCH_SIZE)
+	return items
+end
+
 module.playlist_stub = helpers.to_playlist_stub
 module.genre_item = helpers.to_genre_item
 module.library_hex_id_from_parent = helpers.resolve_library_hex_id_from_parent

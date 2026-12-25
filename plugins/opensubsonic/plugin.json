@@ -9,6 +9,7 @@
   "scopes": [
     "harmony.crypt",
     "harmony.serde",
+    "harmony.task",
     { "id": "lyra.api", "reason": "Serves the OpenSubsonic API so Subsonic apps can connect." },
     "lyra.artists",
     { "id": "lyra.auth", "reason": "Signs in Subsonic apps with Lyra accounts." },

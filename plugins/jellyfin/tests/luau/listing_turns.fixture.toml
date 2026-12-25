@@ -1,0 +1,66 @@
+run_as = "listener"
+
+# The playlist "All" holds T01 to T30 in order.
+
+tracks = [
+  { key = "t01", title = "T01", release = "one", disc = 1, track = 1, artists = ["amy"] },
+  { key = "t02", title = "T02", release = "one", disc = 1, track = 2, artists = ["amy"] },
+  { key = "t03", title = "T03", release = "one", disc = 1, track = 3, artists = ["amy"] },
+  { key = "t04", title = "T04", release = "one", disc = 1, track = 4, artists = ["amy"] },
+  { key = "t05", title = "T05", release = "one", disc = 1, track = 5, artists = ["amy"] },
+  { key = "t06", title = "T06", release = "one", disc = 1, track = 6, artists = ["amy"] },
+  { key = "t07", title = "T07", release = "one", disc = 1, track = 7, artists = ["amy"] },
+  { key = "t08", title = "T08", release = "one", disc = 1, track = 8, artists = ["amy"] },
+  { key = "t09", title = "T09", release = "one", disc = 1, track = 9, artists = ["amy"] },
+  { key = "t10", title = "T10", release = "one", disc = 1, track = 10, artists = ["amy"] },
+  { key = "t11", title = "T11", release = "one", disc = 1, track = 11, artists = ["amy"] },
+  { key = "t12", title = "T12", release = "one", disc = 1, track = 12, artists = ["amy"] },
+  { key = "t13", title = "T13", release = "one", disc = 1, track = 13, artists = ["amy"] },
+  { key = "t14", title = "T14", release = "one", disc = 1, track = 14, artists = ["amy"] },
+  { key = "t15", title = "T15", release = "one", disc = 1, track = 15, artists = ["amy"] },
+  { key = "t16", title = "T16", release = "two", disc = 1, track = 16, artists = ["amy"] },
+  { key = "t17", title = "T17", release = "two", disc = 1, track = 17, artists = ["amy"] },
+  { key = "t18", title = "T18", release = "two", disc = 1, track = 18, artists = ["amy"] },
+  { key = "t19", title = "T19", release = "two", disc = 1, track = 19, artists = ["amy"] },
+  { key = "t20", title = "T20", release = "two", disc = 1, track = 20, artists = ["amy"] },
+  { key = "t21", title = "T21", release = "two", disc = 1, track = 21, artists = ["amy"] },
+  { key = "t22", title = "T22", release = "two", disc = 1, track = 22, artists = ["amy"] },
+  { key = "t23", title = "T23", release = "two", disc = 1, track = 23, artists = ["amy"] },
+  { key = "t24", title = "T24", release = "two", disc = 1, track = 24, artists = ["amy"] },
+  { key = "t25", title = "T25", release = "two", disc = 1, track = 25, artists = ["amy"] },
+  { key = "t26", title = "T26", release = "two", disc = 1, track = 26, artists = ["amy"] },
+  { key = "t27", title = "T27", release = "two", disc = 1, track = 27, artists = ["amy"] },
+  { key = "t28", title = "T28", release = "two", disc = 1, track = 28, artists = ["amy"] },
+  { key = "t29", title = "T29", release = "two", disc = 1, track = 29, artists = ["amy"] },
+  { key = "t30", title = "T30", release = "two", disc = 1, track = 30, artists = ["amy"] },
+]
+
+[[users]]
+key = "listener"
+
+[[libraries]]
+key = "music"
+name = "Music"
+users = ["listener"]
+
+[[artists]]
+key = "amy"
+name = "Amy"
+
+[[releases]]
+key = "one"
+title = "One"
+library = "music"
+artists = ["amy"]
+
+[[releases]]
+key = "two"
+title = "Two"
+library = "music"
+artists = ["amy"]
+
+[[playlists]]
+key = "all"
+owner = "listener"
+name = "All"
+tracks = ["t01", "t02", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t10", "t11", "t12", "t13", "t14", "t15", "t16", "t17", "t18", "t19", "t20", "t21", "t22", "t23", "t24", "t25", "t26", "t27", "t28", "t29", "t30"]
