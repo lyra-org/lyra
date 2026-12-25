@@ -104,6 +104,7 @@ pub(crate) use admin::{
     update_provider,
 };
 pub(crate) use capture::run_capture;
+pub(crate) use dedup::ScanDedup;
 #[cfg(test)]
 pub(crate) use links::IdLinkGenerator;
 pub(crate) use links::{
@@ -258,7 +259,11 @@ pub(crate) struct EntityRefreshOptions {
 
 #[cfg(test)]
 mod tests {
-    use super::dedup::deduplicate_releases_by_external_id;
+    use super::dedup::{
+        DedupPass,
+        ScanDedup,
+        deduplicate_releases_by_external_id,
+    };
     use super::refresh::resolve_library_id_for_entity;
     use crate::services::metadata::folding::merge_release_into;
     use crate::services::metadata::id_links::DeclaredIds;
@@ -1379,6 +1384,251 @@ mod tests {
             None,
             &mut Vec::new(),
         )
+    }
+
+    /// A library's releases in scan chunks, and the providers' IDs each chunk's refreshes bring.
+    struct ScannedLibrary {
+        db: DbAny,
+        library: DbId,
+        chunks: Vec<Vec<DbId>>,
+        refreshes: Vec<Vec<(DbId, &'static str, String)>>,
+        public_ids: std::collections::HashMap<String, DbId>,
+    }
+
+    /// The library of `seed`; building it again gives every node the same `DbId`.
+    fn scanned_library(seed: u64) -> anyhow::Result<ScannedLibrary> {
+        use rand::{
+            RngExt,
+            SeedableRng,
+            seq::IndexedRandom,
+        };
+        const BARCODES: [&str; 7] = [
+            "602455505934",
+            "0602455505934",
+            "00602455505934",
+            "602 455-505934",
+            "4547366000001",
+            "4547366000002",
+            "no barcode",
+        ];
+        const TRACKLISTS: [&[(u32, &[&str])]; 6] = [
+            &[(1, &["One", "Two"])],
+            &[(1, &["One", "Two", "Three"])],
+            &[(2, &["One", "Two"])],
+            &[(1, &["One", "Two"]), (2, &["\u{591c}", "\u{c9}t\u{e9}"])],
+            &[(1, &["\u{591c}", "\u{c9}t\u{e9}"])],
+            &[(1, &["Live", "Encore"])],
+        ];
+        let mut random = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut db = new_test_db()?;
+        let library = insert_library(&mut db, "Music", "/music")?;
+        let mut held = Vec::new();
+        let mut public_ids = std::collections::HashMap::new();
+        for _ in 0..random.random_range(2..16) {
+            let tracklist = TRACKLISTS.choose(&mut random).expect("a tracklist");
+            let title = ["Album", "Caf\u{e9}", "Greatest Hits"]
+                .choose(&mut random)
+                .expect("a title");
+            let (release, _) = numbered_release(&mut db, library, title, tracklist)?;
+            let mut stored = releases::get_by_id(&db, release)?.expect("release");
+            stored.created_at_ms = random
+                .random_bool(0.8)
+                .then(|| 1_000 + random.random_range(0..3));
+            stored.barcode = random.random_bool(0.7).then(|| {
+                let barcode = BARCODES.choose(&mut random).expect("a barcode");
+                barcode.to_string()
+            });
+            releases::update(&mut db, &stored)?;
+            public_ids.insert(stored.id, release);
+            held.push(release);
+        }
+        if random.random_bool(0.3) {
+            lyra_db::dismissals::dismiss(&mut db, &[held[0], held[1]], 1)?;
+        }
+        let chunks: Vec<Vec<DbId>> = held
+            .iter()
+            .copied()
+            .filter(|_| random.random_bool(0.9))
+            .collect::<Vec<_>>()
+            .chunks(2)
+            .map(<[DbId]>::to_vec)
+            .collect();
+        let refreshed = [0.0, 0.3, 1.0]
+            .choose(&mut random)
+            .copied()
+            .expect("a share of chunks");
+        let refreshes = chunks
+            .iter()
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .flat_map(|&release| {
+                        let id = format!("id-{}", random.random_range(0..4));
+                        let provider = ["provider", "other"].choose(&mut random);
+                        let refreshed = random.random_bool(refreshed);
+                        provider
+                            .filter(|_| refreshed)
+                            .map(|&provider| (release, provider, id))
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(ScannedLibrary {
+            db,
+            library,
+            chunks,
+            refreshes,
+            public_ids,
+        })
+    }
+
+    /// Runs the chunks' passes where `due` says so, given whether a chunk was refreshed and holds
+    /// a barcode, and one after them when `due` is asked with `None`. Returns how many passes ran,
+    /// and what they merged, in order, with what the library holds after.
+    fn deduplicate_scan(
+        ScannedLibrary {
+            mut db,
+            library,
+            chunks,
+            refreshes,
+            public_ids,
+        }: ScannedLibrary,
+        mut due: impl FnMut(Option<(bool, bool)>, Option<DedupPass>) -> bool,
+    ) -> anyhow::Result<(usize, Vec<String>)> {
+        let declared = DeclaredIds::unique([("provider", "release_id"), ("other", "release_id")]);
+        let mut merges = Vec::new();
+        let mut passes = 0;
+        let mut last = None;
+        let steps = chunks.iter().zip(refreshes).map(Some).chain([None]);
+        for step in steps {
+            let mut scope = HashSet::new();
+            let mut holds_barcode = false;
+            let mut refreshed = false;
+            if let Some((chunk, refreshes)) = &step {
+                for (release, provider, value) in refreshes {
+                    if releases::get_by_id(&db, *release)?.is_some() {
+                        let resolved = IdSource::Resolved;
+                        external_ids::upsert(
+                            &mut db,
+                            *release,
+                            provider,
+                            "release_id",
+                            value,
+                            resolved,
+                        )?;
+                        scope.insert(provider.to_string());
+                    }
+                }
+                refreshed = !scope.is_empty();
+                for &release in *chunk {
+                    holds_barcode |= releases::get_by_id(&db, release)?
+                        .is_some_and(|release| release.barcode.is_some());
+                }
+            }
+            if !due(step.map(|_| (refreshed, holds_barcode)), last.take()) {
+                continue;
+            }
+            passes += 1;
+            let merged = deduplicate_releases_by_external_id(
+                &mut db,
+                library,
+                &declared,
+                &HashSet::new(),
+                Some(&scope),
+                &mut merges,
+            )?;
+            last = Some(DedupPass {
+                merged: merged > 0,
+                settled: merged == 0,
+            });
+        }
+
+        // The releases' merges alone: the tracks' follow from them.
+        let mut outcome: Vec<String> = merges
+            .iter()
+            .map(|merge| format!("{merge:?}"))
+            .filter(|merge| public_ids.keys().any(|id| merge.contains(id)))
+            .map(|merge| {
+                public_ids.iter().fold(merge, |merge, (id, release)| {
+                    merge.replace(id, &release.0.to_string())
+                })
+            })
+            .collect();
+        for release in releases::get_direct(&db, library)? {
+            let id: DbId = release.db_id.clone().expect("release").into();
+            let ids: Vec<_> = external_ids::get_for_entity(&db, id)?
+                .into_iter()
+                .map(|id| (id.provider_id, id.id_value))
+                .collect();
+            let mut held = Vec::new();
+            for track in tracks::get_direct(&db, id)? {
+                let track_id: DbId = track.db_id.expect("track").into();
+                let sources = source_count(&db, track_id)?;
+                held.push((track_id, track.disc, track.track, sources));
+            }
+            outcome.push(format!(
+                "{id:?} {} {:?} {ids:?} {held:?}",
+                release.release_title, release.barcode
+            ));
+        }
+        Ok((passes, outcome))
+    }
+
+    #[test]
+    fn a_scan_merges_what_a_pass_for_each_chunk_does() -> anyhow::Result<()> {
+        let (mut every, mut few, mut merging) = (0, 0, 0);
+        for seed in 0..400 {
+            let (passes, expected) = deduplicate_scan(scanned_library(seed)?, |chunk, _| {
+                chunk.is_some_and(|(refreshed, holds_barcode)| refreshed || holds_barcode)
+            })?;
+            every += passes;
+            merging += usize::from(expected.iter().any(|line| line.starts_with("Merge")));
+
+            let mut dedup = ScanDedup::default();
+            let (passes, outcome) = deduplicate_scan(scanned_library(seed)?, |chunk, last| {
+                if let Some(last) = last {
+                    dedup.ran(last);
+                }
+                match chunk {
+                    Some((refreshed, holds_barcode)) => dedup.due(refreshed, holds_barcode),
+                    None => dedup.owed(),
+                }
+            })?;
+            few += passes;
+            assert_eq!(outcome, expected, "seed {seed}");
+        }
+        assert!(merging > 100, "{merging} of the libraries merged releases");
+        assert!(few < every, "{few} passes rather than {every}");
+        Ok(())
+    }
+
+    #[test]
+    fn chunks_holding_barcodes_share_a_pass() {
+        let mut dedup = ScanDedup::default();
+        let mut passes = 0;
+        for _ in 0..1_000 {
+            if dedup.due(false, true) {
+                passes += 1;
+                dedup.ran(DedupPass {
+                    merged: false,
+                    settled: true,
+                });
+            }
+        }
+        assert_eq!(passes, 1);
+        assert!(dedup.owed(), "for what others changed beside the scan");
+
+        dedup.ran(DedupPass {
+            merged: true,
+            settled: false,
+        });
+        assert!(!dedup.owed());
+        assert!(
+            dedup.due(false, true),
+            "a pass that merged can lead to more"
+        );
+        assert!(!dedup.due(false, false), "not a chunk with nothing to link");
+        assert!(dedup.due(true, false), "a refresh can");
     }
 
     fn source_count(db: &impl DbAccess, track: DbId) -> anyhow::Result<usize> {

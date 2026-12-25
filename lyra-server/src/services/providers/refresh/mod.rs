@@ -63,7 +63,10 @@ pub(crate) use library::{
 use super::{
     ActiveProviders,
     ProviderServiceError,
-    dedup::deduplicate_releases_by_external_id,
+    dedup::{
+        DedupPass,
+        deduplicate_releases_by_external_id,
+    },
 };
 
 async fn cover_path_buffers_for_library(
@@ -201,12 +204,11 @@ async fn deduplicate_release_scope(
     write_release_dedup(library_db_id, &provider_scope, &declarations).await;
 }
 
-/// Returns whether a release was merged away.
 async fn write_release_dedup(
     library_db_id: DbId,
     provider_scope: &HashSet<String>,
     declarations: &ReleaseDedupDeclarations,
-) -> bool {
+) -> DedupPass {
     let mut writer = STATE.db.writer().await;
     let written = writer.write(|db| {
         let mut merges = Vec::new();
@@ -223,7 +225,10 @@ async fn write_release_dedup(
     match written {
         Ok((merged, merges)) => {
             STATE.generation().merge_journal.record(merges);
-            merged > 0
+            DedupPass {
+                merged: merged > 0,
+                settled: merged == 0,
+            }
         }
         Err(err) => {
             tracing::warn!(
@@ -231,7 +236,10 @@ async fn write_release_dedup(
                 error = %format_args!("{err:#}"),
                 "release deduplication by external id failed during metadata refresh callback"
             );
-            false
+            DedupPass {
+                merged: false,
+                settled: false,
+            }
         }
     }
 }

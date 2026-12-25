@@ -24,6 +24,48 @@ use crate::services::metadata::folding::{
 use crate::services::metadata::id_links::DeclaredIds;
 use crate::services::metadata::merge_journal::Merge;
 
+/// What a pass of deduplication over a library did.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DedupPass {
+    /// Whether anything was merged away.
+    pub(crate) merged: bool,
+    /// Whether another pass would find no releases to merge until something changes them: this one
+    /// went through and merged none.
+    pub(crate) settled: bool,
+}
+
+/// Which of a scan's chunks run a deduplication pass, as each goes over the whole library. A pass
+/// can find more after another only when that one merged releases, a provider refreshed some since,
+/// or something beside the scan changed them: barcodes come from the files, all applied before the
+/// first chunk. So once a pass settled the library, chunks that only hold barcodes skip theirs, and
+/// a single pass after the last chunk merges what others changed meanwhile.
+#[derive(Default)]
+pub(crate) struct ScanDedup {
+    settled: bool,
+    skipped: bool,
+}
+
+impl ScanDedup {
+    /// Whether a chunk runs a pass, once providers `refreshed` its releases or not.
+    pub(crate) fn due(&mut self, refreshed: bool, holds_barcode: bool) -> bool {
+        let due = refreshed || (holds_barcode && !self.settled);
+        self.skipped |= holds_barcode && !due;
+        due
+    }
+
+    pub(crate) fn ran(&mut self, pass: DedupPass) {
+        *self = Self {
+            settled: pass.settled,
+            skipped: false,
+        };
+    }
+
+    /// Whether a pass is left to run after the last chunk.
+    pub(crate) fn owed(&self) -> bool {
+        self.skipped
+    }
+}
+
 /// Merges the releases of the library that shared IDs say are one: a value of an ID type a
 /// provider declares unique to a release, or the same barcode. Different values of any such type,
 /// in scope or not, keep releases apart, and so does a dismissal. Releases pair as [`pair_linked`]

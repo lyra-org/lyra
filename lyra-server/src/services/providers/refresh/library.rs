@@ -45,6 +45,7 @@ use crate::services::{
 use tokio::sync::RwLock;
 
 use super::{
+    DedupPass,
     ReleaseDedupDeclarations,
     UnregisteredProviders,
     artist_covers::{
@@ -419,6 +420,7 @@ async fn refresh_locked_library(
             library_db_id,
         )
         .await
+        .merged
         {
             // A context cached for a release this pass left alone may name what was merged away.
             dirty_releases.extend(
@@ -492,13 +494,12 @@ async fn refresh_locked_library(
 }
 
 /// Merges what the providers' refreshes made duplicates of, with the releases a shared barcode
-/// links. Without providers, only releases merge, and only by their barcodes. Returns whether
-/// anything was merged away.
+/// links. Without providers, only releases merge, and only by their barcodes.
 pub(crate) async fn deduplicate_after_providers(
     registry: &RwLock<ProviderRegistry>,
     provider_ids: &HashSet<String>,
     library_db_id: DbId,
-) -> bool {
+) -> DedupPass {
     if provider_ids.is_empty() {
         let declarations = ReleaseDedupDeclarations::of(&*registry.read().await);
         return write_release_dedup(library_db_id, provider_ids, &declarations).await;
@@ -528,7 +529,11 @@ pub(crate) async fn deduplicate_after_providers(
         }
     };
     drop(writer);
-    write_release_dedup(library_db_id, provider_ids, &declarations).await || artists_merged
+    let releases = write_release_dedup(library_db_id, provider_ids, &declarations).await;
+    DedupPass {
+        merged: releases.merged || artists_merged,
+        ..releases
+    }
 }
 
 /// One unit of work: asks a provider about a release, unless its sync filter turns the release

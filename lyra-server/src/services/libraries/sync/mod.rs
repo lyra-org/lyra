@@ -69,6 +69,7 @@ use crate::services::{
     providers::{
         LibraryRefreshOptions,
         ListedArtist,
+        ScanDedup,
         ScanRefreshPlan,
         deduplicate_after_providers,
         node_is_entity,
@@ -594,6 +595,7 @@ pub(crate) async fn sync_library_pipeline(
     if options.releases == SyncReleases::All {
         refresh_every_release(library_db_id, options.covers, progress.clone()).await?;
     }
+    let mut dedup = ScanDedup::default();
     // Each chunk's refreshes finish before anything merges, so its artifacts run on what the merge
     // left and later work reads fresh contexts. Chunks rather than the whole scan at once, so a
     // cancelled scan keeps the releases it finished.
@@ -617,8 +619,15 @@ pub(crate) async fn sync_library_pipeline(
             None => HashSet::new(),
         };
         // A barcode links copies of a release without any provider.
-        if !refreshed_by.is_empty() || chunk_holds_barcode(db, chunk).await? {
-            deduplicate_after_providers(&provider_registry(), &refreshed_by, library_db_id).await;
+        let refreshed = !refreshed_by.is_empty();
+        if dedup.due(
+            refreshed,
+            !refreshed && chunk_holds_barcode(db, chunk).await?,
+        ) {
+            dedup.ran(
+                deduplicate_after_providers(&provider_registry(), &refreshed_by, library_db_id)
+                    .await,
+            );
             follow_merged_releases(db, chunk).await?;
         }
         let mut first_on_release = HashSet::new();
@@ -637,6 +646,12 @@ pub(crate) async fn sync_library_pipeline(
         .await;
     }
     progress.check_cancelled()?;
+    if dedup.owed() {
+        deduplicate_after_providers(&provider_registry(), &HashSet::new(), library_db_id).await;
+        // A write that waited for the pass is woken on this worker, where only this task yielding
+        // lets it run before the long reads that follow.
+        tokio::task::yield_now().await;
+    }
     let library_covers = async {
         #[cfg(test)]
         tests::before_library_covers(&library.path).await;
