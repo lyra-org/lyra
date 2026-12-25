@@ -3,13 +3,7 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-use std::{
-    fmt,
-    time::{
-        SystemTime,
-        UNIX_EPOCH,
-    },
-};
+use std::fmt;
 
 use agdb::DbId;
 
@@ -234,10 +228,8 @@ impl From<EvictedPlaybackRecord> for PlaybackRecord {
 }
 
 pub(crate) fn now_ms() -> ServiceResult<u64> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| PlaybackServiceError::bad_request("system clock is before unix epoch"))?;
-    Ok(now.as_millis() as u64)
+    crate::services::timestamps::now_ms()
+        .map_err(|_| PlaybackServiceError::bad_request("system clock is before unix epoch"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

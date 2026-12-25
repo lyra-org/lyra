@@ -33,13 +33,7 @@ use serde::{
     Deserialize,
     Serialize,
 };
-use std::{
-    collections::HashMap,
-    time::{
-        SystemTime,
-        UNIX_EPOCH,
-    },
-};
+use std::collections::HashMap;
 
 use crate::routes::request::bearer_credential;
 use crate::services::catalog::SortSpec;
@@ -446,10 +440,7 @@ fn parse_playlist_sort_specs(
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    crate::services::timestamps::now_ms().unwrap_or_default()
 }
 
 /// The user an `owner_id` filter names.

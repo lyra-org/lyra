@@ -9,10 +9,6 @@ use lyra_db::{
 };
 
 use std::collections::HashMap;
-use std::time::{
-    SystemTime,
-    UNIX_EPOCH,
-};
 
 use agdb::DbId;
 
@@ -275,8 +271,7 @@ fn target_visible_to_principal(
 }
 
 fn now_ms() -> anyhow::Result<i64> {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-    Ok(nanos as i64)
+    Ok(crate::services::timestamps::now_ms()? as i64)
 }
 
 #[cfg(test)]

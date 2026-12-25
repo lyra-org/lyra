@@ -8,13 +8,7 @@ use lyra_db::{
     OutsideCatalogMut,
 };
 
-use std::{
-    collections::HashMap,
-    time::{
-        SystemTime,
-        UNIX_EPOCH,
-    },
-};
+use std::collections::HashMap;
 
 use agdb::DbId;
 
@@ -251,7 +245,7 @@ fn target_kind(
 }
 
 fn now_ms() -> anyhow::Result<i64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64)
+    Ok(crate::services::timestamps::now_ms()? as i64)
 }
 
 #[cfg(test)]

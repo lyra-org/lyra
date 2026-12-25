@@ -3,12 +3,52 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-//! RFC 3339 rendering and parsing of Unix timestamps.
+//! The time user state is stored by, and RFC 3339 rendering and parsing of Unix timestamps.
+
+use std::{
+    sync::atomic::{
+        AtomicU64,
+        Ordering,
+    },
+    time::{
+        SystemTime,
+        SystemTimeError,
+        UNIX_EPOCH,
+    },
+};
 
 use time::{
     OffsetDateTime,
     format_description::well_known::Rfc3339,
 };
+
+/// How far [`now_ms`] may run ahead of the system clock. Further behind, the clock was set back,
+/// and is followed.
+const MAX_LEAD_MS: u64 = 1_000;
+
+/// The Unix milliseconds to store what users change by, such as playbacks and bookmarks. Each call
+/// returns a later time than the one before, so changes made within a millisecond keep their order
+/// where the latest is listed first. Not for scans and other bulk work, whose many calls would run
+/// it ahead of the clock.
+pub(crate) fn now_ms() -> Result<u64, SystemTimeError> {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+
+    let clock = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    let last = LAST.update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+        time_after(last, clock)
+    });
+    Ok(time_after(last, clock))
+}
+
+/// The time to return at `clock` after `last` was.
+fn time_after(last: u64, clock: u64) -> u64 {
+    let next = last + 1;
+    if next <= clock.saturating_add(MAX_LEAD_MS) {
+        next.max(clock)
+    } else {
+        clock
+    }
+}
 
 pub(crate) fn unix_secs_to_rfc3339_i64(seconds: i64) -> String {
     OffsetDateTime::from_unix_timestamp(seconds)
@@ -40,4 +80,37 @@ fn unix_ms_to_rfc3339_i128(milliseconds: i128) -> String {
         .expect("Unix timestamp milliseconds should be RFC3339-representable")
         .format(&Rfc3339)
         .expect("RFC3339 formatting should succeed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn a_time_is_later_than_the_one_before_unless_the_clock_was_set_back() {
+        assert_eq!(time_after(0, 5_000), 5_000);
+        assert_eq!(time_after(4_999, 5_000), 5_000);
+        assert_eq!(time_after(5_000, 5_000), 5_001);
+        assert_eq!(time_after(5_001, 5_000), 5_002);
+        assert_eq!(time_after(4_999 + MAX_LEAD_MS, 5_000), 5_000 + MAX_LEAD_MS);
+        assert_eq!(time_after(5_000 + MAX_LEAD_MS, 5_000), 5_000);
+    }
+
+    #[test]
+    fn no_two_calls_return_the_same_time() {
+        let calls = || {
+            (0..25)
+                .map(|_| now_ms().expect("a clock"))
+                .collect::<Vec<_>>()
+        };
+        let times = std::thread::scope(|scope| {
+            let threads = [(); 4].map(|()| scope.spawn(calls));
+            threads.map(|thread| thread.join().expect("the calls returned"))
+        });
+        for times in &times {
+            assert!(times.is_sorted_by(|before, after| before < after));
+        }
+        assert_eq!(times.iter().flatten().collect::<HashSet<_>>().len(), 4 * 25);
+    }
 }
