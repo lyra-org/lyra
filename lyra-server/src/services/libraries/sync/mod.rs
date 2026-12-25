@@ -1389,7 +1389,8 @@ async fn sync_provider_release_cover(
         context.db.read(
             |db| match lyra_db::releases::get_by_id(db, context.release_id) {
                 Ok(Some(release)) => {
-                    let tracks = lyra_db::tracks::get(db, context.release_id).unwrap_or_default();
+                    let tracks =
+                        lyra_db::tracks::get_direct(db, context.release_id).unwrap_or_default();
                     let artists = lyra_db::artists::get(db, context.release_id).unwrap_or_default();
                     Ok(Some((release, tracks, artists)))
                 }
@@ -2256,7 +2257,8 @@ FILE "album.flac" WAVE
 
         let release_artists = STATE.db.read(|db| -> anyhow::Result<_> {
             let mut release_artists = Vec::new();
-            for release in lyra_db::releases::get(db, library.db_id.expect("library db_id"))? {
+            for release in lyra_db::releases::get_direct(db, library.db_id.expect("library db_id"))?
+            {
                 let release_id = release.db_id.map(DbId::from).expect("release db_id");
                 release_artists.push(
                     lyra_db::artists::get(db, release_id)?
@@ -2423,7 +2425,7 @@ FILE "album.flac" WAVE
 
         assert_eq!(run.progress.failed_units, 0);
         let releases = STATE.db.read(|db| -> anyhow::Result<_> {
-            lyra_db::releases::get(db, library.db_id.expect("library db_id"))
+            lyra_db::releases::get_direct(db, library.db_id.expect("library db_id"))
         })?;
         assert_eq!(releases.len(), 1, "the two releases didn't merge");
         for file in &files {
@@ -2565,7 +2567,7 @@ FILE "album.flac" WAVE
 
         let releases = STATE.db.read(|db| -> anyhow::Result<_> {
             let mut ids: Vec<String> =
-                lyra_db::releases::get(db, library.db_id.expect("library db_id"))?
+                lyra_db::releases::get_direct(db, library.db_id.expect("library db_id"))?
                     .into_iter()
                     .map(|release| release.id)
                     .collect();

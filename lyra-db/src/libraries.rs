@@ -1082,10 +1082,10 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            release_ids(crate::releases::get(&db, kept_id)?),
+            release_ids(crate::releases::get_direct(&db, kept_id)?),
             vec![kept_release]
         );
-        assert_eq!(crate::tracks::get(&db, kept_release)?.len(), 1);
+        assert_eq!(crate::tracks::get_direct(&db, kept_release)?.len(), 1);
         assert!(get_for_entity(&db, layer_only_artist)?.is_empty());
         assert!(get_for_entity(&db, jazz)?.is_empty());
 

@@ -74,20 +74,6 @@ impl Track {
     }
 }
 
-pub fn get(db: &impl DbAccess, from: DbId) -> anyhow::Result<Vec<Track>> {
-    let tracks: Vec<Track> = db
-        .exec(
-            QueryBuilder::select()
-                .elements::<Track>()
-                .search()
-                .from(from)
-                .query(),
-        )?
-        .try_into()?;
-
-    Ok(tracks)
-}
-
 pub fn get_direct(db: &impl super::DbAccess, from: DbId) -> anyhow::Result<Vec<Track>> {
     let tracks: Vec<Track> = db
         .exec(

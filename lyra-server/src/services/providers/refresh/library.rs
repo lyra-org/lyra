@@ -287,7 +287,7 @@ async fn refresh_locked_library(
             .ok_or(ProviderServiceError::LibraryNotFound(library_db_id.0))?;
         // Providers aren't asked about releases none of whose files are there.
         let availability = crate::services::catalog::Availability::of(db)?;
-        Ok(lyra_db::releases::get(db, library_db_id)?
+        Ok(lyra_db::releases::get_direct(db, library_db_id)?
             .into_iter()
             .filter(|release| {
                 release

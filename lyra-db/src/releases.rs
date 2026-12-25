@@ -292,20 +292,6 @@ fn is_leap_year(year: u32) -> bool {
     (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
-pub fn get(db: &impl DbAccess, from: DbId) -> anyhow::Result<Vec<Release>> {
-    let releases: Vec<Release> = db
-        .exec(
-            QueryBuilder::select()
-                .elements::<Release>()
-                .search()
-                .from(from)
-                .query(),
-        )?
-        .try_into()?;
-
-    Ok(releases)
-}
-
 pub fn get_direct(db: &impl DbAccess, from: DbId) -> anyhow::Result<Vec<Release>> {
     let releases: Vec<Release> = db
         .exec(
@@ -629,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn get_returns_the_releases_under_an_owner() -> anyhow::Result<()> {
+    fn get_direct_returns_the_releases_under_an_owner() -> anyhow::Result<()> {
         let mut db = new_test_db()?;
         let library = crate::test_db::insert_test_library_node(&mut db, "Music", "/music".into())?;
         let library_db_id: DbId = library.db_id.expect("library id");
@@ -639,7 +625,7 @@ mod tests {
         }
         insert_release(&mut db, "Elsewhere")?;
 
-        let releases = get(&db, library_db_id)?;
+        let releases = get_direct(&db, library_db_id)?;
         assert_eq!(releases.len(), 2);
         let titles: Vec<&str> = releases.iter().map(|a| a.release_title.as_str()).collect();
         assert!(titles.contains(&"Release A"));

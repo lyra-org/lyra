@@ -329,7 +329,7 @@ fn titled_alike(
 ) -> anyhow::Result<Vec<(BTreeSet<DbId>, SuggestionReason)>> {
     type Key = (BTreeSet<String>, String, BTreeSet<String>);
     let mut groups: BTreeMap<Key, (BTreeSet<DbId>, bool)> = BTreeMap::new();
-    for release in lyra_db::releases::get(db, library)? {
+    for release in lyra_db::releases::get_direct(db, library)? {
         let Some(id) = release.db_id.map(DbId::from) else {
             continue;
         };

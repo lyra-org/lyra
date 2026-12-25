@@ -37,7 +37,7 @@ pub(crate) fn select_release_merge_winner(
 
     let mut winner_release = lyra_db::releases::get_by_id(db, winner)?
         .ok_or_else(|| anyhow::anyhow!("winner release {} missing", winner.0))?;
-    let mut winner_tracks = lyra_db::tracks::get(db, winner)?;
+    let mut winner_tracks = lyra_db::tracks::get_direct(db, winner)?;
     let mut winner_min_disc = winner_tracks.iter().filter_map(|track| track.disc).min();
     let mut winner_track_count = winner_tracks.len();
     let mut winner_created_at = winner_release.created_at_ms.unwrap_or(u64::MAX);
@@ -46,7 +46,7 @@ pub(crate) fn select_release_merge_winner(
         let Some(candidate_release) = lyra_db::releases::get_by_id(db, candidate)? else {
             continue;
         };
-        let candidate_tracks = lyra_db::tracks::get(db, candidate)?;
+        let candidate_tracks = lyra_db::tracks::get_direct(db, candidate)?;
         let candidate_min_disc = candidate_tracks.iter().filter_map(|track| track.disc).min();
         let candidate_track_count = candidate_tracks.len();
         let candidate_created_at = candidate_release.created_at_ms.unwrap_or(u64::MAX);

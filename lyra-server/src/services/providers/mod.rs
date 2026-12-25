@@ -292,7 +292,7 @@ mod tests {
         db: &impl DbAccess,
         library_db_id: DbId,
     ) -> anyhow::Result<Vec<DbId>> {
-        Ok(releases::get(db, library_db_id)?
+        Ok(releases::get_direct(db, library_db_id)?
             .into_iter()
             .filter_map(|release| release.db_id.map(Into::into))
             .collect())
@@ -411,7 +411,7 @@ mod tests {
 
         let releases = release_ids_for_library(&db, library_db_id)?;
         assert_eq!(releases.len(), 1);
-        let merged_tracks = tracks::get(&db, releases[0])?;
+        let merged_tracks = tracks::get_direct(&db, releases[0])?;
         assert_eq!(merged_tracks.len(), 2);
 
         Ok(())

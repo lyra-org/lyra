@@ -122,29 +122,6 @@ impl TryFrom<DbValue> for IdSource {
     }
 }
 
-pub fn get_for_album_tracks(
-    db: &impl DbAccess,
-    release_db_id: DbId,
-) -> anyhow::Result<Vec<ExternalId>> {
-    let ext_ids: Vec<ExternalId> = db
-        .exec(
-            QueryBuilder::select()
-                .elements::<ExternalId>()
-                .search()
-                .from(release_db_id)
-                .where_()
-                .beyond()
-                .where_()
-                .not()
-                .key("db_element_id")
-                .value("ExternalId")
-                .end_where()
-                .query(),
-        )?
-        .try_into()?;
-    Ok(ext_ids)
-}
-
 pub fn get_for_entity(db: &impl DbAccess, node_id: DbId) -> anyhow::Result<Vec<ExternalId>> {
     let ids: Vec<ExternalId> = db
         .exec(

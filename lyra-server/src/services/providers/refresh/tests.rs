@@ -1289,7 +1289,7 @@ async fn a_refresh_without_sync_filters_runs_no_filter() -> anyhow::Result<()> {
 async fn release_ids(library: &lyra_db::Library) -> anyhow::Result<Vec<agdb::DbId>> {
     Ok(STATE
         .db
-        .read(|db| lyra_db::releases::get(db, library.db_id.expect("db id")))?
+        .read(|db| lyra_db::releases::get_direct(db, library.db_id.expect("db id")))?
         .into_iter()
         .filter_map(|release| release.db_id.map(agdb::DbId::from))
         .collect())

@@ -887,7 +887,7 @@ mod tests {
         assert_eq!(releases[0].release_title, "Integration Album");
 
         let release_db_id: DbId = releases[0].db_id.clone().unwrap().into();
-        let release_tracks = lyra_db::tracks::get(&db, release_db_id)?;
+        let release_tracks = lyra_db::tracks::get_direct(&db, release_db_id)?;
         assert_eq!(release_tracks.len(), 1);
         assert_eq!(release_tracks[0].track_title, "Integration Track");
         assert!(release_tracks[0].duration_ms.unwrap_or(0) > 0);
@@ -1009,7 +1009,7 @@ mod tests {
         assert_eq!(releases[0].release_title, "Integration Multi Album");
 
         let release_db_id: DbId = releases[0].db_id.clone().unwrap().into();
-        let release_tracks = lyra_db::tracks::get(&db, release_db_id)?;
+        let release_tracks = lyra_db::tracks::get_direct(&db, release_db_id)?;
         assert_eq!(release_tracks.len(), 2);
         let titles: HashSet<&str> = release_tracks
             .iter()
@@ -1939,7 +1939,7 @@ mod tests {
         let metadata = track_metadata(entry.0, "Combined Album", "imase and なとり", None, None, 1);
         apply_whole_read(&mut db, library_id, vec![metadata.clone()])?;
         let release_id: DbId = select_releases(&db)?[0].db_id.clone().unwrap().into();
-        let track_id: DbId = lyra_db::tracks::get(&db, release_id)?[0]
+        let track_id: DbId = lyra_db::tracks::get_direct(&db, release_id)?[0]
             .db_id
             .clone()
             .unwrap()
@@ -2093,7 +2093,7 @@ mod tests {
 
         let releases = select_releases(&db)?;
         let release_db_id: DbId = releases[0].db_id.clone().unwrap().into();
-        let tracks = lyra_db::tracks::get(&db, release_db_id)?;
+        let tracks = lyra_db::tracks::get_direct(&db, release_db_id)?;
         assert_eq!(
             source_format_of(&db, &tracks[0])?,
             audio_properties(Some(44_100), Some(2), Some(16), Some(900_000))
@@ -2109,7 +2109,7 @@ mod tests {
             )],
         )?;
 
-        let tracks_after = lyra_db::tracks::get(&db, release_db_id)?;
+        let tracks_after = lyra_db::tracks::get_direct(&db, release_db_id)?;
         assert_eq!(tracks_after.len(), 1);
         assert_eq!(
             source_format_of(&db, &tracks_after[0])?,
@@ -2149,7 +2149,7 @@ mod tests {
         let releases = select_releases(&db)?;
         let release_db_id: DbId = releases[0].db_id.clone().unwrap().into();
         let gain = |db: &DbAny| -> anyhow::Result<lyra_db::track_sources::SourceGain> {
-            let track = &lyra_db::tracks::get(db, release_db_id)?[0];
+            let track = &lyra_db::tracks::get_direct(db, release_db_id)?[0];
             let source =
                 lyra_db::track_sources::primary::get(db, track.db_id.clone().unwrap().into())?
                     .expect("the track has a primary source");
@@ -2875,7 +2875,7 @@ FILE "album.flac" WAVE
         assert_eq!(releases[0].release_title, "Cue Album");
         let release_db_id: DbId = releases[0].db_id.clone().unwrap().into();
 
-        let mut tracks = lyra_db::tracks::get(&db, release_db_id)?;
+        let mut tracks = lyra_db::tracks::get_direct(&db, release_db_id)?;
         tracks.sort_by_key(|track| track.track.unwrap_or(0));
         assert_eq!(tracks.len(), 2);
         assert_eq!(tracks[0].track_title, "Cue Track 1");
@@ -3016,7 +3016,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
         assert_eq!(releases[0].release_title, "Caf\u{e9} Album");
         let release_db_id: DbId = releases[0].db_id.clone().unwrap().into();
 
-        let mut tracks = lyra_db::tracks::get(&db, release_db_id)?;
+        let mut tracks = lyra_db::tracks::get_direct(&db, release_db_id)?;
         tracks.sort_by_key(|track| track.track.unwrap_or(0));
         assert_eq!(tracks.len(), 4);
         let track_numbers: Vec<u32> = tracks.iter().filter_map(|track| track.track).collect();
@@ -3136,7 +3136,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             .clone()
             .ok_or_else(|| anyhow!("release missing db_id"))?
             .into();
-        assert_eq!(lyra_db::tracks::get(&db, release_db_id)?.len(), 2);
+        assert_eq!(lyra_db::tracks::get_direct(&db, release_db_id)?.len(), 2);
 
         Ok(())
     }
@@ -3244,7 +3244,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             .ok_or_else(|| anyhow!("release missing db_id"))?
             .into();
 
-        let tracks = lyra_db::tracks::get(&db, release_db_id)?;
+        let tracks = lyra_db::tracks::get_direct(&db, release_db_id)?;
         assert_eq!(tracks.len(), 2);
         assert!(tracks.iter().all(|track| track.disc_total == Some(2)));
 
@@ -3429,7 +3429,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             .ok_or_else(|| anyhow!("release missing db_id"))?
             .into();
 
-        let tracks = lyra_db::tracks::get(&db, release_db_id)?;
+        let tracks = lyra_db::tracks::get_direct(&db, release_db_id)?;
         assert_eq!(tracks.len(), 2);
         assert!(tracks.iter().all(|track| track.disc_total == Some(2)));
 
@@ -3684,7 +3684,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             .db_id
             .ok_or_else(|| anyhow!("release missing db_id"))?
             .into();
-        let track = lyra_db::tracks::get(&db, release_db_id)?
+        let track = lyra_db::tracks::get_direct(&db, release_db_id)?
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("track missing after first scan"))?;
@@ -3874,7 +3874,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             .db_id
             .ok_or_else(|| anyhow!("release missing db_id"))?
             .into();
-        let track = lyra_db::tracks::get(&db, release_db_id)?
+        let track = lyra_db::tracks::get_direct(&db, release_db_id)?
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("track missing after first scan"))?;
@@ -4127,7 +4127,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
     }
 
     fn only_track(db: &impl DbAccess, release_db_id: DbId) -> anyhow::Result<DbId> {
-        Ok(lyra_db::tracks::get(db, release_db_id)?
+        Ok(lyra_db::tracks::get_direct(db, release_db_id)?
             .into_iter()
             .next()
             .ok_or_else(|| anyhow!("track missing"))?
@@ -4324,7 +4324,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
             .ok_or_else(|| anyhow!("release missing"))?;
         assert_eq!(release.sort_title.as_deref(), Some("オンガク"));
         let titles: HashMap<String, (Option<String>, bool)> =
-            lyra_db::tracks::get(&db, release_db_id)?
+            lyra_db::tracks::get_direct(&db, release_db_id)?
                 .into_iter()
                 .map(|track| {
                     let layer = local_layer(&db, track.db_id.unwrap().into())?;
@@ -4711,7 +4711,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
         )?;
         let release_db_id = only_release(&db)?;
         assert!(
-            lyra_db::tracks::get(&db, release_db_id)?
+            lyra_db::tracks::get_direct(&db, release_db_id)?
                 .iter()
                 .all(|track| track.disc_total == Some(2))
         );
@@ -4730,7 +4730,7 @@ FILE \"04 Pi\u{f1}ata.flac\" WAVE
         )?;
 
         assert!(
-            lyra_db::tracks::get(&db, release_db_id)?
+            lyra_db::tracks::get_direct(&db, release_db_id)?
                 .iter()
                 .all(|track| track.disc_total == Some(2))
         );

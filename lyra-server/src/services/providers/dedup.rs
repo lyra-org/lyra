@@ -397,7 +397,7 @@ mod tests {
         tagged_file(&second, "Album", 2)?;
         let state = || {
             STATE.db.read(|db| {
-                let releases = lyra_db::releases::get(db, inner.db_id.expect("library"))?;
+                let releases = lyra_db::releases::get_direct(db, inner.db_id.expect("library"))?;
                 assert_eq!(releases.len(), 1, "the merge came undone");
                 assert_eq!(DbId::from(releases[0].db_id.clone().expect("id")), release);
                 let mut tracks = Vec::new();

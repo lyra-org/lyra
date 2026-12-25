@@ -101,7 +101,7 @@ pub(crate) fn release_links(
     provider_scope: Option<&HashSet<String>>,
 ) -> anyhow::Result<BTreeMap<BTreeSet<String>, LinkedIds>> {
     let mut links: BTreeMap<BTreeSet<String>, LinkedIds> = BTreeMap::new();
-    for release in lyra_db::releases::get(db, library_db_id)? {
+    for release in lyra_db::releases::get_direct(db, library_db_id)? {
         let Some(release_db_id) = release.db_id.map(Into::into) else {
             continue;
         };

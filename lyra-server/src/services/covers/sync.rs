@@ -817,7 +817,7 @@ async fn resolve_local_covers_for_library(
     let (mut searches, mut failed) = (Vec::new(), Vec::new());
     let (releases, folders, roots) = db.read(|db| -> Result<_> {
         Ok((
-            lyra_db::releases::get(db, library_id)?,
+            lyra_db::releases::get_direct(db, library_id)?,
             AudioFolders::of_library(db, library_id)?,
             MediaRoots::for_principal(db, None)?.for_covers(),
         ))
@@ -986,7 +986,7 @@ pub(crate) async fn sync_release_covers_for_library(
 
         let folders = Arc::new(AudioFolders::of_library(db, library_id)?);
         let mut searches = Vec::new();
-        for release in lyra_db::releases::get(db, library_id)? {
+        for release in lyra_db::releases::get_direct(db, library_id)? {
             let Some(release_id) = release.db_id.map(Into::<DbId>::into) else {
                 continue;
             };
@@ -1318,7 +1318,7 @@ async fn find_gone_covers(
         // A missing release's or artist's cover is as likely gone with its files as replaced.
         let availability = crate::services::catalog::Availability::of(db)?;
         let mut release_covers = Vec::new();
-        for release in lyra_db::releases::get(db, library_id)? {
+        for release in lyra_db::releases::get_direct(db, library_id)? {
             let Some(release_id) = release.db_id.map(DbId::from) else {
                 continue;
             };

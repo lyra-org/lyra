@@ -216,7 +216,7 @@ async fn a_nested_refresh_deduplicates_by_what_the_calling_vm_declares() -> anyh
     assert_eq!(
         STATE
             .db
-            .read(|db| lyra_db::releases::get(db, library))?
+            .read(|db| lyra_db::releases::get_direct(db, library))?
             .len(),
         1
     );

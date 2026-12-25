@@ -973,7 +973,7 @@ async fn a_locked_winner_takes_loser_manual_values_for_its_empty_keys() -> anyho
         assert_eq!(release.release_title, "Edited");
         assert_eq!(release.description.as_deref(), Some("From the loser"));
         assert!(release.release_type.is_none(), "provider data stays out");
-        assert_eq!(lyra_db::releases::get(db, library)?.len(), 1);
+        assert_eq!(lyra_db::releases::get_direct(db, library)?.len(), 1);
         Ok(())
     })
 }
@@ -1071,7 +1071,7 @@ async fn releases_merge_in_one_library_and_preview_reports_shared_numbers() -> a
         .db
         .write(|db| -> anyhow::Result<_> {
             assert_eq!(lyra_db::tracks::get_direct(db, winner)?.len(), 3);
-            assert_eq!(lyra_db::releases::get(db, library)?.len(), 1);
+            assert_eq!(lyra_db::releases::get_direct(db, library)?.len(), 1);
             // A provider writing the loser's ID leaves the winner's alone.
             lyra_db::external_ids::upsert(
                 db,
@@ -1759,7 +1759,7 @@ async fn a_rescan_of_a_retagged_file_keeps_a_merged_release_whole() -> anyhow::R
     let library_db_id = library.db_id.expect("library");
     let (winner, loser) = STATE.db.read(|db| -> anyhow::Result<_> {
         let release = |title: &str| -> anyhow::Result<DbId> {
-            lyra_db::releases::get(db, library_db_id)?
+            lyra_db::releases::get_direct(db, library_db_id)?
                 .into_iter()
                 .find(|release| release.release_title == title)
                 .and_then(|release| release.db_id.map(DbId::from))
@@ -1780,7 +1780,7 @@ async fn a_rescan_of_a_retagged_file_keeps_a_merged_release_whole() -> anyhow::R
     sync_library(&STATE.db.get(), &library).await?;
 
     STATE.db.read(|db| -> anyhow::Result<_> {
-        let releases = lyra_db::releases::get(db, library_db_id)?;
+        let releases = lyra_db::releases::get_direct(db, library_db_id)?;
         assert_eq!(releases.len(), 1, "the merge came undone");
         assert_eq!(DbId::from(releases[0].db_id.clone().expect("id")), winner);
         assert_eq!(lyra_db::tracks::get_direct(db, winner)?.len(), 2);
