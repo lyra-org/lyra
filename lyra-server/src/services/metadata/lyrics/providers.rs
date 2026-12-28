@@ -479,11 +479,13 @@ fn pick_index(
     candidates: &[LyricsHandlerCandidate],
     preferred_languages: &[String],
 ) -> Option<usize> {
-    let chosen = scorer::pick_best(ScoreInput {
+    let chosen = scorer::rank(ScoreInput {
         local_track: local,
         candidates,
         preferred_languages,
-    })?;
+    })
+    .into_iter()
+    .next()?;
     // Pointer identity avoids needing Eq/Hash on the candidate.
     candidates.iter().position(|c| std::ptr::eq(c, chosen))
 }

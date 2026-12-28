@@ -5,7 +5,10 @@
 
 //! Frozen-threshold gate between provider candidates and the lyrics store.
 
+use lyra_db::lyrics::SyncedExtent;
 use unicode_normalization::UnicodeNormalization;
+
+use super::selection::is_meaningfully_synced;
 
 /// Title token-set ratio threshold (long form).
 const TITLE_TOKEN_RATIO_MIN: f64 = 0.85;
@@ -45,12 +48,14 @@ pub(crate) struct ScoreInput<'a> {
 struct GateScores {
     title_score: f64,
     artist_score: f64,
+    synced: bool,
     duration_delta_ms: u64,
 }
 
-/// Tie-break: preferred language (in list order, present beats absent),
-/// then title_score, artist_score, smaller duration_delta_ms.
-pub(crate) fn pick_best<'a>(input: ScoreInput<'a>) -> Option<&'a LyricsHandlerCandidate> {
+/// The candidates that pass the gates, best first: preferred language (in list order, present
+/// beats absent), then title_score, artist_score, meaningfully synced over plain, smaller
+/// duration_delta_ms.
+pub(crate) fn rank(input: ScoreInput<'_>) -> Vec<&LyricsHandlerCandidate> {
     let local_title_norm = normalize_for_compare(&input.local_track.track_title);
     let local_artist_norm = normalize_for_compare(&input.local_track.artist_name);
     let local_title_tokens = tokenize(&local_title_norm);
@@ -101,55 +106,39 @@ pub(crate) fn pick_best<'a>(input: ScoreInput<'a>) -> Option<&'a LyricsHandlerCa
             GateScores {
                 title_score,
                 artist_score,
+                synced: is_meaningfully_synced(
+                    SyncedExtent::of(candidate.lyrics.lines.iter().map(|line| line.ts_ms)),
+                    Some(local_duration),
+                ),
                 duration_delta_ms: delta,
             },
         ));
     }
 
-    if passing.is_empty() {
-        return None;
-    }
-
-    // 0 = best (earliest preferred-language match); None falls into the
-    // unmatched bucket, which is only consulted when no preferred match exists.
-    let lang_rank = |cand: &LyricsHandlerCandidate| -> Option<usize> {
-        let cand_lang = cand.language.as_deref()?;
-        input
-            .preferred_languages
-            .iter()
-            .position(|p| language_matches(cand_lang, p))
+    let lang_rank = |cand: &LyricsHandlerCandidate| -> usize {
+        cand.language
+            .as_deref()
+            .and_then(|language| {
+                input
+                    .preferred_languages
+                    .iter()
+                    .position(|preferred| language_matches(language, preferred))
+            })
+            .unwrap_or(usize::MAX)
     };
 
-    let any_preferred = passing.iter().any(|(c, _)| lang_rank(c).is_some());
-    let pool: Vec<&(&LyricsHandlerCandidate, GateScores)> = if any_preferred {
-        passing
-            .iter()
-            .filter(|(c, _)| lang_rank(c).is_some())
-            .collect()
-    } else {
-        passing.iter().collect()
-    };
-
-    pool.into_iter()
-        .min_by(|a, b| {
-            let a_rank = lang_rank(a.0).unwrap_or(usize::MAX);
-            let b_rank = lang_rank(b.0).unwrap_or(usize::MAX);
-            a_rank
-                .cmp(&b_rank)
-                // Higher title_score wins → reverse cmp.
-                .then_with(|| {
-                    b.1.title_score
-                        .partial_cmp(&a.1.title_score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| {
-                    b.1.artist_score
-                        .partial_cmp(&a.1.artist_score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| a.1.duration_delta_ms.cmp(&b.1.duration_delta_ms))
-        })
-        .map(|(cand, _)| *cand)
+    passing.sort_by(|(a, a_scores), (b, b_scores)| {
+        lang_rank(a)
+            .cmp(&lang_rank(b))
+            .then_with(|| b_scores.title_score.total_cmp(&a_scores.title_score))
+            .then_with(|| b_scores.artist_score.total_cmp(&a_scores.artist_score))
+            .then_with(|| b_scores.synced.cmp(&a_scores.synced))
+            .then_with(|| a_scores.duration_delta_ms.cmp(&b_scores.duration_delta_ms))
+    });
+    passing
+        .into_iter()
+        .map(|(candidate, _)| candidate)
+        .collect()
 }
 
 /// `Some(score)` when the gate passes; `None` otherwise. Exact-match short-
@@ -262,7 +251,14 @@ fn language_matches(stored: &str, hint: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::metadata::lyrics::payload::PluginLyricsInput;
+    use crate::services::metadata::lyrics::payload::{
+        PluginLyricLineInput,
+        PluginLyricsInput,
+    };
+
+    fn pick_best(input: ScoreInput<'_>) -> Option<&LyricsHandlerCandidate> {
+        rank(input).into_iter().next()
+    }
 
     fn lyrics_payload(id: &str, language: &str) -> PluginLyricsInput {
         PluginLyricsInput {
@@ -519,6 +515,53 @@ mod tests {
         })
         .expect("winner");
         assert_eq!(winner.duration_ms, Some(180_500));
+    }
+
+    fn synced(mut candidate: LyricsHandlerCandidate, ts_ms: [u64; 2]) -> LyricsHandlerCandidate {
+        candidate.lyrics.lines = ts_ms
+            .into_iter()
+            .map(|ts_ms| PluginLyricLineInput {
+                ts_ms,
+                text: "Line".to_string(),
+                words: Vec::new(),
+            })
+            .collect();
+        candidate
+    }
+
+    /// Whether a candidate with lines at `ts_ms`, further from the track's length than a plain
+    /// one that matches it exactly, wins once `change` is applied to it.
+    fn synced_wins(ts_ms: [u64; 2], change: impl Fn(&mut LyricsHandlerCandidate)) -> bool {
+        const TITLE: &str = "One Two Three Four Five Six Seven";
+        const ARTIST: &str = "Massive Atomic Quartet Players";
+        let mut far = synced(cand(TITLE, ARTIST, Some(183_000), Some("eng")), ts_ms);
+        change(&mut far);
+        let candidates = [cand(TITLE, ARTIST, Some(180_000), Some("eng")), far];
+        let winner = pick_best(ScoreInput {
+            local_track: &local(TITLE, ARTIST, Some(180_000)),
+            candidates: &candidates,
+            preferred_languages: &["eng".to_string()],
+        })
+        .expect("winner")
+        .duration_ms;
+        winner == Some(183_000)
+    }
+
+    #[test]
+    fn synced_beats_plain_before_length_but_after_language_title_and_artist() {
+        const SYNCED: [u64; 2] = [1_000, 170_000];
+        assert!(synced_wins(SYNCED, |_| {}));
+        assert!(
+            !synced_wins([1_000, 20_000], |_| {}),
+            "lines that stop early in the track don't count as synced"
+        );
+        assert!(!synced_wins(SYNCED, |far| {
+            far.language = Some("fra".to_string());
+        }));
+        assert!(!synced_wins(SYNCED, |far| far.title.push_str(" Eight")));
+        assert!(!synced_wins(SYNCED, |far| {
+            far.artist = "Massive Atomic Quartet".to_string();
+        }));
     }
 
     #[test]

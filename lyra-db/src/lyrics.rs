@@ -228,6 +228,39 @@ pub struct LyricsInput {
     pub last_checked_at_ms: u64,
 }
 
+/// How far a row's timed lines reach into its track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncedExtent {
+    /// Count of lines with a timestamp above 0.
+    pub line_count: u32,
+    pub max_ts_ms: u64,
+}
+
+impl SyncedExtent {
+    /// The extent of lines at these timestamps.
+    pub fn of(timestamps: impl IntoIterator<Item = u64>) -> Self {
+        timestamps.into_iter().filter(|&ts_ms| ts_ms > 0).fold(
+            Self {
+                line_count: 0,
+                max_ts_ms: 0,
+            },
+            |extent, ts_ms| Self {
+                line_count: extent.line_count.saturating_add(1),
+                max_ts_ms: extent.max_ts_ms.max(ts_ms),
+            },
+        )
+    }
+}
+
+impl Lyrics {
+    pub fn synced_extent(&self) -> SyncedExtent {
+        SyncedExtent {
+            line_count: self.synced_line_count,
+            max_ts_ms: self.max_synced_ts_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LyricsDetail {
     pub lyrics: Lyrics,
@@ -925,9 +958,10 @@ fn write_row(
     input.language = normalize_language(&input.language)?;
     let content_hash = compute_content_hash(&input, kind);
     let line_count = u32::try_from(input.lines.len()).unwrap_or(u32::MAX);
-    let synced_line_count =
-        u32::try_from(input.lines.iter().filter(|line| line.ts_ms > 0).count()).unwrap_or(u32::MAX);
-    let max_synced_ts_ms = input.lines.iter().map(|line| line.ts_ms).max().unwrap_or(0);
+    let SyncedExtent {
+        line_count: synced_line_count,
+        max_ts_ms: max_synced_ts_ms,
+    } = SyncedExtent::of(input.lines.iter().map(|line| line.ts_ms));
     let has_word_cues = input.lines.iter().any(|line| !line.words.is_empty());
     let now = input.last_checked_at_ms;
 

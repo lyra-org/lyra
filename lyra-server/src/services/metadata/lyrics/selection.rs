@@ -18,6 +18,7 @@ use lyra_db::{
     lyrics::LocalOrigin,
     lyrics::LyricsDetail,
     lyrics::LyricsKind,
+    lyrics::SyncedExtent,
 };
 
 /// Coverage threshold for the selector's synced tier.
@@ -27,7 +28,12 @@ const MEANINGFUL_SYNCED_COVERAGE: f64 = 0.5;
 const MIN_SYNCED_LINES: u32 = 2;
 
 pub(crate) fn has_meaningful_synced(lyrics: &Lyrics, duration_ms: Option<u64>) -> bool {
-    if lyrics.synced_line_count < MIN_SYNCED_LINES || lyrics.max_synced_ts_ms == 0 {
+    is_meaningfully_synced(lyrics.synced_extent(), duration_ms)
+}
+
+/// The rule behind [`has_meaningful_synced`], for lyrics that aren't stored too.
+pub(super) fn is_meaningfully_synced(synced: SyncedExtent, duration_ms: Option<u64>) -> bool {
+    if synced.line_count < MIN_SYNCED_LINES || synced.max_ts_ms == 0 {
         return false;
     }
     let Some(duration_ms) = duration_ms else {
@@ -37,7 +43,7 @@ pub(crate) fn has_meaningful_synced(lyrics: &Lyrics, duration_ms: Option<u64>) -
         return true;
     }
     let threshold = (duration_ms as f64 * MEANINGFUL_SYNCED_COVERAGE) as u64;
-    lyrics.max_synced_ts_ms >= threshold
+    synced.max_ts_ms >= threshold
 }
 
 fn language_matches(stored: &str, hint: &str) -> bool {
