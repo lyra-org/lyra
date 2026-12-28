@@ -14,7 +14,6 @@
     },
     "harmony.serde",
     { "id": "lyra.metadata", "reason": "Provides lyrics from LRCLIB to tracks in your library." },
-    { "id": "lyra.lyrics", "reason": "Parses synced lyrics from LRCLIB. It doesn't touch anyone's personal lyrics." },
-    "lyra.datastore"
+    { "id": "lyra.lyrics", "reason": "Parses synced lyrics from LRCLIB. It doesn't touch anyone's personal lyrics." }
   ]
 }
