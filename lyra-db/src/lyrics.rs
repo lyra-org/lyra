@@ -30,6 +30,8 @@ use super::{
     NodeId,
 };
 
+pub mod lookups;
+
 const EDGE_LINE_IDX_KEY: &str = "line_idx";
 const EDGE_WORD_IDX_KEY: &str = "word_idx";
 
@@ -408,6 +410,12 @@ fn validate_input(input: &LyricsInput, max_ts_ms: Option<u64>) -> anyhow::Result
     validate_word_offsets(&input.lines)
 }
 
+/// Fails unless `input` can be stored for a track of `max_ts_ms`, which timed lines need.
+pub fn ensure_storable(input: &LyricsInput, max_ts_ms: Option<u64>) -> anyhow::Result<()> {
+    normalize_language(&input.language)?;
+    validate_input(input, max_ts_ms)
+}
+
 /// Returns every row `viewer` may see: provider rows, the shared row, the local rows of the
 /// track's sources, and the viewer's own personal row. Personal rows whose owner edge is missing
 /// are corrupt and never returned.
@@ -436,7 +444,7 @@ pub fn get_visible_for_track(
 /// Track-scoped lyrics walks must start at a Track: a user reaches its personal rows through the
 /// `LYRICS_OWNER_KEY` edge at the same distance.
 fn is_track(db: &impl DbAccess, track_id: DbId) -> anyhow::Result<bool> {
-    Ok(super::tracks::get_by_id(db, track_id)?.is_some())
+    super::graph::is_kind(db, track_id, "Track")
 }
 
 /// Every row of the track: those hanging off it, and the local rows of its sources, which only a
@@ -545,7 +553,8 @@ fn slot_of(db: &impl DbAccess, row: &Lyrics) -> anyhow::Result<Option<Slot>> {
 }
 
 /// Moves `from`'s lyrics rows onto `to` for the slots `to` has none of; `to` keeps its own, and
-/// the rows of `from` it already has a slot for stay with `from`.
+/// the rows of `from` it already has a slot for stay with `from`. A provider whose row moves has
+/// answered for `to`, so its lookup of `to` that found nothing goes.
 pub fn retarget_missing(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyhow::Result<()> {
     let mut taken = std::collections::HashSet::new();
     for row in track_rows(db, to)? {
@@ -555,7 +564,7 @@ pub fn retarget_missing(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyh
         let Some(slot) = slot_of(db, &row)? else {
             continue;
         };
-        if !taken.insert(slot) {
+        if taken.contains(&slot) {
             continue;
         }
         let Some(row_id) = row.db_id.clone().map(DbId::from) else {
@@ -563,6 +572,10 @@ pub fn retarget_missing(db: &mut impl DbAccessMut, from: DbId, to: DbId) -> anyh
         };
         super::graph::remove_edges_between(db, from, row_id)?;
         db.exec_mut(QueryBuilder::insert().edges().from(to).to(row_id).query())?;
+        if let Slot::Provider(provider_id) = &slot {
+            lookups::remove(db, to, provider_id)?;
+        }
+        taken.insert(slot);
     }
     Ok(())
 }
@@ -894,7 +907,7 @@ fn upsert_inner(
     identity: LyricsIdentity<'_>,
     max_ts_ms: Option<u64>,
 ) -> anyhow::Result<DbId> {
-    validate_input(&input, max_ts_ms)?;
+    ensure_storable(&input, max_ts_ms)?;
     write_row(db, track_id, input, identity)
 }
 
@@ -1245,6 +1258,23 @@ pub fn delete_for_track(db: &mut impl OutsideCatalogMut, track_id: DbId) -> anyh
     if !is_track(db, track_id)? {
         return Ok(false);
     }
+    delete_rows(db, track_id)
+}
+
+/// Removes everything about lyrics that hangs off a node being removed, when it is a track: the
+/// rows, every kind but local, and the providers' lookups.
+pub(crate) fn remove_with_track(
+    db: &mut impl OutsideCatalogMut,
+    node_id: DbId,
+) -> anyhow::Result<()> {
+    if !is_track(db, node_id)? {
+        return Ok(());
+    }
+    delete_rows(db, node_id)?;
+    lookups::remove_for_track(db, node_id)
+}
+
+fn delete_rows(db: &mut impl OutsideCatalogMut, track_id: DbId) -> anyhow::Result<bool> {
     let ids: Vec<DbId> = db
         .exec(
             QueryBuilder::search()
@@ -2248,6 +2278,45 @@ mod tests {
         assert_eq!(rows_for_track(&db, track_id)?.len(), 1);
         delete_for_track(&mut db, track_id)?;
         assert!(rows_for_track(&db, track_id)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_provider_row_moved_onto_a_track_ends_the_providers_lookup_of_it() -> anyhow::Result<()> {
+        let mut db = test_db::new_test_db()?;
+        let kept = crate::fixtures::insert_track(&mut db, "kept")?;
+        let absorbed = crate::fixtures::insert_track(&mut db, "absorbed")?;
+        for provider in ["moves", "stays"] {
+            upsert_from_plugin(
+                &mut db,
+                absorbed,
+                plugin_input("id", provider, "words"),
+                None,
+            )?;
+        }
+        upsert_from_plugin(&mut db, kept, plugin_input("own", "stays", "words"), None)?;
+        for provider in ["moves", "stays", "other"] {
+            let lookup = lookups::LyricsLookup {
+                db_id: None,
+                provider_id: provider.to_string(),
+                inputs: "inputs".to_string(),
+                answer: lookups::LookupAnswer::NothingUsable,
+                streak: 1,
+                answered_at_ms: 100,
+                wait_ms: 10,
+            };
+            lookups::set(&mut db, kept, lookup)?;
+        }
+
+        db.transaction_mut(|t| retarget_missing(t, absorbed, kept))?;
+
+        assert!(find_provider(&db, kept, "moves")?.is_some());
+        let mut left: Vec<String> = lookups::for_track(&db, kept)?
+            .into_iter()
+            .map(|lookup| lookup.provider_id)
+            .collect();
+        left.sort();
+        assert_eq!(left, ["other", "stays"]);
         Ok(())
     }
 

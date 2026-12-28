@@ -665,8 +665,9 @@ fn delete_shared_track_lyrics_docs(op: TransformOperation) -> TransformOperation
 #[cfg(feature = "docgen")]
 fn refresh_track_lyrics_docs(op: TransformOperation) -> TransformOperation {
     op.summary("Refresh track lyrics").description(
-        "Re-runs every registered lyrics provider for the track with `force_refresh=true`, \
-         bypassing each provider's negative cache. Awaits all dispatches before returning. \
+        "Asks every enabled lyrics provider about the track again, also those a library sync \
+         leaves alone for a while because their last lookup found nothing usable. Awaits all \
+         lookups before returning. \
          Requires `SyncMetadata`, returning 403 without it, and 404 if the track does not exist \
          or is hidden from the caller. The response carries no lyrics; read what was stored from \
          `GET /api/tracks/{id}/lyrics/candidates` or `GET /api/tracks/{id}/lyrics`. \

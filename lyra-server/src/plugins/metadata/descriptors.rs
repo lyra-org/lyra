@@ -147,23 +147,29 @@ fn metadata_type_aliases() -> Vec<TypeAliasDescriptor> {
                 "The service has lyrics that may be the track's: from one to `MAX_LYRICS_CANDIDATES` candidates, in any order. Lyra stores the one that fits the track best, or none.",
             ),
         ),
-        alias(
+        TypeAliasDescriptor::new(
             "ProviderLyricsMissResult",
-            LuauType::object(vec![field("kind", LuauType::string_literal("miss"))]),
+            LuauType::object(vec![
+                field("kind", LuauType::string_literal("miss")),
+                field("retry_after_ms", opt(number())),
+            ]),
+            Some("The service has no lyrics for the track. `retry_after_ms` is how long Lyra leaves the provider alone about it, with 0 for no wait; by default an hour, doubling to a day while lookups in a row find nothing usable."),
         ),
-        alias(
+        TypeAliasDescriptor::new(
             "ProviderLyricsInstrumentalResult",
-            LuauType::object(vec![field(
-                "kind",
-                LuauType::string_literal("instrumental"),
-            )]),
+            LuauType::object(vec![
+                field("kind", LuauType::string_literal("instrumental")),
+                field("retry_after_ms", opt(number())),
+            ]),
+            Some("The service says the track has no words. `retry_after_ms` is how long Lyra leaves the provider alone about it, with 0 for no wait; by default a week."),
         ),
-        alias(
+        TypeAliasDescriptor::new(
             "ProviderLyricsRateLimitedResult",
             LuauType::object(vec![
                 field("kind", LuauType::string_literal("rate_limited")),
                 field("retry_after_ms", opt(number())),
             ]),
+            Some("The service refused the lookup for now, which says nothing about the track."),
         ),
         alias(
             "ProviderLyricsResult",
@@ -662,7 +668,11 @@ fn metadata_interfaces() -> Vec<InterfaceDescriptor> {
                 field("album_name", opt(string())),
                 field("duration_ms", opt(number())),
                 field("external_ids", ty("ExternalIdsByScheme")),
-                field("force_refresh", boolean()),
+                described_field(
+                    "force_refresh",
+                    boolean(),
+                    "Whether this lookup was asked for as a refresh. A handler that keeps its own cache must then ask its service again.",
+                ),
             ],
         ),
         interface(
@@ -856,14 +866,17 @@ fn provider_class() -> ClassDescriptor {
             ],
             vec![],
         ),
-        method(
-            "lyrics",
-            vec![
-                param("config", ty("ProviderLyricsConfig")),
-                param("handler", ty("ProviderLyricsHandler")),
-            ],
-            vec![],
-        ),
+        MethodDescriptor {
+            description: Some("Registers the provider's lyrics lookup. The handler asks the service on every call and returns what it has: Lyra chooses among the candidates by language, title, artist, synced lines and length, and leaves the provider alone for a while after a miss, a hit without a fitting candidate or an instrumental track, unless what the context says about the track changes or a user asks for a refresh. An error is retried at the next lookup."),
+            ..method(
+                "lyrics",
+                vec![
+                    param("config", ty("ProviderLyricsConfig")),
+                    param("handler", ty("ProviderLyricsHandler")),
+                ],
+                vec![],
+            )
+        },
         method(
             "similar_releases",
             vec![

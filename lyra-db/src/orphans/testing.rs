@@ -212,6 +212,12 @@ pub fn assert_collected(db: &impl DbAccess) -> anyhow::Result<()> {
             lyrics.push(row);
         }
     }
+    let mut lyrics_lookups = Vec::new();
+    for lookup in all_of(db, "LyricsLookup")? {
+        if inbound_neighbor_ids(db, lookup, "Track")?.is_empty() {
+            lyrics_lookups.push(lookup);
+        }
+    }
     let mut lyric_parts = Vec::new();
     for (part, parent) in [("LyricLine", "Lyrics"), ("LyricWord", "LyricLine")] {
         for id in all_of(db, part)? {
@@ -227,6 +233,7 @@ pub fn assert_collected(db: &impl DbAccess) -> anyhow::Result<()> {
         ("cue tracks without a source", cue_tracks),
         ("cue sheets without a cue track", cue_sheets),
         ("lyrics without a track or track source", lyrics),
+        ("lyrics lookups without a track", lyrics_lookups),
         ("lyric lines and words without their parent", lyric_parts),
     ] {
         anyhow::ensure!(orphans.is_empty(), "{kind}: {:?}", sorted(orphans));

@@ -3,8 +3,8 @@
 // You can obtain one here:
 // www.meshiplaw.com/lyra.
 
-//! Lyrics provider dispatcher. Handlers MUST resolve cooldown / known-miss
-//! / known-instrumental without awaiting HTTP — they run sequentially.
+//! Lyrics provider dispatcher. A provider answers with what its service has; which candidate
+//! fits the track and when the provider is asked again are decided here.
 
 use lyra_db::DbAccess;
 
@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     services::STATE,
     services::metadata::lyrics::{
+        retry,
         scorer::{
             self,
             LocalTrackContext,
@@ -45,6 +46,7 @@ use crate::{
     },
     services::providers::{
         ExternalIdsByScheme,
+        IdSchemes,
         LyricsInFlight,
         LyricsInFlightKey,
         ProviderCallStage,
@@ -59,9 +61,19 @@ use crate::{
         with_provider_call,
     },
 };
-use lyra_db::roots::{
-    self,
-    Root,
+use lyra_db::{
+    external_ids::ExternalId,
+    lyrics::{
+        LyricsInput,
+        lookups::{
+            self,
+            LookupAnswer,
+        },
+    },
+    roots::{
+        self,
+        Root,
+    },
 };
 
 /// The most candidates a hit may carry.
@@ -69,7 +81,8 @@ pub(crate) const MAX_CANDIDATES: usize = 20;
 pub(crate) const DEFAULT_HANDLER_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const MAX_CONCURRENT_DISPATCHES: usize = 4;
 
-#[derive(Clone, Debug)]
+/// What a provider is told about a track.
+#[derive(Clone, Debug, serde::Serialize)]
 struct LyricsTrackContext {
     track_id: String,
     track_name: String,
@@ -77,20 +90,62 @@ struct LyricsTrackContext {
     album_name: Option<String>,
     duration_ms: Option<u64>,
     external_ids: ExternalIdsByScheme,
-    /// Skip Miss/Instrumental fast path; cooldown still applies.
     force_refresh: bool,
 }
 
-fn track_context_to_json(context: &LyricsTrackContext) -> serde_json::Value {
-    serde_json::json!({
-        "track_id": context.track_id,
-        "track_name": context.track_name,
-        "artist_name": context.artist_name,
-        "album_name": context.album_name,
-        "duration_ms": context.duration_ms,
-        "external_ids": context.external_ids,
-        "force_refresh": context.force_refresh,
-    })
+/// The stored facts a track's lyrics are looked up by.
+#[derive(Clone, Debug)]
+struct LookupInputs {
+    track_name: String,
+    artist_name: String,
+    album_name: Option<String>,
+    duration_ms: Option<u64>,
+    external_ids: Vec<ExternalId>,
+}
+
+impl LookupInputs {
+    fn read(db: &impl DbAccess, track_db_id: DbId, track: &lyra_db::Track) -> Result<Self> {
+        let artist_name = lyra_db::artists::get(db, track_db_id)?
+            .iter()
+            .map(|artist| artist.artist_name.trim())
+            .find(|name| !name.is_empty())
+            .unwrap_or_default()
+            .to_string();
+        let album_name = lyra_db::releases::get_by_track(db, track_db_id)?
+            .into_iter()
+            .next()
+            .map(|release| release.release_title);
+        Ok(Self {
+            track_name: track.track_title.clone(),
+            artist_name,
+            album_name,
+            duration_ms: track.duration_ms,
+            external_ids: lyra_db::external_ids::get_for_entity(db, track_db_id)?,
+        })
+    }
+
+    /// Changes whenever one of the facts does. IDs count as stored, not as the schemes a provider
+    /// is told them by: those come and go with the plugins that register them. A mark that a
+    /// provider found no match isn't an ID.
+    fn fingerprint(&self) -> Result<String> {
+        let mut external_ids: Vec<_> = self
+            .external_ids
+            .iter()
+            .filter(|id| !id.id_value.is_empty())
+            .map(|id| (&id.provider_id, &id.id_type, &id.id_value, id.source))
+            .collect();
+        external_ids.sort_unstable_by_key(|&(provider_id, id_type, value, _)| {
+            (provider_id, id_type, value)
+        });
+        let facts = serde_json::to_vec(&(
+            &self.track_name,
+            &self.artist_name,
+            &self.album_name,
+            self.duration_ms,
+            external_ids,
+        ))?;
+        Ok(blake3::hash(&facts).to_hex().to_string())
+    }
 }
 
 /// Closed kind set. Anything else surfaces as a Lua error.
@@ -100,8 +155,12 @@ enum LyricsHandlerResult {
     Hit {
         candidates: Vec<LyricsHandlerCandidate>,
     },
-    Miss,
-    Instrumental,
+    Miss {
+        retry_after_ms: Option<u64>,
+    },
+    Instrumental {
+        retry_after_ms: Option<u64>,
+    },
     RateLimited {
         retry_after_ms: Option<u64>,
     },
@@ -137,23 +196,37 @@ fn parse_handler_result(value: serde_json::Value) -> Result<LyricsHandlerResult>
             }
             Ok(LyricsHandlerResult::Hit { candidates })
         }
-        "miss" => Ok(LyricsHandlerResult::Miss),
-        "instrumental" => Ok(LyricsHandlerResult::Instrumental),
-        "rate_limited" => {
-            let retry_after_ms = match object.remove("retry_after_ms") {
-                None | Some(serde_json::Value::Null) => None,
-                Some(serde_json::Value::Number(number)) => number.as_u64(),
-                Some(other) => bail!(
-                    "provider:lyrics 'rate_limited' retry_after_ms must be a non-negative integer when set, got {}",
-                    other
-                ),
-            };
-            Ok(LyricsHandlerResult::RateLimited { retry_after_ms })
-        }
+        "miss" => Ok(LyricsHandlerResult::Miss {
+            retry_after_ms: take_retry_after_ms(&mut object, &kind)?,
+        }),
+        "instrumental" => Ok(LyricsHandlerResult::Instrumental {
+            retry_after_ms: take_retry_after_ms(&mut object, &kind)?,
+        }),
+        "rate_limited" => Ok(LyricsHandlerResult::RateLimited {
+            retry_after_ms: take_retry_after_ms(&mut object, &kind)?,
+        }),
         other => bail!(
             "provider:lyrics handler 'kind' must be one of 'hit', 'miss', 'instrumental', 'rate_limited' (got '{other}')"
         ),
     }
+}
+
+fn take_retry_after_ms(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    kind: &str,
+) -> Result<Option<u64>> {
+    let Some(value) = object
+        .remove("retry_after_ms")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let Some(ms) = value.as_u64() else {
+        bail!(
+            "provider:lyrics '{kind}' retry_after_ms must be a non-negative integer when set, got {value}"
+        );
+    };
+    Ok(Some(ms))
 }
 
 struct InFlightGuard {
@@ -244,36 +317,16 @@ pub(crate) async fn dispatch_for_track(
 
 /// Run every matching handler of an active provider in provider order. Not
 /// stop-on-first-hit — each gate-passing `Hit` writes a row; `selection.rs`
-/// picks the winner.
+/// picks the winner. Unless `force_refresh`, a provider still waiting after a
+/// lookup of the same inputs is left out; its handler isn't called.
 pub(crate) async fn dispatch_for_track_identity(
     track_db_id: DbId,
     expected_public_id: Option<&str>,
     force_refresh: bool,
     wait: TransitionWait,
 ) -> Result<LyricsDispatchOutcome> {
-    let now = upload::now_ms().map_err(|err| anyhow::anyhow!("now_ms() failed: {err}"))?;
-    let (mut context, preferred_languages, local, track_public_id) =
-        match build_track_context(track_db_id, now).await? {
-            Some(parts) => parts,
-            None => return Ok(LyricsDispatchOutcome::default()),
-        };
-    context.force_refresh = force_refresh;
-    if expected_public_id.is_some_and(|expected| expected != track_public_id) {
-        return Ok(LyricsDispatchOutcome::default());
-    }
-
-    let providers = STATE.db.read(|db| active_providers(db))?;
-    let provider_ids: Vec<Arc<str>> = {
-        let registry = provider_registry().read_owned().await;
-        providers
-            .iter()
-            .filter(|provider| registry.has_lyrics_handler(&provider.provider_id))
-            .map(|provider| Arc::from(provider.provider_id.as_str()))
-            .collect()
-    };
-
     let mut outcome = LyricsDispatchOutcome::default();
-    for provider_id in provider_ids {
+    for provider_id in lyrics_provider_ids().await? {
         let Some(guard) = InFlightGuard::try_acquire(track_db_id, &provider_id) else {
             tracing::debug!(
                 provider = provider_id.as_ref(),
@@ -284,17 +337,23 @@ pub(crate) async fn dispatch_for_track_identity(
             continue;
         };
 
-        if let Err(err) = dispatch_one(
-            wait.clone(),
-            &provider_id,
-            &context,
-            &preferred_languages,
-            &local,
-            track_db_id,
-            &track_public_id,
-        )
-        .await
-        {
+        // Read under the guard, so a lookup that just ended counts, as do changes to the track
+        // since the last provider's turn.
+        let schemes = id_schemes().await;
+        let now = upload::now_ms()?;
+        let lookup = STATE.db.read(|db| -> Result<_> {
+            let Some(lookup) = TrackLookup::read(db, &schemes, track_db_id, force_refresh)? else {
+                return Ok(None);
+            };
+            let is_expected =
+                expected_public_id.is_none_or(|expected| expected == lookup.context.track_id);
+            let is_left_alone = !force_refresh && lookup.is_waiting(db, &provider_id, now)?;
+            Ok((is_expected && !is_left_alone).then_some(lookup))
+        })?;
+        let Some(lookup) = lookup else {
+            continue;
+        };
+        if let Err(err) = dispatch_one(wait.clone(), &provider_id, &lookup).await {
             outcome.failed.push((provider_id, err));
         }
         drop(guard);
@@ -303,25 +362,98 @@ pub(crate) async fn dispatch_for_track_identity(
     Ok(outcome)
 }
 
+/// The active providers with a lyrics handler, in provider order.
+async fn lyrics_provider_ids() -> Result<Vec<Arc<str>>> {
+    let providers = STATE.db.read(|db| active_providers(db))?;
+    let registry = provider_registry().read_owned().await;
+    Ok(providers
+        .iter()
+        .filter(|provider| registry.has_lyrics_handler(&provider.provider_id))
+        .map(|provider| Arc::from(provider.provider_id.as_str()))
+        .collect())
+}
+
+/// A track as one provider is asked about it.
+struct TrackLookup {
+    track_db_id: DbId,
+    context: LyricsTrackContext,
+    /// Fingerprint of the [`LookupInputs`] behind `context`.
+    fingerprint: String,
+    preferred_languages: Vec<String>,
+    local: LocalTrackContext,
+}
+
+impl TrackLookup {
+    fn read(
+        db: &impl DbAccess,
+        schemes: &IdSchemes,
+        track_db_id: DbId,
+        force_refresh: bool,
+    ) -> Result<Option<Self>> {
+        let Some(track) = lyra_db::tracks::get_by_id(db, track_db_id)? else {
+            return Ok(None);
+        };
+        let inputs = LookupInputs::read(db, track_db_id, &track)?;
+        // Library language stands in for a per-track language preference.
+        let preferred_languages = lyra_db::libraries::get_for_entity(db, track_db_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|library| library.language)
+            .filter(|language| !language.trim().is_empty())
+            .collect();
+        Ok(Some(Self {
+            track_db_id,
+            fingerprint: inputs.fingerprint()?,
+            preferred_languages,
+            local: LocalTrackContext {
+                track_title: inputs.track_name.clone(),
+                artist_name: inputs.artist_name.clone(),
+                duration_ms: inputs.duration_ms,
+            },
+            context: LyricsTrackContext {
+                track_id: track.id,
+                external_ids: schemes.resolve(&inputs.external_ids),
+                track_name: inputs.track_name,
+                artist_name: inputs.artist_name,
+                album_name: inputs.album_name,
+                duration_ms: inputs.duration_ms,
+                force_refresh,
+            },
+        }))
+    }
+
+    /// Whether an answer about the lookup still is one about the track: its db id may have passed
+    /// to another, or what it was looked up by may have changed.
+    fn is_current(&self, db: &impl DbAccess) -> Result<bool> {
+        let Some(track) = lyra_db::tracks::get_by_id(db, self.track_db_id)? else {
+            return Ok(false);
+        };
+        Ok(track.id == self.context.track_id
+            && LookupInputs::read(db, self.track_db_id, &track)?.fingerprint()? == self.fingerprint)
+    }
+
+    /// Whether the provider still waits after a lookup of the same inputs.
+    fn is_waiting(&self, db: &impl DbAccess, provider_id: &str, now_ms: u64) -> Result<bool> {
+        Ok(
+            lookups::get(db, self.track_db_id, provider_id)?.is_some_and(|previous| {
+                previous.inputs == self.fingerprint && retry::is_waiting(&previous, now_ms)
+            }),
+        )
+    }
+}
+
 /// Calls the handler registered when the provider's turn comes, then records its answer. The
 /// spec's cancel token ends the call, and the recording after it, when the spec is replaced or
 /// torn down.
-async fn dispatch_one(
-    wait: TransitionWait,
-    provider_id: &str,
-    context: &LyricsTrackContext,
-    preferred_languages: &[String],
-    local: &LocalTrackContext,
-    track_db_id: DbId,
-    track_public_id: &str,
-) -> Result<()> {
+async fn dispatch_one(wait: TransitionWait, provider_id: &str, lookup: &TrackLookup) -> Result<()> {
+    let track_db_id = lookup.track_db_id;
     let call = with_provider_call(
         provider_id,
         ProviderCallStage::Lyrics,
         wait,
         |registry| {
             let spec = registry.get_lyrics_handler(provider_id)?;
-            Some(if require_matches(context, &spec.require) {
+            Some(if require_matches(&lookup.context, &spec.require) {
                 ProviderLookup::Call(spec.clone())
             } else {
                 ProviderLookup::Answer(None)
@@ -332,7 +464,7 @@ async fn dispatch_one(
                 &spec.cancel,
                 provider_id,
                 track_db_id,
-                call_lyrics_handler(&calls, &spec, context, track_db_id, track_public_id),
+                call_lyrics_handler(&calls, &spec, lookup),
             )
             .await
             .transpose()?
@@ -352,14 +484,7 @@ async fn dispatch_one(
         &cancel,
         provider_id,
         track_db_id,
-        record_outcome(
-            provider_id,
-            outcome,
-            preferred_languages,
-            local,
-            track_db_id,
-            track_public_id,
-        ),
+        record_outcome(provider_id, outcome, lookup),
     )
     .await
     .unwrap_or(Ok(()))
@@ -388,25 +513,19 @@ async fn unless_cancelled<T>(
 async fn call_lyrics_handler<C: RuntimeCalls>(
     calls: &C,
     spec: &ProviderLyricsSpec,
-    context: &LyricsTrackContext,
-    track_db_id: DbId,
-    track_public_id: &str,
+    lookup: &TrackLookup,
 ) -> Result<Option<LyricsHandlerResult>> {
     let timeout = if spec.timeout.is_zero() {
         DEFAULT_HANDLER_TIMEOUT
     } else {
         spec.timeout
     };
-    if STATE
-        .db
-        .read(|db| lyra_db::tracks::get_by_id(db, track_db_id))?
-        .is_none_or(|track| track.id != track_public_id)
-    {
+    if !STATE.db.read(|db| lookup.is_current(db))? {
         return Ok(None);
     }
     let request = MetadataRefreshRequest {
         handler: spec.handler,
-        context: track_context_to_json(context),
+        context: serde_json::to_value(&lookup.context)?,
         timeout,
         until_settled: Default::default(),
     };
@@ -419,44 +538,57 @@ async fn call_lyrics_handler<C: RuntimeCalls>(
     parse_handler_result(value).map(Some)
 }
 
+/// Stores the lyrics a hit brings, or, for [`retry`], that the provider had none to store. Rate
+/// limiting says nothing about the track, so it changes neither.
 async fn record_outcome(
     provider_id: &str,
     outcome: LyricsHandlerResult,
-    preferred_languages: &[String],
-    local: &LocalTrackContext,
-    track_db_id: DbId,
-    track_public_id: &str,
+    lookup: &TrackLookup,
 ) -> Result<()> {
+    let track_db_id = lookup.track_db_id;
     match outcome {
-        LyricsHandlerResult::Hit { candidates } => {
-            let picked_idx = pick_index(local, &candidates, preferred_languages);
-            match picked_idx {
-                Some(idx) => {
-                    let chosen = candidates.into_iter().nth(idx).expect("idx in range");
-                    record_hit(track_db_id, track_public_id, provider_id, chosen).await?;
-                }
-                None => {
-                    tracing::debug!(
-                        provider = provider_id,
-                        track_db_id = track_db_id.0,
-                        "lyrics handler hit failed scorer gates; dropped"
-                    );
-                }
+        LyricsHandlerResult::Hit { candidates } => match choose(lookup, &candidates)? {
+            Choice::Candidate(id, input) => record_hit(provider_id, lookup, id, input).await,
+            Choice::NoneFits => {
+                tracing::debug!(
+                    provider = provider_id,
+                    track_db_id = track_db_id.0,
+                    "lyrics handler hit failed scorer gates; dropped"
+                );
+                record_answer(provider_id, lookup, LookupAnswer::NothingUsable, None).await
             }
-        }
-        LyricsHandlerResult::Miss => {
+            Choice::NoneStorable(error) => {
+                record_answer(provider_id, lookup, LookupAnswer::NothingUsable, None).await?;
+                Err(error.context("lyrics handler hit has no candidate that can be stored"))
+            }
+        },
+        LyricsHandlerResult::Miss { retry_after_ms } => {
             tracing::trace!(
                 provider = provider_id,
                 track_db_id = track_db_id.0,
                 "lyrics handler miss"
             );
+            record_answer(
+                provider_id,
+                lookup,
+                LookupAnswer::NothingUsable,
+                retry_after_ms,
+            )
+            .await
         }
-        LyricsHandlerResult::Instrumental => {
+        LyricsHandlerResult::Instrumental { retry_after_ms } => {
             tracing::trace!(
                 provider = provider_id,
                 track_db_id = track_db_id.0,
                 "lyrics handler reports instrumental"
             );
+            record_answer(
+                provider_id,
+                lookup,
+                LookupAnswer::Instrumental,
+                retry_after_ms,
+            )
+            .await
         }
         LyricsHandlerResult::RateLimited { retry_after_ms } => {
             tracing::debug!(
@@ -465,68 +597,105 @@ async fn record_outcome(
                 retry_after_ms = retry_after_ms.unwrap_or(0),
                 "lyrics dispatch deferred: rate_limited"
             );
+            Ok(())
         }
     }
-
-    Ok(())
 }
 
-fn pick_index(
-    local: &LocalTrackContext,
-    candidates: &[LyricsHandlerCandidate],
-    preferred_languages: &[String],
-) -> Option<usize> {
-    let chosen = scorer::rank(ScoreInput {
-        local_track: local,
+enum Choice {
+    /// The provider's id for the lyrics, and the lyrics.
+    Candidate(String, LyricsInput),
+    /// No candidate passes the scorer's gates.
+    NoneFits,
+    /// Some pass, but each is malformed; why the best one is.
+    NoneStorable(anyhow::Error),
+}
+
+/// The best candidate for the track that can be stored.
+fn choose(lookup: &TrackLookup, candidates: &[LyricsHandlerCandidate]) -> Result<Choice> {
+    let now = upload::now_ms()?;
+    let ranked = scorer::rank(ScoreInput {
+        local_track: &lookup.local,
         candidates,
-        preferred_languages,
-    })
-    .into_iter()
-    .next()?;
-    // Pointer identity avoids needing Eq/Hash on the candidate.
-    candidates.iter().position(|c| std::ptr::eq(c, chosen))
+        preferred_languages: &lookup.preferred_languages,
+    });
+    let mut malformed = None;
+    for candidate in ranked {
+        let checked = candidate
+            .lyrics
+            .clone()
+            .into_lyrics_input(now)
+            .and_then(|(id, input)| {
+                lyra_db::lyrics::ensure_storable(&input, lookup.local.duration_ms)?;
+                Ok((id, input))
+            });
+        match checked {
+            Ok((id, input)) => return Ok(Choice::Candidate(id, input)),
+            Err(error) => {
+                malformed.get_or_insert(error);
+            }
+        }
+    }
+    Ok(malformed.map_or(Choice::NoneFits, Choice::NoneStorable))
 }
 
 async fn record_hit(
-    track_db_id: DbId,
-    track_public_id: &str,
     provider_id: &str,
-    candidate: LyricsHandlerCandidate,
+    lookup: &TrackLookup,
+    lyrics_id: String,
+    lyrics_input: LyricsInput,
 ) -> Result<()> {
-    let LyricsHandlerCandidate { lyrics, .. } = candidate;
-    let now = upload::now_ms().map_err(|err| anyhow::anyhow!("now_ms() failed: {err}"))?;
-    let (lyrics_id, lyrics_input) = match lyrics.into_lyrics_input(now) {
-        Ok(parts) => parts,
-        Err(err) => {
-            tracing::warn!(
-                provider = provider_id,
-                track_db_id = track_db_id.0,
-                error = %err,
-                "lyrics handler hit had malformed PluginLyricsInput; dropped"
-            );
-            return Ok(());
-        }
-    };
+    let track_db_id = lookup.track_db_id;
+    write_for_track(provider_id, lookup, |db| {
+        upload::upsert_plugin_lyrics(db, track_db_id, lyrics_input, lyrics_id, provider_id)
+            .map_err(|err| anyhow::anyhow!("upsert_plugin_lyrics failed: {err}"))?;
+        lookups::remove(db, track_db_id, provider_id)
+    })
+    .await
+}
 
+async fn record_answer(
+    provider_id: &str,
+    lookup: &TrackLookup,
+    answer: LookupAnswer,
+    retry_after_ms: Option<u64>,
+) -> Result<()> {
+    let track_db_id = lookup.track_db_id;
+    let now = upload::now_ms()?;
+    write_for_track(provider_id, lookup, |db| {
+        let previous = lookups::get(db, track_db_id, provider_id)?;
+        let next = retry::next_lookup(
+            previous.as_ref(),
+            provider_id,
+            &lookup.fingerprint,
+            answer,
+            retry_after_ms,
+            now,
+        );
+        lookups::set(db, track_db_id, next)
+    })
+    .await
+}
+
+/// Writes what a lookup brought, unless its track is gone or looked up by something else by now.
+async fn write_for_track(
+    provider_id: &str,
+    lookup: &TrackLookup,
+    write: impl FnOnce(&mut lyra_db::OutsideCatalogWrite<'_, '_>) -> Result<()>,
+) -> Result<()> {
     STATE
         .db
         .write_outside_catalog(|db| {
-            let current_track = lyra_db::tracks::get_by_id(db, track_db_id)?;
-            if current_track
-                .as_ref()
-                .is_none_or(|track| track.id != track_public_id)
-            {
+            if !lookup.is_current(db)? {
                 tracing::debug!(
                     provider = provider_id,
-                    track_db_id = track_db_id.0,
-                    track_public_id,
-                    "lyrics handler result dropped: track identity changed during dispatch"
+                    track_db_id = lookup.track_db_id.0,
+                    track_public_id = lookup.context.track_id,
+                    "lyrics handler result dropped: the track changed during dispatch"
                 );
                 return Ok(());
             }
-            upload::upsert_plugin_lyrics(db, track_db_id, lyrics_input, lyrics_id, provider_id)
-                .map_err(|err| anyhow::anyhow!("upsert_plugin_lyrics failed: {err}"))?;
-            Ok(())
+            write(db)
         })
         .await
 }
@@ -560,65 +729,6 @@ fn context_path_present(context: &LyricsTrackContext, path: &str) -> bool {
     }
 }
 
-async fn build_track_context(
-    track_db_id: DbId,
-    _now_ms: u64,
-) -> Result<Option<(LyricsTrackContext, Vec<String>, LocalTrackContext, String)>> {
-    // Collect everything we need in one read; defer all CPU-side shaping
-    // (string trimming, HashMap building) until after it.
-    let schemes = id_schemes().await;
-    let read = STATE.db.read(|db| -> Result<_> {
-        let Some(track) = lyra_db::tracks::get_by_id(db, track_db_id)? else {
-            return Ok(None);
-        };
-        let artists = lyra_db::artists::get(db, track_db_id)?;
-        let release = lyra_db::releases::get_by_track(db, track_db_id)?
-            .into_iter()
-            .next();
-        let external_ids_raw = lyra_db::providers::external_ids::get_for_entity(db, track_db_id)?;
-        let libraries = lyra_db::libraries::get_for_entity(db, track_db_id)
-            .ok()
-            .unwrap_or_default();
-        Ok(Some((track, artists, release, external_ids_raw, libraries)))
-    })?;
-    let Some((track, artists, release, external_ids_raw, libraries)) = read else {
-        return Ok(None);
-    };
-
-    let primary_artist = artists
-        .iter()
-        .map(|a| a.artist_name.trim())
-        .find(|n| !n.is_empty())
-        .unwrap_or("")
-        .to_string();
-    let album_name = release.map(|r| r.release_title);
-
-    let external_ids = schemes.resolve(&external_ids_raw);
-
-    // Library language stands in for a per-track language preference.
-    let preferred_languages: Vec<String> = libraries
-        .into_iter()
-        .filter_map(|lib| lib.language)
-        .filter(|s| !s.trim().is_empty())
-        .collect();
-
-    let context = LyricsTrackContext {
-        track_id: track.id.clone(),
-        track_name: track.track_title.clone(),
-        artist_name: primary_artist.clone(),
-        album_name,
-        duration_ms: track.duration_ms,
-        external_ids,
-        force_refresh: false,
-    };
-    let local = LocalTrackContext {
-        track_title: track.track_title,
-        artist_name: primary_artist,
-        duration_ms: track.duration_ms,
-    };
-    Ok(Some((context, preferred_languages, local, track.id)))
-}
-
 /// Whether the track has lyrics a rescan leaves alone: manual or provider ones, or local ones
 /// with meaningful synced lines. Plain local text still asks the providers.
 fn has_lyrics(
@@ -636,23 +746,75 @@ fn has_lyrics(
     Ok(selection::pick_preferred(&candidates, providers, ranking, duration_ms).is_some())
 }
 
-/// `force_refresh = true` includes tracks that already have preferred lyrics.
-pub(crate) async fn rescan(force_refresh: bool, cancel: CancellationToken) -> Result<()> {
-    let track_ids: Vec<(DbId, String)> = STATE.db.read(|db| -> Result<_> {
-        let tracks: Vec<lyra_db::tracks::Track> = roots::members(db, Root::Tracks)?;
-        let providers = crate::services::providers::active_providers(db)?;
-        let mut filtered = Vec::with_capacity(tracks.len());
-        for track in tracks {
-            let Some(track_db_id) = track.db_id.clone().map(DbId::from) else {
-                continue;
-            };
-            if !force_refresh && has_lyrics(db, track_db_id, &providers, track.duration_ms)? {
-                continue;
-            }
-            filtered.push((track_db_id, track.id));
+/// Whether every one of `provider_ids` still waits after a lookup of the track as it is now.
+fn all_waiting(
+    db: &impl DbAccess,
+    provider_ids: &[Arc<str>],
+    track_db_id: DbId,
+    track: &lyra_db::Track,
+    now_ms: u64,
+) -> Result<bool> {
+    let mut waiting = lookups::for_track(db, track_db_id)?;
+    waiting.retain(|lookup| retry::is_waiting(lookup, now_ms));
+    let all_among = |waiting: &[lookups::LyricsLookup]| {
+        provider_ids.iter().all(|provider_id| {
+            waiting
+                .iter()
+                .any(|lookup| lookup.provider_id == provider_id.as_ref())
+        })
+    };
+    if !all_among(&waiting) {
+        return Ok(false);
+    }
+    let fingerprint = LookupInputs::read(db, track_db_id, track)?.fingerprint()?;
+    waiting.retain(|lookup| lookup.inputs == fingerprint);
+    Ok(all_among(&waiting))
+}
+
+/// The tracks a rescan asks `provider_ids` about, with their public ids; none once `cancel` ends
+/// the read.
+fn tracks_to_ask(
+    db: &impl DbAccess,
+    provider_ids: &[Arc<str>],
+    force_refresh: bool,
+    now_ms: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<(DbId, String)>> {
+    let tracks: Vec<lyra_db::Track> = roots::members(db, Root::Tracks)?;
+    let providers = active_providers(db)?;
+    let mut to_ask = Vec::new();
+    for track in tracks {
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
         }
-        Ok(filtered)
-    })?;
+        let Some(track_db_id) = track.db_id.clone().map(DbId::from) else {
+            continue;
+        };
+        if !force_refresh
+            && (has_lyrics(db, track_db_id, &providers, track.duration_ms)?
+                || all_waiting(db, provider_ids, track_db_id, &track, now_ms)?)
+        {
+            continue;
+        }
+        to_ask.push((track_db_id, track.id));
+    }
+    Ok(to_ask)
+}
+
+/// Asks the providers about the tracks without lyrics, but for those every provider still waits
+/// on. `force_refresh = true` asks about every track.
+pub(crate) async fn rescan(force_refresh: bool, cancel: CancellationToken) -> Result<()> {
+    let provider_ids = lyrics_provider_ids().await?;
+    if provider_ids.is_empty() {
+        return Ok(());
+    }
+    // Reads every track of the server, off the async workers.
+    let track_ids = tokio::task::spawn_blocking({
+        let (db, cancel, now) = (STATE.db.get(), cancel.clone(), upload::now_ms()?);
+        move || db.read(|db| tracks_to_ask(db, &provider_ids, force_refresh, now, &cancel))
+    })
+    .await
+    .context("reading the tracks to rescan panicked")??;
 
     if track_ids.is_empty() {
         return Ok(());
@@ -942,7 +1104,7 @@ mod tests {
         assert!(outcome.in_progress.is_empty());
         assert_eq!(dispatch.calls(success_id).len(), 1);
 
-        let error = dispatch_for_track(track_id, false, TransitionWait::interactive())
+        let error = dispatch_for_track(track_id, true, TransitionWait::interactive())
             .await
             .unwrap_err()
             .to_string();
@@ -1094,6 +1256,26 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn force_refresh_threads_through_to_handler() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let track_id =
+            install_track_in_state_db("Title For Force", "Artist For Force", 200_000).await;
+        let callback = dispatch.add(miss());
+        install_handler_for_test("test_force", handler(callback)).await;
+
+        dispatch_for_track(track_id, true, TransitionWait::interactive()).await?;
+        let calls = dispatch.calls(callback);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0]["force_refresh"],
+            serde_json::Value::Bool(true),
+            "handler must observe force_refresh = true"
+        );
+        Ok(())
+    }
+
     /// Makes `response` the provider's answer from now on.
     async fn answer_with(
         dispatch: &FakePluginDispatch,
@@ -1130,6 +1312,17 @@ mod tests {
         dispatch_for_track(track_id, force_refresh, TransitionWait::interactive()).await
     }
 
+    /// The provider's stored answer about the track, with its streak.
+    fn stored_answer(
+        track_id: DbId,
+        provider_id: &str,
+    ) -> anyhow::Result<Option<(LookupAnswer, u64)>> {
+        Ok(STATE
+            .db
+            .read(|db| lookups::get(db, track_id, provider_id))?
+            .map(|lookup| (lookup.answer, lookup.streak)))
+    }
+
     fn stored_texts(track_id: DbId) -> anyhow::Result<Vec<String>> {
         Ok(STATE
             .db
@@ -1137,6 +1330,67 @@ mod tests {
             .into_iter()
             .map(|lyrics| lyrics.plain_text)
             .collect())
+    }
+
+    /// Everything stored about the provider's lookup of the track.
+    fn stored_lookup(track_id: DbId, provider_id: &str) -> anyhow::Result<String> {
+        let lookup = STATE
+            .db
+            .read(|db| lookups::get(db, track_id, provider_id))?
+            .context("no lookup")?;
+        Ok(format!("{lookup:?}"))
+    }
+
+    /// Dates the provider's stored answer `ago_ms` back.
+    async fn age_answer(track_id: DbId, provider_id: &str, ago_ms: u64) -> anyhow::Result<()> {
+        STATE
+            .db
+            .write_outside_catalog(|db| {
+                let mut lookup = lookups::get(db, track_id, provider_id)?.context("no lookup")?;
+                lookup.answered_at_ms -= ago_ms;
+                lookups::set(db, track_id, lookup)
+            })
+            .await
+    }
+
+    async fn retitle(track_id: DbId, title: &str) -> anyhow::Result<()> {
+        STATE
+            .db
+            .write(|db| -> anyhow::Result<_> {
+                let mut track = lyra_db::tracks::get_by_id(db, track_id)?.context("track")?;
+                track.track_title = title.to_string();
+                lyra_db::tracks::update(db, &track)
+            })
+            .await
+    }
+
+    /// Stores `value` as the track's `thing` id of the provider `ids`.
+    async fn store_id(track_id: DbId, value: &str) -> anyhow::Result<DbId> {
+        let source = lyra_db::IdSource::Resolved;
+        STATE
+            .db
+            .write(|db| lyra_db::external_ids::upsert(db, track_id, "ids", "thing", value, source))
+            .await
+    }
+
+    /// Registers the scheme of the ids [`store_id`] stores.
+    async fn register_id_scheme() -> anyhow::Result<()> {
+        let registry = provider_registry();
+        let mut registry = registry.write().await;
+        registry
+            .register(PluginId::new("ids")?, "ids".to_string(), None)
+            .map_err(anyhow::Error::msg)?;
+        let spec = crate::services::providers::ProviderIdSpec {
+            id_type: "thing".to_string(),
+            entity: crate::services::EntityType::Track,
+            unique: false,
+            scheme: "example:thing".to_string(),
+            label: None,
+        };
+        registry
+            .set_id_registration("ids", spec, || None)
+            .map_err(anyhow::Error::msg)?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1157,26 +1411,396 @@ mod tests {
         let error = look_up(track_id, false).await.unwrap_err().to_string();
         assert!(error.contains("at most 20 candidates"), "{error}");
         assert_eq!(stored_texts(track_id)?, ["fits"]);
+        assert_eq!(stored_answer(track_id, "many")?, None);
         Ok(())
     }
 
     #[tokio::test]
-    async fn force_refresh_threads_through_to_handler() -> anyhow::Result<()> {
+    async fn a_provider_with_nothing_usable_is_left_alone_until_its_wait_ends() -> anyhow::Result<()>
+    {
         let _guard = crate::services::testing::runtime_test_lock().await;
         let dispatch = initialize_test_runtime().await?;
-        let track_id =
-            install_track_in_state_db("Title For Force", "Artist For Force", 200_000).await;
-        let callback = dispatch.add(miss());
-        install_handler_for_test("test_force", handler(callback)).await;
+        install_handler_for_test("waits", handler(dispatch.add(miss()))).await;
 
-        dispatch_for_track(track_id, true, TransitionWait::interactive()).await?;
-        let calls = dispatch.calls(callback);
-        assert_eq!(calls.len(), 1);
+        for response in [miss, || hit(vec![candidate(240_000, "too long")])] {
+            let track_id = install_matching_track().await;
+            let callback = answer_with(&dispatch, "waits", response()).await;
+            look_up(track_id, false).await?;
+            look_up(track_id, false).await?;
+            assert_eq!(dispatch.calls(callback).len(), 1);
+            assert_eq!(
+                stored_answer(track_id, "waits")?,
+                Some((LookupAnswer::NothingUsable, 1))
+            );
+
+            look_up(track_id, true).await?;
+            assert_eq!(dispatch.calls(callback).len(), 2, "a refresh asks anyway");
+            assert_eq!(
+                stored_answer(track_id, "waits")?,
+                Some((LookupAnswer::NothingUsable, 2)),
+                "and records its answer"
+            );
+
+            age_answer(track_id, "waits", 2 * 60 * 60 * 1000).await?;
+            look_up(track_id, false).await?;
+            assert_eq!(dispatch.calls(callback).len(), 3);
+            assert_eq!(
+                stored_answer(track_id, "waits")?,
+                Some((LookupAnswer::NothingUsable, 3))
+            );
+            assert!(stored_texts(track_id)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_provider_names_its_own_wait_with_an_answer() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        install_handler_for_test("names", handler(dispatch.add(miss()))).await;
+        let answer = |kind: &str, wait: serde_json::Value| {
+            FakeResponse::Value(serde_json::json!({ "kind": kind, "retry_after_ms": wait }))
+        };
+
+        for kind in ["miss", "instrumental"] {
+            let track_id = install_matching_track().await;
+            let callback = answer_with(&dispatch, "names", answer(kind, 0.into())).await;
+            look_up(track_id, false).await?;
+            look_up(track_id, false).await?;
+            assert_eq!(dispatch.calls(callback).len(), 2, "{kind}: no wait");
+
+            let callback = answer_with(&dispatch, "names", answer(kind, 60_000.into())).await;
+            look_up(track_id, false).await?;
+            look_up(track_id, false).await?;
+            assert_eq!(dispatch.calls(callback).len(), 1, "{kind}: a minute's wait");
+            age_answer(track_id, "names", 60_000).await?;
+            look_up(track_id, false).await?;
+            assert_eq!(
+                dispatch.calls(callback).len(),
+                2,
+                "{kind}: the wait is over"
+            );
+
+            let stored = stored_lookup(track_id, "names")?;
+            for wait in [serde_json::json!(-1), serde_json::json!(1.5), "1".into()] {
+                answer_with(&dispatch, "names", answer(kind, wait)).await;
+                let error = look_up(track_id, true).await.unwrap_err().to_string();
+                assert!(error.contains("non-negative integer"), "{error}");
+            }
+            assert_eq!(stored_lookup(track_id, "names")?, stored);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_answers_about_the_track_change_a_wait() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let track_id = install_matching_track().await;
+        let instrumental = FakeResponse::Value(serde_json::json!({ "kind": "instrumental" }));
+        install_handler_for_test("answers", handler(dispatch.add(instrumental))).await;
+        look_up(track_id, false).await?;
         assert_eq!(
-            calls[0]["force_refresh"],
-            serde_json::Value::Bool(true),
-            "handler must observe force_refresh = true"
+            stored_answer(track_id, "answers")?,
+            Some((LookupAnswer::Instrumental, 1))
         );
+        // Earlier than any answer the lookups below could record.
+        age_answer(track_id, "answers", 1_000).await?;
+        let answered = stored_lookup(track_id, "answers")?;
+
+        let limited = FakeResponse::Value(serde_json::json!({ "kind": "rate_limited" }));
+        answer_with(&dispatch, "answers", limited).await;
+        look_up(track_id, true).await?;
+        assert_eq!(stored_lookup(track_id, "answers")?, answered);
+
+        let failing = FakeResponse::Error("upstream 503".to_string());
+        answer_with(&dispatch, "answers", failing).await;
+        look_up(track_id, true).await.expect_err("handler error");
+        assert_eq!(stored_lookup(track_id, "answers")?, answered);
+
+        let stalled = answer_with(&dispatch, "answers", FakeResponse::Stall).await;
+        let cancelled = tokio::spawn(look_up(track_id, true));
+        dispatch.wait_for_calls(stalled, 1).await;
+        // Replacing the handler cancels its calls.
+        answer_with(&dispatch, "answers", match_hit()).await;
+        cancelled.await??;
+        assert_eq!(stored_lookup(track_id, "answers")?, answered);
+
+        look_up(track_id, true).await?;
+        assert_eq!(stored_texts(track_id)?, ["la la la"]);
+        assert_eq!(stored_answer(track_id, "answers")?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lookup_without_an_answer_starts_no_wait() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let track_id = install_matching_track().await;
+        let limited = FakeResponse::Value(serde_json::json!({ "kind": "rate_limited" }));
+        install_handler_for_test("silent", handler(dispatch.add(limited))).await;
+        look_up(track_id, false).await?;
+        assert_eq!(stored_answer(track_id, "silent")?, None);
+
+        let failing = FakeResponse::Error("upstream 503".to_string());
+        answer_with(&dispatch, "silent", failing).await;
+        look_up(track_id, false).await.expect_err("handler error");
+        assert_eq!(stored_answer(track_id, "silent")?, None);
+
+        let stalled = answer_with(&dispatch, "silent", FakeResponse::Stall).await;
+        let cancelled = tokio::spawn(look_up(track_id, false));
+        dispatch.wait_for_calls(stalled, 1).await;
+        // Replacing the handler cancels its calls.
+        answer_with(&dispatch, "silent", match_hit()).await;
+        cancelled.await??;
+        assert_eq!(stored_answer(track_id, "silent")?, None);
+
+        look_up(track_id, false).await?;
+        assert_eq!(stored_texts(track_id)?, ["la la la"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_malformed_candidate_gives_way_to_the_next_or_waits_as_nothing_usable()
+    -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let track_id = install_matching_track().await;
+        let mut malformed = candidate(180_000, "past the end");
+        malformed["lyrics"]["lines"][0]["ts_ms"] = 200_000.into();
+        let only_malformed = hit(vec![malformed.clone()]);
+        install_handler_for_test("malformed", handler(dispatch.add(only_malformed))).await;
+
+        let error = look_up(track_id, false).await.unwrap_err().to_string();
+        assert!(error.contains("exceeds maximum 180000"), "{error}");
+        assert_eq!(
+            stored_answer(track_id, "malformed")?,
+            Some((LookupAnswer::NothingUsable, 1))
+        );
+
+        let with_another = hit(vec![malformed, candidate(182_000, "fits")]);
+        answer_with(&dispatch, "malformed", with_another).await;
+        look_up(track_id, true).await?;
+        assert_eq!(stored_texts(track_id)?, ["fits"]);
+        assert_eq!(stored_answer(track_id, "malformed")?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rescan_asks_about_waiting_tracks_only_once_they_change() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let track_id = install_matching_track().await;
+        let callback = dispatch.add(miss());
+        install_handler_for_test("rescanned", handler(callback)).await;
+
+        rescan(false, CancellationToken::new()).await?;
+        rescan(false, CancellationToken::new()).await?;
+        assert_eq!(dispatch.calls(callback).len(), 1);
+
+        retitle(track_id, "Corrected Title").await?;
+        rescan(false, CancellationToken::new()).await?;
+        let calls = dispatch.calls(callback);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1]["track_name"], "Corrected Title");
+        assert_eq!(
+            stored_answer(track_id, "rescanned")?,
+            Some((LookupAnswer::NothingUsable, 1)),
+            "the wait starts over"
+        );
+
+        let other = dispatch.add(miss());
+        install_handler_for_test("rescanned_too", handler(other)).await;
+        rescan(false, CancellationToken::new()).await?;
+        assert_eq!(dispatch.calls(callback).len(), 2);
+        assert_eq!(
+            dispatch.calls(other).len(),
+            1,
+            "a provider without a wait is asked"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_wait_outlasts_id_schemes_coming_and_going_but_not_a_new_id() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let track_id = install_matching_track().await;
+        store_id(track_id, "first").await?;
+        let callback = dispatch.add(miss());
+        install_handler_for_test("waits", handler(callback)).await;
+        rescan(false, CancellationToken::new()).await?;
+        assert_eq!(
+            dispatch.calls(callback)[0]["external_ids"],
+            serde_json::json!({})
+        );
+
+        register_id_scheme().await?;
+        rescan(false, CancellationToken::new()).await?;
+        look_up(track_id, false).await?;
+        assert_eq!(dispatch.calls(callback).len(), 1);
+
+        store_id(track_id, "second").await?;
+        rescan(false, CancellationToken::new()).await?;
+        let calls = dispatch.calls(callback);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1]["external_ids"],
+            serde_json::json!({ "example:thing": "second" })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answer_about_what_the_track_no_longer_is_goes_unrecorded() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let hit_track = install_matching_track().await;
+        let miss_track = install_matching_track().await;
+        let next = dispatch.add(miss());
+        install_handler_for_test("a_held", handler(dispatch.add(miss()))).await;
+        install_handler_for_test("b_next", handler(next)).await;
+
+        for (track_id, response, asked) in [(hit_track, match_hit(), 1), (miss_track, miss(), 2)] {
+            let release = Arc::new(Semaphore::new(0));
+            let held = FakeResponse::Held(release.clone(), Box::new(response));
+            let held = answer_with(&dispatch, "a_held", held).await;
+            let running = tokio::spawn(look_up(track_id, false));
+            dispatch.wait_for_calls(held, 1).await;
+            retitle(track_id, "Corrected Title").await?;
+            release.add_permits(1);
+            running.await??;
+
+            assert!(stored_texts(track_id)?.is_empty());
+            assert_eq!(stored_answer(track_id, "a_held")?, None);
+            let calls = dispatch.calls(next);
+            assert_eq!(calls.len(), asked);
+            assert_eq!(
+                calls[asked - 1]["track_name"],
+                "Corrected Title",
+                "the next provider is asked about the track as it is by then"
+            );
+            assert_eq!(
+                stored_answer(track_id, "b_next")?,
+                Some((LookupAnswer::NothingUsable, 1))
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answer_counts_though_an_id_scheme_is_registered_meanwhile() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let track_id = install_matching_track().await;
+        store_id(track_id, "first").await?;
+        let release = Arc::new(Semaphore::new(0));
+        let held = dispatch.add(FakeResponse::Held(release.clone(), Box::new(match_hit())));
+        install_handler_for_test("held", handler(held)).await;
+
+        let running = tokio::spawn(look_up(track_id, false));
+        dispatch.wait_for_calls(held, 1).await;
+        register_id_scheme().await?;
+        release.add_permits(1);
+        running.await??;
+        assert_eq!(stored_texts(track_id)?, ["la la la"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_track_waits_while_every_provider_does_after_a_lookup_of_it_as_it_is() -> anyhow::Result<()>
+    {
+        const NOW: u64 = 100 * 60 * 60 * 1000;
+        let mut db = lyra_db::test_db::new_test_db()?;
+        let track_id = lyra_db::fixtures::insert_track(&mut db, "Song")?;
+        let track = lyra_db::tracks::get_by_id(&db, track_id)?.context("track")?;
+        let inputs = LookupInputs::read(&db, track_id, &track)?.fingerprint()?;
+        let providers = [Arc::<str>::from("a"), Arc::from("b")];
+        let waits = |db: &_, track: &_, now| all_waiting(db, &providers, track_id, track, now);
+        let miss = |provider_id: &str, inputs: &str, now| {
+            retry::next_lookup(
+                None,
+                provider_id,
+                inputs,
+                LookupAnswer::NothingUsable,
+                None,
+                now,
+            )
+        };
+
+        assert!(!waits(&db, &track, NOW)?, "neither was asked");
+        lookups::set(&mut db, track_id, miss("a", &inputs, NOW))?;
+        assert!(!waits(&db, &track, NOW)?, "only one was asked");
+        lookups::set(&mut db, track_id, miss("b", &inputs, NOW + 1))?;
+        assert!(waits(&db, &track, NOW + 1)?);
+
+        let hour_later = NOW + 60 * 60 * 1000;
+        assert!(!waits(&db, &track, hour_later)?, "the first wait is over");
+
+        let mut retitled = track.clone();
+        retitled.track_title.push('!');
+        assert!(!waits(&db, &retitled, NOW + 1)?);
+
+        lookups::set(&mut db, track_id, miss("b", "other inputs", NOW + 1))?;
+        assert!(!waits(&db, &track, NOW + 1)?, "one was asked otherwise");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_rescan_asks_about_no_track() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let _dispatch = initialize_test_runtime().await?;
+        let track_id = install_matching_track().await;
+        let to_ask = |cancel: &CancellationToken| -> anyhow::Result<Vec<DbId>> {
+            let providers = [Arc::from("asked")];
+            let tracks = STATE
+                .db
+                .read(|db| tracks_to_ask(db, &providers, false, 0, cancel))?;
+            Ok(tracks.into_iter().map(|(id, _)| id).collect())
+        };
+        let cancel = CancellationToken::new();
+        assert_eq!(to_ask(&cancel)?, [track_id]);
+        cancel.cancel();
+        assert!(to_ask(&cancel)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn every_input_a_provider_is_told_changes_the_fingerprint() -> anyhow::Result<()> {
+        let external_id = |value: &str| ExternalId {
+            db_id: None,
+            provider_id: "ids".to_string(),
+            id_type: "thing".to_string(),
+            id_value: value.to_string(),
+            source: lyra_db::IdSource::Resolved,
+            resolved_value: None,
+        };
+        let inputs = LookupInputs {
+            track_name: "Track".to_string(),
+            artist_name: "Artist".to_string(),
+            album_name: None,
+            duration_ms: Some(180_000),
+            external_ids: vec![external_id("1")],
+        };
+        let changes: [fn(&mut LookupInputs); 6] = [
+            |inputs| inputs.track_name.push('!'),
+            |inputs| inputs.artist_name.push('!'),
+            |inputs| inputs.album_name = Some("Album".to_string()),
+            |inputs| inputs.duration_ms = Some(181_000),
+            |inputs| inputs.external_ids[0].id_value.push('!'),
+            |inputs| inputs.external_ids[0].source = lyra_db::IdSource::Manual,
+        ];
+        let mut fingerprints = std::collections::HashSet::from([inputs.fingerprint()?]);
+        for change in changes {
+            let mut changed = inputs.clone();
+            change(&mut changed);
+            assert!(fingerprints.insert(changed.fingerprint()?), "{changed:?}");
+        }
+
+        // A provider's mark that it found no match tells the others nothing.
+        let mut marked = inputs.clone();
+        marked.external_ids.push(external_id(""));
+        assert_eq!(marked.fingerprint()?, inputs.fingerprint()?);
         Ok(())
     }
 

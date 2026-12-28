@@ -7,6 +7,7 @@ pub(crate) mod local;
 mod lrc;
 pub(crate) mod payload;
 pub(crate) mod providers;
+mod retry;
 pub(crate) mod scorer;
 mod selection;
 mod upload;
