@@ -137,12 +137,15 @@ fn metadata_type_aliases() -> Vec<TypeAliasDescriptor> {
                 vec![opt(ty("SimilarReleasesResult"))],
             ),
         ),
-        alias(
+        TypeAliasDescriptor::new(
             "ProviderLyricsHitResult",
             LuauType::object(vec![
                 field("kind", LuauType::string_literal("hit")),
                 field("candidates", array(ty("ProviderLyricsCandidate"))),
             ]),
+            Some(
+                "The service has lyrics that may be the track's: from one to `MAX_LYRICS_CANDIDATES` candidates, in any order. Lyra stores the one that fits the track best, or none.",
+            ),
         ),
         alias(
             "ProviderLyricsMissResult",

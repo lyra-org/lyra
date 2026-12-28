@@ -39,6 +39,12 @@ pub(crate) use self::registry::{
 
 pub(crate) struct MetadataModule;
 
+crate::plugins::limits::module_limits!(&[crate::plugins::limits::Limit {
+    name: "MAX_LYRICS_CANDIDATES",
+    value: crate::services::metadata::lyrics::providers::MAX_CANDIDATES,
+    description: "The most candidates a `Provider:lyrics` handler's hit may carry.",
+}]);
+
 /// The `options` argument of `refresh`.
 struct RefreshOptions(EntityRefreshOptions);
 
@@ -103,7 +109,9 @@ impl LuauTypeInfo for EntityRefreshRecord {
 #[harmony_macros::module(
     id = "lyra/metadata",
     docs_feature = "docgen",
-    userdata(MetadataProvider, MetadataLayer)
+    userdata(MetadataProvider, MetadataLayer),
+    extend = install_limits,
+    describe = describe_limits
 )]
 impl MetadataModule {
     #[harmony(

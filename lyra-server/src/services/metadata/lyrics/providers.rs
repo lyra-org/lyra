@@ -64,6 +64,8 @@ use lyra_db::roots::{
     Root,
 };
 
+/// The most candidates a hit may carry.
+pub(crate) const MAX_CANDIDATES: usize = 20;
 pub(crate) const DEFAULT_HANDLER_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const MAX_CONCURRENT_DISPATCHES: usize = 4;
 
@@ -94,7 +96,7 @@ fn track_context_to_json(context: &LyricsTrackContext) -> serde_json::Value {
 /// Closed kind set. Anything else surfaces as a Lua error.
 #[derive(Clone, Debug)]
 enum LyricsHandlerResult {
-    /// Up to 5 candidates; the dispatcher caps on read.
+    /// From one to [`MAX_CANDIDATES`] candidates.
     Hit {
         candidates: Vec<LyricsHandlerCandidate>,
     },
@@ -130,8 +132,8 @@ fn parse_handler_result(value: serde_json::Value) -> Result<LyricsHandlerResult>
             if candidates.is_empty() {
                 bail!("provider:lyrics 'hit' must include at least one candidate");
             }
-            if candidates.len() > 5 {
-                bail!("provider:lyrics 'hit' may include at most 5 candidates");
+            if candidates.len() > MAX_CANDIDATES {
+                bail!("provider:lyrics 'hit' may include at most {MAX_CANDIDATES} candidates");
             }
             Ok(LyricsHandlerResult::Hit { candidates })
         }
@@ -427,15 +429,10 @@ async fn record_outcome(
 ) -> Result<()> {
     match outcome {
         LyricsHandlerResult::Hit { candidates } => {
-            // Defense in depth — contract is ≤5.
-            let mut capped = candidates;
-            if capped.len() > 5 {
-                capped.truncate(5);
-            }
-            let picked_idx = pick_index(local, &capped, preferred_languages);
+            let picked_idx = pick_index(local, &candidates, preferred_languages);
             match picked_idx {
                 Some(idx) => {
-                    let chosen = capped.into_iter().nth(idx).expect("idx in range");
+                    let chosen = candidates.into_iter().nth(idx).expect("idx in range");
                     record_hit(track_db_id, track_public_id, provider_id, chosen).await?;
                 }
                 None => {
@@ -1095,6 +1092,72 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    /// Makes `response` the provider's answer from now on.
+    async fn answer_with(
+        dispatch: &FakePluginDispatch,
+        provider_id: &str,
+        response: FakeResponse,
+    ) -> PluginCallbackHandle {
+        let callback = dispatch.add(response);
+        provider_registry()
+            .write()
+            .await
+            .set_lyrics_handler(provider_id, handler(callback));
+        callback
+    }
+
+    fn candidate(duration_ms: u64, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "lyrics": lyrics_payload(text),
+            "title": "A Long Song Title Here",
+            "artist": "An Artist Group Name",
+            "duration_ms": duration_ms,
+            "language": "eng",
+        })
+    }
+
+    fn hit(candidates: Vec<serde_json::Value>) -> FakeResponse {
+        FakeResponse::Value(serde_json::json!({ "kind": "hit", "candidates": candidates }))
+    }
+
+    async fn install_matching_track() -> DbId {
+        install_track_in_state_db("A Long Song Title Here", "An Artist Group Name", 180_000).await
+    }
+
+    async fn look_up(track_id: DbId, force_refresh: bool) -> Result<()> {
+        dispatch_for_track(track_id, force_refresh, TransitionWait::interactive()).await
+    }
+
+    fn stored_texts(track_id: DbId) -> anyhow::Result<Vec<String>> {
+        Ok(STATE
+            .db
+            .read(|db| lyra_db::lyrics::get_visible_for_track(db, track_id, None))?
+            .into_iter()
+            .map(|lyrics| lyrics.plain_text)
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn a_fitting_candidate_counts_wherever_it_stands_up_to_the_limit() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let track_id = install_matching_track().await;
+        install_handler_for_test("many", handler(dispatch.add(miss()))).await;
+        let mut candidates = vec![candidate(240_000, "too long"); MAX_CANDIDATES - 1];
+        candidates.push(candidate(181_000, "fits"));
+
+        answer_with(&dispatch, "many", hit(candidates.clone())).await;
+        look_up(track_id, false).await?;
+        assert_eq!(stored_texts(track_id)?, ["fits"]);
+
+        candidates.push(candidate(180_000, "one too many"));
+        answer_with(&dispatch, "many", hit(candidates)).await;
+        let error = look_up(track_id, false).await.unwrap_err().to_string();
+        assert!(error.contains("at most 20 candidates"), "{error}");
+        assert_eq!(stored_texts(track_id)?, ["fits"]);
+        Ok(())
     }
 
     #[tokio::test]
