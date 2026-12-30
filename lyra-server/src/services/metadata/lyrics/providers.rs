@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     services::STATE,
     services::metadata::lyrics::{
+        lrc,
         pause::Pause,
         retry,
         scorer::{
@@ -689,7 +690,8 @@ fn choose(lookup: &TrackLookup, candidates: &[LyricsHandlerCandidate]) -> Result
         preferred_languages: &lookup.preferred_languages,
     });
     let mut malformed = None;
-    for candidate in ranked {
+    for ranked in ranked {
+        let candidate = ranked.candidate;
         if candidate.lyrics.is_blank() {
             continue;
         }
@@ -699,7 +701,9 @@ fn choose(lookup: &TrackLookup, candidates: &[LyricsHandlerCandidate]) -> Result
                 .clone()
                 .into_lyrics_input(now)
                 .and_then(|(id, mut input)| {
-                    if let Some(duration_ms) = lookup.local.duration_ms {
+                    if !ranked.length_matches {
+                        drop_times(&mut input);
+                    } else if let Some(duration_ms) = lookup.local.duration_ms {
                         pull_in_late_times(&mut input, duration_ms);
                     }
                     lyra_db::lyrics::ensure_storable(&input, lookup.local.duration_ms)?;
@@ -713,6 +717,14 @@ fn choose(lookup: &TrackLookup, candidates: &[LyricsHandlerCandidate]) -> Result
         }
     }
     Ok(malformed.map_or(Choice::NoneFits, Choice::NoneStorable))
+}
+
+/// Leaves the words alone, taken from the lines when the plain text has none.
+fn drop_times(input: &mut LyricsInput) {
+    if input.plain_text.trim().is_empty() {
+        input.plain_text = lrc::plain_text(&input.lines);
+    }
+    input.lines.clear();
 }
 
 /// Moves times past the track's end to it, as far past as a fitting candidate may be longer than
@@ -1865,6 +1877,37 @@ mod tests {
         answer_with(&dispatch, "longer", hit(vec![longer])).await;
         let error = look_up(track_id, true).await.unwrap_err();
         assert!(format!("{error:#}").contains("exceeds maximum 180000"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_candidate_of_unknown_length_brings_only_its_words() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        install_handler_for_test("unknown", handler(dispatch.add(miss()))).await;
+        let without_length = |plain_text: &str| {
+            let mut timed = candidate(180_000, plain_text);
+            timed["duration_ms"] = serde_json::Value::Null;
+            timed["lyrics"]["lines"] = serde_json::json!([
+                { "ts_ms": 1_000, "text": "One" },
+                { "ts_ms": 900_000, "text": "Two" },
+            ]);
+            timed
+        };
+
+        for (plain_text, stored) in [("All words", "All words"), (" ", "One\nTwo")] {
+            let track_id = install_matching_track().await;
+            answer_with(&dispatch, "unknown", hit(vec![without_length(plain_text)])).await;
+            look_up(track_id, false).await?;
+            assert_eq!(stored_texts(track_id)?, [stored]);
+            assert!(stored_times(track_id)?.is_empty());
+        }
+
+        let track_id = install_matching_track().await;
+        let known = hit(vec![without_length("Unknown"), candidate(184_000, "Known")]);
+        answer_with(&dispatch, "unknown", known).await;
+        look_up(track_id, false).await?;
+        assert_eq!(stored_texts(track_id)?, ["Known"]);
         Ok(())
     }
 

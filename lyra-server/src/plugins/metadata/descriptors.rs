@@ -757,7 +757,7 @@ fn metadata_interfaces() -> Vec<InterfaceDescriptor> {
                 described_field(
                     "duration_ms",
                     opt(number()),
-                    "The length of the recording the lyrics are for, in whole milliseconds. Only a candidate within five seconds of the track's length can be chosen, so one without a length never is, nor is any for a track whose own length is unknown.",
+                    "The length of the recording the lyrics are for, in whole milliseconds. One more than five seconds off the track's length is never chosen. Without a length, or for a track whose own is unknown, a candidate ranks below every one whose length matches, and only its words are stored, not their times.",
                 ),
                 described_field(
                     "language",

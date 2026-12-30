@@ -32,7 +32,7 @@ pub(crate) struct LyricsHandlerCandidate {
     pub lyrics: crate::services::metadata::lyrics::payload::PluginLyricsInput,
     pub title: String,
     pub artist: String,
-    /// `None` fails the duration gate.
+    /// `None` leaves the length unchecked, as does a track without one.
     pub duration_ms: Option<u64>,
     /// Tie-break only; mismatch never rejects.
     pub language: Option<String>,
@@ -49,13 +49,22 @@ struct GateScores {
     title_score: f64,
     artist_score: f64,
     synced: bool,
-    duration_delta_ms: u64,
+    /// `None` when either length is unknown.
+    duration_delta_ms: Option<u64>,
 }
 
-/// The candidates that pass the gates, best first: preferred language (in list order, present
+pub(crate) struct Ranked<'a> {
+    pub(crate) candidate: &'a LyricsHandlerCandidate,
+    /// Whether the candidate's length is known to match the track's. Its times can't be trusted
+    /// otherwise.
+    pub(crate) length_matches: bool,
+}
+
+/// The candidates that pass the gates, best first: a length that matches over an unknown one,
+/// preferred language (in list order, present
 /// beats absent), then title_score, artist_score, meaningfully synced over plain, smaller
 /// duration_delta_ms.
-pub(crate) fn rank(input: ScoreInput<'_>) -> Vec<&LyricsHandlerCandidate> {
+pub(crate) fn rank(input: ScoreInput<'_>) -> Vec<Ranked<'_>> {
     let local_title_norm = normalize_for_compare(&input.local_track.track_title);
     let local_artist_norm = normalize_for_compare(&input.local_track.artist_name);
     let local_title_tokens = tokenize(&local_title_norm);
@@ -89,15 +98,12 @@ pub(crate) fn rank(input: ScoreInput<'_>) -> Vec<&LyricsHandlerCandidate> {
             continue;
         };
 
-        let Some(local_duration) = input.local_track.duration_ms else {
-            // Reject rather than silently accept when we can't gate.
-            continue;
-        };
-        let Some(cand_duration) = candidate.duration_ms else {
-            continue;
-        };
-        let delta = local_duration.abs_diff(cand_duration);
-        if delta > DURATION_DELTA_MS_MAX {
+        let duration_delta_ms = input
+            .local_track
+            .duration_ms
+            .zip(candidate.duration_ms)
+            .map(|(local, candidate)| local.abs_diff(candidate));
+        if duration_delta_ms.is_some_and(|delta| delta > DURATION_DELTA_MS_MAX) {
             continue;
         }
 
@@ -106,11 +112,12 @@ pub(crate) fn rank(input: ScoreInput<'_>) -> Vec<&LyricsHandlerCandidate> {
             GateScores {
                 title_score,
                 artist_score,
-                synced: is_meaningfully_synced(
-                    SyncedExtent::of(candidate.lyrics.lines.iter().map(|line| line.ts_ms)),
-                    Some(local_duration),
-                ),
-                duration_delta_ms: delta,
+                synced: duration_delta_ms.is_some()
+                    && is_meaningfully_synced(
+                        SyncedExtent::of(candidate.lyrics.lines.iter().map(|line| line.ts_ms)),
+                        input.local_track.duration_ms,
+                    ),
+                duration_delta_ms,
             },
         ));
     }
@@ -128,8 +135,10 @@ pub(crate) fn rank(input: ScoreInput<'_>) -> Vec<&LyricsHandlerCandidate> {
     };
 
     passing.sort_by(|(a, a_scores), (b, b_scores)| {
-        lang_rank(a)
-            .cmp(&lang_rank(b))
+        let has_unknown_length = |scores: &GateScores| scores.duration_delta_ms.is_none();
+        has_unknown_length(a_scores)
+            .cmp(&has_unknown_length(b_scores))
+            .then_with(|| lang_rank(a).cmp(&lang_rank(b)))
             .then_with(|| b_scores.title_score.total_cmp(&a_scores.title_score))
             .then_with(|| b_scores.artist_score.total_cmp(&a_scores.artist_score))
             .then_with(|| b_scores.synced.cmp(&a_scores.synced))
@@ -137,7 +146,10 @@ pub(crate) fn rank(input: ScoreInput<'_>) -> Vec<&LyricsHandlerCandidate> {
     });
     passing
         .into_iter()
-        .map(|(candidate, _)| candidate)
+        .map(|(candidate, scores)| Ranked {
+            candidate,
+            length_matches: scores.duration_delta_ms.is_some(),
+        })
         .collect()
 }
 
@@ -257,7 +269,10 @@ mod tests {
     };
 
     fn pick_best(input: ScoreInput<'_>) -> Option<&LyricsHandlerCandidate> {
-        rank(input).into_iter().next()
+        rank(input)
+            .into_iter()
+            .next()
+            .map(|ranked| ranked.candidate)
     }
 
     fn lyrics_payload(id: &str, language: &str) -> PluginLyricsInput {
@@ -351,26 +366,33 @@ mod tests {
     }
 
     #[test]
-    fn rejects_candidate_without_duration() {
-        let local_track = local(
-            "A Long Song Title Here",
-            "An Artist Group Name",
-            Some(180_000),
-        );
-        let candidates = vec![cand(
-            "A Long Song Title Here",
-            "An Artist Group Name",
-            None,
-            Some("eng"),
-        )];
-        let prefs: Vec<String> = vec![];
-        assert!(
-            pick_best(ScoreInput {
-                local_track: &local_track,
+    fn an_unknown_length_ranks_below_every_one_that_matches() {
+        const TITLE: &str = "A Long Song Title Here";
+        const ARTIST: &str = "An Artist Group Name";
+        let candidates = [
+            synced(cand(TITLE, ARTIST, None, Some("eng")), [1_000, 170_000]),
+            cand(TITLE, ARTIST, Some(186_000), Some("eng")),
+            cand(TITLE, ARTIST, Some(184_000), Some("fra")),
+        ];
+        let ranks = |track_ms| -> Vec<(Option<u64>, bool)> {
+            rank(ScoreInput {
+                local_track: &local(TITLE, ARTIST, track_ms),
                 candidates: &candidates,
-                preferred_languages: &prefs,
+                preferred_languages: &["eng".to_string()],
             })
-            .is_none()
+            .into_iter()
+            .map(|ranked| (ranked.candidate.duration_ms, ranked.length_matches))
+            .collect()
+        };
+        assert_eq!(ranks(Some(180_000)), [(Some(184_000), true), (None, false)]);
+        assert_eq!(
+            ranks(None),
+            [
+                (None, false),
+                (Some(186_000), false),
+                (Some(184_000), false)
+            ],
+            "no length can match a track without one"
         );
     }
 
@@ -562,26 +584,6 @@ mod tests {
         assert!(!synced_wins(SYNCED, |far| {
             far.artist = "Massive Atomic Quartet".to_string();
         }));
-    }
-
-    #[test]
-    fn local_without_duration_rejects_all() {
-        let local_track = local("A Long Song Title Here", "An Artist Group Name", None);
-        let candidates = vec![cand(
-            "A Long Song Title Here",
-            "An Artist Group Name",
-            Some(180_000),
-            Some("eng"),
-        )];
-        let prefs: Vec<String> = vec![];
-        assert!(
-            pick_best(ScoreInput {
-                local_track: &local_track,
-                candidates: &candidates,
-                preferred_languages: &prefs,
-            })
-            .is_none()
-        );
     }
 
     #[test]
