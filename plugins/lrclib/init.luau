@@ -15,12 +15,14 @@ type ProviderLyricsResult = metadata.ProviderLyricsResult
 
 -- Lyra requires `provider:lyrics` registration to declare a rate limit on at
 -- least one domain. LRCLIB itself documents no server-side limits, so 4 req/s
--- is a self-imposed politeness floor; harmony_http handles transient 429s via
--- max_retries + Retry-After if they ever appear.
+-- is a self-imposed politeness floor. A 429 isn't retried here: waiting out its
+-- Retry-After could outlast the handler, while Lyra pauses for as long as
+-- `rate_limited` says.
 http.set_rate_limit({
 	domain = "lrclib.net",
 	requests_per_second = 4,
 	max_retries = 1,
+	retry_on = { 503 },
 })
 
 local API_BASE = "https://lrclib.net/api"
