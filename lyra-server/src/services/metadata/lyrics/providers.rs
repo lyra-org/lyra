@@ -553,7 +553,7 @@ async fn record_outcome(
                 tracing::debug!(
                     provider = provider_id,
                     track_db_id = track_db_id.0,
-                    "lyrics handler hit failed scorer gates; dropped"
+                    "lyrics handler hit has no fitting candidate with words; dropped"
                 );
                 record_answer(provider_id, lookup, LookupAnswer::NothingUsable, None).await
             }
@@ -605,7 +605,7 @@ async fn record_outcome(
 enum Choice {
     /// The provider's id for the lyrics, and the lyrics.
     Candidate(String, LyricsInput),
-    /// No candidate passes the scorer's gates.
+    /// No candidate with words passes the scorer's gates.
     NoneFits,
     /// Some pass, but each is malformed; why the best one is.
     NoneStorable(anyhow::Error),
@@ -621,6 +621,9 @@ fn choose(lookup: &TrackLookup, candidates: &[LyricsHandlerCandidate]) -> Result
     });
     let mut malformed = None;
     for candidate in ranked {
+        if candidate.lyrics.is_blank() {
+            continue;
+        }
         let checked = candidate
             .lyrics
             .clone()
@@ -1583,6 +1586,28 @@ mod tests {
         look_up(track_id, true).await?;
         assert_eq!(stored_texts(track_id)?, ["fits"]);
         assert_eq!(stored_answer(track_id, "malformed")?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_candidate_without_words_never_counts() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let track_id = install_matching_track().await;
+        let blank = || candidate(180_000, " \n");
+        let only_blank = hit(vec![blank()]);
+        install_handler_for_test("blank", handler(dispatch.add(only_blank))).await;
+        look_up(track_id, false).await?;
+        assert!(stored_texts(track_id)?.is_empty());
+        assert_eq!(
+            stored_answer(track_id, "blank")?,
+            Some((LookupAnswer::NothingUsable, 1))
+        );
+
+        let with_another = hit(vec![blank(), candidate(182_000, "words")]);
+        answer_with(&dispatch, "blank", with_another).await;
+        look_up(track_id, true).await?;
+        assert_eq!(stored_texts(track_id)?, ["words"]);
         Ok(())
     }
 

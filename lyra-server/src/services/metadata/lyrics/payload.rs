@@ -40,6 +40,12 @@ pub(crate) struct PluginLyricsInput {
 }
 
 impl PluginLyricsInput {
+    /// Whether neither the plain text nor any line has words.
+    pub(crate) fn is_blank(&self) -> bool {
+        self.plain_text.trim().is_empty()
+            && self.lines.iter().all(|line| line.text.trim().is_empty())
+    }
+
     pub(crate) fn into_lyrics_input(self, now_ms: u64) -> anyhow::Result<(String, LyricsInput)> {
         anyhow::ensure!(!self.id.trim().is_empty(), "lyrics id cannot be empty");
 
