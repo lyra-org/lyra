@@ -624,14 +624,18 @@ fn choose(lookup: &TrackLookup, candidates: &[LyricsHandlerCandidate]) -> Result
         if candidate.lyrics.is_blank() {
             continue;
         }
-        let checked = candidate
-            .lyrics
-            .clone()
-            .into_lyrics_input(now)
-            .and_then(|(id, input)| {
-                lyra_db::lyrics::ensure_storable(&input, lookup.local.duration_ms)?;
-                Ok((id, input))
-            });
+        let checked =
+            candidate
+                .lyrics
+                .clone()
+                .into_lyrics_input(now)
+                .and_then(|(id, mut input)| {
+                    if let Some(duration_ms) = lookup.local.duration_ms {
+                        pull_in_late_times(&mut input, duration_ms);
+                    }
+                    lyra_db::lyrics::ensure_storable(&input, lookup.local.duration_ms)?;
+                    Ok((id, input))
+                });
         match checked {
             Ok((id, input)) => return Ok(Choice::Candidate(id, input)),
             Err(error) => {
@@ -640,6 +644,23 @@ fn choose(lookup: &TrackLookup, candidates: &[LyricsHandlerCandidate]) -> Result
         }
     }
     Ok(malformed.map_or(Choice::NoneFits, Choice::NoneStorable))
+}
+
+/// Moves times past the track's end to it, as far past as a fitting candidate may be longer than
+/// the track. Times beyond that aren't of a version that fits.
+fn pull_in_late_times(input: &mut LyricsInput, duration_ms: u64) {
+    let latest = duration_ms.saturating_add(scorer::DURATION_DELTA_MS_MAX);
+    let pull_in = |ts_ms: &mut u64| {
+        if *ts_ms <= latest {
+            *ts_ms = (*ts_ms).min(duration_ms);
+        }
+    };
+    for line in &mut input.lines {
+        pull_in(&mut line.ts_ms);
+        for word in &mut line.words {
+            pull_in(&mut word.ts_ms);
+        }
+    }
 }
 
 async fn record_hit(
@@ -1335,6 +1356,21 @@ mod tests {
             .collect())
     }
 
+    /// The times of the track's only lyrics: each line's, then its words'.
+    fn stored_times(track_id: DbId) -> anyhow::Result<Vec<u64>> {
+        let detail = STATE.db.read(|db| -> anyhow::Result<_> {
+            let lyrics = lyra_db::lyrics::get_visible_for_track(db, track_id, None)?;
+            lyra_db::lyrics::detail_of(db, lyrics.into_iter().next().context("no lyrics")?)
+        })?;
+        Ok(detail
+            .lines
+            .into_iter()
+            .flat_map(|line| {
+                std::iter::once(line.line.ts_ms).chain(line.words.into_iter().map(|w| w.ts_ms))
+            })
+            .collect())
+    }
+
     /// Everything stored about the provider's lookup of the track.
     fn stored_lookup(track_id: DbId, provider_id: &str) -> anyhow::Result<String> {
         let lookup = STATE
@@ -1586,6 +1622,31 @@ mod tests {
         look_up(track_id, true).await?;
         assert_eq!(stored_texts(track_id)?, ["fits"]);
         assert_eq!(stored_answer(track_id, "malformed")?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn times_just_past_the_end_move_to_it() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let track_id = install_matching_track().await;
+        let mut longer = candidate(184_000, "last");
+        longer["lyrics"]["lines"] = serde_json::json!([
+            { "ts_ms": 179_000, "text": "before" },
+            {
+                "ts_ms": 181_000,
+                "text": "last",
+                "words": [{ "ts_ms": 185_000, "char_start": 0, "char_end": 4 }],
+            },
+        ]);
+        install_handler_for_test("longer", handler(dispatch.add(hit(vec![longer.clone()])))).await;
+        look_up(track_id, false).await?;
+        assert_eq!(stored_times(track_id)?, [179_000, 180_000, 180_000]);
+
+        longer["lyrics"]["lines"][1]["words"][0]["ts_ms"] = 185_001.into();
+        answer_with(&dispatch, "longer", hit(vec![longer])).await;
+        let error = look_up(track_id, true).await.unwrap_err();
+        assert!(format!("{error:#}").contains("exceeds maximum 180000"));
         Ok(())
     }
 

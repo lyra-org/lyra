@@ -14,7 +14,7 @@ use super::selection::is_meaningfully_synced;
 const TITLE_TOKEN_RATIO_MIN: f64 = 0.85;
 /// Artist token-set ratio threshold (long form).
 const ARTIST_TOKEN_RATIO_MIN: f64 = 0.7;
-const DURATION_DELTA_MS_MAX: u64 = 5_000;
+pub(super) const DURATION_DELTA_MS_MAX: u64 = 5_000;
 /// ≤ this many tokens forces exact-match.
 const SHORT_TOKEN_LIMIT: usize = 2;
 /// Any artist token ≤ this many chars forces exact-match (catches "U2", "Yes").
