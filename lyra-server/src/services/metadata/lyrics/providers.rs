@@ -19,15 +19,12 @@ use anyhow::{
     Result,
     bail,
 };
-use futures::stream::{
-    self,
-    StreamExt,
-};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     services::STATE,
     services::metadata::lyrics::{
+        pause::Pause,
         retry,
         scorer::{
             self,
@@ -151,6 +148,13 @@ impl LookupInputs {
 /// Closed kind set. Anything else surfaces as a Lua error.
 #[derive(Clone, Debug)]
 enum LyricsHandlerResult {
+    Answer(LyricsAnswer),
+    RateLimited { retry_after_ms: Option<u64> },
+}
+
+/// What a provider says its service has for a track.
+#[derive(Clone, Debug)]
+enum LyricsAnswer {
     /// From one to [`MAX_CANDIDATES`] candidates.
     Hit {
         candidates: Vec<LyricsHandlerCandidate>,
@@ -159,9 +163,6 @@ enum LyricsHandlerResult {
         retry_after_ms: Option<u64>,
     },
     Instrumental {
-        retry_after_ms: Option<u64>,
-    },
-    RateLimited {
         retry_after_ms: Option<u64>,
     },
 }
@@ -194,14 +195,16 @@ fn parse_handler_result(value: serde_json::Value) -> Result<LyricsHandlerResult>
             if candidates.len() > MAX_CANDIDATES {
                 bail!("provider:lyrics 'hit' may include at most {MAX_CANDIDATES} candidates");
             }
-            Ok(LyricsHandlerResult::Hit { candidates })
+            Ok(LyricsHandlerResult::Answer(LyricsAnswer::Hit {
+                candidates,
+            }))
         }
-        "miss" => Ok(LyricsHandlerResult::Miss {
+        "miss" => Ok(LyricsHandlerResult::Answer(LyricsAnswer::Miss {
             retry_after_ms: take_retry_after_ms(&mut object, &kind)?,
-        }),
-        "instrumental" => Ok(LyricsHandlerResult::Instrumental {
+        })),
+        "instrumental" => Ok(LyricsHandlerResult::Answer(LyricsAnswer::Instrumental {
             retry_after_ms: take_retry_after_ms(&mut object, &kind)?,
-        }),
+        })),
         "rate_limited" => Ok(LyricsHandlerResult::RateLimited {
             retry_after_ms: take_retry_after_ms(&mut object, &kind)?,
         }),
@@ -257,28 +260,36 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Spawns a startup rescan sharing the handler's cancel token. It waits for `published`, its own
-/// scope going live: a rescan dispatches through the published scope, and the handler isn't there
-/// until then.
+/// Spawns the handler's rescans, which end with its cancel token: one at the start, then one after
+/// each pause that left a lookup undone. The first waits for `published`, its own scope going
+/// live: a rescan dispatches through the published scope, and the handler isn't there until then.
 pub(crate) fn register_handler(
     registry: &mut crate::services::providers::ProviderRegistry,
     published: CancellationToken,
     provider_id: &str,
     spec: ProviderLyricsSpec,
 ) {
+    let pause = spec.pause.clone();
     let Some(cancel) = registry.set_lyrics_handler(provider_id, spec) else {
         return;
     };
 
+    let provider_id: Arc<str> = Arc::from(provider_id);
     tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            () = published.cancelled() => {}
-        }
-        if let Err(err) = rescan(false, cancel).await {
-            tracing::warn!(error = %err, "lyrics startup rescan failed");
-        }
+        let rescans = async {
+            published.cancelled().await;
+            loop {
+                if let Err(err) = rescan(&provider_id, cancel.clone()).await {
+                    tracing::warn!(
+                        provider = provider_id.as_ref(),
+                        error = %err,
+                        "lyrics rescan failed"
+                    );
+                }
+                pause.catch_up_due().await;
+            }
+        };
+        cancel.run_until_cancelled(rescans).await;
     });
 }
 
@@ -288,6 +299,9 @@ pub(crate) struct LyricsDispatchOutcome {
     pub(crate) failed: Vec<(Arc<str>, anyhow::Error)>,
     /// Skipped because a lookup for this track and provider was already running.
     pub(crate) in_progress: Vec<Arc<str>>,
+    /// Refused by the provider's service for now, or skipped because it recently refused another
+    /// lookup.
+    pub(crate) rate_limited: Vec<Arc<str>>,
 }
 
 impl LyricsDispatchOutcome {
@@ -327,39 +341,74 @@ pub(crate) async fn dispatch_for_track_identity(
 ) -> Result<LyricsDispatchOutcome> {
     let mut outcome = LyricsDispatchOutcome::default();
     for provider_id in lyrics_provider_ids().await? {
-        let Some(guard) = InFlightGuard::try_acquire(track_db_id, &provider_id) else {
-            tracing::debug!(
-                provider = provider_id.as_ref(),
-                track_db_id = track_db_id.0,
-                "lyrics dispatch deduped: another caller has this (track, provider) in flight"
-            );
-            outcome.in_progress.push(provider_id);
-            continue;
-        };
-
-        // Read under the guard, so a lookup that just ended counts, as do changes to the track
-        // since the last provider's turn.
-        let schemes = id_schemes().await;
-        let now = upload::now_ms()?;
-        let lookup = STATE.db.read(|db| -> Result<_> {
-            let Some(lookup) = TrackLookup::read(db, &schemes, track_db_id, force_refresh)? else {
-                return Ok(None);
-            };
-            let is_expected =
-                expected_public_id.is_none_or(|expected| expected == lookup.context.track_id);
-            let is_left_alone = !force_refresh && lookup.is_waiting(db, &provider_id, now)?;
-            Ok((is_expected && !is_left_alone).then_some(lookup))
-        })?;
-        let Some(lookup) = lookup else {
-            continue;
-        };
-        if let Err(err) = dispatch_one(wait.clone(), &provider_id, &lookup).await {
-            outcome.failed.push((provider_id, err));
+        let asked = ask(
+            &provider_id,
+            track_db_id,
+            expected_public_id,
+            force_refresh,
+            wait.clone(),
+        )
+        .await?;
+        match asked {
+            Asked::Done => {}
+            Asked::Failed(error) => outcome.failed.push((provider_id, error)),
+            Asked::InProgress => outcome.in_progress.push(provider_id),
+            Asked::RateLimited(pause) => {
+                pause.request_catch_up();
+                outcome.rate_limited.push(provider_id);
+            }
         }
-        drop(guard);
     }
 
     Ok(outcome)
+}
+
+/// How asking one provider about a track went.
+enum Asked {
+    /// Its answer is dealt with, or there was nothing to ask it.
+    Done,
+    Failed(anyhow::Error),
+    /// Another lookup for this track and provider is running.
+    InProgress,
+    /// The track is unasked until the pause ends.
+    RateLimited(Arc<Pause>),
+}
+
+async fn ask(
+    provider_id: &Arc<str>,
+    track_db_id: DbId,
+    expected_public_id: Option<&str>,
+    force_refresh: bool,
+    wait: TransitionWait,
+) -> Result<Asked> {
+    let Some(_guard) = InFlightGuard::try_acquire(track_db_id, provider_id) else {
+        tracing::debug!(
+            provider = provider_id.as_ref(),
+            track_db_id = track_db_id.0,
+            "lyrics dispatch deduped: another caller has this (track, provider) in flight"
+        );
+        return Ok(Asked::InProgress);
+    };
+
+    // Read under the guard, so a lookup that just ended counts, as do changes to the track since
+    // the last provider's turn.
+    let schemes = id_schemes().await;
+    let now = upload::now_ms()?;
+    let lookup = STATE.db.read(|db| -> Result<_> {
+        let Some(lookup) = TrackLookup::read(db, &schemes, track_db_id, force_refresh)? else {
+            return Ok(None);
+        };
+        let is_expected =
+            expected_public_id.is_none_or(|expected| expected == lookup.context.track_id);
+        let is_left_alone = !force_refresh && lookup.is_waiting(db, provider_id, now)?;
+        Ok((is_expected && !is_left_alone).then_some(lookup))
+    })?;
+    let Some(lookup) = lookup else {
+        return Ok(Asked::Done);
+    };
+    Ok(dispatch_one(wait, provider_id, &lookup)
+        .await
+        .unwrap_or_else(Asked::Failed))
 }
 
 /// The active providers with a lyrics handler, in provider order.
@@ -442,25 +491,39 @@ impl TrackLookup {
     }
 }
 
-/// Calls the handler registered when the provider's turn comes, then records its answer. The
-/// spec's cancel token ends the call, and the recording after it, when the spec is replaced or
-/// torn down.
-async fn dispatch_one(wait: TransitionWait, provider_id: &str, lookup: &TrackLookup) -> Result<()> {
+/// What came of a provider's turn.
+enum Turn {
+    /// With the cancel token of the spec that answered.
+    Answered(LyricsAnswer, CancellationToken),
+    Unasked,
+    RateLimited(Arc<Pause>),
+}
+
+/// Calls the handler registered when the provider's turn comes, unless it is paused, then records
+/// its answer. The spec's cancel token ends the call, and the recording after it, when the spec is
+/// replaced or torn down.
+async fn dispatch_one(
+    wait: TransitionWait,
+    provider_id: &str,
+    lookup: &TrackLookup,
+) -> Result<Asked> {
     let track_db_id = lookup.track_db_id;
-    let call = with_provider_call(
+    let turn = with_provider_call(
         provider_id,
         ProviderCallStage::Lyrics,
         wait,
         |registry| {
             let spec = registry.get_lyrics_handler(provider_id)?;
-            Some(if require_matches(&lookup.context, &spec.require) {
-                ProviderLookup::Call(spec.clone())
+            Some(if !require_matches(&lookup.context, &spec.require) {
+                ProviderLookup::Answer(Turn::Unasked)
+            } else if spec.pause.is_on() {
+                ProviderLookup::Answer(Turn::RateLimited(spec.pause.clone()))
             } else {
-                ProviderLookup::Answer(None)
+                ProviderLookup::Call(spec.clone())
             })
         },
         |spec, calls| async move {
-            let answered = unless_cancelled(
+            let result = unless_cancelled(
                 &spec.cancel,
                 provider_id,
                 track_db_id,
@@ -469,13 +532,28 @@ async fn dispatch_one(wait: TransitionWait, provider_id: &str, lookup: &TrackLoo
             .await
             .transpose()?
             .flatten();
-            Ok(answered.map(|outcome| (outcome, spec.cancel.clone())))
+            Ok(match result {
+                None => Turn::Unasked,
+                Some(LyricsHandlerResult::Answer(answer)) => Turn::Answered(answer, spec.cancel),
+                Some(LyricsHandlerResult::RateLimited { retry_after_ms }) => {
+                    // Begun while the provider's calls still wait their turn, so the next one
+                    // finds it.
+                    let pause = spec.pause.begin(retry_after_ms);
+                    tracing::info!(
+                        provider = provider_id,
+                        pause_ms = pause.as_millis() as u64,
+                        "lyrics lookups paused: rate limited"
+                    );
+                    Turn::RateLimited(spec.pause)
+                }
+            })
         },
     )
     .await;
-    let (outcome, cancel) = match call {
-        Ok(Some(answered)) => answered,
-        Ok(None) => return Ok(()),
+    let (answer, cancel) = match turn {
+        Ok(Turn::Answered(answer, cancel)) => (answer, cancel),
+        Ok(Turn::Unasked) => return Ok(Asked::Done),
+        Ok(Turn::RateLimited(pause)) => return Ok(Asked::RateLimited(pause)),
         // Enumerated with a handler, so a lookup that finds none now leaves this track unasked.
         Err(error) => return Err(error.into()),
     };
@@ -484,10 +562,11 @@ async fn dispatch_one(wait: TransitionWait, provider_id: &str, lookup: &TrackLoo
         &cancel,
         provider_id,
         track_db_id,
-        record_outcome(provider_id, outcome, lookup),
+        record_answer(provider_id, answer, lookup),
     )
     .await
-    .unwrap_or(Ok(()))
+    .unwrap_or(Ok(()))?;
+    Ok(Asked::Done)
 }
 
 async fn unless_cancelled<T>(
@@ -538,16 +617,15 @@ async fn call_lyrics_handler<C: RuntimeCalls>(
     parse_handler_result(value).map(Some)
 }
 
-/// Stores the lyrics a hit brings, or, for [`retry`], that the provider had none to store. Rate
-/// limiting says nothing about the track, so it changes neither.
-async fn record_outcome(
+/// Stores the lyrics a hit brings, or, for [`retry`], that the provider had none to store.
+async fn record_answer(
     provider_id: &str,
-    outcome: LyricsHandlerResult,
+    answer: LyricsAnswer,
     lookup: &TrackLookup,
 ) -> Result<()> {
     let track_db_id = lookup.track_db_id;
-    match outcome {
-        LyricsHandlerResult::Hit { candidates } => match choose(lookup, &candidates)? {
+    match answer {
+        LyricsAnswer::Hit { candidates } => match choose(lookup, &candidates)? {
             Choice::Candidate(id, input) => record_hit(provider_id, lookup, id, input).await,
             Choice::NoneFits => {
                 tracing::debug!(
@@ -555,20 +633,20 @@ async fn record_outcome(
                     track_db_id = track_db_id.0,
                     "lyrics handler hit has no fitting candidate with words; dropped"
                 );
-                record_answer(provider_id, lookup, LookupAnswer::NothingUsable, None).await
+                record_nothing(provider_id, lookup, LookupAnswer::NothingUsable, None).await
             }
             Choice::NoneStorable(error) => {
-                record_answer(provider_id, lookup, LookupAnswer::NothingUsable, None).await?;
+                record_nothing(provider_id, lookup, LookupAnswer::NothingUsable, None).await?;
                 Err(error.context("lyrics handler hit has no candidate that can be stored"))
             }
         },
-        LyricsHandlerResult::Miss { retry_after_ms } => {
+        LyricsAnswer::Miss { retry_after_ms } => {
             tracing::trace!(
                 provider = provider_id,
                 track_db_id = track_db_id.0,
                 "lyrics handler miss"
             );
-            record_answer(
+            record_nothing(
                 provider_id,
                 lookup,
                 LookupAnswer::NothingUsable,
@@ -576,28 +654,19 @@ async fn record_outcome(
             )
             .await
         }
-        LyricsHandlerResult::Instrumental { retry_after_ms } => {
+        LyricsAnswer::Instrumental { retry_after_ms } => {
             tracing::trace!(
                 provider = provider_id,
                 track_db_id = track_db_id.0,
                 "lyrics handler reports instrumental"
             );
-            record_answer(
+            record_nothing(
                 provider_id,
                 lookup,
                 LookupAnswer::Instrumental,
                 retry_after_ms,
             )
             .await
-        }
-        LyricsHandlerResult::RateLimited { retry_after_ms } => {
-            tracing::debug!(
-                provider = provider_id,
-                track_db_id = track_db_id.0,
-                retry_after_ms = retry_after_ms.unwrap_or(0),
-                "lyrics dispatch deferred: rate_limited"
-            );
-            Ok(())
         }
     }
 }
@@ -678,7 +747,7 @@ async fn record_hit(
     .await
 }
 
-async fn record_answer(
+async fn record_nothing(
     provider_id: &str,
     lookup: &TrackLookup,
     answer: LookupAnswer,
@@ -770,37 +839,27 @@ fn has_lyrics(
     Ok(selection::pick_preferred(&candidates, providers, ranking, duration_ms).is_some())
 }
 
-/// Whether every one of `provider_ids` still waits after a lookup of the track as it is now.
-fn all_waiting(
+/// Whether the provider still waits after a lookup of the track as it is now.
+fn is_waiting(
     db: &impl DbAccess,
-    provider_ids: &[Arc<str>],
+    provider_id: &str,
     track_db_id: DbId,
     track: &lyra_db::Track,
     now_ms: u64,
 ) -> Result<bool> {
-    let mut waiting = lookups::for_track(db, track_db_id)?;
-    waiting.retain(|lookup| retry::is_waiting(lookup, now_ms));
-    let all_among = |waiting: &[lookups::LyricsLookup]| {
-        provider_ids.iter().all(|provider_id| {
-            waiting
-                .iter()
-                .any(|lookup| lookup.provider_id == provider_id.as_ref())
-        })
-    };
-    if !all_among(&waiting) {
+    let previous = lookups::get(db, track_db_id, provider_id)?
+        .filter(|previous| retry::is_waiting(previous, now_ms));
+    let Some(previous) = previous else {
         return Ok(false);
-    }
-    let fingerprint = LookupInputs::read(db, track_db_id, track)?.fingerprint()?;
-    waiting.retain(|lookup| lookup.inputs == fingerprint);
-    Ok(all_among(&waiting))
+    };
+    Ok(LookupInputs::read(db, track_db_id, track)?.fingerprint()? == previous.inputs)
 }
 
-/// The tracks a rescan asks `provider_ids` about, with their public ids; none once `cancel` ends
-/// the read.
+/// The tracks a rescan asks the provider about, with their public ids: those without lyrics that
+/// it doesn't wait on. None once `cancel` ends the read.
 fn tracks_to_ask(
     db: &impl DbAccess,
-    provider_ids: &[Arc<str>],
-    force_refresh: bool,
+    provider_id: &str,
     now_ms: u64,
     cancel: &CancellationToken,
 ) -> Result<Vec<(DbId, String)>> {
@@ -814,9 +873,8 @@ fn tracks_to_ask(
         let Some(track_db_id) = track.db_id.clone().map(DbId::from) else {
             continue;
         };
-        if !force_refresh
-            && (has_lyrics(db, track_db_id, &providers, track.duration_ms)?
-                || all_waiting(db, provider_ids, track_db_id, &track, now_ms)?)
+        if has_lyrics(db, track_db_id, &providers, track.duration_ms)?
+            || is_waiting(db, provider_id, track_db_id, &track, now_ms)?
         {
             continue;
         }
@@ -825,48 +883,52 @@ fn tracks_to_ask(
     Ok(to_ask)
 }
 
-/// Asks the providers about the tracks without lyrics, but for those every provider still waits
-/// on. `force_refresh = true` asks about every track.
-pub(crate) async fn rescan(force_refresh: bool, cancel: CancellationToken) -> Result<()> {
-    let provider_ids = lyrics_provider_ids().await?;
-    if provider_ids.is_empty() {
+/// Asks the provider about the tracks of [`tracks_to_ask`] while it is enabled, sitting out its
+/// pauses. `cancel` ends the reads and waits before a lookup.
+async fn rescan(provider_id: &Arc<str>, cancel: CancellationToken) -> Result<()> {
+    if !lyrics_provider_ids().await?.contains(provider_id) {
         return Ok(());
     }
     // Reads every track of the server, off the async workers.
-    let track_ids = tokio::task::spawn_blocking({
+    let tracks = tokio::task::spawn_blocking({
         let (db, cancel, now) = (STATE.db.get(), cancel.clone(), upload::now_ms()?);
-        move || db.read(|db| tracks_to_ask(db, &provider_ids, force_refresh, now, &cancel))
+        let provider_id = provider_id.clone();
+        move || db.read(|db| tracks_to_ask(db, &provider_id, now, &cancel))
     })
     .await
     .context("reading the tracks to rescan panicked")??;
 
-    if track_ids.is_empty() {
-        return Ok(());
-    }
-
-    let cancel_for_stream = cancel.clone();
-    stream::iter(track_ids)
-        .for_each_concurrent(MAX_CONCURRENT_DISPATCHES, |(track_db_id, track_public_id)| {
-            let cancel = cancel_for_stream.clone();
-            async move {
-                if cancel.is_cancelled() {
-                    return;
+    for (track_db_id, track_public_id) in tracks {
+        loop {
+            if !lyrics_provider_ids().await?.contains(provider_id) {
+                return Ok(());
+            }
+            let asked = ask(
+                provider_id,
+                track_db_id,
+                Some(&track_public_id),
+                false,
+                TransitionWait::background(cancel.clone()),
+            )
+            .await;
+            match asked {
+                Ok(Asked::RateLimited(pause)) => {
+                    pause.ended().await;
+                    continue;
                 }
-                tokio::select! {
-                    _ = cancel.cancelled() => {}
-                    res = dispatch_for_track_identity(track_db_id, Some(&track_public_id), force_refresh, TransitionWait::background(cancel.clone())) => {
-                        if let Err(err) = res.and_then(LyricsDispatchOutcome::into_result) {
-                            tracing::warn!(
-                                track_db_id = track_db_id.0,
-                                error = %err,
-                                "lyrics rescan dispatch failed"
-                            );
-                        }
-                    }
+                Ok(Asked::Done | Asked::InProgress) => {}
+                Ok(Asked::Failed(err)) | Err(err) => {
+                    tracing::warn!(
+                        provider = provider_id.as_ref(),
+                        track_db_id = track_db_id.0,
+                        error = %format!("{err:#}"),
+                        "lyrics rescan lookup failed"
+                    );
                 }
             }
-        })
-        .await;
+            break;
+        }
+    }
 
     Ok(())
 }
@@ -1332,6 +1394,10 @@ mod tests {
         install_track_in_state_db("A Long Song Title Here", "An Artist Group Name", 180_000).await
     }
 
+    async fn rescan_for(provider_id: &str) -> Result<()> {
+        rescan(&Arc::from(provider_id), CancellationToken::new()).await
+    }
+
     async fn look_up(track_id: DbId, force_refresh: bool) -> Result<()> {
         dispatch_for_track(track_id, force_refresh, TransitionWait::interactive()).await
     }
@@ -1599,6 +1665,158 @@ mod tests {
         Ok(())
     }
 
+    fn rate_limited(retry_after_ms: u64) -> FakeResponse {
+        FakeResponse::Value(serde_json::json!({
+            "kind": "rate_limited",
+            "retry_after_ms": retry_after_ms,
+        }))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limit_holds_up_the_provider_for_every_track_until_it_ends() -> anyhow::Result<()>
+    {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let limited = dispatch.add(rate_limited(60_000));
+        let other = dispatch.add(miss());
+        install_handler_for_test("a_limited", handler(limited)).await;
+        install_handler_for_test("b_other", handler(other)).await;
+        let refresh = |track_id| {
+            dispatch_for_track_identity(track_id, None, true, TransitionWait::interactive())
+        };
+        let (first, second) = (
+            install_matching_track().await,
+            install_matching_track().await,
+        );
+
+        for track_id in [first, second] {
+            let outcome = refresh(track_id).await?;
+            assert_eq!(outcome.rate_limited, [Arc::<str>::from("a_limited")]);
+            assert!(outcome.failed.is_empty());
+            assert_eq!(stored_answer(track_id, "a_limited")?, None);
+        }
+        assert_eq!(dispatch.calls(limited).len(), 1);
+        assert_eq!(dispatch.calls(other).len(), 2);
+
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        refresh(second).await?;
+        assert_eq!(dispatch.calls(limited).len(), 2, "the pause is over");
+
+        let anew = answer_with(&dispatch, "a_limited", miss()).await;
+        assert!(refresh(second).await?.rate_limited.is_empty());
+        assert_eq!(dispatch.calls(anew).len(), 1, "a new handler has no pause");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_already_in_line_finds_the_pause() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let release = Arc::new(Semaphore::new(0));
+        let held = FakeResponse::Held(release.clone(), Box::new(rate_limited(60_000)));
+        let callback = dispatch.add(held);
+        install_handler_for_test("in_line", handler(callback)).await;
+        let (first, second) = (
+            install_matching_track().await,
+            install_matching_track().await,
+        );
+
+        let first = tokio::spawn(look_up(first, false));
+        dispatch.wait_for_calls(callback, 1).await;
+        let second = tokio::spawn(look_up(second, false));
+        // The paused clock moves only once both tasks wait, the second for its turn.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        release.add_permits(2);
+        first.await??;
+        second.await??;
+        assert_eq!(dispatch.calls(callback).len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rescan_sits_out_a_pause_and_asks_again() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        let tracks = [
+            install_matching_track().await,
+            install_matching_track().await,
+        ];
+        let callback = dispatch.add(FakeResponse::FirstThen(
+            Box::new(rate_limited(90_000)),
+            Box::new(miss()),
+        ));
+        install_handler_for_test("rescanned", handler(callback)).await;
+
+        let started = tokio::time::Instant::now();
+        rescan_for("rescanned").await?;
+        assert!(started.elapsed() >= Duration::from_secs(90));
+        assert_eq!(dispatch.calls(callback).len(), 3);
+        for track_id in tracks {
+            assert_eq!(
+                stored_answer(track_id, "rescanned")?,
+                Some((LookupAnswer::NothingUsable, 1))
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rescan_ends_with_its_provider_disabled_during_a_pause() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        install_matching_track().await;
+        let callback = dispatch.add(rate_limited(60_000));
+        install_handler_for_test("switched_off", handler(callback)).await;
+
+        let running = tokio::spawn(rescan_for("switched_off"));
+        dispatch.wait_for_calls(callback, 1).await;
+        STATE
+            .db
+            .write(|db| lyra_db::providers::set_enabled(db, "switched_off", false))
+            .await?;
+        running.await??;
+        assert_eq!(dispatch.calls(callback).len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tracks_left_out_by_a_pause_are_caught_up_after_it() -> anyhow::Result<()> {
+        let _guard = crate::services::testing::runtime_test_lock().await;
+        let dispatch = initialize_test_runtime().await?;
+        install_handler_for_test("caught_up", handler(dispatch.add(miss()))).await;
+        let callback = dispatch.add(FakeResponse::FirstThen(
+            Box::new(rate_limited(60_000)),
+            Box::new(miss()),
+        ));
+        let published = CancellationToken::new();
+        published.cancel();
+        register_handler(
+            &mut *provider_registry().write().await,
+            published,
+            "caught_up",
+            handler(callback),
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let tracks = [
+            install_matching_track().await,
+            install_matching_track().await,
+        ];
+        for track_id in tracks {
+            look_up(track_id, false).await?;
+        }
+        assert_eq!(dispatch.calls(callback).len(), 1);
+
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert_eq!(dispatch.calls(callback).len(), 3);
+        for track_id in tracks {
+            assert!(stored_answer(track_id, "caught_up")?.is_some());
+        }
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(dispatch.calls(callback).len(), 3);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_malformed_candidate_gives_way_to_the_next_or_waits_as_nothing_usable()
     -> anyhow::Result<()> {
@@ -1680,12 +1898,12 @@ mod tests {
         let callback = dispatch.add(miss());
         install_handler_for_test("rescanned", handler(callback)).await;
 
-        rescan(false, CancellationToken::new()).await?;
-        rescan(false, CancellationToken::new()).await?;
+        rescan_for("rescanned").await?;
+        rescan_for("rescanned").await?;
         assert_eq!(dispatch.calls(callback).len(), 1);
 
         retitle(track_id, "Corrected Title").await?;
-        rescan(false, CancellationToken::new()).await?;
+        rescan_for("rescanned").await?;
         let calls = dispatch.calls(callback);
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1]["track_name"], "Corrected Title");
@@ -1697,12 +1915,13 @@ mod tests {
 
         let other = dispatch.add(miss());
         install_handler_for_test("rescanned_too", handler(other)).await;
-        rescan(false, CancellationToken::new()).await?;
-        assert_eq!(dispatch.calls(callback).len(), 2);
+        retitle(track_id, "Corrected Again").await?;
+        rescan_for("rescanned_too").await?;
+        assert_eq!(dispatch.calls(other).len(), 1);
         assert_eq!(
-            dispatch.calls(other).len(),
-            1,
-            "a provider without a wait is asked"
+            dispatch.calls(callback).len(),
+            2,
+            "only the rescanned provider is asked"
         );
         Ok(())
     }
@@ -1715,19 +1934,19 @@ mod tests {
         store_id(track_id, "first").await?;
         let callback = dispatch.add(miss());
         install_handler_for_test("waits", handler(callback)).await;
-        rescan(false, CancellationToken::new()).await?;
+        rescan_for("waits").await?;
         assert_eq!(
             dispatch.calls(callback)[0]["external_ids"],
             serde_json::json!({})
         );
 
         register_id_scheme().await?;
-        rescan(false, CancellationToken::new()).await?;
+        rescan_for("waits").await?;
         look_up(track_id, false).await?;
         assert_eq!(dispatch.calls(callback).len(), 1);
 
         store_id(track_id, "second").await?;
-        rescan(false, CancellationToken::new()).await?;
+        rescan_for("waits").await?;
         let calls = dispatch.calls(callback);
         assert_eq!(calls.len(), 2);
         assert_eq!(
@@ -1794,41 +2013,33 @@ mod tests {
     }
 
     #[test]
-    fn a_track_waits_while_every_provider_does_after_a_lookup_of_it_as_it_is() -> anyhow::Result<()>
-    {
+    fn a_track_waits_after_a_lookup_of_it_as_it_is() -> anyhow::Result<()> {
         const NOW: u64 = 100 * 60 * 60 * 1000;
         let mut db = lyra_db::test_db::new_test_db()?;
         let track_id = lyra_db::fixtures::insert_track(&mut db, "Song")?;
         let track = lyra_db::tracks::get_by_id(&db, track_id)?.context("track")?;
         let inputs = LookupInputs::read(&db, track_id, &track)?.fingerprint()?;
-        let providers = [Arc::<str>::from("a"), Arc::from("b")];
-        let waits = |db: &_, track: &_, now| all_waiting(db, &providers, track_id, track, now);
-        let miss = |provider_id: &str, inputs: &str, now| {
+        let waits = |db: &_, track: &_, now| is_waiting(db, "a", track_id, track, now);
+        let miss = |provider_id: &str, inputs: &str| {
             retry::next_lookup(
                 None,
                 provider_id,
                 inputs,
                 LookupAnswer::NothingUsable,
                 None,
-                now,
+                NOW,
             )
         };
 
-        assert!(!waits(&db, &track, NOW)?, "neither was asked");
-        lookups::set(&mut db, track_id, miss("a", &inputs, NOW))?;
-        assert!(!waits(&db, &track, NOW)?, "only one was asked");
-        lookups::set(&mut db, track_id, miss("b", &inputs, NOW + 1))?;
-        assert!(waits(&db, &track, NOW + 1)?);
-
-        let hour_later = NOW + 60 * 60 * 1000;
-        assert!(!waits(&db, &track, hour_later)?, "the first wait is over");
+        lookups::set(&mut db, track_id, miss("b", &inputs))?;
+        assert!(!waits(&db, &track, NOW)?, "only another provider was asked");
+        lookups::set(&mut db, track_id, miss("a", &inputs))?;
+        assert!(waits(&db, &track, NOW)?);
+        assert!(!waits(&db, &track, NOW + 60 * 60 * 1000)?, "it is over");
 
         let mut retitled = track.clone();
         retitled.track_title.push('!');
-        assert!(!waits(&db, &retitled, NOW + 1)?);
-
-        lookups::set(&mut db, track_id, miss("b", "other inputs", NOW + 1))?;
-        assert!(!waits(&db, &track, NOW + 1)?, "one was asked otherwise");
+        assert!(!waits(&db, &retitled, NOW)?);
         Ok(())
     }
 
@@ -1838,10 +2049,7 @@ mod tests {
         let _dispatch = initialize_test_runtime().await?;
         let track_id = install_matching_track().await;
         let to_ask = |cancel: &CancellationToken| -> anyhow::Result<Vec<DbId>> {
-            let providers = [Arc::from("asked")];
-            let tracks = STATE
-                .db
-                .read(|db| tracks_to_ask(db, &providers, false, 0, cancel))?;
+            let tracks = STATE.db.read(|db| tracks_to_ask(db, "asked", 0, cancel))?;
             Ok(tracks.into_iter().map(|(id, _)| id).collect())
         };
         let cancel = CancellationToken::new();
@@ -1971,18 +2179,13 @@ mod tests {
         spec.timeout = Duration::from_secs(60);
         let cancel = install_handler_for_test("test_cancel", spec).await;
 
-        let handle = tokio::spawn(async move { rescan(false, cancel).await });
-        // Calls to one provider are serialized, so one handler call parks the rest.
+        let handle = tokio::spawn(async move { rescan(&Arc::from("test_cancel"), cancel).await });
         dispatch.wait_for_calls(callback, 1).await;
         let started_at_cancel = dispatch.calls(callback).len();
         teardown_plugin_providers(&test_plugin_id()).await;
 
         handle.await.expect("rescan join")?;
-        let final_started = dispatch.calls(callback).len();
-        assert!(
-            final_started <= started_at_cancel + MAX_CONCURRENT_DISPATCHES,
-            "after unregister at most N more handler calls may execute (started_at_cancel={started_at_cancel}, final={final_started}, N={MAX_CONCURRENT_DISPATCHES})"
-        );
+        assert_eq!(dispatch.calls(callback).len(), started_at_cancel);
         Ok(())
     }
 

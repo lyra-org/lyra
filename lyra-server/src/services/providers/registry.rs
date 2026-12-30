@@ -37,6 +37,7 @@ use crate::services::metadata::layers::{
     LOCAL_SOURCE_ID,
     MANUAL_SOURCE_ID,
 };
+use crate::services::metadata::lyrics::pause::Pause;
 use crate::services::plugin_dispatch::{
     CallSource,
     DispatchNotStarted,
@@ -360,13 +361,15 @@ pub(crate) struct ProviderSimilarReleasesSpec {
 }
 
 /// `cancel` is cancelled once the handler leaves the registry: replaced,
-/// torn down with its plugin, or with its runtime scope replaced.
+/// torn down with its plugin, or with its runtime scope replaced. `pause` goes
+/// with it, so a handler registered anew starts without one.
 #[derive(Clone)]
 pub(crate) struct ProviderLyricsSpec {
     pub(crate) timeout: Duration,
     pub(crate) require: ProviderRequireSpec,
     pub(crate) handler: PluginCallbackHandle,
     pub(crate) cancel: CancellationToken,
+    pub(crate) pause: Arc<Pause>,
 }
 
 impl ProviderLyricsSpec {
@@ -380,6 +383,7 @@ impl ProviderLyricsSpec {
             require,
             handler,
             cancel: CancellationToken::new(),
+            pause: Arc::default(),
         }
     }
 }

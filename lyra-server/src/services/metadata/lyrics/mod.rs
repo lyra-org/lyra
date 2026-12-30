@@ -5,6 +5,7 @@
 
 pub(crate) mod local;
 mod lrc;
+pub(crate) mod pause;
 pub(crate) mod payload;
 pub(crate) mod providers;
 mod retry;

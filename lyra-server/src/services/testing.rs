@@ -856,6 +856,8 @@ mod fake_dispatch {
         TargetGone(String),
         /// Answers with the inner response once the semaphore grants a permit.
         Held(Arc<Semaphore>, Box<FakeResponse>),
+        /// Answers the first call with one response and every later call with the other.
+        FirstThen(Box<FakeResponse>, Box<FakeResponse>),
         /// Never answers, so the call ends only when its dispatch is dropped.
         Stall,
         /// Fails at the request's deadline, as the runtime ends a late handler.
@@ -986,11 +988,21 @@ mod fake_dispatch {
 
         fn response(&self, handler_id: u64) -> Option<FakeResponse> {
             let index = usize::try_from(handler_id).ok()?.checked_sub(1)?;
-            self.handlers
+            let response = self
+                .handlers
                 .lock()
                 .expect("fake handlers poisoned")
                 .get(index)
-                .cloned()
+                .cloned()?;
+            let FakeResponse::FirstThen(first, then) = response else {
+                return Some(response);
+            };
+            let calls = self.calls.lock().expect("fake calls poisoned");
+            Some(if calls.contains_key(&handler_id) {
+                *then
+            } else {
+                *first
+            })
         }
     }
 
@@ -1006,6 +1018,7 @@ mod fake_dispatch {
                     release.acquire().await?.forget();
                     response = *then;
                 }
+                FakeResponse::FirstThen(first, _) => response = *first,
                 FakeResponse::Stall | FakeResponse::UntilDeadline => {
                     std::future::pending::<()>().await
                 }

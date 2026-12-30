@@ -215,6 +215,13 @@ pub struct LyricsRefreshResponse {
         )
     )]
     pub in_progress_providers: Vec<String>,
+    #[cfg_attr(
+        feature = "docgen",
+        schemars(
+            description = "Metadata provider IDs that were not asked, or refused to answer, because their service limits how often it can be asked. The server leaves them alone until the limit ends, then looks up lyrics for the tracks that have none."
+        )
+    )]
+    pub rate_limited_providers: Vec<String>,
 }
 
 impl LyricsScopeResponse {

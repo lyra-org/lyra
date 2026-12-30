@@ -169,7 +169,7 @@ fn metadata_type_aliases() -> Vec<TypeAliasDescriptor> {
                 field("kind", LuauType::string_literal("rate_limited")),
                 field("retry_after_ms", opt(number())),
             ]),
-            Some("The service refused the lookup for now, which says nothing about the track. `retry_after_ms`, in whole milliseconds, is only logged."),
+            Some("The service refuses lookups for now, which says nothing about the track. Lyra stops calling the handler, for any track and for refreshes too, until `retry_after_ms` has passed: whole milliseconds, kept between a second and 30 days, by default a minute. It then looks up lyrics for the tracks that have none. Registering the handler again, as a plugin reload does, ends the pause. A `http.set_rate_limit` that retries a 429, as it does by default, can keep a handler waiting past its deadline instead: leave 429 out of `retry_on` to return this."),
         ),
         alias(
             "ProviderLyricsResult",
@@ -923,7 +923,7 @@ fn provider_class() -> ClassDescriptor {
             vec![],
         ),
         MethodDescriptor {
-            description: Some("Registers the provider's lyrics lookup. The handler returns what the service has on every call: Lyra chooses among the candidates by language, title, artist, synced lines and length. After a miss, a hit without a usable candidate or an instrumental track it leaves the provider alone about the track for a while, unless the track's title, artist, album, length or stored IDs change. A refresh asks anyway, and its answer replaces the wait. A handler that fails or is rate limited neither starts a wait nor changes one. A hit whose fitting candidates all break the rules of `ProviderLyricsInput` starts one and is reported as an error. Library syncs and refreshes look lyrics up, as does registering the handler for tracks without lyrics; the end of a wait doesn't."),
+            description: Some("Registers the provider's lyrics lookup. The handler returns what the service has on every call: Lyra chooses among the candidates by language, title, artist, synced lines and length. After a miss, a hit without a usable candidate or an instrumental track it leaves the provider alone about the track for a while, unless the track's title, artist, album, length or stored IDs change. A refresh asks anyway, and its answer replaces the wait. A handler that fails or is rate limited neither starts a wait nor changes one; being rate limited pauses the handler instead. A hit whose fitting candidates all break the rules of `ProviderLyricsInput` starts one and is reported as an error. Library syncs and refreshes look lyrics up. Registering the handler does so for the tracks without lyrics, as does the end of a pause that left a lookup undone; the end of a wait doesn't."),
             ..method(
                 "lyrics",
                 vec![

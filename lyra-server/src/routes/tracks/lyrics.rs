@@ -373,6 +373,11 @@ async fn refresh_track_lyrics(
             .iter()
             .map(ToString::to_string)
             .collect(),
+        rate_limited_providers: outcome
+            .rate_limited
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
     }))
 }
 
@@ -671,9 +676,9 @@ fn refresh_track_lyrics_docs(op: TransformOperation) -> TransformOperation {
          Requires `SyncMetadata`, returning 403 without it, and 404 if the track does not exist \
          or is hidden from the caller. The response carries no lyrics; read what was stored from \
          `GET /api/tracks/{id}/lyrics/candidates` or `GET /api/tracks/{id}/lyrics`. \
-         A 200 can list every provider in `failed_providers`. Both lists empty means no errors \
-         were reported, not that every provider returned lyrics: misses, rate-limited results, \
-         rejected hits, unmet handler requirements, and cancelled handlers are not reported.",
+         A 200 can list every provider in `failed_providers`. All lists empty means no errors \
+         were reported, not that every provider returned lyrics: misses, rejected hits, unmet \
+         handler requirements, and cancelled handlers are not reported.",
     )
 }
 
@@ -895,7 +900,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_reports_failed_and_in_progress_providers() -> anyhow::Result<()> {
+    async fn refresh_reports_the_providers_that_gave_no_answer() -> anyhow::Result<()> {
         let _guard = runtime_test_lock().await;
         super::super::setup_route_test().await?;
         let dispatch = crate::services::testing::FakePluginDispatch::install();
@@ -922,7 +927,11 @@ mod tests {
         ));
         install_lyrics_handler("refresh_failing", failing).await?;
         install_lyrics_handler("refresh_busy", busy).await?;
+        let limited = dispatch.add(crate::services::testing::FakeResponse::Value(
+            serde_json::json!({ "kind": "rate_limited" }),
+        ));
         install_lyrics_handler("refresh_quiet", quiet).await?;
+        install_lyrics_handler("refresh_limited", limited).await?;
         crate::services::providers::lyrics_in_flight()
             .lock()
             .expect("in-flight mutex")
@@ -935,6 +944,7 @@ mod tests {
             serde_json::json!({
                 "failed_providers": ["refresh_failing"],
                 "in_progress_providers": ["refresh_busy"],
+                "rate_limited_providers": ["refresh_limited"],
             })
         );
         assert!(dispatch.calls(busy).is_empty());
