@@ -153,7 +153,7 @@ fn metadata_type_aliases() -> Vec<TypeAliasDescriptor> {
                 field("kind", LuauType::string_literal("miss")),
                 field("retry_after_ms", opt(number())),
             ]),
-            Some("The service has no lyrics for the track. `retry_after_ms` is how long Lyra leaves the provider alone about it, with 0 for no wait; by default an hour, doubling to a day while lookups in a row find nothing usable."),
+            Some("The service has no lyrics for the track. `retry_after_ms` is how long Lyra leaves the provider alone about it, in whole milliseconds with 0 for no wait; by default an hour, doubling to a day while lookups in a row find nothing usable."),
         ),
         TypeAliasDescriptor::new(
             "ProviderLyricsInstrumentalResult",
@@ -161,7 +161,7 @@ fn metadata_type_aliases() -> Vec<TypeAliasDescriptor> {
                 field("kind", LuauType::string_literal("instrumental")),
                 field("retry_after_ms", opt(number())),
             ]),
-            Some("The service says the track has no words. `retry_after_ms` is how long Lyra leaves the provider alone about it, with 0 for no wait; by default a week."),
+            Some("The service says the track has no words. `retry_after_ms` is how long Lyra leaves the provider alone about it, in whole milliseconds with 0 for no wait; by default a week."),
         ),
         TypeAliasDescriptor::new(
             "ProviderLyricsRateLimitedResult",
@@ -169,7 +169,7 @@ fn metadata_type_aliases() -> Vec<TypeAliasDescriptor> {
                 field("kind", LuauType::string_literal("rate_limited")),
                 field("retry_after_ms", opt(number())),
             ]),
-            Some("The service refused the lookup for now, which says nothing about the track."),
+            Some("The service refused the lookup for now, which says nothing about the track. `retry_after_ms`, in whole milliseconds, is only logged."),
         ),
         alias(
             "ProviderLyricsResult",
@@ -655,7 +655,11 @@ fn metadata_interfaces() -> Vec<InterfaceDescriptor> {
         interface(
             "ProviderLyricsConfig",
             vec![
-                field("timeout_ms", opt(number())),
+                described_field(
+                    "timeout_ms",
+                    opt(number()),
+                    "Handler deadline in whole milliseconds, more than 0. Defaults to 15000.",
+                ),
                 field("require", opt(ty("ProviderRequire"))),
             ],
         ),
@@ -671,43 +675,95 @@ fn metadata_interfaces() -> Vec<InterfaceDescriptor> {
                 described_field(
                     "force_refresh",
                     boolean(),
-                    "Whether this lookup was asked for as a refresh. A handler that keeps its own cache must then ask its service again.",
+                    "Whether this lookup was asked for as a refresh. A handler that answers from a cache of its own must then ask its service.",
                 ),
             ],
         ),
         interface(
             "ProviderLyricWordInput",
             vec![
-                field("ts_ms", number()),
-                field("char_start", number()),
-                field("char_end", number()),
+                described_field(
+                    "ts_ms",
+                    number(),
+                    "When the word starts, in whole milliseconds.",
+                ),
+                described_field(
+                    "char_start",
+                    number(),
+                    "Where the word starts in the line's text, counted from 0 in Unicode code points as `utf8.len` counts them, not in bytes. Words are in order and don't overlap.",
+                ),
+                described_field(
+                    "char_end",
+                    number(),
+                    "Where the word ends, counted the same way: the code point after its last one.",
+                ),
             ],
         ),
         interface(
             "ProviderLyricLineInput",
             vec![
-                field("ts_ms", number()),
+                described_field(
+                    "ts_ms",
+                    number(),
+                    "When the line starts, in whole milliseconds. Lyrics with a time more than five seconds past the track's end are refused; an earlier one past the end moves to it.",
+                ),
                 field("text", string()),
-                field("words", array(ty("ProviderLyricWordInput"))),
+                described_field(
+                    "words",
+                    array(ty("ProviderLyricWordInput")),
+                    "The words' own times, or empty.",
+                ),
             ],
         ),
         interface(
             "ProviderLyricsInput",
             vec![
-                field("id", string()),
-                field("language", string()),
-                field("plain_text", string()),
-                field("lines", array(ty("ProviderLyricLineInput"))),
+                described_field(
+                    "id",
+                    string(),
+                    "The service's ID of the lyrics; never blank.",
+                ),
+                described_field(
+                    "language",
+                    string(),
+                    "The language to store: an ISO 639-3 code, or `und` when unknown.",
+                ),
+                described_field(
+                    "plain_text",
+                    string(),
+                    "All the words. Lyrics with words neither here nor in `lines` are passed over.",
+                ),
+                described_field(
+                    "lines",
+                    array(ty("ProviderLyricLineInput")),
+                    "The timed lines, or empty for lyrics without times.",
+                ),
             ],
         ),
         interface(
             "ProviderLyricsCandidate",
             vec![
                 field("lyrics", ty("ProviderLyricsInput")),
-                field("title", string()),
-                field("artist", string()),
-                field("duration_ms", opt(number())),
-                field("language", opt(string())),
+                described_field(
+                    "title",
+                    string(),
+                    "The title the service has them under, compared with the track's.",
+                ),
+                described_field(
+                    "artist",
+                    string(),
+                    "The artist the service has them under, compared with the track's.",
+                ),
+                described_field(
+                    "duration_ms",
+                    opt(number()),
+                    "The length of the recording the lyrics are for, in whole milliseconds. Only a candidate within five seconds of the track's length can be chosen, so one without a length never is, nor is any for a track whose own length is unknown.",
+                ),
+                described_field(
+                    "language",
+                    opt(string()),
+                    "The language to choose by, compared with the one set for the track's library.",
+                ),
             ],
         ),
         interface(
@@ -867,7 +923,7 @@ fn provider_class() -> ClassDescriptor {
             vec![],
         ),
         MethodDescriptor {
-            description: Some("Registers the provider's lyrics lookup. The handler asks the service on every call and returns what it has: Lyra chooses among the candidates by language, title, artist, synced lines and length, and leaves the provider alone for a while after a miss, a hit without a fitting candidate or an instrumental track, unless what the context says about the track changes or a user asks for a refresh. An error is retried at the next lookup."),
+            description: Some("Registers the provider's lyrics lookup. The handler returns what the service has on every call: Lyra chooses among the candidates by language, title, artist, synced lines and length. After a miss, a hit without a usable candidate or an instrumental track it leaves the provider alone about the track for a while, unless the track's title, artist, album, length or stored IDs change. A refresh asks anyway, and its answer replaces the wait. A handler that fails or is rate limited neither starts a wait nor changes one. A hit whose fitting candidates all break the rules of `ProviderLyricsInput` starts one and is reported as an error. Library syncs and refreshes look lyrics up, as does registering the handler for tracks without lyrics; the end of a wait doesn't."),
             ..method(
                 "lyrics",
                 vec![
