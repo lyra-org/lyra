@@ -899,6 +899,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lyrics_without_network_access_need_no_rate_limit() -> anyhow::Result<()> {
+        let (_guard, _source, _sources) = exec_test_plugin(
+            "offline-lyrics",
+            &["lyra.metadata"],
+            r#"
+                local metadata = require("@lyra/metadata")
+                metadata.Provider.new("offline-lyrics"):lyrics({}, function(_ctx)
+                    return { kind = "miss" }
+                end)
+            "#,
+        )
+        .await?;
+        assert!(
+            crate::services::providers::provider_registry()
+                .read()
+                .await
+                .has_lyrics_handler("offline-lyrics")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn restart_counts_only_rate_limits_the_new_run_sets() -> anyhow::Result<()> {
         let entrypoint = |rate_limit: &str| {
             format!(

@@ -365,13 +365,20 @@ fn lyrics_callback(
 ) -> luau::runtime::Result<luau::ScheduledFuture> {
     ensure_provider_owner(vm, context, &provider.plugin_id, &provider.provider_id)?;
 
+    // A plugin without network access has no service to pace itself for.
+    let needs_rate_limit = vm
+        .data()
+        .get::<harmony_core::luau::RequireRuntime>()?
+        .allows(&context.origin, harmony_http::SCOPE);
     let (timeout, require) = parse_lyrics_spec(&config)?;
     let handlers = vm.data().get::<MetadataCallbackRegistry>()?;
     let context = context.clone();
     let provider = provider.clone();
     let scope = crate::plugins::state::VmScope::of(vm)?;
     Ok(luau::ScheduledFuture::new(async move {
-        if !harmony_http::has_rate_limit_for_plugin(provider.plugin_id.as_ref()).await {
+        if needs_rate_limit
+            && !harmony_http::has_rate_limit_for_plugin(provider.plugin_id.as_ref()).await
+        {
             return Err(crate::plugins::runtime_error(format!(
                 "provider:lyrics requires http.set_rate_limit to be configured for at least one domain before registration; call set_rate_limit in plugin init for plugin '{}'",
                 provider.plugin_id
