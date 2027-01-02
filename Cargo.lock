@@ -1655,7 +1655,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lyra"
-version = "0.0.3-dev.4"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "lyra-server",
@@ -1665,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-chromaprint"
-version = "0.0.3-dev.4"
+version = "0.0.3"
 dependencies = [
  "base64 0.22.1",
  "lyra-transcode",
@@ -1677,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-db"
-version = "0.0.3-dev.4"
+version = "0.0.3"
 dependencies = [
  "agdb",
  "anyhow",
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-docgen"
-version = "0.0.3-dev.4"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "harmony-core",
@@ -1717,7 +1717,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-harmony-test"
-version = "0.0.3-dev.4"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1739,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-metadata"
-version = "0.0.3-dev.4"
+version = "0.0.3"
 dependencies = [
  "celes",
  "isolang",
@@ -1751,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-server"
-version = "0.0.3-dev.4"
+version = "0.0.3"
 dependencies = [
  "aac-decoder-symphonia",
  "agdb",
@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "lyra-transcode"
-version = "0.0.3-dev.4"
+version = "0.0.3"
 dependencies = [
  "aac-decoder-symphonia",
  "alac-encoder",
