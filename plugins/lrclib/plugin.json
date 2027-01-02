@@ -3,7 +3,7 @@
   "id": "lrclib",
   "name": "LRCLIB Lyrics Provider",
   "version": "0.0.7",
-  "lyra": "0.0.3",
+  "lyra": "0.0.4-dev.0",
   "description": "Fetches lyrics from the LRCLIB community database",
   "entrypoint": "init.luau",
   "scopes": [

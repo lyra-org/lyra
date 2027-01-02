@@ -33,44 +33,14 @@ use super::bootstrap::{
 };
 use crate::DbAccess;
 
-mod ape_versions;
-mod cue_segment_cuts;
-mod edited_mp4_lengths;
-mod he_aac_sources;
-mod ogg_flac_sources;
-mod opus_in_mp4_sources;
-mod playback_alias_owners;
-mod playlist_revisions;
-mod source_file_lengths;
-mod source_gains;
-mod trackless_listens;
-mod uncounted_lengths;
-mod user_entry_nodes;
-mod user_owned_nodes;
-
 /// The release before this version; its databases run every step in `STEPS`.
-pub(crate) const PREVIOUS_RELEASE: Option<&str> = Some("0.0.2");
+pub(crate) const PREVIOUS_RELEASE: Option<&str> = Some("0.0.3");
 
 pub(crate) type Step = fn(&mut DbAnyTransactionMut<'_>) -> anyhow::Result<()>;
 
 /// Rewrites stored data from the shape `PREVIOUS_RELEASE` left it in, one
 /// change at a time. Append only: databases record how many steps they ran.
-pub(crate) const STEPS: &[Step] = &[
-    cue_segment_cuts::run,
-    source_file_lengths::run,
-    source_gains::run,
-    playlist_revisions::run,
-    he_aac_sources::run,
-    uncounted_lengths::run,
-    opus_in_mp4_sources::run,
-    playback_alias_owners::run,
-    trackless_listens::run,
-    ogg_flac_sources::run,
-    edited_mp4_lengths::run,
-    ape_versions::run,
-    user_entry_nodes::run,
-    user_owned_nodes::run,
-];
+pub(crate) const STEPS: &[Step] = &[];
 
 const STAMP_ALIAS: &str = "server";
 const VERSION_KEY: &str = "lyra_version";
